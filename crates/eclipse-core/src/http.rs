@@ -131,6 +131,20 @@ fn check_hop(start: &reqwest::Url, next: &reqwest::Url) -> Result<(), String> {
     netguard::check_url_host(next).map(|_| ())
 }
 
+/// The hop a redirect names, vetted against the hop it leaves (`#1424`, `#1548`).
+///
+/// The reference is the URL *this* answer came from, and taking it as an argument rather than
+/// closing over the caller's URL is the fix: `check_hop(&start, &next)` compared every hop in a
+/// chain with the first one, so `http → https → http` looked like an `http → http` hop and the
+/// downgrade was allowed through.
+fn next_hop(current: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    let next = current
+        .join(location)
+        .map_err(|e| format!("{current} redirected to {location:?}, which is not a URL: {e}"))?;
+    check_hop(current, &next)?;
+    Ok(next)
+}
+
 /// A client for one vetted hop: the name is resolved and the addresses are pinned here, so a
 /// second DNS answer cannot swap an internal address in after the check — the rule [`get`] uses.
 async fn hop_client(url: &reqwest::Url, timeout: Duration) -> Result<reqwest::Client, String> {
@@ -206,10 +220,7 @@ pub async fn download(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| format!("{url} answered {} with no Location", resp.status()))?;
-        let next = url
-            .join(location)
-            .map_err(|e| format!("{url} redirected to {location:?}, which is not a URL: {e}"))?;
-        check_hop(&start, &next)?;
+        let next = next_hop(&url, location)?;
         url = next;
     }
     let mut resp = answer.ok_or_else(|| format!("{raw} gave no answer"))?;
@@ -282,6 +293,27 @@ mod tests {
             let err = check_hop(&plain, &url(blocked)).unwrap_err();
             assert!(err.contains("blocked"), "{blocked}: {err}");
         }
+    }
+
+    /// `#1548`: a hop is vetted against the hop it leaves, not against the URL the caller passed.
+    /// `check_hop(&start, &next)` compared every `Location` with the first URL, so `http → https →
+    /// http` read as an `http → http` hop and the downgrade went through.
+    ///
+    /// The chain runs through the function the loop uses. A real three-hop `download` cannot be
+    /// served here: `check_hop` refuses the loopback address a local server would have to be on,
+    /// at the first hop, before the downgrade is ever reached.
+    #[test]
+    fn a_hop_is_vetted_against_the_hop_it_leaves() {
+        let first = url("http://mirror.example.com/t.tgz");
+        let second = next_hop(&first, "https://cdn.example.com/t.tgz").unwrap();
+        assert_eq!(second.scheme(), "https");
+        let err = next_hop(&second, "http://cdn.example.com/t.tgz")
+            .expect_err("a downgrade on the second hop is still a downgrade");
+        assert!(err.contains("downgrade"), "{err}");
+        // A relative `Location` is resolved against the hop that sent it, not against the start.
+        let relative = next_hop(&second, "/t.tgz?v=2").unwrap();
+        assert_eq!(relative.host_str(), Some("cdn.example.com"));
+        assert_eq!(relative.path(), "/t.tgz");
     }
 
     /// A one-shot HTTP server on a loopback port: it reads the request, writes this response, and

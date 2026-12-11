@@ -11,7 +11,7 @@
 //! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
 //! `/resume` in the browser says where it lives rather than becoming a question about resuming.
 
-use crate::app::{apply_model, apply_reasoning, apply_setting, AppState, Stopped};
+use crate::app::{apply_model, apply_reasoning_on, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
 
 /// What a served command answers with: the row, whether it is a refusal, and whether the page
@@ -231,19 +231,27 @@ pub async fn serve(
             Ok(said) => Answer::said(said),
             Err(why) => Answer::refused(why),
         },
-        "/reasoning" => match arg.is_empty() {
-            true => Answer::said(reasoning_readout(st)),
-            false => {
-                let level = if arg == "default" {
-                    None
-                } else {
-                    Some(arg.to_string())
-                };
-                match apply_reasoning(st, level).await {
-                    Ok(answer) => Answer::said(reasoning_line(&answer)),
-                    Err((_, why)) => Answer::refused(why),
+        // `#1525`: the front's own agent, the way `/compress` already was. The lane hands its bot
+        // name and this used `st.agent()` — so `/reasoning` on a phone read, and *turned*, the
+        // dashboard's dial, and `/status` described a machine the person was not talking to (or
+        // refused for want of a provider the lane has). `readout` and `apply` now take the agent
+        // they act on; `conversation_agent` is the one place that decides whose it is.
+        "/reasoning" => match conversation_agent(st, bot) {
+            Err(why) => Answer::refused(why),
+            Ok(agent) => match arg.is_empty() {
+                true => Answer::said(reasoning_readout(&agent)),
+                false => {
+                    let level = if arg == "default" {
+                        None
+                    } else {
+                        Some(arg.to_string())
+                    };
+                    match apply_reasoning_on(&agent, level) {
+                        Ok(answer) => Answer::said(reasoning_line(&answer)),
+                        Err((_, why)) => Answer::refused(why),
+                    }
                 }
-            }
+            },
         },
         // `#285`: the dashboard owns the switch now, and the answer is `Yolo::apply`'s sentence —
         // the same words the terminal prints, because the wording lives in `eclipse-core` where
@@ -266,7 +274,12 @@ pub async fn serve(
             }
             Err(why) => Answer::refused(why),
         },
-        "/status" => Answer::said(status_readout(st, session)),
+        // `#1525`: the front's own agent, as above — `/status` is a question about the machine that
+        // will answer *this* chat.
+        "/status" => match conversation_agent(st, bot) {
+            Ok(agent) => Answer::said(status_readout(st, Some(&agent), session)),
+            Err(why) => Answer::refused(why),
+        },
         "/settings" => Answer::said(settings_readout(st)),
         "/set" => {
             let Some((key, value)) = split_set(arg) else {
@@ -419,10 +432,9 @@ fn reasoning_line(answer: &serde_json::Value) -> String {
     format!("effort: {effort} — {detail}")
 }
 
-fn reasoning_readout(st: &AppState) -> String {
-    let Some(agent) = st.agent() else {
-        return crate::app::unconfigured(st);
-    };
+/// `#1525`: the agent the front will answer on, not the dashboard's. `conversation_agent` decides
+/// which one that is; this only reads it.
+fn reasoning_readout(agent: &eclipse_core::runtime::Agent) -> String {
     let report = agent.reasoning_report();
     let mut out = format!("effort: {} — {}", report.label, report.sentence());
     match agent.reasoning_control() {
@@ -446,10 +458,20 @@ fn reasoning_readout(st: &AppState) -> String {
 /// The numbers a person asks `/status` for, from what this process knows outside a turn: the ones
 /// a *turn* reports (tokens, cache, wall) belong to the run, and the strip under the composer
 /// already carries them.
-fn status_readout(st: &AppState, session: Option<&str>) -> String {
-    let model = st.current_model().unwrap_or_else(|| "(none)".into());
-    let agent = st.agent();
-    let window = agent.as_ref().map(|a| a.context_window()).unwrap_or(0);
+///
+/// `agent` is the front's own (`#1525`) — the lane's bot agent on a phone, the dashboard's here —
+/// so the model, the window and the effort are the ones this chat will run with. `None` is the
+/// agent a front cannot resolve; `st.current_model()` still names what the config is pointed at.
+fn status_readout(
+    st: &AppState,
+    agent: Option<&eclipse_core::runtime::Agent>,
+    session: Option<&str>,
+) -> String {
+    let model = agent
+        .and_then(|a| a.model())
+        .or_else(|| st.current_model())
+        .unwrap_or_else(|| "(none)".into());
+    let window = agent.map(|a| a.context_window()).unwrap_or(0);
     let mut out = format!(
         "model: {model}\ncontext window: {}",
         match window {
@@ -457,7 +479,7 @@ fn status_readout(st: &AppState, session: Option<&str>) -> String {
             n => format!("{n} tokens"),
         }
     );
-    if let Some(agent) = agent.as_ref() {
+    if let Some(agent) = agent {
         out.push_str(&format!(
             "\neffort: {} — {}",
             agent.reasoning_report().label,
@@ -776,6 +798,132 @@ mod tests {
         );
     }
 
+    /// `#1525`: `/status` and `/reasoning` answered from the *dashboard's* agent even on the lane,
+    /// where `bot` names whose chat it is — so a phone read a machine it was not talking to, got
+    /// "no provider" for one the lane has, and `/reasoning <level>` turned the dashboard's dial
+    /// instead of the bot's. `#1494` moved `/model` and `/compress`; these two are the same
+    /// sentence, and this is the sibling check the audit asked for.
+    #[tokio::test]
+    async fn status_and_reasoning_read_and_turn_the_fronts_agent() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let mine = agent_on("my-model", &store);
+        let bot = agent_on("bot-model", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&mine)),
+            store.clone(),
+            "my-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            Duration::from_secs(3_600),
+        );
+        st.register_bot(
+            "nox",
+            eclipse_core::config::BotConfig::default(),
+            Ok(std::sync::Arc::clone(&bot)),
+        );
+        store.begin_bot("bot-conv-1", "nox").unwrap();
+        let command = |name: &str| {
+            commands::COMMANDS
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is in the table"))
+        };
+
+        // `/status`: the lane's answer is the bot's machine, the dashboard's is its own.
+        let lane = serve(
+            &st,
+            Front::Telegram,
+            command("/status"),
+            "",
+            Some("bot-conv-1"),
+            Some("nox"),
+        )
+        .await;
+        assert!(!lane.refused, "{}", lane.text);
+        assert!(
+            lane.text.contains("model: bot-model"),
+            "the lane described the dashboard's agent: {}",
+            lane.text
+        );
+        let web = serve(
+            &st,
+            Front::Web,
+            command("/status"),
+            "",
+            Some("bot-conv-1"),
+            None,
+        )
+        .await;
+        assert!(
+            web.text.contains("model: my-model"),
+            "the dashboard described somebody else's agent: {}",
+            web.text
+        );
+
+        // The two agents differ only by what is set on them, so a level set on one is what tells
+        // the two read-outs apart. Compare the *first* line — the effort in force — because the
+        // read-out goes on to list every level this route takes, and the other agent's label is
+        // one of those words.
+        bot.reasoning().set_session(Some("high".into()));
+        let first_of = |agent: &eclipse_core::runtime::Agent| {
+            reasoning_readout(agent)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let bot_first = first_of(&bot);
+        let mine_first = first_of(&mine);
+        assert_ne!(
+            bot_first, mine_first,
+            "the fixture does not tell them apart"
+        );
+
+        let lane = serve(
+            &st,
+            Front::Telegram,
+            command("/reasoning"),
+            "",
+            Some("bot-conv-1"),
+            Some("nox"),
+        )
+        .await;
+        assert_eq!(
+            lane.text.lines().next(),
+            Some(bot_first.as_str()),
+            "the lane's `/reasoning` read the dashboard's agent: {}",
+            lane.text
+        );
+
+        // And the write: turning it on the lane moves the bot's dial, not the dashboard's.
+        let mine_before = mine.reasoning_report().label;
+        let bot_before = bot.reasoning_report().label;
+        let lane = serve(
+            &st,
+            Front::Telegram,
+            command("/reasoning"),
+            "low",
+            Some("bot-conv-1"),
+            Some("nox"),
+        )
+        .await;
+        assert!(!lane.refused, "{}", lane.text);
+        assert_ne!(
+            bot.reasoning_report().label,
+            bot_before,
+            "the lane's `/reasoning low` did not reach the bot's agent: {}",
+            lane.text
+        );
+        assert_eq!(
+            mine.reasoning_report().label,
+            mine_before,
+            "the lane turned the dashboard's dial"
+        );
+    }
+
     /// `#1463`: the one fact a chat never stated is who answers a tool call. `judge` is the aux
     /// route deciding for you, `ask` is you, and `/yolo` widens whichever is in force.
     #[test]
@@ -888,7 +1036,7 @@ mod tests {
             std::time::Duration::from_secs(3_600),
         );
 
-        let status = status_readout(&st, Some("s-1"));
+        let status = status_readout(&st, Some(&agent), Some("s-1"));
         let facts = session_facts(&st, &agent, Some("s-1"));
         for line in &facts {
             // `provider:` and `approvals:` are the card's own; everything else is a `/status` row.

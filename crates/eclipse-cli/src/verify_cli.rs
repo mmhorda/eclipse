@@ -50,7 +50,11 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
     };
     let root = root.canonicalize().unwrap_or(root);
     if !root.is_dir() {
-        bail!("{} is not a directory", root.display());
+        return refuse(
+            &root,
+            args.json,
+            format!("{} is not a directory", root.display()),
+        );
     }
 
     // The path matters: a project's own file and the store are both legitimate homes, and the
@@ -145,7 +149,15 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
     for name in &args.phases {
         match Phase::parse(name) {
             Some(p) => only.push(p),
-            None => bail!("unknown phase `{name}`: expected one of bootstrap, build, test, start"),
+            None => {
+                return refuse(
+                    &root,
+                    args.json,
+                    format!(
+                        "unknown phase `{name}`: expected one of bootstrap, build, test, start"
+                    ),
+                )
+            }
         }
     }
     let opts = Options {
@@ -208,6 +220,24 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
         Verdict::Fail => EXIT_FAIL,
         Verdict::Unverified => EXIT_UNVERIFIED,
     })
+}
+
+/// The answer to a question that could not be asked at all: the object every other `--json` path
+/// prints and exit `1`, or the plain error for a person (`#1538`).
+///
+/// Both of these used to `bail!`, so `eclipse verify /nonexistent --json` and
+/// `eclipse verify --phase bogus --json` printed nothing at all — on the one path this module
+/// promises is always a document. A caller switching on `verdict` cannot recover from an empty
+/// stdout, and `#1376` was the same lesson one outcome over.
+fn refuse(root: &Path, json: bool, why: String) -> Result<i32> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&without_report(root, &why, Verdict::Fail))?
+        );
+        return Ok(EXIT_FAIL);
+    }
+    bail!("{why}")
 }
 
 /// The answer when there is no recipe to run: the sentences for a person, or one object for a
@@ -371,6 +401,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, EXIT_NO_RECIPE);
+    }
+
+    /// `#1538`: every way out of `--json` is a JSON object — including the two that used to return
+    /// a bare error and print nothing.
+    #[test]
+    fn a_path_that_is_not_a_directory_answers_in_json() {
+        let root = "/nonexistent-eclipse-verify-root";
+        let code = run(
+            &style(),
+            Some(root),
+            &Args {
+                json: true,
+                ..Args::default()
+            },
+        )
+        .expect("a --json run answers rather than returning an error with no document");
+        assert_eq!(code, EXIT_FAIL, "the exit code says fail, like the object");
+        assert!(
+            run(&style(), Some(root), &Args::default()).is_err(),
+            "without --json the error is still the answer a person reads"
+        );
+    }
+
+    /// `#1538`: and the same for a phase this build does not have, whose `bail!` came after the
+    /// recipe was resolved — so the one document a caller was promised never appeared.
+    #[test]
+    fn an_unknown_phase_answers_in_json() {
+        let root = scratch("bogus-phase");
+        std::fs::write(root.join("package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
+        let args = Args {
+            json: true,
+            phases: vec!["bogus".into()],
+            ..Args::default()
+        };
+        let code = run(&style(), Some(root.to_str().unwrap()), &args)
+            .expect("a --json run answers rather than returning an error with no document");
+        assert_eq!(code, EXIT_FAIL);
+        let mut plain = args.clone();
+        plain.json = false;
+        assert!(
+            run(&style(), Some(root.to_str().unwrap()), &plain).is_err(),
+            "and a person still gets the sentence naming the phases that exist"
+        );
     }
 
     /// `#1295`: a recipe this build cannot read answers in JSON too, rather than returning the

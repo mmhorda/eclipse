@@ -1264,7 +1264,8 @@ request rebuilds the session history.
 Three rules hold this together. A picture a tool produces goes through `ImagePart::from_bytes`,
 which validates with the same function the attach path uses — a tool must not hand the model
 something `eclipse run --image` would have refused. `view_image` reads through `confine_read` over
-the run's read roots — the workspace, the attachments store and a lane's inbox (`#1348`) — and
+the run's read roots — the workspace, the attachments store, the memory directory and a lane's inbox
+(`#1348`, `#1584`) — and
 follows `read_file`'s policy; it judges a file by its bytes, never its extension, and refuses one
 over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
 the output cap, so a redactor sees what the model sees of the words.
@@ -1363,6 +1364,12 @@ Exit codes live in the CLI, not the engine, because they are a contract with a s
 or print a recipe and run nothing, so they are not a pass. `--json` is the same contract in another
 dialect — every path, including a tree with no recipe and a recipe that will not parse, prints one
 JSON object with a `verdict` and an `error`.
+
+**A recipe's commands inherit nothing.** `#842` scrubs a child's environment down to `childenv::KEPT`
+and the recipe path is no exception: `CARGO_HOME`, `RUSTUP_HOME`, `VIRTUAL_ENV`, `CONDA_PREFIX` and
+any proxy are absent from a build script unless the recipe names them. `Recipe::env` (`#1515`) is
+that list — names, passed through from the process running the verify, never values, so the recipe
+stays safe to commit.
 
 ### The gate (`#1229` part B)
 
@@ -2048,13 +2055,17 @@ directory outside the workspace `write_file` may write.
 | `memory(session_id PK, body)` | the compiled handoff (schema v3), one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
 
-- **`origin` says what made the row**: `native` (a conversation), `jsonl` (imported from a
-  legacy file) or `subagent:<parent id>:<route>` (the session a `delegate` call ran its child
-  in; see [Subagents](#subagents-the-delegate-tool)). `SessionStore::begin_subagent` creates the
-  row with that origin before the child's first message, so the mark survives `append`'s
-  `ON CONFLICT DO NOTHING`. `SessionInfo::subagent()` parses it; `sessions list`, the
-  dashboard's list and the TUI picker show it, and `--continue` skips it: the child of the last
-  run is newer than the conversation, and reopening it would be reopening a job the user never
+- **`origin` says what made the row**, and nothing more: since `#1494` it is provenance, while the
+  front a turn arrives on decides which agent answers it. The values are `native` (a conversation),
+  `jsonl` (imported from a legacy file), `subagent:<parent id>:<route>` (the session a `delegate`
+  call ran its child in; see [Subagents](#subagents-the-delegate-tool)), `api` (`begin_api`, a
+  session the gateway's `POST /v1/chat/completions` opened), `bot:<name>` (`begin_bot`, a chat
+  lane's conversation) and `flare:<run>:<n>` (`begin_flare`, one child of a flare run).
+  `SessionStore::begin_subagent` creates the row with that origin before the child's first message,
+  so the mark survives `append`'s `ON CONFLICT DO NOTHING`. `SessionInfo::subagent()` parses it, and
+  `SessionInfo::tagged_label` turns every one of those values into the badge a listing draws. The
+  dashboard's list and the TUI picker show it, and `--continue` skips a subagent: the child of the
+  last run is newer than the conversation, and reopening it would be reopening a job the user never
   typed. It stays an ordinary row otherwise: `sessions show`, `export`, `search`, `delete` and
   retention treat it as any session, so `keep_count` counts children too.
 - **Why a database rather than one file per session**: listing, searching, titles and
@@ -2953,10 +2964,12 @@ read the keys back — and the verbs that do need one refuse in their own words 
 answering 503 before the line is read.
 
 **One implementation per verb.** `POST /api/model`, `/api/reasoning` and `/api/settings` were each
-a handler that did the work; each is now `apply_model` / `apply_reasoning` / `apply_setting`, with
+a handler that did the work; each is now `apply_model` / `apply_reasoning_on` / `apply_setting`, with
 the route as a thin wrapper over it and the composer's verb calling the same function. That is what
 makes `/model gemma` in the composer and a pick in the stats row one thing rather than two that
-happen to agree.
+happen to agree. `/reasoning` takes the `&Agent` it acts on (`#1525`) and the caller resolves it with
+`verb::conversation_agent`, so on a lane the verb changes the agent answering *that front* rather
+than the dashboard's own — the same rule `/compress` already followed (`#1494`).
 
 **Completion.** `complete(line, front)` answers only while the command word is being typed (the
 line starts with `/` and has no whitespace); anything else is `None`, which is what keeps Tab out
@@ -3434,11 +3447,13 @@ ping. On the page the same fact moves two other things: `done` frees the compose
 response closing (the write can keep the stream open), and the end of the stream no longer clears a
 status line the write wrote after the run.
 
-**One verb writes, and the call line says which.** `present::call`'s `memory` arm gives each of the
-four verbs its own phrase — `Recalling facts`, with the query appended and trimmed exactly as the
-`question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the bank holds` —
-and only an absent or unknown `action` keeps the older `Updating memory (…)` text, which is what an
-`add` used to draw and what a future verb falls back to. The face is not part of it: `tools::icon`
+**One verb writes to the bank, and the call line says which.** `present::call`'s `memory` arm gives
+each of the four bank verbs its own phrase — `Recalling facts`, with the query appended and trimmed
+exactly as the `question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the
+bank holds` — while an absent or unknown `action` keeps the older `Updating memory (…)` text, which
+is what an `add` used to draw and what a future verb falls back to. Since `#1584` `patch` and `remove`
+reach `MEMORY.md` through the same arm on a banked profile, so they draw that fallback rather than
+`Noting it down`: the verb is editing the file, not retaining to the bank. The face is not part of it: `tools::icon`
 already maps `memory | recall` to 🧠, so this is one arm in core and the four surfaces that draw a
 call line (Telegram's progress block, the dashboard transcript through `calls.rs`, the TUI, the
 worker plugin's log) inherit the words without a change of their own. That is the reason the mapping
@@ -4870,7 +4885,10 @@ necessary, not decorative, since `#1485`'s background retain can settle *after* 
 a late 🧠 must not paint over 🔥. Each stage is one replace call and never remove-then-add: Telegram
 replaces a bot's own reaction on a message, and two calls per stage is a lane spending its rate
 limit on itself. A refused reaction mutes the machine for the rest of the turn and says so once,
-the rule `progress_block` already follows for an edit it cannot make. The switch is per bot
+the rule `progress_block` already follows for an edit it cannot make. It is a deliberate exception
+to the card calls' retry policy as well: `set_message_reaction` takes one attempt and no retries,
+because the next stage replaces the glyph anyway and a stage that fails is already muted for the
+turn. The switch is per bot
 (`[bots.<name>] reactions`, default on, carried on `LaneSpec::reactions`) because a bot is what has
 a token and a chat list — and two bots can share one token under the single-lead rule, where a
 lane-wide flag could not tell them apart.
@@ -5124,7 +5142,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/fs/read-text?path=…` | login | a bounded preview: `{path, binary, bytes, text}`. Binary is answered as `binary: true` with no `text`, never as mojibake or a 500; a file over 256 KiB is refused naming its size |
 | `GET /api/fs/download?path=…` | login | the bytes as `Content-Disposition: attachment` with both `filename` (ASCII, punctuation neutralised) and `filename*=UTF-8''…` (RFC 5987), `text/plain; charset=utf-8` only for a known text extension and `application/octet-stream` otherwise, plus `X-Content-Type-Options: nosniff`. Over 64 MiB is refused naming the size |
 | (all three) | — | every path resolves through `eclipse_core::tools::confine` — the function `read_file`, `write_file` and `patch` already use — so `..`, an absolute path outside the root, and a symlink that leaves it are one refusal shape: **400** with the sentence. Hidden roots are compared after resolution, so a symlink pointing at `~/.ssh` is refused like the path itself |
-| `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list()`, pinned-first), the same order the sidebar draws |
+| `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list_all()`, pinned-first — the same call the sidebar draws, `#1524`) |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
 | `GET /api/providers` | login | `{providers: [{name, base_url, lanes, reachable}], current}` — `Agent::providers()`, i.e. `router::providers()` over `route_infos()`: one row per distinct `base_url`, named for the route a person wrote down (`default` when it is there), with every route on that address under `lanes`; `current` is `Agent::pinned_route()`, or the first route while nothing is pinned — the lane the next turn starts on, never a model name two lanes could serve; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this and its pick posts `{model, route}` to `POST /api/model` (#718) |
 | `GET /api/context` | login | the three context files as the loader resolves them: `name` (`agent`/`user`/`memory`, a closed set — never a path), `file`, `path` (`~`-shortened), `exists`, `text`, `chars`, `kept` (what the prompt will actually send), `truncated`, `max_chars`, `own_budget` (`MEMORY.md`'s, which is a refusal rather than a clip), `total`/`total_budget`, `position` in the drop order, and `others` (how many wider `AGENT.md` layers ride above the one this row edits). Always a list: a file that does not exist is a row saying where a save would create it, not a 404 (#268) |
@@ -5525,7 +5543,8 @@ is asked for *before* the token is compared, so a locked-out guess costs nothing
 A restart clears the counter and invalidates all logins.
 
 **Chat (`POST /api/chat`)**: body `{"message": ..., "session_id": ...?}`. An empty
-message or invalid `session_id` → 400; a missing/empty `session_id` creates a new id.
+message or invalid `session_id` → 400; a missing/empty `session_id` creates a new id; an id the store
+does not hold is refused with **404** before the turn is composed (`#1510`).
 Concurrency is a `tokio` semaphore of **4** (`MAX_CONCURRENT_CHATS`); the permit is held
 until the run ends; a fifth concurrent request gets **429**. The run is a spawned task
 that emits events over a channel, streamed as SSE. Event names and payloads:
@@ -5640,8 +5659,10 @@ Deliberately not implemented (the authoritative list is the README TODO):
   Telegram wired as the first long-running gateway adapter (`crates/eclipse-gateway/src/telegram.rs`).
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
-  the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
-  prompts, sampling or roots).
+  the one other kind (`kind = "mcp"`; `transport = "stdio"` speaks JSON-RPC over a pipe,
+  `transport = "http"` speaks Streamable HTTP with `Mcp-Session-Id` and an event stream back). What
+  both transports leave unimplemented is the rest of the protocol: resources, prompts, sampling and
+  roots.
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
 - Published crates: **done as of 0.13.2** (2026-12-03). All four are on crates.io, published from

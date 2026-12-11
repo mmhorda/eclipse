@@ -355,6 +355,16 @@ impl Goal {
                 "\n\nBefore you call it finished, this must pass: `{gate}`"
             ));
         }
+        // `#1564`: the last judgement is why this turn is being asked for at all. A `done` the gate
+        // refused is turned back into a `continue` by the runtime with the reason in `note`, and a
+        // prompt that repeated the gate without that reason let the next turn call the same thing
+        // finished again — burning the budget on a rejection it was never told about.
+        if let Some(note) = &self.note {
+            prompt.push_str(&format!(
+                "\n\nHow the last turn ended — {note}. If that is the check above refusing the \
+                 work, fix what it reported before calling the goal finished again."
+            ));
+        }
         prompt
     }
 
@@ -879,6 +889,35 @@ mod tests {
         assert!(prompt.contains("ship the release"), "{prompt}");
         assert!(prompt.contains("do not repeat work"), "{prompt}");
         assert!(prompt.contains("make smoke"), "{prompt}");
+    }
+
+    /// `#1564`: a `done` the gate refused comes back as a `continue` with the reason in `note`, and
+    /// the continuation prompt repeated the gate without that reason — so the next turn was never
+    /// told its completion had been rejected, and could call the same thing finished again until
+    /// the budget ran out.
+    #[test]
+    fn the_continuation_prompt_carries_the_reason_the_last_turn_was_kept_open() {
+        let mut g = Goal::new("s1", "ship the release", Some("make smoke".into()), None, 0);
+        apply(
+            &mut g,
+            Verdict::Continue,
+            Some("the judge called it done, but the gate `make smoke` did not pass".into()),
+            1,
+        );
+        let prompt = g.continuation_prompt();
+        assert!(
+            prompt.contains("the gate `make smoke` did not pass"),
+            "the next turn has to be told why it is being asked again: {prompt}"
+        );
+        // A goal with nothing to report does not invent a verdict.
+        let fresh = Goal::new("s1", "ship the release", None, None, 0);
+        assert!(
+            !fresh
+                .continuation_prompt()
+                .contains("How the last turn ended"),
+            "{}",
+            fresh.continuation_prompt()
+        );
     }
 
     #[test]

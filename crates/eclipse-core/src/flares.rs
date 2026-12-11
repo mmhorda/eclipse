@@ -52,6 +52,11 @@ use std::time::Duration;
 /// ends in is decided from these rows.
 const CANCELLED_ELSEWHERE: &str = "cancelled from another process";
 
+/// The row a flare gets when *this* run was stopped: the person pressed Esc (`#171`, `#1539`).
+/// Distinct from [`CANCELLED_ELSEWHERE`] because the two have different authors, and a readout
+/// that said "another process" about the keystroke in front of it would be a lie.
+const CANCELLED_HERE: &str = "the run was cancelled";
+
 /// The tools a flare **does** have (`#548`): the readers, named one at a time.
 ///
 /// This is an allowlist on purpose, and the direction is the fix. A denylist was only correct
@@ -1164,6 +1169,16 @@ impl FlareTool {
                                 Some(CANCELLED_ELSEWHERE.to_string()),
                             )
                         }
+                        // `#1539`: `watch_cancel` arms `job_cancel` from *either* source, so the
+                        // parent's own Esc reaches this match with both tokens set — and the arm
+                        // above excludes exactly that case, which left the child `failed` and
+                        // closed a run somebody stopped as "failed". The store's flag is already
+                        // the separate answer above; this one is the person pressing Stop.
+                        Err(_) if job_cancel.is_cancelled() || cancel.is_cancelled() => (
+                            State::Dropped,
+                            String::new(),
+                            Some(CANCELLED_HERE.to_string()),
+                        ),
                         Err(reason) => (State::Failed, String::new(), Some(reason)),
                     };
                     if let Some(p) = outcome.prompt_tokens {
@@ -1837,6 +1852,62 @@ mod tests {
             "the child the flag stopped is not a failure: {jobs:#?}"
         );
         assert_eq!(jobs[1].state, "dropped", "{jobs:#?}");
+    }
+
+    /// `#1539`: the person pressing Esc closes the run as `cancelled`, not as `failed`.
+    ///
+    /// `watch_cancel` arms a child's token from either source, so a run stopped here reaches the
+    /// child's match with both tokens set — and the arm that records a cancel excluded exactly
+    /// that case (`job_cancel && !cancel`), which left the child `failed` and closed a run
+    /// somebody had stopped as one that broke.
+    #[tokio::test]
+    async fn a_run_cancelled_here_closes_as_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::hanging();
+        let (tool, store) = harness(dir.path(), Arc::clone(&provider), FlaresConfig::default());
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let mut fut = Box::pin(tool.call_scoped(
+            json!({"jobs": [{"prompt": "one"}, {"prompt": "two"}]}),
+            &call,
+        ));
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "the first child must be in flight for this to be a cancellation"
+        );
+        // Esc in the front end, or Stop on the dashboard: the in-process token, which the watcher
+        // forwards to every child that is already running.
+        scope.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("the run ends when this process says so")
+            .expect("a cancelled run is not a tool error");
+
+        let run = store.flare_runs(10).unwrap()[0].id.clone();
+        let row = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(
+            row.state, "cancelled",
+            "a run stopped from this process is cancelled, not failed"
+        );
+        let (_, jobs) = store.flare_run(&run).unwrap().unwrap();
+        assert_eq!(
+            jobs[0].state, "dropped",
+            "the child the token stopped is not a failure: {jobs:#?}"
+        );
+        assert!(
+            !jobs[0]
+                .why
+                .as_deref()
+                .unwrap_or_default()
+                .contains("another process"),
+            "this process did the stopping: {:?}",
+            jobs[0]
+        );
     }
 
     /// Provider keyed by each job's user prompt so concurrent flares deterministically execute

@@ -23,7 +23,8 @@ The one request it makes that is neither a model call nor yours is a daily updat
 
 - **Sovereign by construction.** One directory — `~/.eclipse`, or `$ECLIPSE_HOME` — holds config,
   sessions, memory, skills, plugins, profiles and the workspace. A backup is one directory, a move is
-  one directory, and the only thing written outside it is the pair of symlinks in `~/.local/bin`.
+  one directory, and the only thing written outside it is the three symlinks in `~/.local/bin` —
+  `eclipse`, `eclipse-web` and `eclipse-gateway`.
 - **Three front ends over one command table.** A line-based REPL, a full-screen TUI, and the
   dashboard: the same `/` commands, the same approvals, the same sessions. The dashboard also has a
   terminal of its own — the `>_` button in its header — and that one is *your* shell, not the agent's.

@@ -435,7 +435,11 @@ fn fact_from(value: &Value) -> Option<Fact> {
 ///
 /// Clipped to `budget_tokens` at the four-characters-a-token the rest of this file counts with, and
 /// the last line says how many did not fit, so a truncated block never looks complete.
-pub fn render_recall(facts: &[Fact], budget_tokens: usize) -> String {
+///
+/// The `usize` is how many facts actually went into the block (`#1540`): the budget can hold some
+/// back, and every surface that says "recalled N" means the N the model was given, not the number
+/// the bank returned.
+pub fn render_recall(facts: &[Fact], budget_tokens: usize) -> (String, usize) {
     let cap = budget_tokens.saturating_mul(4);
     let mut out = String::from(
         "## Recalled from the memory bank\n\
@@ -466,7 +470,7 @@ pub fn render_recall(facts: &[Fact], budget_tokens: usize) -> String {
             facts.len() - shown
         ));
     }
-    out
+    (out, shown)
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -970,5 +974,33 @@ mod tests {
             "{}",
             report.line()
         );
+    }
+
+    /// `#1540`: the number a front end prints is the number of facts that went into the prompt.
+    ///
+    /// The bank's answer and the block the model reads are two different sizes — the budget can
+    /// hold facts back and says so in the block — and reporting the first over the second told a
+    /// person "recalled 9" about a prompt that carried one.
+    #[test]
+    fn render_recall_reports_the_facts_it_kept() {
+        let facts: Vec<Fact> = (0..9)
+            .map(|i| Fact {
+                text: format!("fact {i} {}", "x".repeat(400)),
+                kind: None,
+                mentioned_at: None,
+                score: None,
+            })
+            .collect();
+
+        let (block, shown) = render_recall(&facts, 100);
+        assert_eq!(shown, 1, "the first fact always goes in: one of nine");
+        assert!(
+            block.contains("8 more did not fit"),
+            "and the block says so: {block}"
+        );
+
+        let (all, shown) = render_recall(&facts, 10_000);
+        assert_eq!(shown, 9, "a budget that fits everything reports everything");
+        assert!(!all.contains("did not fit"), "{all}");
     }
 }

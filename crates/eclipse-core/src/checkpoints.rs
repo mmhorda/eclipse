@@ -902,7 +902,12 @@ impl Checkpoints {
         // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
         // written fails the restore, because the next safe restore would read a ledger describing
         // a tree it is not looking at (#932).
-        if !report.restored.is_empty() {
+        //
+        // `#1565`: a deletion is a change to the tree as well. The guard used to name only
+        // `restored`, so a `--all` rollback that deleted and put nothing back left its entries
+        // behind, and the next safe restore read a file the agent had written as one that must
+        // still be on disk.
+        if !report.restored.is_empty() || !report.removed.is_empty() {
             let mut updated = ledger;
             for rel in &remove {
                 updated.remove(rel);
@@ -1064,14 +1069,15 @@ impl Checkpoints {
         // A project whose directory is gone is never enumerated by the passes above, so its ref
         // holds objects nothing can reach or age out. `prune` is the one verb allowed to delete, so
         // the orphan goes here (#992).
+        //
+        // `#1562`: neither this call nor the `gc` below reads a work tree, and `git` runs in the
+        // directory it is given — so both name the store, which exists whenever there is a HEAD.
+        // They named `self.workspace`, a path a long-lived `Checkpoints` outlives as soon as the
+        // project is removed, which is exactly the case this loop exists for: `ENOENT` aborted the
+        // ref deletion and the `gc` (#1365 fixed the same argument in `rev`).
         for (record, hash) in self.orphans() {
             let refname = format!("refs/eclipse/{hash}");
-            match git(
-                &store,
-                &self.workspace,
-                None,
-                &["update-ref", "-d", &refname],
-            ) {
+            match git(&store, &store, None, &["update-ref", "-d", &refname]) {
                 Ok(out) if out.status.success() => {
                     dropped += 1;
                     let _ = fs::remove_file(&record);
@@ -1138,12 +1144,9 @@ impl Checkpoints {
                 Err(_) => return Ok(false),
             }
         };
-        git_ok(
-            store,
-            &self.workspace,
-            None,
-            &["gc", "--prune=now", "--quiet"],
-        )?;
+        // The store as well as the git directory: `gc` reads no work tree either, and the workspace
+        // can be gone by the time a sweep runs (#1562).
+        git_ok(store, store, None, &["gc", "--prune=now", "--quiet"])?;
         Ok(true)
     }
 
@@ -3157,5 +3160,73 @@ mod tests {
         cp.take(&project, "second", now_secs())
             .expect("and the next one reads the ref it just wrote");
         assert_eq!(cp.list(&project).len(), 2);
+    }
+
+    /// `#1562`: `prune` handed git `self.workspace` as its working directory for the orphan ref
+    /// deletion and for the `gc`, so a net whose workspace was gone failed both with `ENOENT` —
+    /// and the orphans of a removed project are exactly the case `prune` exists for.
+    #[test]
+    fn a_prune_drops_the_orphans_and_reclaims_the_store_with_the_workspace_gone() {
+        if !git_available() {
+            return;
+        }
+        // The store lives outside the project, so the project can go without taking it along.
+        let store = Temp::new("prune-store");
+        let work = Temp::new("prune-workdir");
+        fs::write(work.0.join("a.txt"), "one\n").unwrap();
+        let cp = Checkpoints::new(
+            &cfg_with(20, 10, 0),
+            store.0.join(".store"),
+            // A workspace that does not exist: the shape a stale `Checkpoints` has.
+            work.0.join("gone"),
+        );
+        cp.take(&work.0, "first", now_secs()).expect("first");
+        fs::write(work.0.join("a.txt"), "two\n").unwrap();
+        cp.take(&work.0, "second", now_secs()).expect("second");
+        // The project is removed: its record is an orphan, and its ref names objects nothing else
+        // can reach. Only `prune` drops either.
+        fs::remove_dir_all(&work.0).unwrap();
+        assert!(
+            !cp.orphans().is_empty(),
+            "the fixture needs an orphan to prune"
+        );
+
+        let (dropped, problems) = cp.prune();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(dropped >= 1, "nothing was dropped: {dropped}");
+        assert!(
+            cp.orphans().is_empty(),
+            "the record goes with the ref it named"
+        );
+    }
+
+    /// `#1565`: the ledger was rewritten only when a rollback put something back, so a `--all`
+    /// rollback that only deletes left its entries in the ledger for files that are gone.
+    #[test]
+    fn a_rollback_that_only_deletes_takes_its_entries_out_of_the_ledger() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("restore-ledger");
+        let dir = &work.0;
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        cp.take(dir, "first", now_secs()).expect("first");
+        // Written after the snapshot, and recorded as the agent's — so it is a deletion the
+        // rollback may make, and one the ledger has a row for.
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        cp.record_agent_write(&dir.join("b.txt"));
+        assert!(cp.load_ledger(dir).contains_key("b.txt"), "the fixture");
+
+        let report = cp
+            .restore(dir, "1", None, true)
+            .expect("a rollback to the snapshot that predates `b.txt`");
+        assert_eq!(report.removed, vec!["b.txt".to_string()]);
+        assert!(report.restored.is_empty(), "{:?}", report.restored);
+        assert!(!dir.join("b.txt").exists());
+        assert!(
+            !cp.load_ledger(dir).contains_key("b.txt"),
+            "a file the rollback deleted is not one the ledger still holds: {:?}",
+            cp.load_ledger(dir)
+        );
     }
 }

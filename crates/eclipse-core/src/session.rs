@@ -2034,10 +2034,13 @@ impl SessionStore {
 
     /// Where a session came from, or `None` when there is no such row (`#509`).
     ///
-    /// The send path asks this one question: a turn's agent is decided by the row's own `origin`,
-    /// so a transcript opened by id is the bot's conversation too. One row rather than a listing —
-    /// the dashboard answers a request per keystroke elsewhere and a full list here would be a
-    /// scan to learn one string.
+    /// Provenance, not routing (`#1494`): the *front* decides who answers a turn — the dashboard
+    /// asks the dashboard's agent, a Telegram lane asks the bot it belongs to — so opening a
+    /// `bot:<name>` row by id does not make the caller that bot, and a row whose bot has been
+    /// removed from `[bots]` is still a readable conversation. What reads this is a listing
+    /// drawing a badge beside a name, and the policies that tell a bot's transcript from a
+    /// person's. One row rather than a listing — the dashboard answers a request per keystroke
+    /// elsewhere and a full list here would be a scan to learn one string.
     pub fn origin(&self, id: &str) -> Result<Option<String>> {
         validate_id(id)?;
         self.with_db(|db| {
@@ -2965,24 +2968,39 @@ impl SessionStore {
     /// row is what the tab groups: the newest conversation, when it last spoke, how much is in it.
     pub fn list_bots(&self) -> Result<Vec<BotSessions>> {
         let mut out: Vec<BotSessions> = Vec::new();
+        // Whether the row held for `out[i]` is a live (unarchived) one. The listing sorts pinned
+        // first, so the first row for a bot is *not* necessarily its newest conversation: an older
+        // pinned row arrives above a newer unpinned one, and the tab then opened a conversation
+        // this bot had already finished with while its live one sat below (`#1544`).
+        let mut live: Vec<bool> = Vec::new();
         for info in self.list_rows(true, true)? {
             let Some(name) = info.bot() else { continue };
-            match out.iter_mut().find(|b| b.name == name) {
-                // The listing is newest first, so the first row for a bot is its live one.
-                Some(bot) => {
+            match out.iter().position(|b| b.name == name) {
+                Some(at) => {
+                    let bot = &mut out[at];
                     bot.sessions += 1;
                     if !info.archived {
                         bot.archived = false;
                     }
+                    // A live row beats an archived one; within the same, the newer activity wins.
+                    if (!info.archived, info.updated_ms) > (live[at], bot.last_activity_ms) {
+                        live[at] = !info.archived;
+                        bot.messages = info.messages;
+                        bot.last_session = info.id.clone();
+                        bot.last_activity_ms = info.updated_ms;
+                    }
                 }
-                None => out.push(BotSessions {
-                    name: name.to_string(),
-                    sessions: 1,
-                    messages: info.messages,
-                    last_session: info.id.clone(),
-                    last_activity_ms: info.updated_ms,
-                    archived: info.archived,
-                }),
+                None => {
+                    live.push(!info.archived);
+                    out.push(BotSessions {
+                        name: name.to_string(),
+                        sessions: 1,
+                        messages: info.messages,
+                        last_session: info.id.clone(),
+                        last_activity_ms: info.updated_ms,
+                        archived: info.archived,
+                    });
+                }
             }
         }
         Ok(out)
@@ -6599,6 +6617,34 @@ mod tests {
             nox.last_session, "1796297799945-11001-10",
             "the conversation opened second is the live one"
         );
+    }
+
+    #[test]
+    fn list_bots_reports_the_newest_live_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        // An older conversation somebody pinned and then cleared, and the one opened after it:
+        // the pin sorts it above the live row in the one listing `list_bots` reads (`#1544`).
+        let pinned = store.bot_session("nox").unwrap();
+        store.append(&pinned, &Message::user("one")).unwrap();
+        store.set_pinned(&pinned, true).unwrap();
+        store.set_archived(&pinned, true).unwrap();
+        let live = store.bot_session("nox").unwrap();
+        store.append(&live, &Message::user("two")).unwrap();
+
+        let bot = store
+            .list_bots()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "nox")
+            .expect("the bot's row");
+        assert_eq!(bot.sessions, 2, "both conversations counted");
+        assert_eq!(
+            bot.last_session, live,
+            "the tab opens the live conversation, not the pinned one it replaced"
+        );
+        assert_eq!(bot.messages, 1, "and describes that conversation");
+        assert!(!bot.archived, "one live conversation is not a cleared bot");
     }
 
     #[test]

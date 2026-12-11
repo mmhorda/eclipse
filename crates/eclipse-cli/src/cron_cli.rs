@@ -9,7 +9,7 @@
 //! stops to ask a question at 07:30 has done nothing. What it costs is one session per run,
 //! written the same way an interactive one is, and a log file under `cron/runs/<job>/`.
 
-use crate::ui::Style;
+use crate::ui::{self, Style};
 use anyhow::{bail, Result};
 use eclipse_core::config::{self, process_env, Config, EnvFn};
 use eclipse_core::cron::{self, Job, State};
@@ -46,13 +46,20 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
             problems,
         ));
     }
-    let name_w = jobs.iter().map(|j| j.name.len()).max().unwrap_or(4).max(4);
+    // Columns are padded in cells, not `char`s: a CJK job name is two `char`s per column, so
+    // `{:<name_w$}` counted it half as wide as the terminal draws it and every later column on
+    // that row moved left (`#1557`).
+    let name_w = jobs
+        .iter()
+        .map(|j| ui::cells(&j.name))
+        .max()
+        .unwrap_or(4)
+        .max(4);
     let mut out = format!(
-        "{:<name_w$}  {:<18}  {:<20}  last",
-        "job",
-        "schedule",
-        "next",
-        name_w = name_w
+        "{}  {}  {}  last",
+        ui::pad("job", name_w),
+        ui::pad("schedule", 18),
+        ui::pad("next", 20)
     );
     for job in &jobs {
         let s = state.get(&job.name);
@@ -67,17 +74,17 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
             (None, _) => "never".to_string(),
             (Some(outcome), None) => outcome.clone(),
         };
+        let schedule = if job.script.is_empty() {
+            job.schedule.describe()
+        } else {
+            format!("{} · script", job.schedule.describe())
+        };
         out.push_str(&format!(
-            "\n{:<name_w$}  {:<18}  {:<20}  {}",
-            job.name,
-            if job.script.is_empty() {
-                job.schedule.describe()
-            } else {
-                format!("{} · script", job.schedule.describe())
-            },
-            next,
-            last,
-            name_w = name_w
+            "\n{}  {}  {}  {}",
+            ui::pad(&job.name, name_w),
+            ui::pad(&schedule, 18),
+            ui::pad(&next, 20),
+            last
         ));
     }
     Ok((out, problems))

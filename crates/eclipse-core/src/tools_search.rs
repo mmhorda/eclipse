@@ -49,6 +49,15 @@ const MAX_ENTRIES: usize = 50_000;
 /// text floods the answer with replacement characters.
 const SNIFF_BYTES: usize = 8 * 1024;
 
+/// What a page keeps back for the lines that say what was cut. The reserve is only spent when
+/// something is actually reported, so a page that fits keeps all of `max_bytes`.
+const TAIL_RESERVE: usize = 256;
+
+/// The smallest room a page gets, whatever `max_bytes` says. `#1532` is that a budget at or below
+/// `TAIL_RESERVE` answered a tree full of hits with nothing but the cap notice; one clipped match
+/// teaches more than "no match", and the notice it costs is bounded by the reserve above.
+const MIN_ROOM: usize = 64;
+
 pub struct SearchFiles {
     root: PathBuf,
     max_bytes: usize,
@@ -301,7 +310,7 @@ fn run(
     }
 
     match query.target {
-        Target::Files => Ok(list_files(files, query, truncated, max_entries)),
+        Target::Files => Ok(list_files(files, query, truncated, max_bytes, max_entries)),
         Target::Content => Ok(search_content(
             files,
             matcher.as_ref().expect("a content search has a matcher"),
@@ -375,7 +384,39 @@ fn walk(
     Ok((out, false))
 }
 
-fn list_files(files: Vec<Found>, query: &Query, truncated: bool, entry_cap: usize) -> String {
+/// How many bytes of a page are the caller's to spend, once what says what was cut is reserved.
+fn page_room(max_bytes: usize) -> usize {
+    max_bytes.saturating_sub(TAIL_RESERVE).max(MIN_ROOM)
+}
+
+/// What every capped page says, in one place so both targets say it the same way (`#1369`,
+/// `#1531`).
+fn cap_notice(max_bytes: usize) -> String {
+    format!("[output reached the {max_bytes}-byte cap — narrow the pattern, or page with `offset`]")
+}
+
+/// A block that does not fit the room, cut on a character boundary and marked, so nothing the
+/// caller reads looks like a whole line the file does not have (`#1532`). The flag says it had to
+/// cut, which is also a page that reached its cap.
+fn fit(block: &str, room: usize) -> (String, bool) {
+    if block.len() <= room {
+        return (block.to_string(), false);
+    }
+    let mark = "…\n";
+    let mut cut = room.saturating_sub(mark.len());
+    while cut > 0 && !block.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (format!("{}{mark}", &block[..cut]), true)
+}
+
+fn list_files(
+    files: Vec<Found>,
+    query: &Query,
+    truncated: bool,
+    max_bytes: usize,
+    entry_cap: usize,
+) -> String {
     let wanted: Vec<&Found> = files
         .iter()
         .filter(|f| {
@@ -406,13 +447,32 @@ fn list_files(files: Vec<Found>, query: &Query, truncated: bool, entry_cap: usiz
         }
         return said;
     }
-    let mut out: Vec<String> = page.iter().map(|f| f.shown.clone()).collect();
+    // `#1531`: this branch never received `max_bytes`, so a wide listing grew past the cap and the
+    // registry cut it mid-path with `[output truncated]` — a page nobody can paste from. Stop on a
+    // whole path and name the cap, the way the content branch does.
+    let room = page_room(max_bytes);
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut capped = false;
+    for f in &page {
+        let cost = f.shown.len() + 1; // the newline that joins it to the next
+                                      // The first path is kept whatever it costs: a path is the answer, and half of one is not.
+        if !out.is_empty() && used + cost > room {
+            capped = true;
+            break;
+        }
+        used += cost;
+        out.push(f.shown.clone());
+    }
     let shown = out.len();
     if total > query.offset + shown {
         out.push(format!(
             "[{} of {total} files — raise `limit` or narrow the pattern]",
             query.offset + shown
         ));
+    }
+    if capped {
+        out.push(cap_notice(max_bytes));
     }
     if truncated {
         out.push(format!(
@@ -433,9 +493,12 @@ fn search_content(
     // The registry would cut a long answer mid-line and say `[output truncated]`. Stopping here
     // instead keeps the answer a set of whole matches and says which cap it hit, which is the
     // difference between a page someone can use and a page someone has to re-run.
-    let budget = max_bytes.saturating_sub(256);
+    let room = page_room(max_bytes);
     let mut out = String::new();
     let mut capped = false;
+    // Set when a match was seen that the page did not print, which is the only thing that makes
+    // "more may remain" a fact rather than a guess (`#1532`).
+    let mut more = false;
     let mut matches_seen = 0usize; // counted before `offset`, so paging is stable
     let mut printed = 0usize;
     let mut skipped_big = 0usize;
@@ -485,26 +548,30 @@ fn search_content(
             // had no budget check at all, so `files_only`/`count` with a large `limit` grew past
             // `max_bytes` and the answer came back truncated mid-path instead of stopping here and
             // naming the cap.
-            if out.len() >= budget {
-                capped = true;
-                break 'files;
-            }
             if files_printed >= query.offset + query.limit {
+                // A file that matches and is not printed is proof the rest is worth asking for.
+                // `#1532`: the old code also broke here the instant the page filled, so an exact
+                // `limit` claimed "more may remain" over a tree it had finished walking.
+                more = true;
                 break 'files;
             }
             files_printed += 1;
             if files_printed > query.offset {
-                match query.mode {
-                    Mode::FilesOnly => out.push_str(&format!("{}\n", file.shown)),
-                    Mode::Count => {
-                        out.push_str(&format!("{}:{}\n", file.shown, hits.len()));
-                    }
-                    Mode::Content => {}
+                let line = match query.mode {
+                    Mode::FilesOnly => format!("{}\n", file.shown),
+                    Mode::Count => format!("{}:{}\n", file.shown, hits.len()),
+                    Mode::Content => String::new(),
+                };
+                // `#1532`: measured, and the first line is kept whatever it costs — a budget
+                // smaller than one path still answers with a path.
+                if !out.is_empty() && out.len() + line.len() > room {
+                    capped = true;
+                    break 'files;
                 }
+                let (line, clipped) = fit(&line, room);
+                capped |= clipped;
+                out.push_str(&line);
                 printed += 1;
-            }
-            if files_printed >= query.offset + query.limit {
-                break 'files;
             }
             continue;
         }
@@ -516,25 +583,35 @@ fn search_content(
             if printed >= query.limit {
                 // One match past the page is enough to know more remain; the rest of the walk is
                 // spent for nothing.
+                more = true;
                 break 'files;
             }
-            if out.len() >= budget {
-                capped = true;
-                break 'files;
-            }
+            let mut block = String::new();
             if query.context > 0 {
                 if !out.is_empty() {
-                    out.push_str("--\n");
+                    block.push_str("--\n");
                 }
                 let from = i.saturating_sub(query.context);
                 let to = (i + query.context).min(lines.len().saturating_sub(1));
                 for (j, line) in lines.iter().enumerate().take(to + 1).skip(from) {
                     let sep = if j == *i { ':' } else { '-' };
-                    out.push_str(&format!("{}{sep}{}{sep}{}\n", file.shown, j + 1, line));
+                    block.push_str(&format!("{}{sep}{}{sep}{}\n", file.shown, j + 1, line));
                 }
             } else {
-                out.push_str(&format!("{}:{}:{}\n", file.shown, i + 1, lines[*i]));
+                block.push_str(&format!("{}:{}:{}\n", file.shown, i + 1, lines[*i]));
             }
+            // `#1532`: the check compared the page so far against the budget *before* the next
+            // line existed, so the smallest caps stopped on the first hit with nothing printed,
+            // and one long line went in whole for the registry to cut. Measure the block, keep
+            // the first one even when it alone is over the room, and clip it so nothing is cut
+            // behind this tool's back.
+            if !out.is_empty() && out.len() + block.len() > room {
+                capped = true;
+                break 'files;
+            }
+            let (block, clipped) = fit(&block, room);
+            capped |= clipped;
+            out.push_str(&block);
             printed += 1;
         }
     }
@@ -546,9 +623,7 @@ fn search_content(
         ));
     }
     if capped {
-        tail.push(format!(
-            "[output reached the {max_bytes}-byte cap — narrow the pattern, or page with `offset`]"
-        ));
+        tail.push(cap_notice(max_bytes));
     }
     if printed == 0 && !capped {
         let mut said = format!(
@@ -577,7 +652,7 @@ fn search_content(
         }
         return said;
     }
-    if printed >= query.limit {
+    if more {
         tail.push(format!(
             "[stopped at {} matches — more may remain; raise `limit` or narrow the pattern]",
             query.limit
@@ -1007,6 +1082,61 @@ mod tests {
             none.contains("no match"),
             "an empty count search says so: {none}"
         );
+    }
+
+    /// `#1531`: `target: "files"` never received the byte budget — `max_bytes` stopped at the
+    /// content branch — so a wide listing came back cut mid-path by the registry's own
+    /// `truncate`, with no line naming the cap it hit.
+    #[tokio::test]
+    async fn a_files_listing_stops_at_the_byte_cap_on_a_whole_path() {
+        let dir = tempdir_lite::Dir::new();
+        for i in 0..400 {
+            let name = format!("needle-{i:03}-in-a-name-long-enough-to-fill-a-whole-line.rs");
+            std::fs::write(dir.path().join(name), "x\n").unwrap();
+        }
+        let out = SearchFiles::new(dir.path().to_path_buf(), 2_000)
+            .call(json!({"target": "files", "pattern": "*", "limit": 5000}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("output reached the 2000-byte cap"),
+            "the cap is named: {out}"
+        );
+        assert!(!out.contains("output truncated"), "no path is cut: {out}");
+        assert!(out.len() <= 2_000, "{} bytes: {out}", out.len());
+        for line in out.lines().filter(|l| l.ends_with(".rs")) {
+            assert!(
+                dir.path().join(line).is_file(),
+                "every line is a whole path: {line}"
+            );
+        }
+        assert!(out.contains("of 400 files"), "the rest is counted: {out}");
+    }
+
+    /// `#1532`: the budget was tested before the next block was formatted, against
+    /// `max_bytes - 256`. At `max_bytes <= 256` that is zero, so a tree full of hits answered
+    /// with a cap notice and no match at all; and one match longer than the whole budget went in
+    /// whole and was cut mid-line by the registry instead.
+    #[tokio::test]
+    async fn a_small_budget_still_shows_a_match_and_a_long_line_is_clipped() {
+        let dir = tree(&[("a.txt", "needle one\nneedle two\n")]);
+        let tiny = SearchFiles::new(dir.path().to_path_buf(), 200)
+            .call(json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(tiny.contains("needle"), "a hit at 200 bytes: {tiny:?}");
+        assert!(tiny.len() <= 200, "{} bytes: {tiny:?}", tiny.len());
+
+        let long = format!("needle {}\n", "x".repeat(4_000));
+        let dir = tree(&[("big.txt", &long)]);
+        let out = SearchFiles::new(dir.path().to_path_buf(), 1_000)
+            .call(json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(!out.contains("output truncated"), "{out}");
+        assert!(out.len() <= 1_000, "{} bytes: {out}", out.len());
+        assert!(out.contains("needle"), "the match is still named: {out}");
+        assert!(out.contains("1000-byte cap"), "and the cap is said: {out}");
     }
 }
 

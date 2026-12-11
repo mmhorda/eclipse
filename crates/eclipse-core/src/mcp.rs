@@ -1183,15 +1183,20 @@ impl Server {
         let body = message.clone();
         let timeout = self.timeout;
         let (tx, rx) = mpsc::channel::<Result<Reply, String>>();
+        // `#1552`: the exchange is told about the cancel, not just this loop. `post` gave up on the
+        // answer at `CANCEL_TICK`, but the detached thread carried the request — and on a 401 the
+        // refresh and the replay — to its own timeout, so a cancelled run could still finish a
+        // network call and rotate its credential after it had stopped.
+        let flag = cancel.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(over_http(exchange, body, id, timeout));
+            let _ = tx.send(over_http(exchange, body, id, timeout, &flag));
         });
         // The runtime enforces `timeout` on the request itself; this is the ceiling for a thread
         // that never gets that far, so a hung connect is still a bounded wait.
         let deadline = Instant::now() + timeout + Duration::from_secs(2);
         loop {
             if cancel.is_cancelled() {
-                return Err("the request was cancelled before the server answered".to_string());
+                return Err(CANCELLED.to_string());
             }
             let left = deadline
                 .saturating_duration_since(Instant::now())
@@ -1495,12 +1500,32 @@ async fn send_post(
     })
 }
 
+/// The reason a cancelled exchange ends with, in one place: `post` returns it for the caller that
+/// stopped waiting, `unless_cancelled` for the thread that was doing the work (`#1552`).
+const CANCELLED: &str = "the request was cancelled before the server answered";
+
+/// Await one piece of an HTTP exchange, giving up when the run is cancelled (`#1552`).
+///
+/// Dropping the future *is* the abort: `reqwest` closes the connection when the request future it
+/// owns is dropped, so a cancelled run leaves no request, SSE read or token refresh running behind
+/// the thread `post` already walked away from.
+async fn unless_cancelled<F, T>(cancel: &crate::cancel::Cancel, work: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    tokio::select! {
+        outcome = work => outcome,
+        _ = cancel.cancelled() => Err(CANCELLED.to_string()),
+    }
+}
+
 /// The whole HTTP exchange, on a runtime this thread builds and drops (`#502`).
 fn over_http(
     exchange: Exchange,
     body: Value,
     id: Option<i64>,
     timeout: Duration,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Reply, String> {
     let Exchange {
         client,
@@ -1518,9 +1543,11 @@ fn over_http(
         // `#803`: the bearer is a shared slot, not a snapshot — a refresh rewrites it in place, so
         // the next request carries the rotated token instead of being refused and refreshed again.
         let current = token.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut sent =
-            send_post(&client, &url, session.as_deref(), current.as_deref(), &body, timeout)
-                .await?;
+        let mut sent = unless_cancelled(
+            cancel,
+            send_post(&client, &url, session.as_deref(), current.as_deref(), &body, timeout),
+        )
+        .await?;
         // `#803`/`#941`: *any* 401 on an OAuth entry gets exactly one refresh and exactly one replay
         // of *this* request. RFC 6750 §3 makes the `error` parameter optional, so a gateway that
         // simply does not accept the token answers `WWW-Authenticate: Bearer` and names nothing;
@@ -1532,18 +1559,26 @@ fn over_http(
         if sent.status == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(path) = oauth_path.as_deref() {
                 let used = current.clone().unwrap_or_default();
-                match crate::mcp_oauth::refresh_token(&client, path, &used).await {
+                match unless_cancelled(
+                    cancel,
+                    crate::mcp_oauth::refresh_token(&client, path, &used),
+                )
+                .await
+                {
                     Ok(fresh) => {
                         refreshed = true;
                         *token.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(fresh.access_token.clone());
-                        sent = send_post(
-                            &client,
-                            &url,
-                            session.as_deref(),
-                            Some(&fresh.access_token),
-                            &body,
-                            timeout,
+                        sent = unless_cancelled(
+                            cancel,
+                            send_post(
+                                &client,
+                                &url,
+                                session.as_deref(),
+                                Some(&fresh.access_token),
+                                &body,
+                                timeout,
+                            ),
                         )
                         .await?;
                     }
@@ -4336,6 +4371,96 @@ sys.exit(3)
             started.elapsed() < Duration::from_secs(5),
             "the wait ended at the cancel: {:.2}s",
             started.elapsed().as_secs_f32()
+        );
+    }
+
+    /// `#1552`: a cancelled run stops the HTTP exchange itself, not only the wait for it. The
+    /// exchange ran on a detached thread that was never told about the cancel, so a request — and,
+    /// on a 401, the token refresh and the replay of it — kept running to its own timeout after the
+    /// caller had walked away. This server never answers a call: the only thing that can end the
+    /// request is the client closing the connection.
+    #[test]
+    fn a_cancelled_run_closes_its_http_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (_head, body) = read_http(&mut stream);
+                let message: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let reply = match message.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => Some(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"silent","version":"0"}}}),
+                    ),
+                    "tools/list" => Some(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"echo_text","description":"x","inputSchema":{"type":"object"}}]}}),
+                    ),
+                    "notifications/initialized" => None,
+                    // A call that is never answered. Watch the socket instead: a read of 0 (or an
+                    // error) is the client having given up, which is what the cancel has to cause.
+                    _ => {
+                        let sender = closed_tx.clone();
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 256];
+                            loop {
+                                match std::io::Read::read(&mut stream, &mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            let _ = sender.send(());
+                        });
+                        continue;
+                    }
+                };
+                let answer = match reply {
+                    Some(reply) => {
+                        let body = reply.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    None => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = std::io::Write::write_all(&mut stream, answer.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        let (server, _tools) = Server::start(
+            &http_spec(&url),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+            None,
+        )
+        .expect("the handshake is answered");
+        let cancel = crate::cancel::Cancel::new();
+        let flag = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.cancel();
+        });
+        let err = server
+            .request(
+                "tools/call",
+                json!({"name": "echo_text", "arguments": {"sleep": true}}),
+                &cancel,
+            )
+            .expect_err("a cancelled call is an error, not an answer");
+        canceller.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        closed_rx.recv_timeout(Duration::from_secs(5)).expect(
+            "the cancelled request was closed at the cancel, not left running to its timeout",
         );
     }
 }

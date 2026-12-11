@@ -1510,6 +1510,14 @@
     stop.hidden = !on;
   }
   let busy = false;
+  // `#1509`: the stream this page is reading, as an object of its own. `done` frees the composer
+  // while the response is still open — a retain rides its own task (`#1485`) — so a message sent in
+  // that window starts a *second* turn, and the first stream's `finally` then ran and cleared the
+  // second run's id and busy flag: Stop was painted dead, its status was wiped, and a third Send
+  // started a third concurrent turn instead of steering into the second. A stream now acts on the
+  // pane only while it still owns it — the same ownership rule `loadSession` uses for a stored
+  // transcript (`#1156`).
+  let streaming = null;
   // `#1485`: whether the status line was last written by the memory write rather than by the run.
   // The write can land after the run's own `done` — a retain is handed to its own task — so the end
   // of the stream must not clear a line that is newer than the run.
@@ -5443,7 +5451,11 @@
     status.textContent = 'thinking…';
   }
 
-  function handle(event, data) {
+  // `owner` is the stream this event arrived on (`#1509`): an event from a stream that no longer
+  // owns the pane is dropped rather than painted — a late `retain`/`recall` from a run that has
+  // already been superseded must not rewrite the status line of the run that replaced it.
+  function handle(event, data, owner) {
+    if (owner && owner !== streaming) return;
     switch (event) {
       case 'session':
         // A run that starts a session takes the column, whatever was in it.
@@ -6270,6 +6282,10 @@
     if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
     setGo('starting'); paintStop(false); status.textContent = 'thinking…';
     let reader = null;
+    // `#1509`: this turn's token, taken before the request goes out. The `finally` below resets the
+    // composer only if the pane is still this stream's to reset.
+    const mine = {};
+    streaming = mine;
     try {
       const resp = await post('/api/chat',
         carrying.length ? { message: text, session_id: sessionId, attachments: carrying }
@@ -6302,19 +6318,26 @@
           // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
           // server kept running the turn — no output, and no Stop because there was no id left.
           if (data) {
-            try { handle(event, JSON.parse(data)); }
+            try { handle(event, JSON.parse(data), mine); }
             catch (e) { add('error', 'a malformed event: ' + e); }
           }
         }
       }
-      if (!finished) add('error', 'Connection closed before the reply finished');
+      if (!finished && streaming === mine) add('error', 'Connection closed before the reply finished');
     } catch (e) {
-      add('error', String(e));
+      if (streaming === mine) add('error', String(e));
     } finally {
       // `#391`: a loop that leaves early leaves the connection open otherwise. Closing the reader
       // stops this tab from reading the rest of a stream it no longer wants — it does NOT cancel
       // the run: a closed connection leaves the turn to the server, which carries it to the end.
       if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
+      // `#1509`: everything below belongs to the stream that still owns the pane. A `done` frees the
+      // composer while this response stays open (a retain keeps it so), so a message sent in that
+      // window has already opened a second stream — and this one must not clear its id, its Stop or
+      // its status, which is what left a live run unpaintable and a third Send able to start a third
+      // concurrent turn.
+      if (streaming !== mine) return;
+      streaming = null;
       // `#390`: a `/command` line whose request never landed left this set, and the next successful
       // turn consumed it — an old command printed above a new answer. Every event that could use it
       // has been handled by now, so it is spent either way.
