@@ -5496,6 +5496,18 @@ is gone rather than merely overridden). The page's surfaces are ours to choose, 
 not: `the_page_is_readable_at_aa` holds text to 4.5:1 and the accent, marks and hairlines to 3:1 —
 measured numbers, so a colour that fails changes the surface instead of the brand.
 
+**A token has one job, and a row fill is one token** (`#1596`). `--rule` is the page's hairline — the
+spine of a fold, the edge of a block, the line under a heading — and `--hover` is the row under the
+pointer or the row you are on. The workspace pane painted its file rows with `--rule`, which is a
+light grey block on a panel and drops the row's `--faint` size, date and mark to 1.21:1 (the name,
+4.29:1) — a row that erases the columns it exists to carry, and a second answer to "which row is
+this". Every row fill in the page, the rail's active session included, is `--hover`;
+`a_file_row_fills_with_the_token_the_rail_fills_with` reads both declaration blocks back out of the
+sheet and compares the token rather than the colour, so a list added later cannot reach for a third
+one, and the row's own verbs carry no fill of their own (the colour change is the cue, as on the
+rail's `⋮`). `:focus-visible` paints what hover paints, so a keyboard reader has a row-level "you
+are here" and not just the verbs.
+
 **Both pages come from `palette_css()`, and a token nobody emits is silent.** `login.html` is a
 second `include_str!`, and it kept a hand-copied `:root` — `--accent:#5aa2ff`, one character from the
 blue the dashboard's scan bans — so the one screen a person sees *before* they trust the dashboard

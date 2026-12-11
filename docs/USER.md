@@ -2862,6 +2862,11 @@ names the directory the pane is reading and counts what is in it. There is one s
 directories, then the names — because a sort control is not worth a header row that has to be read
 before the listing is.
 
+**The row you are on is filled like the row you are on in the rail.** Hovering a file row, or
+reaching it with Tab, paints the same fill the active session row wears — one colour for "this is
+the one" across the whole page — and the row's size, date and kind mark stay readable on it, with
+the row's verbs (download, copy path) at the end where they were.
+
 **A name is coloured by its kind**: a directory, a picture, an audio file, a video, and source or
 config code each have their own colour, and everything else keeps the ordinary body colour — a
 colour per extension would be confetti, and a colour that means nothing is worse than none. The
