@@ -230,6 +230,37 @@ fn run(b: &[u8], from: usize, pred: impl Fn(u8) -> bool) -> usize {
         .map_or(b.len(), |n| from + n)
 }
 
+/// The byte a `%XX` escape at `k` stands for, when there is one there.
+fn pct_byte(b: &[u8], k: usize) -> Option<u8> {
+    if b.get(k) != Some(&b'%') {
+        return None;
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
+    Some(hex(*b.get(k + 1)?)? * 16 + hex(*b.get(k + 2)?)?)
+}
+
+/// A byte that ends a value rather than continuing it: whitespace, and the punctuation a value is
+/// quoted or terminated with. One list, because a byte and the `%XX` that stands for it have to
+/// agree — `?token=…&x=1` and `?token=…%26x=1` end the same way (`#1533`).
+fn closes_value(c: u8) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(
+            c,
+            b'"' | b'\''
+                | b'`'
+                | b','
+                | b';'
+                | b')'
+                | b']'
+                | b'}'
+                | b'>'
+                | b'&'
+                | b'<'
+                | b'\\'
+                | b'#'
+        )
+}
+
 /// Whether `b[i..]` starts with `prefix`, byte for byte.
 fn at(b: &[u8], i: usize, prefix: &[u8]) -> bool {
     b.get(i..).is_some_and(|t| t.starts_with(prefix))
@@ -459,7 +490,23 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
             )
         })
     } else {
-        run(b, j, |c| is_b64url(c) || matches!(c, b'/' | b'+' | b'='))
+        // `#1533`: a `%XX` inside a value is the byte it stands for. `%26` is the `&` that ends
+        // the query parameter, so the value stops there; `%2F` is a `/` that belongs to it, so
+        // the scan steps over three bytes instead of stopping on the `%` and redacting nothing.
+        let mut end = j;
+        while end < b.len() {
+            let c = b[end];
+            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=') {
+                end += 1;
+                continue;
+            }
+            match pct_byte(b, end) {
+                Some(byte) if closes_value(byte) => break,
+                Some(_) => end += 3,
+                None => break,
+            }
+        }
+        end
     };
     // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
     // either. The marker matters for idempotence: without `[` here, the second pass reads
@@ -486,10 +533,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     }
     let closed = match b.get(end) {
         None => true,
-        Some(c) if c.is_ascii_whitespace() => true,
-        Some(
-            b'"' | b'\'' | b'`' | b',' | b';' | b')' | b']' | b'}' | b'>' | b'&' | b'<' | b'\\',
-        ) => true,
+        Some(&c) if closes_value(c) => true,
+        // A percent-escape closes the value the way the byte it stands for would — `?token=…%26x=1`
+        // ends where `?token=…&x=1` does (`#1533`).
+        Some(&b'%') => pct_byte(b, end).is_some_and(closes_value),
         // A full stop that ends a sentence, not one inside a dotted name.
         Some(b'.') => !b.get(end + 1).is_some_and(|c| !c.is_ascii_whitespace()),
         Some(_) => false,
@@ -888,6 +935,28 @@ mod tests {
         fires(
             r#"{"json": "{\"password\": \"hunter2\"}"}"#,
             r#"{"json": "{\"password\": \"[redacted:password]\"}"}"#,
+        );
+    }
+
+    /// `#1533`: a query value ends where the query ends. `%26` is an `&` and `#` starts a
+    /// fragment; neither closed the value, so both secrets went out in the clear while the
+    /// unencoded spelling (`?token=…&b=1`) was redacted.
+    #[test]
+    fn a_query_secret_ends_at_an_encoded_delimiter_or_a_fragment() {
+        fires(
+            "https://example.com/?token=abc123abc123abc%26next=1",
+            "https://example.com/?token=[redacted:token]%26next=1",
+        );
+        fires(
+            "https://example.com/?api_key=abcdef0123456789#done",
+            "https://example.com/?api_key=[redacted:api_key]#done",
+        );
+        // An encoded *non*-delimiter is part of the value: `%2F` is a `/` inside the secret, and
+        // stopping at the `%` redacted nothing at all — the three bytes before it are under the
+        // length floor.
+        fires(
+            "https://example.com/?token=abc%2Fdef%2Fghi%2Fjk",
+            "https://example.com/?token=[redacted:token]",
         );
     }
 

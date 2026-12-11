@@ -1078,7 +1078,11 @@ impl ToolRegistry {
         let Some(entry) = self.tools.get(name) else {
             return format!("{name} {raw_args}");
         };
-        let args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        let mut args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        // `#1535`: the same schema pass the dispatcher runs, for the same reason. `summary_of` is
+        // what a durable approval row records, so a describer that reads `"5"` as absent wrote a
+        // question nobody was asked about a call that never ran that way.
+        crate::argtypes::coerce_arguments(&entry.tool.parameters(), &mut args);
         entry.tool.describe_call_scoped(&args, run)
     }
 
@@ -1089,7 +1093,10 @@ impl ToolRegistry {
     /// instead of describing an unknown tool with the blob it was called with.
     pub fn describe(&self, name: &str, raw_args: &str) -> Option<String> {
         let entry = self.tools.get(name)?;
-        let args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        let mut args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        // `#1535`: coerced like the call it draws, so the line a front end shows and the line the
+        // dispatcher runs describe the same arguments.
+        crate::argtypes::coerce_arguments(&entry.tool.parameters(), &mut args);
         Some(entry.tool.describe_call_scoped(&args, &RunScope::default()))
     }
 
@@ -2821,6 +2828,16 @@ impl Tool for Fetch {
                 "only http(s) URLs are allowed".into(),
             ));
         }
+        // `#1536`: `argtypes` leaves a value it cannot decode alone so the tool refuses it, and
+        // `as_bool()` answered `None` for `"maybe"` — which this read as "absent", ran with the
+        // configured default and never told the caller its flag had been ignored. Refused here,
+        // before the request: an argument that cannot be understood should not reach the network.
+        let want_raw = match args.get("raw") {
+            None | Some(Value::Null) => self.html == FetchHtml::Raw,
+            Some(value) => crate::argtypes::as_bool(value).ok_or_else(|| {
+                ToolError::InvalidArgs(format!("`raw` is `true` or `false`, not {value}"))
+            })?,
+        };
         // Redirects are not followed: approval covered this URL only, so a redirect
         // target is reported and the model must ask (and be approved) again.
         let mut resp = crate::http::get(&url, self.timeout, self.reach(), &[])
@@ -2847,10 +2864,6 @@ impl Tool for Fetch {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let want_raw = match args.get("raw").and_then(Value::as_bool) {
-            Some(raw) => raw,
-            None => self.html == FetchHtml::Raw,
-        };
         // A declared HTML page gets a larger read budget because its text is far shorter
         // than its markup; anything else (including sniffed HTML) uses the normal cap.
         let declared_html = content_type
@@ -5728,6 +5741,47 @@ time.sleep(300)
             out.output.contains("ECLIPSE_SCRIPTS_DIR="),
             "the command still gets its scripts directory: {}",
             out.output
+        );
+    }
+
+    /// `#1535`: the dispatch seam coerces `"5"` into 5 before the tool runs, and `summary_of` /
+    /// `describe` fed the same describer the value the model wrote — so the row recorded for a
+    /// deferred approval, and the line a front end draws, could describe a call that never ran.
+    #[test]
+    fn a_call_line_is_drawn_from_the_arguments_the_call_will_run_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        let mut registry = ToolRegistry::new(1024);
+        registry.register(
+            Arc::new(crate::tools_session::SessionSearchTool::new(store)),
+            Policy::Allow,
+        );
+        let args = r#"{"around_message_id": "5"}"#;
+        assert_eq!(
+            registry.summary_of("session_search", args, &RunScope::new("s1")),
+            "read #5 ±4 in this session",
+            "the recorded row describes the call that runs"
+        );
+        assert_eq!(
+            registry.describe("session_search", args).as_deref(),
+            Some("read #5 ±4 in this session")
+        );
+    }
+
+    /// `#1536`: `argtypes` leaves a value it cannot decode alone *for the tool to refuse*, and
+    /// `Fetch::call` read it with `as_bool()` — `None` meant "absent", so `{"raw": "maybe"}` ran
+    /// with the configured default and nobody was told the flag had been ignored.
+    #[tokio::test]
+    async fn a_raw_flag_that_is_not_a_boolean_is_refused() {
+        let fetch = Fetch::new(Duration::from_secs(1), 1024);
+        let err = fetch
+            .call(json!({"url": "https://example.invalid/page", "raw": "maybe"}))
+            .await
+            .expect_err("a value the pass could not decode is the tool's to refuse");
+        assert!(err.to_string().contains("`raw`"), "{err}");
+        assert!(
+            err.to_string().contains("maybe"),
+            "it says what it was given: {err}"
         );
     }
 }
