@@ -1597,6 +1597,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let args = json!({"jobs": [
             {"prompt": "read the first crate"},
@@ -1653,6 +1654,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let mut fut = Box::pin(tool.call_scoped(json!({"jobs": [{"prompt": "one"}]}), &call));
         // One poll writes the ledger row and gets the job in flight; then the future is dropped,
@@ -1686,6 +1688,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(
@@ -1817,6 +1820,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let mut fut = Box::pin(tool.call_scoped(
             json!({"jobs": [{"prompt": "one"}, {"prompt": "two"}]}),
@@ -1872,6 +1876,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let mut fut = Box::pin(tool.call_scoped(
             json!({"jobs": [{"prompt": "one"}, {"prompt": "two"}]}),
@@ -2430,6 +2435,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let err = tool
             .call_scoped(
@@ -2505,6 +2511,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let _ = tool
             .call_scoped(
@@ -2561,6 +2568,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(
@@ -2658,6 +2666,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(
@@ -2867,6 +2876,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(
@@ -2928,6 +2938,7 @@ mod tests {
             run: &scope,
             registry: &ToolRegistry::new(4096),
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(json!({"jobs": [{"prompt": "read only"}]}), &call)

@@ -260,6 +260,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         tool.call_scoped(args, &scope).await
     }

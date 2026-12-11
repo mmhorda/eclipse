@@ -265,6 +265,20 @@ have a different answer, so a streak of them is either a model that lost track (
 which is cheaper than ending a run it could still finish) or one that is degenerating (worth
 ending).
 
+A script's licence is the third of these guarantees rather than a setting
+(`tools_compose.rs`, `#1639`). A call from inside `execute_code` reaches the registry through
+`tools_bridge.rs`, and a scripted call has nowhere to pause, so an `ask` tool met there used to be
+refused outright. The licence fixes the granularity, not the gate: the execution's own card names
+the tools `[tools] compose` grants, and `ToolRegistry::dispatch_authorised` skips the prompt only
+for a tool that grant covers. Three facts make it safe rather than a blanket pass. The licence is
+`Some` only when a **person** answered — `Decider::User`, not `--yes`, `/yolo` or a `Policy::Allow`,
+which is why the decider travels into the tool through `CallScope::authority`. Durable-state names
+(`DURABLE`, plus `memory`'s write actions) are refused by the grant whatever the config says, and a
+name the config got wrong is dropped with a sentence from `config check` rather than failing the
+file. And the bridge bounds one execution at `MAX_CALLS_PER_EXECUTION`, because
+`max_identical_tool_calls` is a model-loop guarantee and never sees a script — so a script
+retrying a refusal stops in seconds and the refusal says a retry cannot help.
+
 `documents` and `history` are applied by the loop before the provider is asked (the provider
 trait does not grow new fields for them): the system prompt is kept, the conversation after it
 is replaced when a hook supplies one, and the extra documents are spliced in right after the

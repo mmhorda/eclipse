@@ -305,6 +305,7 @@ with `around_message_id`."
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         self.call_scoped(args, &scope).await
     }
@@ -485,6 +486,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         tool.call_scoped(args, &scope).await
     }
@@ -696,6 +698,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let err = tool
             .call_scoped(json!({"limit": 1}), &scope)

@@ -1225,6 +1225,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(serde_json::json!({}), &call)
@@ -1252,6 +1253,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let text = tool
             .call_scoped(serde_json::json!({}), &call)

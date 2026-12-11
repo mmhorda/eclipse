@@ -1644,6 +1644,7 @@ for line in sys.stdin:
                 run,
                 registry: &registry,
                 call_id: None,
+                authority: Default::default(),
             },
         )
         .await
