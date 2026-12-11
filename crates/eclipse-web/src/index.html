@@ -1940,12 +1940,16 @@
     // in its own field. Not `block`: a command is drawn by every lane, Telegram included, and
     // twelve lines of somebody's HTML in a chat is the one thing this is not for.
     if (c.preview) el.append(previewBox(c.preview, null));
-    // The arguments stay one click away: they are the page of JSON nobody asked for, kept because a
-    // call that failed is usually understood by reading them.
-    const body = document.createElement('pre');
-    body.className = 'args';
-    body.textContent = c.args || '';
-    el.append(body);
+    // The arguments stay one click away — except when the row already draws them. A write's
+    // arguments *are* the file, so with a preview above it the raw JSON is the same content a
+    // second time: escaped, unreadable, and one 10 kB line that dwarfed the row it belonged to
+    // (`#1611`). Every other call keeps it, because a failed `shell` is understood by its flags.
+    if (!c.preview) {
+      const body = document.createElement('pre');
+      body.className = 'args';
+      body.textContent = c.args || '';
+      el.append(body);
+    }
     callState(el, c.state || 'running');
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
@@ -1991,14 +1995,16 @@
   }
 
   // `#1611`: the sentence that keeps a preview from passing as a diff. It is drawn when the write
-  // ended and no rows arrived — the checkpoint store is off, or it kept no copy of this path from
-  // before the call — so all the page can honestly show is the file as it now stands.
+  // ended and no rows arrived — the checkpoint store is off, or the path is one it deliberately
+  // ignores — so all the page can honestly show is the file as it now stands. It says which
+  // reading it is instead of guessing at one: the previous wording ("nothing was kept of what it
+  // replaced") asserted a replacement that a new file never had.
   function notePreview(row) {
     const box = row && row.querySelector('.preview');
     if (!box || box.querySelector('.note')) return;
     const note = document.createElement('div');
     note.className = 'note';
-    note.textContent = 'the new file, not a diff — nothing was kept of what it replaced';
+    note.textContent = 'the file as it was written — no copy from before this call, so this is not a diff';
     box.insertBefore(note, box.firstChild);
   }
 

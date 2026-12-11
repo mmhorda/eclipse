@@ -3625,13 +3625,14 @@ is not an edit is still one clipped line in the REPL and one collapsed `<pre>` o
 
 A `write_file` is an edit too, and it now draws like one. The file the model wrote comes from the
 call's own arguments — no result string carries it — and what was *there before* comes from the
-checkpoint store, which snapshots every mutating call before the dispatcher runs it. So a new file
-is a row of additions (nothing existed, and the store is what says so) while an overwrite is a real
-diff, its removed lines in red, against the copy the store kept. When the store is off, or has no
-copy of that path, the row shows the new content as a plain preview with a sentence saying it is
-not a diff: a rewrite drawn as "all green" would be a lie, and a count nobody computed is worse
-than no count. `execute_code` carries the same preview, because `Running Python code, 24 lines` and
-never a line of it was the same blind spot.
+checkpoint store, which snapshots every mutating call before the dispatcher runs it. A new file is a
+row of additions, and an empty store is the proof rather than a shrug: the snapshot stages the whole
+project, so a project it has nothing for is one where this file was not there. An overwrite is a
+real diff, its removed lines in red, against the copy the store kept. When the store is off, or the
+path is one it deliberately ignores, the row shows the file as it now stands with a sentence saying
+that is what it is: a rewrite drawn as "all green" would be a lie, and a count nobody computed is
+worse than no count. `execute_code` carries the same preview, because `Running Python code, 24 lines`
+and never a line of it was the same blind spot.
 
 The newest such row is open on arrival, and the one before it folds back to its caret — a turn with
 fifteen writes is a transcript, not a wall — and every fold in the transcript (a call, a block of
