@@ -81,6 +81,19 @@ off both rungs, and the command still needs the consent `[tools] shell` already 
 is v22 for the new key. What is left of the trio is the language server (`#1621`), which reuses this
 sanitizer and is a second opinion on top of the CLI check, not a replacement for it.
 
+**A language server is a client now, and the write is not wired to it yet** (`#1621`, first half):
+`crates/eclipse-core/src/lsp/` speaks LSP by hand — `Content-Length` framing, the handshake with
+`initializationOptions` passed through verbatim, full-text document sync, `publishDiagnostics` routed
+per URI, the server→client requests answered (`workspace/configuration` with nulls, because
+`rust-analyzer` publishes nothing until it gets one), sibling worktrees as separate roots, a
+multi-root server *attached* rather than spawned twice, a broken set that names a failure once and
+never retries it, and idle clients reaped on a timer. `[lsp]` is the shape v23 key set, `enabled =
+false` ships, and off means no child, no task, no server read — the test asserts no process starts,
+not merely that no verdict arrives. `doctor` lists found / absent / broken with the timeout each cost.
+What is left is the half that touches an edit: the pre/post baseline diff, the 80 ms inline budget,
+the deferred verdict on the next tool result, and the latency-is-unchanged test. Same issue, second
+PR — `#1621` closes only when that lands.
+
 **Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
 command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it
 wants one — under the edit lock, before the sentence, and the sentence says what moved. A formatter

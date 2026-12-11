@@ -68,6 +68,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
 | `format` | `#1619`: what formats a project's files, and what the formatter did. `Mode` (`auto`/`off`, the `[tools] format` key), `candidates` / `resolve` (the project's own `format` argv first, then the built-in extension table, each built-in gated by a *requirement* the project has to show), `run` (spawn, 10 s bound, restore-on-failure) and `Step`, the formatter as `write_file` and `patch` hold it, with the `Ledger` that stands in for the runtime's `wrote`. |
 | `diagnostics` | `#1620`: what the project's own `build` command says about the files this run wrote. `parse` (rustc's long form and the short form gcc/`--message-format=short`/tsc print, from **both** streams, locations only), `sanitize` (collapse, drop control characters, escape `<`/`>`/`&`, cap — shared with `#1621`), `only_written` (canonical or component-suffix match against the run's ledger), `render` (errors first, 20 per file, a 12 KB block, `…and N more`) and `check`, which runs `verify::run` with `only: Some(vec![Build])`. Public also as the `diagnostics` tool. |
+| `lsp` | `#1621`: a language server's opinion of an edit, off by default. `framing` (`Content-Length` over any byte stream: a byte count, a read is not a frame, a header with no length skipped never guessed), `client` (one child: handshake, full-text document sync, `publishDiagnostics` routed per URI, server→client requests answered, bounded stderr tail, `kill_on_drop`), `registry` (`(server, root)` → one client, multi-root attach through `didChangeWorkspaceFolders`, the broken set with its one timeout, idle reap floored at 30 s, `lock_path` for per-document serialisation) and `LspConfig` (the `[lsp]` table, shape v23). |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
@@ -1697,6 +1698,53 @@ Registration left `diagnostics` out of `flares::READ_TOOLS`/`WRITE_TOOLS` on pur
 no `shell`, and a read-only flare that can compile arbitrary project code is not read-only — and the
 other tool-name tables (`judge::write_paths`, `compact::FILE_VERBS`, `checkpoints::mutating_path`)
 need no entry because it writes nothing and returns a block rather than a file.
+
+## A language server's opinion, and a write that never waits for it (`#1621`)
+
+**The client is a process, three tasks and 90 lines of framing.** `lsp/framing.rs` is
+`Content-Length` by hand — a byte count, not a character count; a read is not a frame; a header block
+with no length is skipped whole and never guessed at. `lsp/client.rs` is one child with a writer
+draining an unbounded channel into its stdin (so no caller blocks on a pipe a wedged server stopped
+reading), a reader turning stdout into frames, a stderr drain keeping a 4 KB tail for a failure
+sentence, and `kill_on_drop`. `tokio` + `serde_json` were already dependencies; `tower-lsp` and
+`lsp-types` were not pulled, because this client speaks four requests and one notification and the
+protocol's vocabulary is exactly the part that would have to be re-learned on every version.
+
+**A server asking us something gets an answer.** `workspace/configuration` gets an array of `null`s
+of the requested length, `client/registerCapability` gets `null`. This is not politeness:
+`rust-analyzer` waits for its configuration response and publishes nothing until it arrives, so a
+client that ignores server→client requests looks connected and produces no diagnostics at all.
+
+**Full text, never incremental ranges.** `didChange` sends `contentChanges: [{text}]`. A wrong range
+corrupts the server's view of the file and every diagnostic it publishes afterwards is a lie about
+code nobody wrote; full text costs one copy of a file the edit already held.
+
+**Off by default is a complete no-op.** `[lsp] enabled = false` is what ships, and
+`Registry::client_for_edit` answers `Routed::Off` before it looks at a server: no child, no task, no
+`[[lsp.server]]` read for use. `install_strategy = "none"` is the only strategy — nothing is ever
+installed, so a missing binary is absent and `doctor` says so rather than growing a package manager.
+
+**The registry is where the cost goes, once.** One client per `(server, root)`, where the root is the
+nearest ancestor carrying `.git`/`Cargo.toml`/`pyproject.toml`/`package.json`/`go.mod` — which is
+what makes sibling git worktrees two roots, each with its own crate. A server that advertises
+`workspace.workspaceFolders.support` **attaches** the second root through
+`workspace/didChangeWorkspaceFolders` instead of being spawned twice; the process count is the
+assertion, not the intent. A `(server, root)` that fails to spawn or fails to handshake lands in the
+broken set with what it cost, `broken_retry_seconds` decides when it is tried again (`0` = never),
+and the failure sentence is said once (`Failure::Broken { first }`). Idle clients are reaped on a
+timer at `idle_reap_seconds`, floored at 30 s, with a proper `shutdown`/`exit` — never killed
+mid-turn, which is the one way this feature could add latency rather than remove it.
+`Registry::lock_path` gives one guard per document, so two checks of one file never satisfy each
+other's wait, and two files never wait on each other at all.
+
+**Config is `[lsp]`, shape v23.** `enabled`, `wait_mode` (`inline`/`deferred`/`off`), `wait_timeout`
+(ms, 80), `install_strategy` (`none`), `broken_retry_seconds`, `idle_reap_seconds`,
+`max_baselines`, and `server` — the `[[lsp.server]]` array of `name`, `command` (argv, never a shell
+string), `extensions`, `env`, `initialization` (arbitrary JSON, passed through verbatim: the options
+are the server's own vocabulary). Load-time validation refuses a server with no name, no command, no
+extensions, or a name used twice, because each of those is a lifecycle that cannot run.
+`doctor` prints the set — found with its path, absent with the timeout it will cost, broken with the
+one it did cost — and one line saying off is off.
 
 ## Resuming: blocks are rebuilt, not re-run
 
