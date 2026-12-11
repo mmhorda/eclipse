@@ -2577,7 +2577,10 @@ struct ListQuery {
 /// `GET /api/boot?session=<id>` — what the dashboard opens on a fresh boot (`#643`).
 ///
 /// The order is the same one the sidebar draws, because a page that opened the newest session
-/// and then painted a different first row would contradict the order it claims to follow:
+/// and then painted a different first row would contradict the order it claims to follow. That is
+/// `list_all` (`#1524`): the sidebar draws the lanes' conversations too (`#1494`), so a boot that
+/// read the human-only `list` opened an older transcript — or a blank pane — while the row
+/// highlighted at the top was the bot's.
 ///
 /// 1. A URL naming a session opens it. An archived one is still replayed — the URL is a
 ///    bookmark to that session, not a filter on the list.
@@ -2597,12 +2600,12 @@ async fn boot_page(State(st): State<Shared>, Query(q): Query<BootQuery>) -> Resp
                     if store.exists(&id) {
                         (Some(id), false)
                     } else {
-                        (store.list()?.first().map(|s| s.id.clone()), true)
+                        (store.list_all()?.first().map(|s| s.id.clone()), true)
                     }
                 }
                 // An empty value is the blank one `+ New session` leaves behind — not a stale one.
                 Some(_) => (None, false),
-                None => (store.list()?.first().map(|s| s.id.clone()), false),
+                None => (store.list_all()?.first().map(|s| s.id.clone()), false),
             };
             Ok(decided)
         },
@@ -7882,6 +7885,30 @@ async fn chat(
         Some(id) => {
             eclipse_core::session::validate_id(&id)
                 .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
+            // `#1510`: the id is the *only* handle this route has on a transcript, and the store is
+            // the only place that knows whether one exists. Shape was all that was checked, so a
+            // pruned id — or one a client made up — composed the turn anyway: the run started on an
+            // empty history and its first append created the row, so the reply landed in a
+            // conversation that had lost everything, unannounced. `-s` on the CLI refuses the same
+            // id since `#1495`, and `GET /api/sessions/:id` answers 404; this front was the one
+            // that treated an unknown id as a new session.
+            let store = st.store.clone();
+            let asked = id.clone();
+            let known = match blocking(move || store.exists(&asked)).await {
+                Some(known) => known,
+                None => {
+                    return Err(error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the store did not answer",
+                    ))
+                }
+            };
+            if !known {
+                return Err(error(
+                    StatusCode::NOT_FOUND,
+                    format!("no session `{id}`: nothing was started, and no row was created"),
+                ));
+            }
             id
         }
         None => st.store.new_id(),
@@ -13943,6 +13970,8 @@ mod tests {
         let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
         let body = text(
             router(st)
+                // `s` is the session this store is seeded with — the turn has to continue it for
+                // there to be anything to trim.
                 .oneshot(chat_req(json!({"message": "hi", "session_id": "s"})))
                 .await
                 .unwrap(),
@@ -18371,6 +18400,110 @@ mod tests {
         assert_eq!(body["stale"], json!(false), "{body}");
     }
 
+    /// `#1524`: `boot_page` read `list()` — the human's rows only — while the sidebar draws
+    /// `list_all()`, which `#1494` gave the lanes' conversations too. So a reload with a bot
+    /// conversation newer than the last thing a person typed opened an older transcript (or a blank
+    /// pane) under a sidebar whose top row was the bot's.
+    #[tokio::test]
+    async fn the_boot_opens_the_newest_row_the_sidebar_draws() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let human = store.new_id();
+        store
+            .append(&human, &Message::user("the thing a person typed"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let lane = store.new_id();
+        store.begin_bot(&lane, "nox").unwrap();
+        store
+            .append(&lane, &Message::user("the thing the bot said"))
+            .unwrap();
+
+        // The two listings really do disagree, or this test proves nothing.
+        assert_eq!(
+            store.list().unwrap().first().map(|s| s.id.clone()),
+            Some(human.clone()),
+            "the human's list is not the older row"
+        );
+        let newest = store
+            .list_all()
+            .unwrap()
+            .first()
+            .map(|s| s.id.clone())
+            .expect("a row");
+        assert_eq!(newest, lane, "the sidebar's first row is not the lane's");
+
+        let app = router(st);
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req("/api/boot", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["session_id"],
+            json!(newest),
+            "the boot opened a row the sidebar does not draw first: {body}"
+        );
+
+        // A stale bookmark falls back to the same row, not to the human list's newest.
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req("/api/boot?session=gone", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["session_id"], json!(newest), "{body}");
+        assert_eq!(body["stale"], json!(true), "{body}");
+    }
+
+    /// `#1510`: the id a browser posts was shape-checked and nothing else, so one the store does not
+    /// hold composed the turn anyway — the run started on an empty history and its first append
+    /// created the row, landing the reply in a conversation that had lost everything, unannounced.
+    /// `-s` on the CLI refuses the same id (`#1495`) and `GET /api/sessions/:id` answers 404.
+    #[tokio::test]
+    async fn a_chat_naming_a_session_the_store_does_not_hold_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let app = router(st);
+        let gone = "0123456789abcdef0123456789abcdef";
+
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({"message": "hello", "session_id": gone})))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::NOT_FOUND,
+            "an id the store does not hold was answered like a new session"
+        );
+        assert!(
+            !store.exists(gone),
+            "the refused turn created the row it named"
+        );
+
+        // A session that does exist is still continued — the check is a read, not a new rule.
+        let known = store.new_id();
+        store.append(&known, &Message::user("earlier")).unwrap();
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({"message": "hello", "session_id": known})))
+            .await
+            .unwrap();
+        assert!(
+            r.status().is_success(),
+            "a stored session was refused: {}",
+            r.status()
+        );
+    }
+
     #[tokio::test]
     async fn every_session_write_is_refused_without_the_csrf_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -20152,7 +20285,6 @@ adapter = "telegram"
         let resp = router(Arc::new(st))
             .oneshot(chat_req(json!({
                 "message": "summarise this memo",
-                "session_id": "web-audio-test",
                 "attachments": [{
                     "kind": "audio",
                     "name": "memo.wav",
@@ -20162,7 +20294,15 @@ adapter = "telegram"
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let _sse = text(resp).await;
+        let sse = text(resp).await;
+        // `#1510`: a front does not invent a session id — the stream names the one it opened, and
+        // that is the one this test reloads.
+        let opened = sse
+            .split("\"session_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the stream names the session it opened")
+            .to_string();
 
         let raw_multipart = rx.await.unwrap();
         assert!(String::from_utf8_lossy(&raw_multipart).contains("filename=\"memo.wav\""));
@@ -20170,9 +20310,7 @@ adapter = "telegram"
             .windows(wav.len())
             .any(|w| w == wav.as_slice()));
 
-        let reloaded = store
-            .load("web-audio-test")
-            .expect("reload session from store");
+        let reloaded = store.load(&opened).expect("reload session from store");
         let user_msg = reloaded
             .iter()
             .find(|m| m.role == eclipse_core::message::Role::User)
