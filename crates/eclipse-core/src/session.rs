@@ -2034,10 +2034,13 @@ impl SessionStore {
 
     /// Where a session came from, or `None` when there is no such row (`#509`).
     ///
-    /// The send path asks this one question: a turn's agent is decided by the row's own `origin`,
-    /// so a transcript opened by id is the bot's conversation too. One row rather than a listing —
-    /// the dashboard answers a request per keystroke elsewhere and a full list here would be a
-    /// scan to learn one string.
+    /// Provenance, not routing (`#1494`): the *front* decides who answers a turn — the dashboard
+    /// asks the dashboard's agent, a Telegram lane asks the bot it belongs to — so opening a
+    /// `bot:<name>` row by id does not make the caller that bot, and a row whose bot has been
+    /// removed from `[bots]` is still a readable conversation. What reads this is a listing
+    /// drawing a badge beside a name, and the policies that tell a bot's transcript from a
+    /// person's. One row rather than a listing — the dashboard answers a request per keystroke
+    /// elsewhere and a full list here would be a scan to learn one string.
     pub fn origin(&self, id: &str) -> Result<Option<String>> {
         validate_id(id)?;
         self.with_db(|db| {
