@@ -3011,6 +3011,7 @@ you> ...
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
 | `/restart` | restart the gateway: the one serving the chat or the page you are typing in, or the separate service a terminal session talks to. It says what that drops, then does it |
+| `/upgrade` | move the install to the newest build (`/upgrade check` asks whether there is one; the apply half waits for the turns in flight, up to five minutes) |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
 | `/plan` | the steps of the job in hand: what is left, in order, and which one is being done. `/plan --all` includes the finished steps |
@@ -3176,22 +3177,25 @@ gateway: up
   from inside a session they would take the store the turn is writing to out from under it. Nothing
   here writes a file, and the session store is never opened to count anything.
 
-## Restarting the gateway from where you are: `/restart`
+## Restarting and upgrading from where you are: `/restart` and `/upgrade`
 
-`eclipse gateway restart` lives on a shell, and the moment you want it is usually the moment you do
-not have one: you are in a chat, or on the dashboard, and the gateway is the thing that would have
-answered the shell. `/restart` is that command from any of the four interfaces — and it is about the
-awkward part, which is that the process doing the work is the process about to be replaced.
+`eclipse gateway restart` and `eclipse upgrade` both live on a shell, and the moment you want one of
+them is usually the moment you do not have one: you are in a chat, or on the dashboard, and the
+gateway is the thing that would have answered the shell. `/restart` and `/upgrade` are those two
+commands, from any of the four interfaces — and both of them are about the awkward part, which is
+that the process doing the work is the process about to be replaced.
 
 **The answer comes first.** `/restart` replies, the turn ends, and only then does a detached unit
 (`systemd-run --user --unit=eclipse-restart-<short> --collect`) restart the gateway. Queue it any
 earlier and the restart kills the message explaining it, and you are left with silence and no way to
-tell success from a crash.
+tell success from a crash. The same for `/upgrade`, which hands its own `eclipse upgrade` — with a
+wait for the turns in flight — to a unit of the same shape.
 
-**It says what it costs, and asks.** From Telegram and the dashboard it draws a card first, because a
-message is one slip away from restarting a production gateway; the card counts the turns that are live
-and says they will be dropped. In a terminal the line you typed is the consent, and the answer says
-the thing only a terminal needs to hear:
+**It says what it costs, and asks.** From Telegram and the dashboard both verbs draw a card first,
+because a message is one slip away from restarting a production gateway; the card counts the turns
+that are live and says what will happen to them. A restart drops them. An upgrade does not: it waits
+for them to end, up to five minutes, and gives up with a sentence rather than hanging. In a terminal
+the line you typed is the consent, and the answer says the thing only a terminal needs to hear:
 
 ```console
 you> /restart
@@ -3199,18 +3203,28 @@ restarting the gateway — no turn is live, so nothing is dropped
 queued as eclipse-restart-67c1a2f0; this session is its own process and did not restart
 ```
 
+```console
+you> /upgrade
+upgrading — 1 turn is live; the binary moves when it ends (waiting up to 5 min)
+queued as eclipse-upgrade-67c1a2f9; this interface keeps the old binary until it is restarted; the
+gateway comes back on the new one
+```
+
 **The chat hears that it is back.** Whichever binary restarts the gateway leaves a marker
 (`<state>/maintenance.last`) just before it does; the gateway that comes up spends it once and posts
-one line to the front that asked — `back on 0.31.5 — restarted in 4 s`. A marker from another build,
+one line to the front that asked — `back on 0.31.5 — upgraded in 38 s`. A marker from another build,
 or older than ten minutes, says nothing at all, because a "back on 0.31.5" an hour late from a
 gateway running something else is worse than silence. The dashboard does not need the line: the page
 notices the stream stop, paints `the gateway is restarting`, polls `/healthz` until it answers and
 reconnects by itself, saying which version it came back on. A run that was in flight is drawn as
-interrupted, never as lost — and any approval or question card it left on screen stops looking
-answerable, because the run behind it is gone.
+interrupted, never as lost.
 
-What it does not do: no config reload, no session clearing (`/new` is that), no machine restart, and
-no `systemctl` composed by hand from three places — one path, through the binary. On a box with no
+**`/upgrade check` is the read half and takes no card.** It asks `eclipse upgrade --check`, which
+deliberately does not take the session lock, so it answers even in the middle of a turn. Reading is
+always allowed; changing is consent-gated.
+
+What neither verb does: no config reload, no session clearing (`/new` is that), no machine restart,
+and no `systemctl` composed by hand from three places — one path, through the binary. On a box with no
 systemd user manager, or no `systemd-run`, nothing is queued and the answer says exactly that,
 instead of promising a line that could never come. A `--system` unit would need root and is a
 decision for the machine's owner, not something a slash command takes on itself.
@@ -5707,6 +5721,7 @@ different thing from being offered a list.
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
 | `/restart` | restart the gateway — the one serving the dashboard or the chat, or the separate service this session talks to. It says what that drops, then does it |
+| `/upgrade` | move the install to the newest build (`/upgrade check` asks whether there is one; the apply half waits for the turns in flight) |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
 | `/plan` | the steps of the job in hand, in full: what is left, in order, and which one is being done (`/plan --all` includes the finished steps). The panel above the prompt carries the same list, three steps deep |

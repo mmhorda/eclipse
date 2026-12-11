@@ -316,6 +316,10 @@ enum Cmd {
         /// restarted by hand
         #[arg(long)]
         no_restart: bool,
+        /// Wait this many seconds for live runs to end, instead of refusing on the first one.
+        /// `/upgrade` passes 300: it runs in a detached unit, where a refusal reaches nobody
+        #[arg(long, value_name = "SECS", default_value_t = 0, conflicts_with_all = ["check", "dry_run"])]
+        wait_for_idle: u64,
     },
 }
 
@@ -1468,6 +1472,12 @@ pub(crate) fn maintenance_answer(
     }
 }
 
+/// `/upgrade check`: the read half, asked of the binary that knows how.
+pub(crate) fn maintenance_check() -> anyhow::Result<String> {
+    let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
+    Ok(eclipse_core::maintenance::check(&bin)?)
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1571,6 +1581,23 @@ fn repl_command(
                 ReplStep::Refused(said)
             }
         }
+        // `#1612`: the read half takes no card and no detach — `upgrade --check` does not take the
+        // session lock, so asking mid-turn is not a conflict. The apply half is queued like the
+        // restart, with the one difference a person needs to hear: this interface keeps the binary
+        // it was started with.
+        "/upgrade" if arg.trim() == "check" => match maintenance_check() {
+            Ok(said) => ReplStep::Say(said),
+            Err(why) => ReplStep::Refused(format!("{why:#}")),
+        },
+        "/upgrade" if arg.trim().is_empty() => {
+            let (said, queued) = maintenance_answer(place, Front::Repl, MaintenanceVerb::Upgrade);
+            if queued {
+                ReplStep::Say(said)
+            } else {
+                ReplStep::Refused(said)
+            }
+        }
+        "/upgrade" => ReplStep::Refused("/upgrade takes `check`, or nothing".to_string()),
         // `#230`: the job table, and the two things you do to a job while working. Read verbs only
         // — `add` and `remove` refuse and name the CLI, because a job is a file with a schedule and a
         // tool policy, and validating that while it is typed is what `cron add` is for. The table is
@@ -3888,11 +3915,13 @@ async fn real_main() -> Result<()> {
             check,
             dry_run,
             no_restart,
+            wait_for_idle,
         }) => {
             let opts = upgrade::Opts {
                 check: *check,
                 dry_run: *dry_run,
                 no_restart: *no_restart,
+                wait_for_idle: *wait_for_idle,
             };
             match run_upgrade(&cli, opts) {
                 Ok(upgrade::Verdict::Behind) => std::process::exit(1),

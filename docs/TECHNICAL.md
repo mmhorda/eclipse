@@ -85,7 +85,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
-| `maintenance` | `/restart` (`#1613`): the marker a restart leaves for the gateway that comes up (`take_marker` — once, and only while it is current), the cost line a confirmation carries, the count of turns it would drop, the `systemd-run --user` argv it is detached with, and `queue`, which refuses on a box with no user manager rather than falling back to a `--system` unit. See *The verb that replaces its own process*. |
+| `maintenance` | `/restart` and `/upgrade` (`#1612`, `#1613`): the marker a restart leaves for the gateway that comes up (`take_marker` — once, and only while it is current), the cost line a confirmation carries, the `systemd-run --user` argv both verbs are detached with, and `queue`, which refuses on a box with no user manager rather than falling back to a `--system` unit. See *The two verbs that replace their own process*. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
 | `problems` | `#505`: one `Report` of everything the loaders complained about — plugin manifests, broken skills, the context notes a request is built from — each with a kind and the file it names. A re-read, not a cache: `collect` runs the same `plugins::load` / `skills::discover` / `context_files::for_config` a run does, so a fixed file disappears from the next answer. Read by `GET /api/problems` and the dashboard's problems pane. See *The loaders' report*. |
 | `attachments` | `#499`: files on disk — the original at full size under `<workspace>/attachments/<session>/<sha256[:16]>-<name>.<ext>` (`#1349`) and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, the least-recently-used byte budget, and `keep_file` for the kinds with no picture in them. See *A picture keeps both its facts*. |
@@ -2920,21 +2920,21 @@ forgetting the arm fails the first test.
 two are a separate change. `matching`, `complete` and `help` filter by front, so each interface
 lists, offers and completes only what it has.
 
-### The verb that replaces its own process
+### The two verbs that replace their own process
 
-`/restart` (`#1613`) is the only command whose work kills the process that would answer it, and that
-fact decides its whole shape. It is built so the second one — `/upgrade` — is a row and a card, not a
-second mechanism. Four pieces, each with one owner:
+`/restart` and `/upgrade` (`#1612`, `#1613`) are the only commands whose work kills the process that
+would answer them, and that fact decides their whole shape. Four pieces, each with one owner:
 
 - **`eclipse_core::maintenance`** holds the shared part: `Verb`, the cost line, `session_dirs` /
   `live_runs` (the `#376` walk, moved here so `/restart`'s count and `eclipse upgrade`'s guard cannot
   disagree), the unit name and argv, the marker, and `queue`. One entry point, called by all four
   fronts.
 - **The marker, `<state>/maintenance.last`**, is written by whichever binary is *about to restart the
-  gateway* — today `gateway_cli::restart`, through `note_before_restart`, which reads the verb,
-  front, chat and bot from the environment the unit carries (`ECLIPSE_MAINTENANCE_*`). The unit runs
-  an existing command (`eclipse gateway restart`), so no new flag is needed, and a person typing the
-  same command leaves no verb in the environment and gets no message in a chat.
+  gateway* — `gateway_cli::restart` and `upgrade::after_the_binaries`, both through
+  `note_before_restart`, which reads the verb, front, chat and bot from the environment the unit
+  carries (`ECLIPSE_MAINTENANCE_*`). The unit runs an existing command (`eclipse gateway restart`,
+  `eclipse upgrade --wait-for-idle 300`), so no new flag is needed for the common case, and a person
+  typing the same command leaves no verb in the environment and gets no message in a chat.
   `take_marker` is the reader: it always removes the file, and returns `Some` only while the version
   matches the running build and the age is inside `MAX_AGE_SECS` (600). A marker from another build
   is what would announce a version this gateway is not running.
@@ -2952,8 +2952,14 @@ second mechanism. Four pieces, each with one owner:
   - *Telegram*: the card is `CardKind::Maintenance`, the press is the consent, and the queue rides
     `Pressed::after` — a future `serve_press` awaits *after* `editMessageText`, never before it.
   - *Terminals*: the typed line is the consent and the process doing the asking is not the one being
-    replaced, so the answer cannot be lost; the TUI hands the verb to `spawn_report` (a
-    `systemd-run` fork) rather than blocking the loop.
+    replaced, so the answer cannot be lost; the TUI hands both verbs to `spawn_report` (a
+    `systemd-run` fork, or `upgrade --check` over the network) rather than blocking the loop.
+
+`eclipse upgrade` gained one flag for this: `--wait-for-idle <secs>`. The ordinary guard
+(`no_run_in_progress`) refuses on the first live lock, which is right for a person at a prompt and
+wrong inside a detached unit where the refusal reaches nobody. The detached upgrade waits instead —
+bounded, and it never overrides a lock: the lock is what keeps a session from being written by two
+processes.
 
 The "back" line is `eclipse_gateway::telegram::announce_maintenance`, called once on startup: it
 spends the marker, and only a marker whose front is `telegram` (with a bot and chat) produces a

@@ -248,6 +248,20 @@ pub async fn serve(
         // means here — and nothing is queued by the request that asks: the press is what acts, so
         // the turn that typed the word has already ended by the time the unit starts.
         "/restart" => maintenance_card(st, Front::Web, maintenance::Verb::Restart),
+        // `#1612`: the read half takes no card and no lock (`--check` deliberately does not take
+        // one), so asking mid-turn is not a conflict. The apply half asks the same question the
+        // restart does, with the difference this surface has to say out loud.
+        "/upgrade" if arg.trim() == "check" => {
+            let bin = maintenance::binary(&eclipse_core::config::process_env);
+            match maintenance::check(&bin) {
+                Ok(said) => Answer::said(said),
+                Err(why) => Answer::refused(format!("{why:#}")),
+            }
+        }
+        "/upgrade" if arg.trim().is_empty() => {
+            maintenance_card(st, Front::Web, maintenance::Verb::Upgrade)
+        }
+        "/upgrade" => Answer::refused("/upgrade takes `check`, or nothing".to_string()),
         // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
         // carry it with the tab closed — the sweeper starts the next turn when the row says
         // another one is owed.
@@ -1074,6 +1088,40 @@ mod tests {
         // Spent once. A card answerable twice is a card that can restart twice.
         assert!(st.take_maintenance(&confirm.token).is_some());
         assert!(st.take_maintenance(&confirm.token).is_none());
+    }
+
+    /// `#1612`: the apply half asks, and says the one thing this surface owes — the page keeps the
+    /// build it was served with until it is reloaded.
+    #[tokio::test]
+    async fn an_upgrade_from_the_page_asks_and_names_what_this_front_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let st = AppState::new(
+            None,
+            store,
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+        let upgrade = eclipse_core::commands::lookup("/upgrade").expect("the table has it");
+        let answer = serve(&st, Front::Web, upgrade, "", None, None).await;
+        let confirm = answer.confirm.expect("the apply half asks");
+        assert_eq!(confirm.verb, "upgrade");
+        assert!(
+            answer.text.contains("this page keeps the old build"),
+            "{}",
+            answer.text
+        );
+        assert!(
+            !answer.text.contains("dropped"),
+            "an upgrade waits, it does not drop: {}",
+            answer.text
+        );
+        // A word that is not `check` is refused, and refused by name.
+        let refused = serve(&st, Front::Web, upgrade, "now please", None, None).await;
+        assert!(refused.refused);
+        assert!(refused.confirm.is_none(), "a refusal draws no button");
     }
 
     /// `#1463`: `0` is not a window. The endpoint stated none, and a bare `0` under `context:`
