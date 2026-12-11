@@ -116,6 +116,23 @@ fn approved_language(program: &str) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// `#1603`: the interpreter written into the program instead of its own field.
+///
+/// The first non-empty line, when it says `language: <name>` (or `language = <name>`) — the shape a
+/// model reaches for when it means the argument. Nothing else is read: a program is otherwise its
+/// own business, and a shell program cannot start with `language:` as a command.
+fn inline_language(code: &str) -> Option<&str> {
+    let first = code.lines().find(|line| !line.trim().is_empty())?.trim();
+    let rest = first.strip_prefix("language:").or_else(|| {
+        first
+            .strip_prefix("language")?
+            .trim_start()
+            .strip_prefix('=')
+    })?;
+    let name = rest.trim();
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
 /// The language a call runs under (#1110): `language` when the caller names one, else the shebang
 /// the code carries when it names a language this tool runs, else the default.
 ///
@@ -332,9 +349,12 @@ impl Tool for ExecuteCode {
 
     /// `#1271`: the paths the program names. A heredoc that writes a file is a write, and the
     /// judge has to be able to see where it lands.
+    ///
+    /// `#1603`: the literals it names, not the words it is made of. See
+    /// [`crate::tools::path_facts_from_literals`].
     fn facts(&self, args: &Value) -> Vec<String> {
         match args.get("code").and_then(Value::as_str) {
-            Some(code) => crate::tools::path_facts_from_text(&self.workspace, code),
+            Some(code) => crate::tools::path_facts_from_literals(&self.workspace, code),
             None => Vec::new(),
         }
     }
@@ -385,6 +405,19 @@ impl Tool for ExecuteCode {
         let code = str_arg(&args, "code")?;
         if code.trim().is_empty() {
             return Err(ToolError::InvalidArgs("`code` is empty".into()));
+        }
+        // `#1603`: the interpreter declared *inside* the program instead of beside it. A local
+        // model wrote `language: python3` as the first line of `code` and the program ran under
+        // `sh`, failing with `import: not found` — a message about the wrong language. Naming it
+        // back costs one round trip; running python as shell costs the same round trip and teaches
+        // nothing.
+        if let Some(named) = inline_language(code) {
+            return Err(ToolError::InvalidArgs(format!(
+                "the program's first line declares its interpreter ({named:?}). `execute_code` \
+                 takes `language` as its own field, so that line is part of the program and would \
+                 run under {DEFAULT_LANGUAGE:?}. Pass \"language\": {named:?} beside `code` and \
+                 drop the line"
+            )));
         }
         // The program rides in the tool argument and in the conversation, so it is bounded here
         // rather than by whatever the model's own output limit happens to be (#866).
@@ -643,6 +676,49 @@ mod tests {
             .to_string();
         assert!(e.contains("perl") && e.contains("does not run"), "{e}");
         assert!(e.contains("python3"), "the list is the fix: {e}");
+    }
+
+    /// `#1603`: the interpreter written as the program's first line is named back, not run as shell.
+    ///
+    /// The reported session's first call carried `language: python3` as the first line of `code`,
+    /// and the reply was `/bin/sh: import: not found` — a message about the wrong language.
+    #[test]
+    fn a_language_line_inside_the_program_is_named_back() {
+        assert_eq!(
+            inline_language("language: python3\nimport re"),
+            Some("python3")
+        );
+        assert_eq!(inline_language("\n  language = node\n"), Some("node"));
+        // Nothing else is read: a real program, and a directive with nothing after it.
+        assert_eq!(inline_language("import re\nlanguage: python3"), None);
+        assert_eq!(inline_language("language:\nprint(1)"), None);
+        assert_eq!(inline_language("echo hi"), None);
+    }
+
+    /// `#1603`: and the call is refused with that sentence, rather than run under the default.
+    #[tokio::test]
+    async fn a_program_that_declares_its_interpreter_inline_is_refused_with_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let e = tool(dir.path())
+            .call_scoped(
+                json!({"code": "language: python3\nimport re\nprint(re.S)}"}),
+                &s,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("python3"),
+            "the name it gave is handed back: {e}"
+        );
+        assert!(
+            e.contains("\"language\": \"python3\""),
+            "the fix is spelled out: {e}"
+        );
+        assert!(e.contains("sh"), "it says what would have run: {e}");
     }
 
     /// `#1110`: and it really runs under the interpreter the shebang named, with the result saying

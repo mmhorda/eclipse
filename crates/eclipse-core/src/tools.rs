@@ -1771,6 +1771,43 @@ pub(crate) fn path_facts_from_text(root: &Path, text: &str) -> Vec<String> {
     out
 }
 
+/// The facts for the paths a **program** names (`#1603`).
+///
+/// [`path_facts_from_text`] reads prose, where a path is any word carrying a `/` or a `.` — right
+/// for a command, wrong for a program. Run over one, that scanner reports every call expression and
+/// every comment as a place on disk: the 355-character python snippet from the reported session
+/// produced eight "paths" (`re.S`, `m.group(1`, `open('…').read`, `js.count(a`), every one of them
+/// `absent`, and the harness that followed produced seventy-two, the first of which made `//` a
+/// directory "outside every directory this run may read". The judge ruled on that page — it
+/// escalated, then refused — so a program's page is built from its string literals and nothing
+/// else.
+pub(crate) fn path_facts_from_literals(root: &Path, code: &str) -> Vec<String> {
+    let roots = [root.to_path_buf()];
+    let mut out: Vec<String> = Vec::new();
+    for (_, path) in crate::judge::literal_paths(code) {
+        // A file has an extension; a directory is there or it is not. `"/v1/models"` is neither,
+        // which is how a URL stops being a place on this disk.
+        let named = path.rsplit('/').next().unwrap_or_default().contains('.');
+        let target = if Path::new(&path).is_absolute() {
+            PathBuf::from(&path)
+        } else {
+            root.join(&path)
+        };
+        if !named && !target.is_dir() {
+            continue;
+        }
+        let fact = path_fact(&roots, &path);
+        if !out.contains(&fact) {
+            out.push(fact);
+        }
+        // A program can name a hundred paths; the gate shows a page, not a directory listing.
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
 /// The fact for a tool's own `path` argument, against the one root that tool writes through.
 pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
     let roots = [root.to_path_buf()];
@@ -3732,6 +3769,42 @@ mod tests {
             !facts.iter().any(|f| f.contains("`cat`")),
             "a bare word became a path: {facts:?}"
         );
+    }
+
+    /// `#1603`: a **program**'s page names its literals and nothing else.
+    ///
+    /// The prose scanner is right for a command and wrong for a program: it reads every call
+    /// expression and every comment as a place on disk. Both halves here — the literals that must
+    /// appear, and the words that must not.
+    #[test]
+    fn a_program_puts_only_its_literals_on_the_fact_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("index.html");
+        std::fs::write(&page, "<html>toy</html>").unwrap();
+        let code = format!(
+            "// ---- minimal DOM/browser stubs ----\n\
+             import re\n\
+             src = open('{}').read()\n\
+             m = re.search(r'<script>(.*)</script>', src, re.S)\n\
+             print(m.group(1), re.S, src.count('x'))\n",
+            page.display()
+        );
+        let facts = path_facts_from_literals(dir.path(), &code);
+        let named = format!("`{}`", page.display());
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert!(facts[0].starts_with(&named), "{facts:?}");
+        assert!(facts[0].contains("inside the workspace"), "{facts:?}");
+        // `//`, `re.S`, `m.group(1` and `src.count('x` are not places.
+        for junk in ["`//`", "`re.S`", "`m.group(1`"] {
+            assert!(
+                !facts.iter().any(|f| f.contains(junk)),
+                "a word became a path: {junk} in {facts:?}"
+            );
+        }
+        // A URL is not a place on this disk, and a program that names no path puts nothing on the
+        // page at all.
+        assert!(path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty());
+        assert!(path_facts_from_literals(dir.path(), "print(len(items))").is_empty());
     }
 
     /// `#1348`: a path a turn was handed is readable, and the same path is not writable.

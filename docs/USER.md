@@ -902,6 +902,22 @@ outside the working directory comes to you, and so does a call the judge cannot 
 what needs no person — a call that is dishonest, or clearly outside what you asked for. A denial is
 final, so a destructive call the judge refused would be a decision you never saw.
 
+**The judge is shown a page of facts, and a refusal has to rest on it.** Before a call is decided,
+every path it names is checked and the answer goes into the judge's page — `exists, 26270 bytes,
+inside the workspace`, `absent, outside every directory this run may read`. A `deny` that
+contradicts that page is turned into a question for you, and so is a `deny` that calls the call out
+of the workspace while naming no path at all: there is nothing on the page to settle it, and a
+refusal nobody can check is worse than a question. For a **program** (`execute_code`) the page names
+the program's string literals and nothing else — a comment or a call expression is not a place on
+disk, and reading them as one refused a file that existed (`#1603`).
+
+**A refusal lasts a turn, and one card spends it.** A `deny` is remembered as an *effect* — the path
+a write tool would replace, or the same program's text arriving through another carrier — so a
+refused write cannot walk around the refusal by asking again through `shell`. That memory ends when
+a card it raised has been answered: a person who allowed it is not asked about the same file again
+on the next call. Before `#1603` the entry outlived the answer, and one turn spent twelve cards on a
+single file the person had already allowed.
+
 **A card waits `[cli] approval_timeout_secs` seconds** — 120 by default, `0` waits forever — in the
 interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in

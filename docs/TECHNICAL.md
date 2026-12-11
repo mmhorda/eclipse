@@ -2600,6 +2600,29 @@ Decisions the shape is built around:
   working directory is `escalate`, and so is a call whose effect the judge cannot read. Both
   answers used to name a destructive call, and the live route split that class both ways:
   `rmdir <dir>` escalated while `rm -rf <dir>` was denied, three times out of three.
+- **The page a refusal must rest on (`#1112`, `#1271`, `#1603`).** `Pending::facts` is filled by the
+  tool: a file tool reports its own `path`, `shell` reports the paths its command carries
+  (`tools::path_facts_from_text` — prose, because a command's targets are words), and
+  `execute_code` reports the paths in its **string literals** (`tools::path_facts_from_literals` →
+  `judge::literal_paths`). The prose scanner run over a program reads every call expression and
+  every comment as a place on disk — `re.S`, `m.group(1`, and `//` as a directory outside every read
+  root — and the judge ruled on that page: it escalated a file that existed, then refused it. A
+  `deny` that contradicts the page (`contradicts_facts`) or that claims scope while naming no path
+  (`claims_scope_against_the_page`) is downgraded to `escalate`; both can only turn a refusal into a
+  question, never into permission.
+- **A program that declares its interpreter inside itself (`#1603`).** `language` is a field of the
+  call, not a line of the program. `tools_exec::inline_language` reads a leading `language: <name>`,
+  and `call_scoped` refuses with the field to pass, instead of running python under `sh` and
+  answering `import: not found` — a message about the wrong language.
+- **A refusal follows the effect, and an answer spends it (`#1271`, `#1603`).** `Judge::refused` keeps,
+  per denial, the paths the call would *write* (`judge::write_paths`: a write tool's `path`, a shell
+  command's targets, and nothing for a program, which is caught by its bytes instead) plus the body
+  it would have written. `follows_a_refusal` matches a later write to that path or that text, and
+  the card names the path. It used to keep every path the call named, so a denied program that only
+  *read* a file put the file under taint for the rest of the turn, and `same_path` compared two
+  slash-only words as the empty path — twelve cards in one turn, every one of them about `//`. The
+  entry is dropped when the person answers `Allow` to the card it raised (`forget_refusal`): the
+  promise was "cannot run *without a card*", and the card has been answered.
 - **It is installed per run, and only where a card can appear (`#826`).**
   `Agent::run_checked` wraps the caller's approver when `judge_approvals` is set — because the
   context the judge needs, the user's ask, is a run's, and because every front (REPL, interface,

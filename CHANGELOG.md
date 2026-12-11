@@ -35,6 +35,42 @@ answers the approval from the new page and reads the answer to the end;
 page costs the page its socket, the model call stays in flight, the chat slot stays taken, and the
 Stop button's route still stops it.
 
+### A program is not prose, and a refusal is spent by the card that answers it
+
+One turn asked the person for fifteen approvals to build a single `index.html`: 26 KB written, a
+`node --check`, a headless DOM/canvas harness that found a real tunneling bug, and then **twelve
+cards in a row, one every second**, each reading the same sentence: a write to `//` was refused
+earlier this turn by `execute_code`, and this call reaches it again (`#1603`). Two defects stacked.
+
+The judge rules on a page of facts about the paths a call names, and `execute_code` got its page by
+running the **prose** scanner over the program: a word carrying a `/` or a `.` is a path, so a
+355-character python snippet produced eight "paths" — `re.S`, `m.group(1`, `open('…').read` — all
+reported `absent`, and the harness produced seventy-two, the first of which made `//`, a JS comment,
+*"a directory outside every directory this run may read"*. The judge read that page and was right to
+distrust it: it escalated a file that had existed for nine seconds, then refused one. A program's
+page is now built from its **string literals** (`tools::path_facts_from_literals`,
+`judge::literal_paths`); `shell` keeps the prose scanner, whose targets really are words. And
+because the refusal said "an arbitrary absolute path outside the working directory" without naming
+one, no check could settle it — `deny` is final, so it stood. A scope claim that names no path is
+now a question (`claims_scope_against_the_page`), like a `deny` that contradicts the page.
+
+That one final `deny` then poisoned the turn. `#1271` remembers what a turn already refused so the
+same write cannot come back through another carrier, and it remembered every path the refused call
+named — including the file the program had only **read**. So every later `patch` to `index.html` was
+"the same write", and `same_path`, which trims trailing slashes on both sides, held `//` ≡ `/` ≡
+`""`. `remember_refusal` now keeps the paths a call would **write** (`write_paths`: a write tool's
+`path`; a shell command's targets; nothing for a program, which the body match catches) and the entry
+is dropped when the person allows the card it raised (`forget_refusal`) — the promise was "cannot run
+*without* a card", and that card has been answered.
+
+`a_program_names_its_literals_not_its_calls` and `a_comment_is_not_a_path` hold the page,
+`a_program_puts_only_its_literals_on_the_fact_page` holds it end to end against a real file,
+`a_program_reads_a_file_without_tainting_it` and
+`the_same_effect_is_asked_once_and_the_answer_ends_it` hold the taint, and
+`a_denial_about_scope_names_its_path` holds both directions of the downgrade. Also in that session
+the model wrote `language: python3` as the first line of `code`, ran it under `sh`, and read
+`import: not found`; a leading `language:` line is now refused with the field to pass.
+
 ## [0.31.2] — 2026-12-11
 
 A file row painted with a hairline, and a dashboard that could not see a run it had not started. One
