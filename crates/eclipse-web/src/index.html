@@ -1767,6 +1767,11 @@
   // said. The page reads the key through the same catalogue `/settings` writes, so the two cannot
   // disagree about the words.
   let displayMode = 'folded';
+  // `#1626`: the same three words for tool calls — `[web] tool_display`. `folded` is what this page
+  // has always drawn, `full` opens each card (which is where its arguments are), and `hidden` draws
+  // no card at all while every call stays in the session: a display, not a deletion, exactly as
+  // `reasoning_display = hidden` is. The words come from the same catalogue `/settings` writes.
+  let toolMode = 'folded';
 
   const firstRunBox = document.getElementById('firstrun');
   const configureBtn = document.getElementById('configurebtn');
@@ -1784,6 +1789,11 @@
       if (row && typeof row.value === 'string') {
         const word = row.value.replace(/^"|"$/g, '');
         if (word === 'folded' || word === 'full' || word === 'hidden') displayMode = word;
+      }
+      const tool = (data.settings || []).find(s => s.key === 'web.tool_display');
+      if (tool && typeof tool.value === 'string') {
+        const word = tool.value.replace(/^"|"$/g, '');
+        if (word === 'folded' || word === 'full' || word === 'hidden') toolMode = word;
       }
     } catch (e) { /* the default stands */ }
   }
@@ -1921,6 +1931,10 @@
   const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
 
   function addCall(c) {
+    // `#1626`: `hidden` builds the row and never puts it in the page. A detached node, not `null`:
+    // the verdict, the diff and the file a later event attaches still have somewhere to land, and
+    // the row is in the session either way.
+    const hidden = toolMode === 'hidden';
     const el = document.createElement('details');
     el.className = 'msg tool call';
     el.dataset.name = c.name;
@@ -1979,7 +1993,7 @@
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
     // identical calls are two facts, and each keeps its own verdict.
     const prev = log.lastElementChild;
-    if (prev && prev.classList.contains('call') && prev.classList.contains('running')
+    if (!hidden && prev && prev.classList.contains('call') && prev.classList.contains('running')
         && prev.dataset.name === el.dataset.name && prev.dataset.args === el.dataset.args) {
       const n = Number(prev.dataset.count || 1) + 1;
       prev.dataset.count = String(n);
@@ -1992,10 +2006,13 @@
       if (tag) tag.textContent = '×' + n;
       return prev;
     }
+    if (hidden) return el;
     log.appendChild(el);
-    // `#1611`: the newest previewable call is the one being waited on, so it opens itself and the
-    // one before it goes back to its caret line.
-    if (c.preview) openNewest(el);
+    // `#1626`: `full` draws the call with its arguments, and the arguments are the card's body —
+    // so every card opens. `folded` keeps `#1611`'s rule: the newest previewable call is the one
+    // being waited on, so it opens itself and the one before it goes back to its caret line.
+    if (toolMode === 'full') el.open = true;
+    else if (c.preview) openNewest(el);
     follow();
     return el;
   }
@@ -6025,6 +6042,9 @@
         // a reversal of `#166`, it is the honest remainder of a call that is being written and
         // cannot yet be named (`tool_call_delta` carries an index and a fragment, no tool name).
         thinking = null; sealLive();
+        // `#1626`: a clock line is a call being drawn, so `hidden` draws none of it — the row it
+        // would become is never appended either.
+        if (toolMode === 'hidden') break;
         if (!composing) {
           composing = add('tool', '');
           composing.classList.add('composing');

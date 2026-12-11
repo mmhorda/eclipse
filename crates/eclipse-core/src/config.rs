@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 25;
+pub const CONFIG_VERSION: u32 = 26;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1324,6 +1324,9 @@ pub struct WebConfig {
     /// draws no block at all while the text stays in the session; the page's own fold-all
     /// control still opens what is drawn.
     pub reasoning_display: ReasoningDisplay,
+    /// How tool calls are drawn in the page: `folded` (default), `full` (open with the arguments)
+    /// or `hidden` (no card at all, while every call stays in the session) (`#1626`).
+    pub tool_display: ToolDisplay,
     /// `#813`: whether the dashboard draws a terminal pane and answers its socket. Off by
     /// default — a mode nobody can see must not be reachable. With it off the header has no
     /// toggle and the socket closes `4404` with a sentence naming this key.
@@ -1347,6 +1350,8 @@ impl Default for WebConfig {
             session_ttl_hours: DEFAULT_SESSION_TTL_HOURS,
             default_profile: None,
             reasoning_display: ReasoningDisplay::default(),
+            // `#1626`: what the page has always drawn, until the file asks for less.
+            tool_display: ToolDisplay::default(),
             terminal: false,
             files_write: false,
         }
@@ -1371,6 +1376,10 @@ pub struct GatewayConfig {
     /// higher so a wedged poll always resets instead of hanging forever.
     #[serde(default = "default_telegram_poll_timeout_secs")]
     pub telegram_poll_timeout_secs: u64,
+    /// How a tool call is drawn in the gateway lanes' progress block — Telegram's per-call rows
+    /// (`#1626`): `folded` (default), `full` (the call plus its arguments, clipped) or `hidden`
+    /// (the progress block keeps the commentary and the answer, and draws no call).
+    pub tool_display: ToolDisplay,
 }
 
 pub fn default_api_session_ttl_hours() -> u64 {
@@ -1387,6 +1396,7 @@ impl Default for GatewayConfig {
             check_interval_hours: 6,
             api_session_ttl_hours: default_api_session_ttl_hours(),
             telegram_poll_timeout_secs: default_telegram_poll_timeout_secs(),
+            tool_display: ToolDisplay::default(),
         }
     }
 }
@@ -1432,6 +1442,11 @@ pub struct CliConfig {
     /// stays in the session. `/reasoning` still overrides it for the process, and never writes
     /// back to the file.
     pub reasoning_display: ReasoningDisplay,
+    /// How tool calls are drawn: `folded` (default), `full` or `hidden` (`#1626`). `folded` reads
+    /// exactly like the interfaces drew before the key existed; `full` adds the call's arguments;
+    /// `hidden` draws no call row at all while every call stays in the session. There is no
+    /// per-session dial for this one — a call row is not something a person asks to see mid-run.
+    pub tool_display: ToolDisplay,
     /// How the MCP startup block is drawn: `lines` (default), `summary` or `off` (`#1322`). Nothing
     /// about what starts changes — only what is said while it starts. `off` never quiets a server
     /// that failed: a quiet flag must not make a broken server look like a fast one.
@@ -1468,6 +1483,8 @@ impl Default for CliConfig {
             history_size: 1000,
             clear_on_exit: ClearOnExit::Screen,
             reasoning_display: ReasoningDisplay::default(),
+            // `#1626`: folded is what every release before the key drew.
+            tool_display: ToolDisplay::default(),
             // `#1322`: drawn exactly as every release before the key did until the file asks for less.
             mcp_startup: McpStartup::default(),
             approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
@@ -1501,6 +1518,38 @@ impl ReasoningDisplay {
             ReasoningDisplay::Folded => "folded",
             ReasoningDisplay::Full => "full",
             ReasoningDisplay::Hidden => "hidden",
+        }
+    }
+}
+
+/// How a tool call is drawn: `[cli] tool_display`, `[web] tool_display`, `[gateway] tool_display`.
+///
+/// `#1626`: the same three words as [`ReasoningDisplay`], deliberately — one vocabulary for "how
+/// much of this does the screen show", so a person who has set one has set the other. The default
+/// is `folded`, which is byte-for-byte what every surface drew before the key existed: the tool
+/// call display is wanted, and this key exists to let a person *quiet* it rather than to replace
+/// it. Hiding a display is never discarding the call: every lane still stores it in the session,
+/// and the store is where to get it back (`eclipse sessions show`, the transcript, the log).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolDisplay {
+    /// The call row with its phrase and preview — the default, and what shipped before this key.
+    #[default]
+    Folded,
+    /// The call plus its arguments.
+    Full,
+    /// No call rows drawn at all. The calls are still recorded and still reachable.
+    Hidden,
+}
+
+impl ToolDisplay {
+    /// The word this mode is called in the file, for `config check`, `config docs` and the
+    /// surfaces' own sentences.
+    pub fn word(self) -> &'static str {
+        match self {
+            ToolDisplay::Folded => "folded",
+            ToolDisplay::Full => "full",
+            ToolDisplay::Hidden => "hidden",
         }
     }
 }
@@ -7248,6 +7297,35 @@ timeout_secs = 900
         assert!(err.contains("folded"), "{err}");
         assert!(err.contains("hidden"), "{err}");
         assert!(err.contains("full"), "{err}");
+    }
+
+    /// `#1626`: the tool-call display is the reasoning display's own three words, on all three
+    /// surfaces that draw a call. `folded` is the default and means exactly what every surface
+    /// drew before the key existed — the display is wanted; the key exists to let it be quieted.
+    #[test]
+    fn tool_display_parses_the_three_words_and_refuses_the_fourth() {
+        let c = Config::from_toml_str("[cli]\ntool_display = \"hidden\"\n").unwrap();
+        assert_eq!(c.cli.tool_display, ToolDisplay::Hidden);
+        let c = Config::from_toml_str("[web]\ntool_display = \"full\"\n").unwrap();
+        assert_eq!(c.web.tool_display, ToolDisplay::Full);
+        let c = Config::from_toml_str("[gateway]\ntool_display = \"hidden\"\n").unwrap();
+        assert_eq!(c.gateway.tool_display, ToolDisplay::Hidden);
+
+        let d = Config::from_toml_str("").unwrap();
+        assert_eq!(d.cli.tool_display, ToolDisplay::Folded);
+        assert_eq!(d.web.tool_display, ToolDisplay::Folded);
+        assert_eq!(d.gateway.tool_display, ToolDisplay::Folded);
+
+        // An unknown word is refused, naming the three the key takes.
+        let err = Config::from_toml_str("[cli]\ntool_display = \"hush\"\n").unwrap_err();
+        assert!(err.contains("tool_display"), "{err}");
+        assert!(err.contains("folded"), "{err}");
+        assert!(err.contains("full"), "{err}");
+        assert!(err.contains("hidden"), "{err}");
+
+        // `#1626`: hiding a call is a display choice, not a deletion — the word says so, which is
+        // the same promise `reasoning_display = hidden` makes.
+        assert_eq!(ToolDisplay::Hidden.word(), "hidden");
     }
 
     /// `#813`: the terminal is off unless the file asks for it, and a file that asks keeps the

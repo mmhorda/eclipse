@@ -131,6 +131,11 @@ impl PrintState {
 pub struct EventPrinter {
     err_style: Style,
     markdown: bool,
+    /// `#1626`: how much of a tool call is drawn on the diagnostic stream — `[cli] tool_display`.
+    /// `folded` is what this printer has always drawn; `full` prints the arguments whole rather
+    /// than clipped; `hidden` prints no call line at all. The calls are still in the session store
+    /// either way, which is `eclipse sessions show`.
+    tool_display: eclipse_core::config::ToolDisplay,
     state: Mutex<PrintState>,
 }
 
@@ -139,12 +144,19 @@ impl EventPrinter {
         Self {
             err_style,
             markdown: false,
+            tool_display: eclipse_core::config::ToolDisplay::default(),
             state: Mutex::default(),
         }
     }
 
     pub fn with_markdown(mut self, on: bool) -> Self {
         self.markdown = on;
+        self
+    }
+
+    /// `#1626`: `[cli] tool_display` — how much of a call the diagnostic stream draws.
+    pub fn with_tool_display(mut self, display: eclipse_core::config::ToolDisplay) -> Self {
+        self.tool_display = display;
         self
     }
 
@@ -210,16 +222,34 @@ impl EventPrinter {
                 );
             }
             // A printer writes the lines in order, so it needs no id (`#366`).
+            //
+            // `#1626`: `[cli] tool_display` decides how much of it is drawn. `folded` is the line
+            // this printer has always written — the call with its arguments clipped to one row —
+            // `full` prints the arguments whole (still bounded, because a transcript is not a
+            // place to paste a megabyte), and `hidden` writes nothing: the call is in the session,
+            // and `eclipse sessions show` is where to read it back.
             AgentEvent::ToolCall {
                 name, arguments, ..
             } => {
                 state.close_line(out);
                 *state = PrintState::default();
-                let _ = writeln!(
-                    err,
-                    "{}",
-                    style.dim(&format!("→ {name}({})", clip(arguments, 100)))
-                );
+                match self.tool_display {
+                    eclipse_core::config::ToolDisplay::Hidden => {}
+                    eclipse_core::config::ToolDisplay::Folded => {
+                        let _ = writeln!(
+                            err,
+                            "{}",
+                            style.dim(&format!("→ {name}({})", clip(arguments, 100)))
+                        );
+                    }
+                    eclipse_core::config::ToolDisplay::Full => {
+                        let _ = writeln!(
+                            err,
+                            "{}",
+                            style.dim(&format!("→ {name}({})", clip(arguments, FULL_ARGS_CHARS)))
+                        );
+                    }
+                }
             }
             AgentEvent::ContextTrimmed {
                 turns,
@@ -373,6 +403,11 @@ pub fn sanitize(s: &str, keep_layout: bool) -> String {
 }
 
 /// Clip to `max` chars on a single line, appending an ellipsis if cut.
+/// `#1626`: how many characters of a call's arguments `tool_display = "full"` prints. Not the whole
+/// of them — a `write_file` carries a file — but far past the one-row clip, so "the call plus its
+/// arguments" reads as the arguments rather than as a longer preview.
+pub const FULL_ARGS_CHARS: usize = 2000;
+
 pub fn clip(s: &str, max: usize) -> String {
     let one_line = sanitize(&s.split_whitespace().collect::<Vec<_>>().join(" "), false);
     if one_line.chars().count() <= max {
@@ -456,6 +491,49 @@ mod tests {
         assert_eq!(pad("abc", 5), "abc  ");
         // Already wide enough, or wider: never truncated, never a panic on the subtraction.
         assert_eq!(pad("日本語", 2), "日本語");
+    }
+
+    /// `#1626`: the same events drawn under one `[cli] tool_display`.
+    fn render_as(display: eclipse_core::config::ToolDisplay, events: &[AgentEvent]) -> String {
+        let printer = EventPrinter::new(Style::plain()).with_tool_display(display);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for e in events {
+            printer.handle_to(e, &mut out, &mut err);
+        }
+        String::from_utf8(err).unwrap()
+    }
+
+    /// `#1626`: the REPL's three ways of drawing a call. `folded` is the line this printer has
+    /// always written (clipped to one row); `full` is the same line with the arguments whole;
+    /// `hidden` writes no line at all — the call is in the session, which is `eclipse sessions
+    /// show`, so nothing is lost by not drawing it.
+    #[test]
+    fn the_tool_call_display_has_three_words_and_folded_is_the_default() {
+        let call = AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: format!("{{\"path\":\"{}\"}}", "x".repeat(300)),
+        };
+        let events = [call];
+
+        let folded = render_as(eclipse_core::config::ToolDisplay::Folded, &events);
+        assert!(folded.contains("→ read_file("), "{folded}");
+        assert!(folded.contains('…'), "folded clips to a row: {folded}");
+
+        let full = render_as(eclipse_core::config::ToolDisplay::Full, &events);
+        assert!(
+            full.contains(&"x".repeat(300)),
+            "full's arguments arrive whole"
+        );
+        assert!(full.len() > folded.len(), "full is the longer line");
+
+        assert_eq!(
+            render_as(eclipse_core::config::ToolDisplay::Hidden, &events),
+            "",
+            "hidden writes no call line at all"
+        );
+        // And the default is folded: a printer built without a word draws what it always drew.
+        assert_eq!(render_as(Default::default(), &events), folded);
     }
 
     fn render(events: &[AgentEvent]) -> (String, String) {

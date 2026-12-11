@@ -464,6 +464,11 @@ pub struct App {
     /// already in the scrollback cannot change height under the pointer.
     /// The dial and the screen's own mode; `None` in an interface built without a provider.
     pub reasoning: Option<crate::reasoning_cli::Live>,
+    /// `#1626`: how much of a tool call the transcript draws — `[cli] tool_display`, read once at
+    /// start. `folded` is what this screen has always drawn; `full` puts the arguments under the
+    /// row; `hidden` draws no row at all (the calls are still in the session, and `eclipse
+    /// sessions show` prints them).
+    pub tool_display: eclipse_core::config::ToolDisplay,
     /// What the next request's route offers, as data: `/reasoning` answers for any level from this
     /// without touching the agent.
     pub reasoning_control: Option<eclipse_core::provider::Reasoning>,
@@ -1058,6 +1063,8 @@ impl App {
         Self {
             blocks: Vec::new(),
             reasoning: None,
+            // `#1626`: `folded` until the caller that read the config says otherwise.
+            tool_display: eclipse_core::config::ToolDisplay::default(),
             reasoning_control: None,
             frozen_display: Vec::new(),
             input: String::new(),

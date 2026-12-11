@@ -10239,6 +10239,19 @@ mod tests {
             row("web.reasoning_display")["choices"],
             json!(["folded", "full", "hidden"])
         );
+        // `#1626`: the tool-call display is the same closed set, on the same three surfaces.
+        assert_eq!(
+            row("web.tool_display")["choices"],
+            json!(["folded", "full", "hidden"])
+        );
+        assert_eq!(
+            row("cli.tool_display")["choices"],
+            json!(["folded", "full", "hidden"])
+        );
+        assert_eq!(
+            row("gateway.tool_display")["choices"],
+            json!(["folded", "full", "hidden"])
+        );
 
         // Every key says what it does — the invariant a new key has to keep.
         for r in rows {
@@ -12540,6 +12553,40 @@ mod tests {
         assert!(
             INDEX_HTML.contains("let displayMode = 'folded';"),
             "folded is the default"
+        );
+    }
+
+    /// `#1626`: the page's three ways of drawing a *call*, the same words as the reasoning switch
+    /// and the same promise — `hidden` draws no card and stores every call anyway, so the session
+    /// is where to read it back. `folded` stays the default, which is what the page drew before
+    /// the key existed.
+    #[test]
+    fn the_page_draws_what_the_file_says_about_tool_calls() {
+        assert!(
+            INDEX_HTML.contains("web.tool_display"),
+            "the page reads the key from the same catalogue `/api/settings` writes"
+        );
+        assert!(
+            INDEX_HTML.contains("let toolMode = 'folded';"),
+            "folded is the default"
+        );
+        assert!(
+            INDEX_HTML.contains("const hidden = toolMode === 'hidden';"),
+            "hidden is decided once, where the card is built"
+        );
+        assert!(
+            INDEX_HTML.contains("if (hidden) return el;"),
+            "a hidden card is built and never appended: the verdict still has somewhere to land"
+        );
+        assert!(
+            INDEX_HTML.contains("if (toolMode === 'full') el.open = true;"),
+            "full draws the card with its arguments, which are its body"
+        );
+        // `#166` is not weakened by the new word: a hidden card is not a card that leaks the
+        // payload into the line that replaces it.
+        assert!(
+            INDEX_HTML.contains("if (toolMode === 'hidden') break;"),
+            "the composing line goes with the card it would become"
         );
     }
 
