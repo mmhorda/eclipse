@@ -2136,6 +2136,18 @@ directory outside the workspace `write_file` may write.
   `Skipped{would_remove}`; it never deletes more than 10 at once (it skips entirely
   instead) and never deletes the session being resumed with `-s`. The web server never
   prunes.
+- **`-s` opens or refuses, and never creates** (`#1495`). `real_main` asks
+  `SessionStore::exists` once, before either front draws — the TUI's first frame and the plain
+  REPL's prompt both tell a person "this session is open" — and `bail!`s with the full id,
+  `Config::sessions_dir(&process_env)` and the two commands that find the right one.
+  `SessionStore::nearest` is the one lookup behind `did you mean`: a suffix match on the last eight
+  characters (the window `status::short_session` truncates to), a prefix match on the millisecond
+  stamp, or `title LIKE`, with a structural match ranked above a title match and the newest row
+  inside either. `append_seq` still creates the row it is handed — that is what a **new** session
+  does — so the refusal at boot, not a change to the store's write path, is what stops a blank
+  screen minting a `native` row under an id that found nothing. `eclipse run -s` keeps its
+  documented create-if-missing behaviour: a script naming its own id is not the gesture of
+  reopening a conversation.
 
 ## Plugins
 

@@ -1212,12 +1212,9 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
         ("version", welcome.version.clone()),
         ("endpoint", welcome.endpoint.clone()),
         ("workspace", welcome.workspace.clone()),
-        (
-            "session",
-            session
-                .map(crate::status::short_session)
-                .unwrap_or_else(|| "new".to_string()),
-        ),
+        // `#1495`: the id in full. Eight characters of the tail (`…0-4242-0`) cannot be compared
+        // with the id that was typed, and comparing it is the whole point of having one in hand.
+        ("session", session.unwrap_or("new").to_string()),
     ];
     if let Some(profile) = &welcome.profile {
         facts.insert(1, ("profile", profile.clone()));

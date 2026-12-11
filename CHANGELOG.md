@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- `eclipse -s <id>` refuses an id the store does not hold instead of opening an empty session with
+  that id in the header. The refusal is one line, exits non-zero, and carries the full id, the
+  sessions directory it searched and the two commands that find the right one; when one row is
+  close it names it (`did you mean 1796939987426-1677740-6 (…)`), matched on the tail of the id,
+  the millisecond stamp, or a title holding what was typed. The first message typed into the blank
+  screen used to mint a `native` row under the id that found nothing, filing a conversation under
+  someone else's session (`#1495`). The startup block prints the session id in full rather than
+  eight characters of the tail, so it can be compared with the id that was typed.
+
 ## [0.29.2] — 2026-12-10
 
 ### Fixed

@@ -1222,6 +1222,82 @@ fn auto_prune_keeps_the_session_being_resumed() {
     assert!(!dir.join("stale.jsonl").exists());
 }
 
+/// The interactive front, forced onto the line REPL: `--plain` with no terminal attached.
+fn resume_without_a_tty(home: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// `#1495`: `-s` names one session, so an id the store does not hold is an answer the CLI has
+/// before it draws anything. The screen it used to draw was indistinguishable from an empty
+/// session — and the first message typed into that screen minted a `native` row under an id that
+/// found nothing, which is how "it opened empty" and "it is gone" became the same event.
+#[test]
+fn an_unknown_session_id_is_refused_by_name() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = seed_session(home.path(), "kept");
+    let missing = "1796000000000-4242-0";
+    let out = resume_without_a_tty(home.path(), &["--plain", "-s", missing]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "-s refused instead of opening a blank screen: {out:?}"
+    );
+    assert!(err.contains(missing), "the full id it was given: {err}");
+    assert!(
+        err.contains(&dir.display().to_string()),
+        "the directory it searched: {err}"
+    );
+    assert!(
+        err.contains("eclipse sessions list") && err.contains("eclipse sessions search"),
+        "and the two commands that find the right one: {err}"
+    );
+    assert_eq!(
+        err.trim_end().lines().count(),
+        1,
+        "one line, not a paragraph: {err}"
+    );
+    // The id found nothing, so nothing may be filed under it — not now, not after a turn.
+    let listed = stdout(&resume_without_a_tty(home.path(), &["sessions", "list"]));
+    assert!(!listed.contains(missing), "no row was minted: {listed}");
+}
+
+/// The three ways an id gets mistyped rather than invented: the tail the screen shows, the
+/// millisecond prefix two sessions started in the same second share, and a word from the title.
+/// A refusal that only says "not found" leaves the person exactly where they were.
+#[test]
+fn a_mistyped_session_id_names_the_one_it_meant() {
+    let home = tempfile::tempdir().unwrap();
+    let real = "1796939987426-1677740-6";
+    seed_session(home.path(), real);
+
+    // The header draws the last eight characters, so that is what a person copies back.
+    let out = resume_without_a_tty(home.path(), &["--plain", "-s", "677740-6"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        err.contains(&format!("did you mean `{real}`")),
+        "the tail names the session: {err}"
+    );
+
+    // A remembered millisecond stamp, with the middle of the id invented.
+    let out = resume_without_a_tty(home.path(), &["--plain", "-s", "1796939987426-1-1"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        err.contains(&format!("did you mean `{real}`")),
+        "the millisecond prefix names the session: {err}"
+    );
+}
+
 /// Spawn the CLI with a mock provider that accepts the request and then never answers, so
 /// the run stays in the model call. Returns the base URL, a receiver that fires once the
 /// request arrived, and the server thread.
