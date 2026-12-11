@@ -3485,6 +3485,29 @@ async fn serve_press(
     // (`#1205`), and a second one would be refused and dropped.
 }
 
+/// The conversation this chat is on, as the store holds it right now — `None` when it has none
+/// (`#1507`).
+///
+/// Read, never created. `lane_session` answers the same question by *minting* the bot's row when
+/// the bot has none, so asking it "is there anything to file?" answered "yes" on a chat that had
+/// never spoken — and `/new` asked a person to confirm filing a row it had just created. The
+/// pointer rule is `lane_session`'s: a pointer at a filed or deleted row is not followed.
+fn lane_row(state: &Shared, bot: &str, chat: i64) -> Option<eclipse_core::session::SessionInfo> {
+    let rows = state.store.list_all_with_archived().ok()?;
+    match state.store.lane_pointer(bot, chat).ok().flatten() {
+        Some(id) => rows.into_iter().find(|row| row.id == id && !row.archived),
+        None => {
+            let own = state.store.bot_conversation(bot).ok().flatten()?;
+            rows.into_iter().find(|row| row.id == own)
+        }
+    }
+}
+
+/// Whether this chat is still on `id` — the row a card was drawn for (`#1503`).
+fn still_on(state: &Shared, bot: &str, chat: i64, id: &str) -> bool {
+    lane_row(state, bot, chat).is_some_and(|row| row.id == id)
+}
+
 /// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
 ///
 /// The table in `eclipse_core::commands` decides what exists and which fronts have it. This
@@ -3505,7 +3528,11 @@ async fn lane_command(
     // The conversation is the row this chat is pointed at, or the bot's own when nothing is
     // (`#1494`), so a command acts on the transcript the person is actually reading — the rule
     // `/compress` follows in the dashboard (`#573`).
-    let session = state.store.lane_session(bot_name, chat).ok();
+    //
+    // `#1507`: read, never create. This was `lane_session`, which *mints* the bot's row on demand,
+    // so every command in a fresh chat left an empty conversation behind and `/new` could never
+    // tell "nothing to file" from "a row exists". Both lookups here are reads.
+    let session = lane_row(&state, bot_name, chat).map(|row| row.id);
     match commands::parse(&line, Front::Telegram) {
         // `/model` is the lane's own (`#1095`): it draws a picker, and it acts on the *bot's*
         // agent. `verb::serve` would answer with the dashboard's read-out sentence and, worse,
@@ -3543,7 +3570,12 @@ async fn lane_command(
         // row alone, because filing somebody else's conversation is the one thing here that can
         // lose work. No card: nothing is about to be filed, so there is nothing to confirm.
         Parsed::Run(command, arg) if command.name == "/new" => {
-            let Some(id) = session.clone().filter(|id| !id.is_empty()) else {
+            // `#1507`: the lookup that guards "nothing to file" must not be the one that creates
+            // the row it tests — `lane_session` falls back to `bot_session`, which INSERTs. A row
+            // with no messages is not a conversation yet either (the rule `/resume`'s list
+            // applies), so a chat that has never spoken gets the promise instead of a card asking
+            // it to confirm filing an empty row, which the ✅ then archived.
+            let Some(row) = lane_row(&state, bot_name, chat).filter(|row| row.messages > 0) else {
                 // No conversation to file and no grant to drop: the answer is the promise it always
                 // was, and a card asking about nothing would be friction with no slip to prevent.
                 let answer = eclipse_web::verb::serve(
@@ -3557,6 +3589,7 @@ async fn lane_command(
                 .await;
                 return Some(LaneAnswer::Text(answer.text));
             };
+            let id = row.id;
             if !state.store.owns_bot_row(bot_name, &id) {
                 return Some(LaneAnswer::Text(unpoint(&state, bot_name, chat, &id)));
             }
@@ -6352,6 +6385,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
         let before = st.store.bot_session("nox").unwrap();
+        // `#1507`: a row with no messages is not a conversation to file — the card asks about a
+        // transcript, so the fixture needs one.
+        st.store
+            .append(&before, &Message::user("something worth filing"))
+            .unwrap();
 
         let tg =
             FakeTelegram::start(vec![serde_json::json!([update_text(320, "/new", None,)])]).await;
@@ -7615,6 +7653,45 @@ mod tests {
             );
             assert_eq!(st.store.lane_pointer("nox", 42).unwrap(), None);
         }
+    }
+
+    /// `#1507`: "nothing to file" is reachable. The lookup that guarded it was `lane_session` →
+    /// `bot_session`, which *creates* the bot's row — so a chat that had never spoken was asked to
+    /// confirm filing the empty row that lookup had just minted, and the ✅ archived it into the
+    /// store as a zero-message conversation.
+    #[tokio::test]
+    async fn new_in_a_chat_that_never_spoke_files_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+
+        // No pointer, no bot row: exactly the state of a chat that has just been added.
+        let answer = lane_command(st.clone(), "nox", 42, "/new")
+            .await
+            .expect("`/new` is a command");
+        assert!(
+            matches!(answer, LaneAnswer::Text(_)),
+            "a card asking about a row that does not exist"
+        );
+        assert!(
+            st.store.bot_conversation("nox").unwrap().is_none(),
+            "answering `/new` minted the row it was asking about"
+        );
+
+        // A row that exists and is still empty is not a conversation to file either — the rule
+        // `/resume`'s list already applies (`messages > 0`).
+        let minted = st.store.bot_session("nox").expect("a row");
+        let answer = lane_command(st.clone(), "nox", 42, "/new")
+            .await
+            .expect("`/new` is a command");
+        assert!(
+            matches!(answer, LaneAnswer::Text(_)),
+            "an empty row is not something to file"
+        );
+        assert_eq!(
+            st.store.bot_conversation("nox").unwrap().as_deref(),
+            Some(minted.as_str()),
+            "the empty row was filed by a `/new` that promised nothing was"
+        );
     }
 
     /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
