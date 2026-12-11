@@ -6155,6 +6155,19 @@ settled is sent as the next turn — the page says `the run had finished — tha
 next turn` rather than dropping it. Stop and `/stop` drop what was queued, and the transcript names
 the count.
 
+**A queued message can be taken back on its own.** Each bubble waiting for the run carries a small
+✖ at the end of it: press it and that one message is dropped — the run keeps working, reads
+everything else you queued, and never sees the line you withdrew. The bubble stays in the transcript
+marked `not read: you took it back`, so the pane still says what you typed and what became of it.
+This is the answer to "I queued the wrong thing": before it, the only way to withdraw a message was
+Stop, which threw away the turn the message was supposed to steer.
+
+Two things the ✖ says when it cannot do what you asked. If the run read the message a moment before
+you pressed — it reads at its step boundaries — the line says so instead of pretending the words are
+gone. If the run has finished entirely, the words take the ordinary road a late message takes and
+become the next turn: `the run had finished — that message starts the next turn`. Neither case loses
+anything.
+
 ### Reading while a run is in progress
 
 The transcript follows the answer as it streams, but only while you are at the bottom of it. Scroll

@@ -1356,6 +1356,11 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
+        // `#1633`: take one queued message back. A separate route rather than a word on the one
+        // above, because the two requests mean different things — one adds words the run will read,
+        // the other drops one it will not — and a page that got them confused would be a page that
+        // swallowed a message.
+        .route("/api/runs/:id/steer/remove", post(steer_remove))
         // `#1601`: the run's frames, for a page that reloaded (or a second tab). A reload is not a
         // cancellation any more, so it needs a way back in — this is it, and it is the same body
         // `POST /api/chat` answers with, read from a seq instead of from the start.
@@ -7853,6 +7858,51 @@ async fn steer_run(
     }
 }
 
+/// `POST /api/runs/:id/steer/remove` `{"message": "..."}` — take one message back out of a live
+/// run's steer queue (`#1633`).
+///
+/// The queue belongs to the run, not to the page, so the only place a message can be withdrawn is
+/// the queue itself, before the run's next boundary reads it. Until this existed the only way to
+/// get rid of a message queued by mistake was `/stop`, which ends the work the message was meant
+/// to steer — a whole turn spent to undo one line.
+///
+/// Answered three ways, and the page says which: `200` with the count still waiting, `404` when the
+/// run has settled (there is no queue left to take anything back from), and `409` when that message
+/// is no longer waiting — the run read it at the last boundary, or a second press beat this one to
+/// it. The middle case is not an error the person caused, and the sentence says so rather than
+/// claiming the message was dropped when it was read.
+async fn steer_remove(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<SteerRequest>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
+    }
+    let steer = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|run| run.steer.clone());
+    let Some(steer) = steer else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "that run has settled — there is no queue left to take the message back from",
+        )
+        .into_response();
+    };
+    if !steer.remove(&req.message) {
+        return error(
+            StatusCode::CONFLICT,
+            "that message is not waiting for this run any more — it was read at the last step, \
+             or it was already taken back",
+        )
+        .into_response();
+    }
+    Json(json!({"removed": true, "pending": steer.pending()})).into_response()
+}
+
 /// Cancel every live dashboard run on `session`, answering how many were stopped and how many
 /// queued steers went with them.
 ///
@@ -10650,18 +10700,20 @@ mod tests {
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
         // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`), the task
-        // kill (`#713`), the answer to a question (`#714`) and the panel row's stop (`#1166`) —
-        // one helper, so another verb cannot be the one request that forgot the token. The flare
-        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and the
-        // count is of writes for exactly that reason. `#1350` added the pane's two: an upload and a
-        // remove, which are the only writes the file pane has and are behind their own key.
+        // kill (`#713`), the answer to a question (`#714`), the panel row's stop (`#1166`) and the
+        // take-back on a queued steer (`#1633`) — one helper, so another verb cannot be the one
+        // request that forgot the token. The flare *reads* are `fetch` and do not count: a GET that
+        // changes nothing needs no proof, and the count is of writes for exactly that reason.
+        // `#1350` added the pane's two: an upload and a remove, which are the only writes the file
+        // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            21,
-            "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes, the flare cancel, the question answer, the task \
-             kill, the panel row's stop, the three route writes (add, edit, test), the pane's \
-             upload and remove, and the one write that acts on a confirmation (`#1612`, `#1613`)"
+            22,
+            "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
+             take-back, logout, the session writes, the bot writes, the flare cancel, the \
+             question answer, the task kill, the panel row's stop, the three route writes (add, \
+             edit, test), the pane's upload and remove, and the one write that acts on a \
+             confirmation (`#1612`, `#1613`)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -11111,6 +11163,17 @@ mod tests {
 
     fn steer_req(run_id: &str, message: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post(format!("/api/runs/{run_id}/steer"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "message": message }).to_string()))
+            .unwrap()
+    }
+
+    /// `#1633`: the press that takes one queued message back.
+    fn unsteer_req(run_id: &str, message: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/runs/{run_id}/steer/remove"))
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .header(CSRF_HEADER, TEST_CSRF)
@@ -13678,6 +13741,17 @@ mod tests {
         assert!(
             html.contains("nothing to steer or stop yet"),
             "a press in the gap says so instead of doing nothing"
+        );
+        // `#1633`: a queued message carries one gesture of its own, and it reaches the route that
+        // takes the words back — without the run being touched. The control is drawn with the
+        // bubble, because that is the row the person is looking at when they change their mind.
+        assert!(
+            html.contains("/steer/remove"),
+            "a queued bubble can be taken back without stopping the run"
+        );
+        assert!(
+            html.contains("row.btn = queueRemove(row)"),
+            "the control is drawn with the bubble it takes back"
         );
     }
 
@@ -18807,6 +18881,161 @@ mod tests {
                 .contains(&eclipse_core::steer::STEER_CAP.to_string()),
             "the sentence has to name the cap"
         );
+    }
+
+    /// `#1633`: one message can be taken back out of a live run's queue without stopping the run —
+    /// and the run's *next request* is the proof, not the route's own count. A queue that answered
+    /// `200` and kept the words would be the same trap the issue reported, one layer down.
+    #[tokio::test]
+    async fn a_queued_message_can_be_taken_back_and_the_run_never_reads_it() {
+        use eclipse_core::message::{FunctionCall, ToolCall};
+        use futures_util::StreamExt;
+
+        struct TwoBodies {
+            seen: Arc<Mutex<Vec<Vec<Message>>>>,
+            calls: AtomicU64,
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            proceed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for TwoBodies {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+                unreachable!()
+            }
+
+            async fn chat_stream_patched(
+                &self,
+                messages: &[Message],
+                _: &[ToolSpec],
+                _: eclipse_core::stream::DeltaFn<'_>,
+                _: &eclipse_core::hooks::RequestPatch,
+            ) -> CoreResult<(Message, Option<TurnUsage>)> {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(messages.to_vec());
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !self.proceed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return Ok((
+                        Message::assistant_tool_calls(
+                            None,
+                            vec![ToolCall {
+                                id: "c1".into(),
+                                kind: "function".into(),
+                                function: FunctionCall {
+                                    name: "no_such_tool".into(),
+                                    arguments: "{}".into(),
+                                },
+                            }],
+                        ),
+                        None,
+                    ));
+                }
+                Ok((Message::assistant("done"), None))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::default();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proceed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent = Agent::new(
+            Arc::new(TwoBodies {
+                seen: seen.clone(),
+                calls: AtomicU64::new(0),
+                entered: entered.clone(),
+                proceed: proceed.clone(),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            4,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "read the big file"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let run_id = first
+            .split("run_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no run_id in {first}"))
+            .to_string();
+
+        assert!(
+            wait_for(&entered, 5000).await,
+            "the first request never started"
+        );
+        // Two messages queued, the wrong one taken back before the boundary reads either.
+        for words in ["wrong message", "use the smaller file"] {
+            let r = router(st.clone())
+                .oneshot(steer_req(&run_id, json!(words)))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let taken = router(st.clone())
+            .oneshot(unsteer_req(&run_id, json!("wrong message")))
+            .await
+            .unwrap();
+        assert_eq!(taken.status(), StatusCode::OK);
+        let answer = text(taken).await;
+        assert!(answer.contains("\"removed\":true"), "{answer}");
+        assert!(
+            answer.contains("\"pending\":1"),
+            "the run is still waiting for the other one: {answer}"
+        );
+        // The same words a second time are not waiting any more, and the answer says which of the
+        // two reasons it is rather than claiming a drop that did not happen.
+        let again = router(st.clone())
+            .oneshot(unsteer_req(&run_id, json!("wrong message")))
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+
+        proceed.store(true, Ordering::SeqCst);
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(10), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(
+            !all.contains("wrong message"),
+            "the run must not be told the words that were taken back: {all}"
+        );
+
+        let second = {
+            let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(seen.len(), 2, "one run, two requests");
+            seen[1].clone()
+        };
+        let said = |words: &str| {
+            second
+                .iter()
+                .filter(|m| m.content.as_deref() == Some(words))
+                .count()
+        };
+        assert_eq!(said("wrong message"), 0, "taken back, never sent");
+        assert_eq!(said("use the smaller file"), 1, "the other one still goes");
+
+        // A run that has settled has no queue to take anything back from.
+        let gone = router(st)
+            .oneshot(unsteer_req(&run_id, json!("use the smaller file")))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert!(text(gone).await.contains("has settled"));
     }
 
     /// `#1155`: the row a reloaded transcript draws carries the same face the terminal draws, and a

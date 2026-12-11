@@ -673,6 +673,20 @@
   .msg.user.queued { opacity:.8; }
   .msg.user.queued::after { content:" · queued for this run"; color:var(--dim); font-size:11px; }
   .msg.user.dropped::after { content:" · not read: the run was stopped"; color:var(--bad); font-size:11px; }
+  /* `#1633`: a message the person took back themselves. Same fact as `dropped` — the model never
+     read it — with the hand that did it named, because "the run was stopped" would be a lie here
+     and the run is still working. */
+  .msg.user.discarded::after { content:" · not read: you took it back"; color:var(--dim); font-size:11px; }
+  .msg.user.discarded { opacity:.6; }
+  /* The one gesture a queued message carries, in the text's own flow: the bubble is the person's
+     words, so the control sits at the end of them rather than floating over them. It goes away the
+     moment the run reads the message or the run is stopped — a control that outlives what it can
+     do is a button that lies. */
+  .msg.user .unqueued { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:4px; padding:0 4px; font:11px/1.4 inherit; cursor:pointer; vertical-align:baseline;
+    margin:0 4px; }
+  .msg.user .unqueued:hover:not(:disabled) { color:var(--bad); border-color:var(--bad); }
+  .msg.user .unqueued:disabled { opacity:.5; cursor:default; }
   /* The line that was a command (#254): the person's own words, unboxed — it is not a turn, so
      it does not wear a turn's panel. */
   .msg.command { font:12px/1.5 ui-monospace, monospace; color:var(--dim); padding:2px 0; }
@@ -6139,9 +6153,14 @@
         // `#646`: the run read the words at its iteration boundary. The bubble is already in the
         // transcript — this only takes its "queued" mark off, so what is on screen says what the
         // model has actually seen.
+        //
+        // `#1633`: the row is found by its words, and only an actual match is taken off the queue.
+        // A message the person took back between the boundary and this frame is no longer in
+        // `steerQueue`, and the fallback that used to splice position 0 in that case would unmark
+        // — and silently drop — a *different* message that is still waiting.
         const at = steerQueue.findIndex(q => q.said === data.text);
-        const row = steerQueue.length ? steerQueue.splice(at >= 0 ? at : 0, 1)[0] : null;
-        if (row) row.el.classList.remove('queued');
+        const row = at >= 0 ? steerQueue.splice(at, 1)[0] : null;
+        if (row) { row.el.classList.remove('queued'); if (row.btn) row.btn.remove(); }
         status.textContent = data.pending
           ? data.pending + ' message(s) still queued for this run'
           : 'thinking…';
@@ -6164,6 +6183,8 @@
         for (const q of steerQueue) {
           q.el.classList.remove('queued');
           q.el.classList.add('dropped');
+          // `#1633`: nothing is left for the control to do — the queue is gone with the run.
+          if (q.btn) q.btn.remove();
         }
         if (steerQueue.length) {
           add('tool', steerQueue.length === 1
@@ -6639,7 +6660,12 @@
     }
     const bubble = userMessage(said);
     bubble.classList.add('queued');
-    steerQueue.push({ said, el: bubble });
+    // `#1633`: the bubble carries the one gesture that takes it back, and the row remembers the run
+    // it was queued for — that run's queue is what has to drop the message, whatever this page is
+    // showing by the time the press arrives.
+    const row = { said, el: bubble, run: runId };
+    row.btn = queueRemove(row);
+    steerQueue.push(row);
     input.value = '';
     pastes.length = 0;
     renderPastes();
@@ -6675,6 +6701,67 @@
       status.textContent = String(e);
       return true;
     }
+  }
+
+  // `#1633`: the ✖ on a queued bubble — take one message back out of the run's queue without
+  // stopping the run. Before this, the only way to withdraw a message queued by mistake was Stop,
+  // which throws away the work the message was meant to steer.
+  //
+  // The control is appended into the bubble's own flow (the summary, for a folded wall of text), so
+  // it never floats over the person's words.
+  function queueRemove(row) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'unqueued';
+    button.textContent = '✖';
+    button.title = 'take this message back — the run will not read it';
+    button.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      unqueue(row, button);
+    });
+    (row.el.tagName === 'DETAILS' ? row.el.querySelector('summary') : row.el).appendChild(button);
+    return button;
+  }
+
+  // The server answers three ways and each one is a different fact about the message: dropped
+  // (`200`), the run finished first (`404` — the end of the stream turns the words into the next
+  // turn, which is what the page already does for a message the run never reached), and already
+  // read at the boundary (`409` — the `steered` event is what unmarks that bubble, so this only
+  // says what happened). A refusal is never silent: the status line carries the server's sentence.
+  async function unqueue(row, button) {
+    button.disabled = true;
+    let r, data = {};
+    try {
+      r = await post('/api/runs/' + encodeURIComponent(row.run) + '/steer/remove',
+        { message: row.said });
+      data = await r.json().catch(() => ({}));
+    } catch (e) {
+      button.disabled = false;
+      status.textContent = 'the message could not be taken back: ' + String(e);
+      return;
+    }
+    if (r.status === 401) { location.reload(); return; }
+    if (!r.ok) {
+      if (r.status === 409 || r.status === 404) {
+        // Nothing is left for this control to do: either the run has read the words or it has
+        // settled. Leaving it enabled would invite a second press that could only fail again.
+        button.remove();
+      } else {
+        button.disabled = false;
+      }
+      status.textContent = data.error || ('HTTP ' + r.status);
+      return;
+    }
+    button.remove();
+    steerQueue = steerQueue.filter(q => q !== row);
+    // Dropped, not read — the same fact the stopped-run path paints, with the hand that did it
+    // named. The bubble stays: the transcript is where a person checks what they typed, and a row
+    // that vanished would leave nothing to say it was ever there.
+    row.el.classList.remove('queued');
+    row.el.classList.add('discarded');
+    status.textContent = 'taken back — the model will not read it';
+    loadPanel(sessionId, true);
   }
 
   // `#1104`: one SSE frame, read the way the transport defines it. A blank line ends a frame; a
