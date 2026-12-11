@@ -674,6 +674,12 @@ and a test command:
 }
 ```
 
+**A recipe's commands inherit nothing.** They get `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
+`TMPDIR`, `TMP`, `LANG`, `LC_ALL`, `LC_CTYPE` and `TZ` and nothing else, so a provider key or a token
+is out of a build script's reach. If your toolchain needs more — `CARGO_HOME`, `RUSTUP_HOME`,
+`VIRTUAL_ENV`, `CONDA_PREFIX`, `JAVA_HOME`, a proxy — name it in the recipe: `"env": ["CARGO_HOME",
+"VIRTUAL_ENV"]`. Names, never values, so the recipe stays safe to commit.
+
 **Three verdicts, not two.** A phase that did not run is not a pass: a recipe with a green build and
 no test command reports `unverified`, because parsing a file is not evidence that it does anything,
 and one empty phase cannot be averaged away by a green one. The report is the worst of its phases.
@@ -2176,8 +2182,11 @@ and nowhere else; a path outside both is refused with a message naming the two. 
 directory is your own configuration directory, so this is one extra place the agent is meant to
 write, not a way out of the workspace. Because what is written there is later run, the directory is
 last on `PATH` (above) and `write_file` is confined to it — not asked about: `write_file` and
-`patch` are `allow` by default, which is why the confinement and the `PATH` order are the two things
-that hold. The policy is there to change if you want the prompt back:
+`patch` are `allow` in the struct's own default, and the sample below quotes `eclipse config keys`,
+which prints `"allow" (default)` and is right about that. What `setup` writes into a new
+`config.toml` asks for both, because a fresh install that wrote files without a prompt would be a
+regression: `patch = "ask"` there. The confinement and the `PATH` order are what hold either way.
+The policy is there to change if you want the prompt back:
 
 ```console
 $ eclipse config keys | grep -E '^tools\.(write_file|patch|shell|fetch)'
@@ -2816,8 +2825,13 @@ an **↑** appears in the header — it puts a file into the directory the pane 
 gains an **✕**. A remove never deletes: the file moves to `<state>/trash/<timestamp>/` and is still
 readable there, so a misclick costs a search rather than the file. It refuses the workspace itself,
 `.git`, a secret file and anything the reader would refuse, and a directory that is not empty only
-goes when the page passes the entry count it drew — a confirmation, not a silent `rm -r`. An upload
-will not replace a file that is already there unless it is told to. Both routes carry the session's
+goes when the page passes the entry count it drew — a confirmation, not a silent `rm -r`. The **row**
+is what moves: a symlink is moved as a link, never the file behind it, and a broken link is a row
+like any other. A directory that also holds entries the pane never draws — a `.env`, a path in
+`shell_isolate_hide` — needs a second word before it goes whole. And when `<state>` sits on another
+filesystem from the workspace the move is a copy and then a removal, so it takes longer and keeps
+nothing at the old path. An upload will not replace a file that is already there unless it is told
+to, and it refuses the name outright if a symlink sits at it rather than writing through the link. Both routes carry the session's
 `X-Eclipse-CSRF` header like every other write on the page.
 
 **The width is yours.** It opens between a third and a half of the window and the handle on its
@@ -4136,7 +4150,8 @@ bot without the right) costs one refused call, not one per stage. `reactions = f
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
 log records the person — not the lane — as the decider. **Allow for this session** is a
 standing yes for that tool in that conversation: no card again there until the session ends
-(`/new` forgets it), and another chat still asks (a grant lives in the gateway's memory, so a restart forgets it — a
+(`/new` forgets it, and so does `/resume` — it was given for the session you left), and another chat
+still asks (a grant lives in the gateway's memory, so a restart forgets it — a
 permission nobody remembers giving should not outlive the process that showed the card). A card
 nobody answers in five minutes refuses the call and says the clock did, because a turn that
 waits for ever on a phone nobody is holding is a turn that has hung. The `question` tool draws
@@ -4169,7 +4184,9 @@ line (`@nox /help`).
 **`/resume` moves the chat onto a stored conversation.** A chat has no screen, so there is no
 picker: `/resume` with no argument answers a numbered list of the stored conversations — age,
 size, title and id — and `/resume <n>` or `/resume <id>` points **this chat** at one, so the next
-message continues that transcript instead of the bot's own. The pointer is written down (it
+message continues that transcript instead of the bot's own. `<n>` counts the list this chat was
+*shown* — a transcript written in between cannot renumber the choice you already made — and
+`/resume` with no argument draws that list again if it is not to hand. The pointer is written down (it
 survives a restart) and it is per conversation, which is the key the standing grants already use:
 a DM and a group with the same bot keep their own, so moving one never moves the other. A
 conversation you filed with `/new` is reachable by id, and resuming it puts it back in the list.
@@ -6458,7 +6475,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   What a boot opens is decided server-side by `GET /api/boot`, in one order: a URL naming a
   session reopens that session (filed away or not — a bookmark is not a filter on the sidebar);
   a URL naming a session that is gone opens the newest one, with a sentence saying the session it
-  named is gone; no URL at all opens the newest; and an empty value is the blank one, so a reload
+  named is gone; no URL at all opens the newest row the sidebar draws; and an empty value is the
+  blank one, so a reload
   after `+ New session` lands on the same blank pane rather than jumping to a session the reader
   just left. The blank pane names itself in the bar — `New session`, never a session title — and
   starting a new session clears the URL. The run is not re-traced by a reload: the page has no run
@@ -6470,7 +6488,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
 - **Concurrency cap.** At most **4** chat runs at once; a fifth request gets HTTP 429
   (`too many chats in progress; try again shortly`). Runs on the *same* session are
   serialised within the process.
-- **Bad input.** An empty message or an invalid `session_id` gets HTTP 400.
+- **Bad input.** An empty message or an invalid `session_id` gets HTTP 400, and a well-formed
+  `session_id` the store does not hold gets HTTP 404 and starts nothing — the page only ever sends
+  an id the server gave it.
 - **`GET /healthz`** needs no login and returns `{"status":"ok"}` and nothing else — a probe
   has no cookie and needs one word. Signed in, the same route answers the full report
   (`version`, `configured`, `model_reachable`, `cron`). It is still subject to the Host check
