@@ -6,6 +6,35 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A reload is not a stop
+
+A dashboard run died the moment the page was reloaded. `#851` put the run's own `Cancel` in the
+SSE body's state as a drop guard, on the premise that a reload leaves nothing to reattach with —
+true, because a reload drops the `runId` — so a dropped stream could only mean nobody was reading,
+and the turn stopped at its next boundary. In a real session that is a task, one tool call and a
+blank answer: prompt at 15:37:32, a `skill_view` call at 15:38:35, a reload, and nothing else ever
+(`#1601`).
+
+A run's events now go into a frame log the run owns (`crates/eclipse-web/src/runhub.rs`): every
+frame carries a monotonic `seq`, and the log is bounded by frame count and by serialized bytes,
+oldest evicted first, with the eviction watermark kept so an attachment that missed frames is told
+so instead of painting a transcript with a hole in it. `POST /api/chat` answers with an attachment
+at 0 — the first paint and a reattach are one code path — and `GET /api/runs/:id/stream?since=N`
+replays from a seq and then goes live. A page that reloaded can find the run without a run id,
+because `GET /api/sessions/:id/run` answers which run is in flight in a session and the store row
+its own message took; the pane paints `seq <= start_seq` from the transcript and the run from
+there, so no row is drawn twice and the turns before it stay on screen. Rendering happens once, in
+the run's writer, so two pages reading one turn cannot disagree about what it said.
+
+A closed connection no longer cancels anything: the Stop button and `/stop` are the only stops
+before the run's own iteration budget.
+`a_dropped_page_does_not_stop_the_run_and_the_next_one_replays_it` drops the response body
+mid-approval, reads the run back through the stream route — approval card and tool call included —
+answers the approval from the new page and reads the answer to the end;
+`a_closed_connection_leaves_the_run_running_until_it_is_stopped` holds the other half: the dropped
+page costs the page its socket, the model call stays in flight, the chat slot stays taken, and the
+Stop button's route still stops it.
+
 ## [0.31.2] — 2026-12-11
 
 A file row painted with a hairline, and a dashboard that could not see a run it had not started. One

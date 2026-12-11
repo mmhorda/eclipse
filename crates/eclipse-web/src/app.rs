@@ -1,6 +1,7 @@
 //! HTTP routes for the local dashboard.
 
 use crate::calls;
+use crate::runhub::{Frame, Hub};
 use crate::verb::{self, Answer};
 use async_trait::async_trait;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -21,7 +22,7 @@ use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -752,6 +753,14 @@ pub struct AppState {
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
     cancels: Mutex<HashMap<String, LiveRun>>,
+    /// `#1601`: each run's frames, by run id, for a page that reloaded and came back for the rest.
+    ///
+    /// Not the same map as `cancels`, because the two end at different moments: a run stops being
+    /// stoppable when its task ends, but the last frames — a `done`, the memory write that reports
+    /// after it (`#1344`, `#1485`) — are still arriving through a sender the run handed on. This
+    /// row lives exactly as long as the frames can, and the writer removes it when its channel
+    /// closes.
+    hubs: Mutex<HashMap<String, Arc<Hub>>>,
     /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
     /// server's, read per run when the approver decides, and every tab sees the same state after a
     /// reload. That is the opposite of the terminal's rule, and the reason is in the sentence the
@@ -851,6 +860,7 @@ impl AppState {
             approvals: Approvals::default(),
             questions: Questions::default(),
             cancels: Mutex::default(),
+            hubs: Mutex::default(),
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
             // "ask": nothing in the config can have turned approvals off behind this switch.
             yolo: eclipse_core::yolo::Yolo::new(false),
@@ -1231,6 +1241,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
+        // `#1601`: the run's frames, for a page that reloaded (or a second tab). A reload is not a
+        // cancellation any more, so it needs a way back in — this is it, and it is the same body
+        // `POST /api/chat` answers with, read from a seq instead of from the start.
+        .route("/api/runs/:id/stream", get(stream_run))
+        // `#1601`: and the question a page that reloaded can actually ask — "is anything running in
+        // this session, and from which row?" — because a session is what the URL has, not a run id.
+        .route("/api/sessions/:id/run", get(live_run))
         // `#813`: the terminal. The tree's only socket — `terminal.rs` argues why this surface
         // is not SSE like every other live one, and lists the four gates it opens behind.
         .route(crate::terminal::PATH, get(crate::terminal::upgrade))
@@ -8007,19 +8024,22 @@ async fn chat(
         ));
     };
 
-    let (tx, rx) = mpsc::unbounded_channel::<Out>();
+    // `#1601`: the run outlives this response.
+    //
+    // What the page reads is the run's own frame log: every event with a monotonic seq, kept until
+    // the run's senders are gone. A reload, a navigation or a dropped connection now costs the page
+    // its socket and nothing else — the run keeps going, and the page that comes back attaches to
+    // the same log and replays what it missed. `#851` cancelled on hang-up because nothing could
+    // reattach, and `#643` before it let the run continue with no way to stop it; this is the
+    // version where both are true, because the log is addressable by session as well as by run.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     let sid = session_id.clone();
     let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
-    // The browser gets this id in the first SSE event and stops the run with
-    // `POST /api/runs/<run_id>/cancel`.
+    // The browser gets this id in the first frame and stops the run with
+    // `POST /api/runs/<run_id>/cancel`, whichever page it is by then.
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
-    // `#851`: the page hanging up is a cancellation, not a silent background turn. The guard is a
-    // clone taken here because `cancel` itself moves into the spawned run below; it rides in the
-    // stream's own state, so dropping the body — a tab closed, a reload, a lost connection — fires
-    // it, and the run stops at its next boundary instead of spending the rest of its budget.
-    let hangup = CancelOnDrop(cancel.clone());
     // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
     // page is streaming can reach it. A turn with no keyboard never fills it.
     let steer = eclipse_core::steer::Steer::new();
@@ -8033,8 +8053,42 @@ async fn chat(
     );
     let run_token = run_id.clone();
     // The budget this run gets, decided once: the body's override, else the agent's own.
-    // It is reported in the `session` event so the dashboard never has to guess.
+    // It is reported in the `session` frame so the dashboard never has to guess.
     let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
+    // `#1601`: the store row this run's own message will take, read before the run can write it.
+    // The pane draws `seq <= start_seq` from the transcript and everything after it from the log,
+    // so a reattached pane holds no row twice: the user's line is on screen once, and the tool rows
+    // the store already has are not drawn again by the replay.
+    let start_seq = {
+        let store = st.store.clone();
+        let asked = session_id.clone();
+        blocking(move || {
+            store.load_records(&asked).map(|rows| {
+                rows.last()
+                    .and_then(|r| r.message.seq)
+                    .map_or(0, |seq| seq + 1)
+            })
+        })
+        .await
+        .and_then(Result::ok)
+        .unwrap_or(0)
+    };
+    let hub = Arc::new(Hub::new(run_id.clone(), session_id.clone(), start_seq));
+    // The first frame of every run, and the first one a reattached page reads: who this is, the
+    // budget it has, and which row its own message took.
+    hub.push(Frame::new(
+        "session",
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "max_iterations": budget,
+            "start_seq": start_seq,
+        }),
+    ));
+    st.hubs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.clone(), hub.clone());
     let opts = RunOptions {
         max_iterations: req.max_iterations,
         // A dashboard turn always carries a prompt: continuing a paused transcript is what
@@ -8068,23 +8122,25 @@ async fn chat(
             }
         })),
     };
-    // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
-    // are read once, here — before the agent is moved into the task. Each `stats` event then hands
-    // the page `Reading`'s own string, the same call the terminal makes, instead of a second
-    // percentage computed in JavaScript from whatever number the event happened to carry.
-    let rail = agent.context_reading(None);
-    let report = agent.reasoning_report();
-    // `#657`: the stream reads the plan from the store after a `plan` result, so the page is handed
-    // the list rather than a sentence it would have to parse. Taken here because the spawn below
-    // moves `st`.
-    let plan_store = st.store.clone();
-    let plan_session = sid.clone();
+    // One renderer per run, not one per reader: the markdown parse (`#901`) and the file a call
+    // produced (`#812`) are computed once, by the run, and every attachment is handed the same
+    // frames — two pages reading one turn cannot disagree about what it said.
+    let mut ctx = RenderCtx {
+        turn: MdTurn::default(),
+        files: HashMap::new(),
+        rail: agent.context_reading(None),
+        report: agent.reasoning_report(),
+        plan_store: st.store.clone(),
+        plan_session: sid.clone(),
+    };
+    let writer_state = st.clone();
+    let task_token = run_token.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
             state: st.clone(),
             run,
-            token: run_token,
+            token: task_token,
         };
         let events = tx.clone();
         let sink = move |e: AgentEvent| {
@@ -8109,294 +8165,415 @@ async fn chat(
         }
         let _ = tx.send(Out::Done);
     });
-
-    let first = stream::once(async move {
-        Ok::<_, Infallible>(sse(
-            "session",
-            json!({"session_id": session_id, "run_id": run_id, "max_iterations": budget}),
-        ))
+    // The writer is the run's last sender, so the log ends — and leaves the map — exactly when the
+    // stream does, including the memory write that reports after `done` (`#1344`, `#1485`).
+    let writer_token = run_token;
+    let writer_hub = hub.clone();
+    tokio::spawn(async move {
+        while let Some(item) = rx.recv().await {
+            let frame = ctx.frame(item).await;
+            writer_hub.push(frame);
+        }
+        writer_hub.finish();
+        writer_state
+            .hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&writer_token);
     });
-    // Closing the response (the browser went away, reloaded or navigated) drops this stream and
-    // with it `rx`. `#643` let the run carry on at that point, on the premise that the tab could
-    // come back and read the answer — but a reload drops the run id, so nothing can reattach: the
-    // turn kept calling the provider to the end of its iteration budget and held one of the
-    // `MAX_CONCURRENT_CHATS` slots, with no Stop button on the page that asked for it (`#851`).
-    // The state now carries the guard, so the drop is the cancellation.
-    // All of it rides in the stream's own state rather than in the closure's captures: `unfold`
-    // hands its state back to itself, so the reading costs no clone per event and the body below
-    // keeps the indentation it had.
-    let state = (
-        rx,
-        rail,
-        report,
-        plan_store,
-        plan_session,
-        hangup,
-        MdTurn::default(),
-        // `#812`: the file each call produced, by call id. The result event carries no arguments,
-        // so the path is remembered when the call arrives and answered with when the result does.
-        std::collections::HashMap::<String, String>::new(),
-    );
-    let rest = stream::unfold(
-        state,
-        |(mut rx, rail, report, plan_store, plan_session, hangup, mut turn, mut files)| async move {
-            let item = rx.recv().await?;
-            let ev = match item {
-                Out::Event(AgentEvent::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                }) => {
-                    // `#1041`: the segment ends here, where the page's `sealLive()` ends it. The
-                    // line with no newline yet was already painted in the bubble above the call;
-                    // carrying it into the next segment's first completed line drew it twice.
-                    turn.seal();
-                    // The card's headline comes from the one vocabulary every surface reads
-                    // (`#1179`); `arguments` still travels whole for the toggle.
-                    let phrase = calls::phrase(&name, &arguments);
-                    if let Some(path) = calls::deliverable(&name, &arguments) {
-                        files.insert(call_id.clone(), path);
-                    }
-                    sse(
-                        "tool_call",
-                        json!({
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": arguments,
-                            "phrase": phrase.words,
-                            "block": phrase.block,
-                            "icon": phrase.icon,
-                        }),
-                    )
+    Ok(attach_stream(hub, 0))
+}
+
+/// `#1601`: one event of a run, rendered once, for every page that reads the run.
+///
+/// The rendering lives here rather than inside the response body because the body is now one
+/// *reader* of a log the run owns: the markdown parse (`#901`) and the file a call produced
+/// (`#812`) are computed by the run, so a page that reloads, or a second tab, is handed the same
+/// frames the page that sent the message was handed — two readers of one turn cannot disagree
+/// about what it said.
+struct RenderCtx {
+    turn: MdTurn,
+    /// `#812`: the file each call produced, by call id. The result event carries no arguments, so
+    /// the path is remembered when the call arrives and answered with when the result does.
+    files: HashMap<String, String>,
+    rail: Reading,
+    report: eclipse_core::reasoning::InForce,
+    plan_store: eclipse_core::session::SessionStore,
+    plan_session: String,
+}
+
+impl RenderCtx {
+    async fn frame(&mut self, item: Out) -> Frame {
+        let Self {
+            turn,
+            files,
+            rail,
+            report,
+            plan_store,
+            plan_session,
+        } = self;
+        match item {
+            Out::Event(AgentEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            }) => {
+                // `#1041`: the segment ends here, where the page's `sealLive()` ends it. The
+                // line with no newline yet was already painted in the bubble above the call;
+                // carrying it into the next segment's first completed line drew it twice.
+                turn.seal();
+                // The card's headline comes from the one vocabulary every surface reads
+                // (`#1179`); `arguments` still travels whole for the toggle.
+                let phrase = calls::phrase(&name, &arguments);
+                if let Some(path) = calls::deliverable(&name, &arguments) {
+                    files.insert(call_id.clone(), path);
                 }
-                Out::Event(AgentEvent::ToolResult {
-                    call_id,
-                    name,
-                    output,
-                    is_error,
-                }) => {
-                    // `#657`: a `plan` result is the list changing, so the page is handed the list —
-                    // the same JSON `/api/sessions/:id/plan` answers with. A panel that parsed the
-                    // prose output would be a second reading of the same text, and the two could
-                    // disagree about which step is in progress.
-                    let plan = if name == "plan" && !plan_session.is_empty() {
-                        let store = plan_store.clone();
-                        let session = plan_session.clone();
-                        blocking(move || store.plan(&session))
-                            .await
-                            .and_then(Result::ok)
-                            .flatten()
-                    } else {
-                        None
-                    };
-                    let mut body = json!({
+                Frame::new(
+                    "tool_call",
+                    json!({
                         "call_id": call_id,
                         "name": name,
-                        // The verdict is the server's, so a live row and the same row replayed from
-                        // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
-                        // call that worked. The output travels for the row's toggle, not for the page.
-                        "state": calls::outcome(&output, Some(is_error)).as_str(),
-                        // `#1179`: what the tool did, counted — the same string the lane prints
-                        // under the call, so the two surfaces cannot describe one result twice.
-                        "verdict": eclipse_core::present::verdict(&name, &output, is_error),
-                        // `#656`: the parse, so the live row and the reloaded row draw the same
-                        // rows. `null` for a result that is not an edit.
-                        "change": calls::change(&name, &output),
-                        // `#812`: the file this call produced, when it produced one and the call
-                        // worked. A failed write offers nothing: "here is your file" over a
-                        // refusal is a lie told with confidence.
-                        // `#1033`: a tool that *names* the file it wrote (`speak` writes
-                        // `speech-ab12.mp3` and says so) delivers it as surely as a `write_file`
-                        // whose argument was the path.
-                        "file": if is_error {
-                            None
-                        } else {
-                            files
-                                .get(&call_id)
-                                .cloned()
-                                .or_else(|| calls::written(&output))
-                        },
-                        "output": output,
-                        "is_error": is_error,
-                    });
-                    // The key exists only on a `plan` result: a `null` on every other tool would be a
-                    // page that cleared its panel whenever the model read a file.
-                    if name == "plan" {
-                        body["plan"] = plan_json(plan.as_ref());
-                    }
-                    sse("tool_result", body)
-                }
-                // `#901`: the rendered lines ride beside the raw text. A page that can draw them
-                // does; one that cannot still has the reply. Both come from the same parse, so the
-                // streamed transcript and the replayed one are the same transcript.
-                Out::Event(AgentEvent::Delta(text)) => {
-                    let lines = turn.delta(&text);
-                    sse("md", json!({ "text": text, "lines": lines }))
-                }
-                Out::Event(AgentEvent::ReasoningDelta(text)) => {
-                    sse("reasoning", json!({"text": text}))
-                }
-                Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
-                    // The arguments stream before the call does, so the boundary is drawn here too:
-                    // a provider that emits commentary and then a partial call must not leave the
-                    // fragment in `pending` for the turn after it (`#1041`).
-                    turn.seal();
-                    sse("tool_call_delta", json!({"index": index, "json": json}))
-                }
-                Out::Event(AgentEvent::Message(text)) => {
-                    // `#1033`: a file is handed over by name, so the reply's text carries the
-                    // marker and the page draws the card. The marker line leaves the prose the
-                    // reader sees — the card is the path, said better.
-                    let files = eclipse_core::deliver::files(&text);
-                    let shown = eclipse_core::deliver::strip(&text);
-                    sse(
-                        "message",
-                        json!({ "text": text, "md": md::parse(&shown), "files": files }),
-                    )
-                }
-                Out::Event(AgentEvent::TurnStats {
-                    usage,
-                    context_tokens,
-                    budget_tokens,
-                }) => sse(
-                    "stats",
-                    json!({
-                        "prompt_tokens": usage.prompt_tokens,
-                        "completion_tokens": usage.completion_tokens,
-                        "total_tokens": usage.total_tokens,
-                        "cached_tokens": usage.cached_tokens,
-                        "prompt_ms": usage.prompt_ms,
-                        "completion_ms": usage.completion_ms,
-                        "latency_ms": usage.latency_ms,
-                        "ttft_ms": usage.ttft_ms,
-                        "tokens_per_sec": usage.tokens_per_sec(),
-                        "context_tokens": context_tokens,
-                        "budget_tokens": budget_tokens,
-                        "window_tokens": rail.denominator,
-                        // The prompt the server counted, else the runtime's estimate — the CLI's
-                        // preference, in the CLI's own function.
-                        "ctx": Reading::new(
-                            usage
-                                .prompt_tokens
-                                .or((context_tokens > 0).then_some(context_tokens as u64)),
-                            rail.denominator,
-                            rail.marker,
-                            )
-                            .text(12),
-                            "effort": report.label.clone(),
-                            "effort_detail": report.sentence(),
-                            "effort_session": report.session,
+                        "arguments": arguments,
+                        "phrase": phrase.words,
+                        "block": phrase.block,
+                        "icon": phrase.icon,
                     }),
-                ),
-                // The dashboard reports the refusal so a run that took two turns says why it did.
-                // There is no schema input here yet, so this can only arrive from a config default.
-                Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
-                    "schema_rejected",
-                    json!({ "error": error, "retrying": retrying }),
-                ),
-                // `#646`: the run read the words at its iteration boundary. The bubble the page
-                // already drew is marked read here rather than drawn again — the message is one row,
-                // and a second one would make the transcript disagree with the store.
-                Out::Event(AgentEvent::Recalled { facts }) => {
-                    sse("recall", json!({ "facts": facts }))
+                )
+            }
+            Out::Event(AgentEvent::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+            }) => {
+                // `#657`: a `plan` result is the list changing, so the page is handed the list —
+                // the same JSON `/api/sessions/:id/plan` answers with. A panel that parsed the
+                // prose output would be a second reading of the same text, and the two could
+                // disagree about which step is in progress.
+                let plan = if name == "plan" && !plan_session.is_empty() {
+                    let store = plan_store.clone();
+                    let session = plan_session.clone();
+                    blocking(move || store.plan(&session))
+                        .await
+                        .and_then(Result::ok)
+                        .flatten()
+                } else {
+                    None
+                };
+                let mut body = json!({
+                    "call_id": call_id,
+                    "name": name,
+                    // The verdict is the server's, so a live row and the same row replayed from
+                    // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
+                    // call that worked. The output travels for the row's toggle, not for the page.
+                    "state": calls::outcome(&output, Some(is_error)).as_str(),
+                    // `#1179`: what the tool did, counted — the same string the lane prints
+                    // under the call, so the two surfaces cannot describe one result twice.
+                    "verdict": eclipse_core::present::verdict(&name, &output, is_error),
+                    // `#656`: the parse, so the live row and the reloaded row draw the same
+                    // rows. `null` for a result that is not an edit.
+                    "change": calls::change(&name, &output),
+                    // `#812`: the file this call produced, when it produced one and the call
+                    // worked. A failed write offers nothing: "here is your file" over a
+                    // refusal is a lie told with confidence.
+                    // `#1033`: a tool that *names* the file it wrote (`speak` writes
+                    // `speech-ab12.mp3` and says so) delivers it as surely as a `write_file`
+                    // whose argument was the path.
+                    "file": if is_error {
+                        None
+                    } else {
+                        files
+                            .get(&call_id)
+                            .cloned()
+                            .or_else(|| calls::written(&output))
+                    },
+                    "output": output,
+                    "is_error": is_error,
+                });
+                // The key exists only on a `plan` result: a `null` on every other tool would be a
+                // page that cleared its panel whenever the model read a file.
+                if name == "plan" {
+                    body["plan"] = plan_json(plan.as_ref());
                 }
-                // `#1485`: the settled memory write, as a status and then a line. It can arrive
-                // after the run has returned, which is why it is its own event and not a field on
-                // `done` — the page has already painted the answer by the time the bank answers.
-                Out::Event(AgentEvent::Retain { report }) => sse(
-                    "retain",
+                Frame::new("tool_result", body)
+            }
+            // `#901`: the rendered lines ride beside the raw text. A page that can draw them
+            // does; one that cannot still has the reply. Both come from the same parse, so the
+            // streamed transcript and the replayed one are the same transcript.
+            Out::Event(AgentEvent::Delta(text)) => {
+                let lines = turn.delta(&text);
+                Frame::new("md", json!({ "text": text, "lines": lines }))
+            }
+            Out::Event(AgentEvent::ReasoningDelta(text)) => {
+                Frame::new("reasoning", json!({"text": text}))
+            }
+            Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
+                // The arguments stream before the call does, so the boundary is drawn here too:
+                // a provider that emits commentary and then a partial call must not leave the
+                // fragment in `pending` for the turn after it (`#1041`).
+                turn.seal();
+                Frame::new("tool_call_delta", json!({"index": index, "json": json}))
+            }
+            Out::Event(AgentEvent::Message(text)) => {
+                // `#1033`: a file is handed over by name, so the reply's text carries the
+                // marker and the page draws the card. The marker line leaves the prose the
+                // reader sees — the card is the path, said better.
+                let files = eclipse_core::deliver::files(&text);
+                let shown = eclipse_core::deliver::strip(&text);
+                Frame::new(
+                    "message",
+                    json!({ "text": text, "md": md::parse(&shown), "files": files }),
+                )
+            }
+            Out::Event(AgentEvent::TurnStats {
+                usage,
+                context_tokens,
+                budget_tokens,
+            }) => Frame::new(
+                "stats",
+                json!({
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "total_tokens": usage.total_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "prompt_ms": usage.prompt_ms,
+                    "completion_ms": usage.completion_ms,
+                    "latency_ms": usage.latency_ms,
+                    "ttft_ms": usage.ttft_ms,
+                    "tokens_per_sec": usage.tokens_per_sec(),
+                    "context_tokens": context_tokens,
+                    "budget_tokens": budget_tokens,
+                    "window_tokens": rail.denominator,
+                    // The prompt the server counted, else the runtime's estimate — the CLI's
+                    // preference, in the CLI's own function.
+                    "ctx": Reading::new(
+                        usage
+                            .prompt_tokens
+                            .or((context_tokens > 0).then_some(context_tokens as u64)),
+                        rail.denominator,
+                        rail.marker,
+                        )
+                        .text(12),
+                        "effort": report.label.clone(),
+                        "effort_detail": report.sentence(),
+                        "effort_session": report.session,
+                }),
+            ),
+            // The dashboard reports the refusal so a run that took two turns says why it did.
+            // There is no schema input here yet, so this can only arrive from a config default.
+            Out::Event(AgentEvent::SchemaRejected { error, retrying }) => Frame::new(
+                "schema_rejected",
+                json!({ "error": error, "retrying": retrying }),
+            ),
+            // `#646`: the run read the words at its iteration boundary. The bubble the page
+            // already drew is marked read here rather than drawn again — the message is one row,
+            // and a second one would make the transcript disagree with the store.
+            Out::Event(AgentEvent::Recalled { facts }) => {
+                Frame::new("recall", json!({ "facts": facts }))
+            }
+            // `#1485`: the settled memory write, as a status and then a line. It can arrive
+            // after the run has returned, which is why it is its own event and not a field on
+            // `done` — the page has already painted the answer by the time the bank answers.
+            Out::Event(AgentEvent::Retain { report }) => Frame::new(
+                "retain",
+                json!({
+                    "started": report.is_none(),
+                    "items": report.as_ref().map(|r| r.items),
+                    "ok": report.as_ref().map(|r| r.ok),
+                }),
+            ),
+            Out::Event(AgentEvent::Steered { text, pending }) => {
+                Frame::new("steered", json!({ "text": text, "pending": pending }))
+            }
+            Out::Event(AgentEvent::ContextTrimmed {
+                turns,
+                messages,
+                memory,
+                judgement,
+            }) => {
+                let (memory, memory_error) = match memory {
+                    eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
+                    eclipse_core::MemoryStatus::Reused => ("reused", None),
+                    eclipse_core::MemoryStatus::Saved => ("saved", None),
+                    eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                };
+                // The judgement pass is the one part of a trim that a model wrote, so the
+                // dashboard says whether it ran, how much of it survived, and why not.
+                let (judgement, judgement_bullets, judgement_error) = match judgement {
+                    eclipse_core::JudgementStatus::Off => ("off", 0, None),
+                    eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
+                    eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
+                    eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
+                };
+                Frame::new(
+                    "context_trimmed",
                     json!({
-                        "started": report.is_none(),
-                        "items": report.as_ref().map(|r| r.items),
-                        "ok": report.as_ref().map(|r| r.ok),
+                        "turns": turns,
+                        "messages": messages,
+                        "memory": memory,
+                        "memory_error": memory_error,
+                        "judgement": judgement,
+                        "judgement_bullets": judgement_bullets,
+                        "judgement_error": judgement_error,
                     }),
-                ),
-                Out::Event(AgentEvent::Steered { text, pending }) => {
-                    sse("steered", json!({ "text": text, "pending": pending }))
+                )
+            }
+            Out::ApprovalRequest {
+                id,
+                tool,
+                summary,
+                timeout_secs,
+            } => Frame::new(
+                "approval_request",
+                json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
+            ),
+            Out::ApprovalResolved { id, verdict } => Frame::new(
+                "approval_resolved",
+                json!({"id": id, "outcome": verdict.as_str()}),
+            ),
+            Out::QuestionRequest {
+                id,
+                question,
+                options,
+                multi,
+                timeout_secs,
+            } => Frame::new(
+                "question_request",
+                json!({
+                    "id": id,
+                    "question": question,
+                    "options": options,
+                    "multi": multi,
+                    "timeout_secs": timeout_secs,
+                }),
+            ),
+            Out::QuestionResolved { id } => Frame::new("question_resolved", json!({ "id": id })),
+            Out::Cancelled => Frame::new("cancelled", json!({})),
+            Out::Failed(message) => Frame::new("error", json!({"message": message})),
+            Out::Done => Frame::new("done", json!({})),
+        }
+    }
+}
+
+/// `#1601`: the SSE body of a run — the frames from `since` on, then live, then the end.
+///
+/// Every reader takes this path: the page that posted the message (`since=0`, a log holding one
+/// frame), the page that reloaded, and a page whose socket dropped and asks again for the seq it
+/// wanted next. `since` is that seq, so a reader that has drawn nothing asks for 0.
+fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
+    let stream = stream::unfold(
+        (hub, since.max(1), VecDeque::<(u64, Frame)>::new(), false),
+        |(hub, next, mut pending, told)| async move {
+            loop {
+                if let Some((seq, frame)) = pending.pop_front() {
+                    return Some((
+                        Ok::<_, Infallible>(sse(frame.name, frame.data)),
+                        (hub, seq + 1, pending, told),
+                    ));
                 }
-                Out::Event(AgentEvent::ContextTrimmed {
-                    turns,
-                    messages,
-                    memory,
-                    judgement,
-                }) => {
-                    let (memory, memory_error) = match memory {
-                        eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
-                        eclipse_core::MemoryStatus::Reused => ("reused", None),
-                        eclipse_core::MemoryStatus::Saved => ("saved", None),
-                        eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
-                    };
-                    // The judgement pass is the one part of a trim that a model wrote, so the
-                    // dashboard says whether it ran, how much of it survived, and why not.
-                    let (judgement, judgement_bullets, judgement_error) = match judgement {
-                        eclipse_core::JudgementStatus::Off => ("off", 0, None),
-                        eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
-                        eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
-                        eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
-                    };
-                    sse(
-                        "context_trimmed",
-                        json!({
-                            "turns": turns,
-                            "messages": messages,
-                            "memory": memory,
-                            "memory_error": memory_error,
-                            "judgement": judgement,
-                            "judgement_bullets": judgement_bullets,
-                            "judgement_error": judgement_error,
-                        }),
-                    )
+                // Registered before the ring is read — and on a clone, so the registration outlives
+                // the borrow while the state moves on. A frame pushed between the read and the wait
+                // wakes this reader, instead of being missed until the run says something else.
+                let waiter = {
+                    let hub = hub.clone();
+                    async move { hub.changed().await }
+                };
+                let read = hub.after(next, REPLAY_BATCH);
+                if !told && read.evicted_through >= next && read.evicted_through > 0 {
+                    // The oldest frames of a very long run are gone. Say so rather than paint a
+                    // transcript with a hole in it and call it the answer.
+                    let first = read
+                        .frames
+                        .first()
+                        .map(|(seq, _)| *seq)
+                        .unwrap_or(read.evicted_through + 1);
+                    return Some((
+                        Ok(sse(
+                            "truncated",
+                            json!({
+                                "since": next,
+                                "first": first,
+                                "lost_through": read.evicted_through,
+                            }),
+                        )),
+                        (hub, first, pending, true),
+                    ));
                 }
-                Out::ApprovalRequest {
-                    id,
-                    tool,
-                    summary,
-                    timeout_secs,
-                } => sse(
-                    "approval_request",
-                    json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
-                ),
-                Out::ApprovalResolved { id, verdict } => sse(
-                    "approval_resolved",
-                    json!({"id": id, "outcome": verdict.as_str()}),
-                ),
-                Out::QuestionRequest {
-                    id,
-                    question,
-                    options,
-                    multi,
-                    timeout_secs,
-                } => sse(
-                    "question_request",
-                    json!({
-                        "id": id,
-                        "question": question,
-                        "options": options,
-                        "multi": multi,
-                        "timeout_secs": timeout_secs,
-                    }),
-                ),
-                Out::QuestionResolved { id } => sse("question_resolved", json!({ "id": id })),
-                Out::Cancelled => sse("cancelled", json!({})),
-                Out::Failed(message) => sse("error", json!({"message": message})),
-                Out::Done => sse("done", json!({})),
-            };
-            Some((
-                Ok::<_, Infallible>(ev),
-                (
-                    rx,
-                    rail,
-                    report,
-                    plan_store,
-                    plan_session,
-                    hangup,
-                    turn,
-                    files,
-                ),
-            ))
+                if !read.frames.is_empty() {
+                    pending.extend(read.frames);
+                    continue;
+                }
+                if read.finished {
+                    return None;
+                }
+                waiter.await;
+            }
         },
     );
-    Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
+    Sse::new(stream.boxed()).keep_alive(KeepAlive::default())
+}
+
+/// How many frames one read of the ring hands back. The replay of a long run is walked in batches
+/// rather than copied whole: a reader attaching to ten thousand frames should not make the server
+/// hold a second copy of them to hand over one at a time.
+const REPLAY_BATCH: usize = 64;
+
+#[derive(Deserialize)]
+struct SinceQuery {
+    /// The seq the reader wants next. Absent means "from the beginning".
+    since: Option<u64>,
+}
+
+/// `GET /api/runs/:id/stream?since=N` (`#1601`) — attach to a run that is already going.
+///
+/// The page that sent the message reads its reply from this same stream (its `POST /api/chat`
+/// answer is an attachment at `since=0`), so a page that reloaded is not a special case: it asks
+/// where the runs in this session are, is given an id, and attaches like any other reader.
+async fn stream_run(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<SinceQuery>,
+) -> Response {
+    let hub = st
+        .hubs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match hub {
+        Some(hub) => attach_stream(hub, q.since.unwrap_or(0)).into_response(),
+        // The run has ended and its log with it. That is not an error worth a page's alarm: the
+        // transcript it wrote is in the store, which is where a finished turn is read from.
+        None => error(
+            StatusCode::NOT_FOUND,
+            "no run with that id: it has ended, and what it wrote is in the session",
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/sessions/:id/run` (`#1601`) — is anything running in this session, and from which row?
+///
+/// A reloaded page knows the session, because the session is in its URL; it does not know the run
+/// id, and `#851`'s answer was that therefore nothing could reattach. `start_seq` closes that: it is
+/// the store row the run's own message took, so the pane draws the transcript up to that row and
+/// the run from then on, and no row is drawn twice.
+async fn live_run(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    let found = st
+        .hubs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|hub| hub.session() == id && !hub.is_finished())
+        .map(|hub| (hub.run_id().to_string(), hub.start_seq()));
+    Json(match found {
+        Some((run_id, start_seq)) => json!({ "run_id": run_id, "start_seq": start_seq }),
+        None => json!({ "run_id": null }),
+    })
+    .into_response()
 }
 
 /// One reply's markdown, as it streams (`#901`).
@@ -8428,20 +8605,6 @@ impl MdTurn {
             out.push(self.parser.line(line.trim_end_matches('\n')));
         }
         out
-    }
-}
-
-/// `#851`: cancels the run when the response body is dropped.
-///
-/// The run is spawned detached so it outlives no request in particular, which left nothing to fire
-/// `Cancel` when the browser went away: a closed tab, a reload, a lost connection. The dashboard
-/// has no re-attach route — the run id dies with the page — so a dropped stream can only mean
-/// nobody is reading, and the honest thing to do with a turn nobody is reading is to stop it.
-struct CancelOnDrop(Cancel);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
     }
 }
 
@@ -12791,7 +12954,10 @@ mod tests {
         let refused = html
             .split("if (!resp.ok) {")
             .nth(1)
-            .and_then(|rest| rest.split("let finished = false;").next())
+            .and_then(|rest| {
+                rest.split("const finished = await readFrames(resp, mine);")
+                    .next()
+            })
             .expect("the refusal branch");
         assert!(
             refused.contains("restoreComposer();"),
@@ -12808,8 +12974,11 @@ mod tests {
 
         // `#390`: a `/command` line belongs to the run that carried it. Every event that could use
         // it has been handled by the time `finally` runs, so it is cleared there whatever happened.
+        // `#1601`: the reader is one function now, so what follows the read is the same `finally`
+        // it always was — read from the call that ends it rather than from a local that no longer
+        // exists.
         let end = html
-            .split("if (reader) { try { await reader.cancel(); }")
+            .split("const finished = await readFrames(resp, mine);")
             .nth(1)
             .and_then(|rest| rest.split("busy = false;").next())
             .expect("the finally block");
@@ -12830,8 +12999,8 @@ mod tests {
             "the connection is closed on the way out"
         );
         assert!(
-            html.contains("let reader = null;"),
-            "and `finally` can reach the reader to do it"
+            html.contains("const reader = resp.body.getReader();"),
+            "and the reader lives in the one function that closes it (`#1601`)"
         );
     }
 
@@ -13370,7 +13539,7 @@ mod tests {
         for bit in [
             "fetch('/api/boot",
             "urlSessionId()",
-            "loadSession(id)",
+            "openSession(id)",
             "writeUrl(null)",
             "That session is gone",
         ] {
@@ -14395,6 +14564,129 @@ mod tests {
             .to_string()
     }
 
+    /// The string value of `name` in the first `session` frame of a stream (`#1601`).
+    fn field(seen: &str, name: &str) -> String {
+        let at = seen.find("event: session").expect("a session frame");
+        let data = seen[at..]
+            .lines()
+            .nth(1)
+            .unwrap()
+            .trim_start_matches("data: ");
+        serde_json::from_str::<serde_json::Value>(data).unwrap()[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {name} in {data}"))
+            .to_string()
+    }
+
+    /// `#1601`: a page that goes away is not a stop.
+    ///
+    /// The body is dropped mid-approval — which is exactly what a reload does to it — and the run
+    /// has to still be there: addressable by session, replayable from its first frame, and
+    /// finishable by a page that never sent the message. `#851` had it the other way, and a reload
+    /// silently destroyed the work.
+    #[tokio::test]
+    async fn a_dropped_page_does_not_stop_the_run_and_the_next_one_replays_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(30));
+        let resp = app
+            .clone()
+            .oneshot(chat_req(json!({ "message": "write it" })))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let mut seen = String::new();
+        read_until(&mut body, &mut seen, "event: approval_request").await;
+        let session = field(&seen, "session_id");
+        let run = field(&seen, "run_id");
+        // The page reloads: the connection closes and nothing else happens.
+        drop(body);
+
+        // Nothing running is an answer too, and the one a page that reloads into a quiet session
+        // gets: a null run, not a 404 the page would have to read as an error.
+        let quiet = app
+            .clone()
+            .oneshot(get_req("/api/sessions/quiet-session/run", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(quiet.status(), StatusCode::OK);
+        let quiet: serde_json::Value = serde_json::from_str(&text(quiet).await).unwrap();
+        assert!(quiet["run_id"].is_null(), "{quiet}");
+        // An id that is not an id is still refused rather than answered about.
+        let refused = app
+            .clone()
+            .oneshot(get_req("/api/sessions/bad%20id/run", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        // The run is still the session's live run, and it knows the row its own message took.
+        let live = app
+            .clone()
+            .oneshot(get_req(
+                &format!("/api/sessions/{session}/run"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        let live: serde_json::Value = serde_json::from_str(&text(live).await).unwrap();
+        assert_eq!(
+            live["run_id"],
+            run.as_str(),
+            "the run outlived the page that started it: {live}"
+        );
+        assert_eq!(
+            live["start_seq"], 0,
+            "a fresh session's own message is row zero: {live}"
+        );
+
+        // The page that comes back reads the run from its first frame — the approval card it was
+        // never there for included — and then the rest of it, live.
+        let back = app
+            .clone()
+            .oneshot(get_req(
+                &format!("/api/runs/{run}/stream?since=0"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(back.status(), StatusCode::OK);
+        let mut replay = back.into_body().into_data_stream();
+        let mut seen = String::new();
+        read_until(&mut replay, &mut seen, "event: approval_request").await;
+        assert!(
+            seen.starts_with("event: session"),
+            "the replay starts at the run's first frame: {seen}"
+        );
+        assert!(
+            seen.contains("event: tool_call"),
+            "and carries the call that was made while nobody was reading: {seen}"
+        );
+        // Answering from the new page moves the run on: the approver waits on the run, not on the
+        // response that was dropped.
+        let id = request_id(&seen);
+        app.clone()
+            .oneshot(decision_req(&id, json!({ "approved": true })))
+            .await
+            .unwrap();
+        read_until(&mut replay, &mut seen, "event: done").await;
+        assert!(
+            seen.contains("finished"),
+            "the run finished after the reload: {seen}"
+        );
+        assert!(
+            !seen.contains("event: cancelled"),
+            "and nothing cancelled it: {seen}"
+        );
+
+        // The store has the answer, which is what a page that never reattached reads.
+        let rows = st.store.load(&session).unwrap();
+        assert!(
+            rows.iter()
+                .any(|m| m.content.as_deref() == Some("finished")),
+            "the answer is stored"
+        );
+    }
+
     fn decision_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post(format!("/api/approvals/{id}"))
             .header("host", "127.0.0.1:8787")
@@ -14488,19 +14780,42 @@ mod tests {
         assert!(!dir.path().join("ws/o.txt").exists());
     }
 
+    /// `#1601`: disconnecting while an approval is pending leaves the run where it was.
+    ///
+    /// `#851` freed the run — and dropped the approval with it — because nothing could come back
+    /// for it. With a frame log it can: the card is still there to answer, and the stop that ends
+    /// the run is the Stop button, not the page going away.
     #[tokio::test]
-    async fn disconnecting_while_an_approval_is_pending_frees_the_run() {
+    async fn disconnecting_while_an_approval_is_pending_leaves_it_to_be_answered() {
         let dir = tempfile::tempdir().unwrap();
         let (app, st) = approval_app(dir.path(), Duration::from_secs(60));
         let resp = app
+            .clone()
             .oneshot(chat_req(json!({"message": "write it"})))
             .await
             .unwrap();
         let mut body = resp.into_body().into_data_stream();
         let mut seen = String::new();
         read_until(&mut body, &mut seen, "event: approval_request").await;
+        let run = field(&seen, "run_id");
         assert_eq!(st.approvals.len(), 1);
+        // The page reloads.
         drop(body);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            st.approvals.len(),
+            1,
+            "the card is still answerable — that is what reattaching is for"
+        );
+        assert!(
+            st.chat_slots.available_permits() < MAX_CONCURRENT_CHATS,
+            "and the run still holds its slot"
+        );
+        assert!(!dir.path().join("ws/o.txt").exists());
+
+        // Stopping it is what ends it, and the card goes with the run.
+        let stopped = app.clone().oneshot(cancel_req(&run)).await.unwrap();
+        assert_eq!(stopped.status(), StatusCode::OK);
         for _ in 0..100 {
             if st.approvals.len() == 0 && st.chat_slots.available_permits() == MAX_CONCURRENT_CHATS
             {
@@ -18126,15 +18441,15 @@ mod tests {
         assert!(st.store.list().unwrap().is_empty(), "no turn was written");
     }
 
-    /// `#851`: a closed connection cancels the run.
+    /// `#1601`: a closed connection does not cancel the run — the Stop button does.
     ///
-    /// `#643` deliberately let the run finish, on the premise that the tab could come back for it.
-    /// It cannot — a reload drops the run id, so the page has no way to reattach and no Stop button
-    /// — which made the old contract a turn spending the rest of its budget, and holding one of the
-    /// `MAX_CONCURRENT_CHATS` slots, for nobody. The body going away now fires `Cancel`, the model
-    /// call's future is dropped, and its slot comes back.
+    /// `#851` cancelled on hang-up because a reload dropped the run id and nothing could
+    /// reattach; the frame log removed that reason. A page that goes away now costs the page its
+    /// socket and nothing else: the model call stays in flight, the run keeps the chat slot it
+    /// holds, and the one gesture that stops it still reaches it by the id it was given at the
+    /// start.
     #[tokio::test]
-    async fn a_closed_connection_cancels_the_run_instead_of_spending_its_whole_budget() {
+    async fn a_closed_connection_leaves_the_run_running_until_it_is_stopped() {
         use futures_util::StreamExt;
         let dir = tempfile::tempdir().unwrap();
         let (st, entered, dropped) = hanging_state(dir.path());
@@ -18144,17 +18459,40 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body().into_data_stream();
-        body.next().await.unwrap().unwrap();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let run_id = first
+            .split("run_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no run_id in {first}"))
+            .to_string();
         assert!(
             wait_for(&entered, 2000).await,
             "the model call never started"
         );
-        assert!(!dropped.load(Ordering::SeqCst), "still in flight");
-        // The browser reloads: the response body goes away mid-run.
+
+        // The browser reloads: the response body goes away mid-run, and nothing else happens.
         drop(body);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "a dropped page is not a stop"
+        );
+        assert!(
+            st.chat_slots.available_permits() < MAX_CONCURRENT_CHATS,
+            "the run still holds the chat slot it was given"
+        );
+
+        // The stop is the Stop button, and the id from the first frame still reaches the run —
+        // which is the whole reason a page may now go away without taking it down.
+        let r = router(st.clone())
+            .oneshot(cancel_req(&run_id))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
         assert!(
             wait_for(&dropped, 2000).await,
-            "the model call outlived the page that asked for it"
+            "the in-flight call was dropped by the stop"
         );
         for _ in 0..100 {
             if st.chat_slots.available_permits() == MAX_CONCURRENT_CHATS {
@@ -18165,7 +18503,7 @@ mod tests {
         assert_eq!(
             st.chat_slots.available_permits(),
             MAX_CONCURRENT_CHATS,
-            "a cancelled run gives its chat slot back"
+            "a stopped run gives its chat slot back"
         );
     }
 

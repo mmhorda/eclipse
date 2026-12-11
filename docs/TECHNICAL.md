@@ -1822,12 +1822,20 @@ A cancelled run returns `Error::Cancelled` and:
   the next run, exactly like a crash.
 
 Front-ends: the CLI cancels on SIGINT (a second SIGINT exits 130 at once), the dashboard
-on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body **cancels** the
-run: the SSE stream's own state carries a drop guard holding the run's `Cancel` (`#851`), so a
-tab closed, a reload or a lost connection stops the turn at its next boundary and hands the
-chat slot back, keeping only the rows the turn had already written. `#643` had it the other
-way — the run belonged to the gateway and finished anyway — but the page has no re-attach
-route, so that turn spent the rest of its budget for nobody.
+on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body **does not** cancel
+the run (`#1601`): a run's events go into a per-run frame log (`crates/eclipse-web/src/runhub.rs`)
+and a response body is one reader of it. Each frame carries a monotonic `seq`; the log is bounded
+by frame count and by serialized bytes, oldest evicted first, and eviction through a seq is
+recorded so an attachment that asked for one of those frames is told it missed them
+(`truncated`) instead of drawing a transcript with a hole in it. `GET /api/runs/:id/stream?since=N`
+replays from a seq and then goes live; `POST /api/chat` answers with an attachment at 0, so the
+first paint and a reattach are one code path. `GET /api/sessions/:id/run` names the run in flight
+for a session and the store row its own message took, which is how a reloaded page — which knows a
+session, never a run id — paints `seq <= start_seq` from the transcript and the run from then on
+without drawing any row twice. Rendering happens once, in the run's writer (markdown parse, the
+file a call produced), so two attachments cannot disagree about what the turn said. `#851`
+cancelled on hang-up and `#643` let the turn continue unaddressable; both existed because there
+was nothing to reattach to, and the log is that thing.
 
 **`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
 gesture does rather than growing a second path. The full-screen interface holds the run in
