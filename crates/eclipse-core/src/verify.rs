@@ -197,6 +197,16 @@ pub struct Recipe {
     pub port: Option<u16>,
     #[serde(default)]
     pub readiness_path: Option<String>,
+    /// Names of environment variables the recipe's commands need passed through from the process
+    /// that runs them (`#1515`).
+    ///
+    /// A child gets [`crate::childenv::KEPT`] and nothing else, which is right for a build script
+    /// that is not the agent — but a toolchain living in `CARGO_HOME`, `RUSTUP_HOME`, `VIRTUAL_ENV`
+    /// or behind `http_proxy` then fails on configuration it never received, and the report blames
+    /// the artifact. This is the project saying what it needs. Names, never values, so the file
+    /// stays safe to commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
     /// Why the recipe is shaped the way it is. Carried into the report so the next person does not
     /// re-derive a decision the project already made — `nox-fleet-monitor`'s `uv run pytest` exists
     /// because bare `pytest` resolves to an interpreter without the project's dependencies.
@@ -827,6 +837,7 @@ pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
                 root,
                 phase,
                 &command,
+                &recipe.env,
                 opts.timeout,
                 opts.stop.as_ref(),
             ));
@@ -942,6 +953,10 @@ fn serve(
     // use for any of it. The commands still need `PATH`, which `childenv` supplies from the login
     // floor rather than from this process (`#1109`).
     crate::childenv::scrub(&mut cmd);
+    // And the names the recipe declared, which is the project's own answer to the scrubbing
+    // (`#1515`) — the same call `execute` makes, so a `start` and a `test` in one recipe see the
+    // same environment.
+    pass_env(&mut cmd, &recipe.env);
     // Its own process group, so teardown reaches the server a shell started and did not wait for.
     // Killing the shell alone leaves a listening orphan behind.
     #[cfg(unix)]
@@ -1185,6 +1200,19 @@ fn end_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Give a child the variables its recipe named, from this process's own environment.
+///
+/// `childenv::scrub` allows twelve variables and nothing else, on purpose (`#842`). A project whose
+/// toolchain needs one of the others says so in its recipe, and this is the one place that answer
+/// is read — both the `start` phase and `execute` go through it, so the two cannot drift (`#1515`).
+fn pass_env(cmd: &mut Command, names: &[String]) {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 /// Run one command in the project root, draining both pipes while it runs.
 ///
 /// The drain threads are not an optimisation: reading a child's pipe only after it exits deadlocks
@@ -1194,6 +1222,7 @@ fn execute(
     root: &Path,
     phase: Phase,
     command: &str,
+    env: &[String],
     timeout: Duration,
     stop: Option<&crate::cancel::Cancel>,
 ) -> PhaseOutcome {
@@ -1208,6 +1237,9 @@ fn execute(
     // comment in `serve`. A `cargo test` or an `npm run test` in somebody's recipe is not the agent
     // and has no business reading the agent's provider keys.
     crate::childenv::scrub(&mut cmd);
+    // Plus whatever the recipe itself declared, which is the project's own answer to the scrubbing
+    // (`#1515`).
+    pass_env(&mut cmd, env);
     // Its own process group, exactly as `serve` does above and for the same reason (`#1275`: the
     // comment there is the one that applies). A `cargo test`, an `npm run dev` or any `sh -c`
     // grandchild is in this group, so teardown can reach it; killing the shell alone leaves the
@@ -2004,6 +2036,7 @@ mod tests {
             &root,
             Phase::Test,
             &command,
+            &[],
             Duration::from_millis(400),
             None,
         );
@@ -2048,6 +2081,7 @@ mod tests {
             Phase::Test,
             "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 200000000; \
              echo END-OF-OUTPUT",
+            &[],
             Duration::from_secs(120),
             None,
         );
@@ -2165,6 +2199,7 @@ mod tests {
             &root,
             Phase::Test,
             "test -z \"$VERIFY_EXEC_PARENT_SECRET\"",
+            &[],
             Duration::from_secs(30),
             None,
         );
@@ -2213,6 +2248,45 @@ mod tests {
             start.verdict,
             Verdict::Pass,
             "the server was started with this process's environment: {start:?}"
+        );
+    }
+
+    /// `#1515`: a recipe that names a variable gets it — and only what it names.
+    ///
+    /// `#1378` scrubbed the child environment down to `childenv::KEPT`, which is the right default:
+    /// a build script is not the agent. But a toolchain living in `CARGO_HOME`, `VIRTUAL_ENV` or
+    /// behind `http_proxy` then failed on configuration it never received, and the report blamed the
+    /// artifact. `Recipe::env` is the project's own answer, declared by name and never by value.
+    #[test]
+    fn a_recipe_that_declares_a_variable_gets_it() {
+        let root = scratch("recipe-env");
+        std::env::set_var("VERIFY_RECIPE_DECLARED", "from-the-recipe");
+        let command = "test \"$VERIFY_RECIPE_DECLARED\" = from-the-recipe";
+        let declared = execute(
+            &root,
+            Phase::Test,
+            command,
+            &["VERIFY_RECIPE_DECLARED".to_string()],
+            Duration::from_secs(30),
+            None,
+        );
+        assert_eq!(
+            declared.verdict,
+            Verdict::Pass,
+            "the variable the recipe named never reached the command: {:?} {:?}",
+            declared.exit_code,
+            declared.note
+        );
+        // The same command with nothing declared fails, which is the state every recipe was in
+        // before it could declare anything — the declaration is what makes the difference, not the
+        // child's environment in general.
+        let undeclared = execute(&root, Phase::Test, command, &[], Duration::from_secs(30), None);
+        std::env::remove_var("VERIFY_RECIPE_DECLARED");
+        assert_eq!(
+            undeclared.verdict,
+            Verdict::Fail,
+            "an undeclared variable is still not inherited: {:?}",
+            undeclared.note
         );
     }
 
