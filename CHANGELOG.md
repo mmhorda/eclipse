@@ -6,6 +6,139 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-11
+
+A release of repairs. Seventy-one findings from a full audit of `v0.28.5..v0.30.0`, fourteen of them
+major, plus one defect filed while the audit was being fixed. Nothing here bends the shape of the
+program the way 0.30.0 did; what changes is what it does when something is wrong. A refusal instead
+of a silent success, a number instead of a guess, and a card that names what it is asking about.
+
+### The Telegram lane
+
+Nine fixes in one state machine (`#1503`–`#1507`, `#1520`–`#1523`). A `/new` press files the row its
+card names, not whatever the chat happens to be on when the button is pressed, and a card that no
+longer matches is refused (`#1503`); the grants of a conversation are cleared only once the archive
+succeeded, so a store error no longer takes the permission and leaves the chat open (`#1504`).
+Moving a chat forgets a standing "allow for this session" — `/resume` now clears it as `/new` did —
+because it was given for the session you left (`#1520`). `/resume <n>` counts the list the chat was
+*shown*, so a transcript written in between cannot renumber the choice already made (`#1506`), and a
+chat with nothing in it says so instead of asking you to confirm filing an empty row (`#1507`). The
+terminal reaction is a courtesy again rather than a gate on the answer (`#1505`), a long command's
+approval card is clipped and says how much was cut instead of vanishing into a 400 (`#1522`), the
+progress block draws its first word before the answer instead of arriving below it (`#1521`), and a
+card whose message failed to send stops leaking its token (`#1523`).
+
+### The verify gate
+
+The gate is an execution path, so eight fixes are mostly it telling the truth. A recipe the model
+restores byte-for-byte is no longer "written by this run" — `#1514` holds a run to the recipe's
+contents rather than its timestamp, so the gate's own advice can be followed. A worker that said
+`done` and exited slowly keeps its answer: we killed it, it did not crash (`#1517`). A consent card
+names every command or names how many it cut, so nothing runs that the person did not see (`#1513`),
+and a recipe can now declare the environment its commands need — `CARGO_HOME`, `VIRTUAL_ENV`, a proxy
+— because a recipe's children get twelve variables and nothing else (`#1515`). Each run's generated
+script has its own name, created exclusively, so two concurrent verifies cannot judge each other's
+file (`#1516`); a run is "held" only once its recipe has actually run (`#1518`); a recipe corrupted
+mid-run spends a retry instead of ending the loop (`#1537`); and `--json` always answers a document,
+including an unreadable recipe, exiting 1 (`#1538`).
+
+### The dashboard
+
+The file pane's write surface was the one security finding (`#1528`): a symlink inside the workspace
+was written *through*, so `notes.md -> .env` became a write to `.env` and then a `0600` chmod on it.
+A symlink at the target is now refused and the reader's own refusals apply to the resolved path.
+Alongside it: a stream resets the composer only while it still owns the run, so Stop keeps working
+and a third concurrent turn is not allowed (`#1509`); `/reasoning` and `/status` act on the front's
+agent instead of the dashboard's (`#1525`); a well-formed `session_id` the store does not hold is a
+404 and starts nothing (`#1510`); a loop tick that could not be recorded is recorded as failed
+instead of re-firing every sweep (`#1511`); with the workspace on another filesystem the move to the
+trash is a copy and then a removal (`#1512`); a boot opens the newest row *the sidebar draws*
+(`#1524`); a directory holding only entries the pane never draws needs a second word before it goes
+whole (`#1526`); and removing a symlink row moves the link, not the file behind it (`#1527`).
+`#1508` was closed rather than fixed: the page's count was already the count of rows it drew, so the
+directory could be removed all along.
+
+### Tools, search, redaction
+
+A query secret that ends at an encoded delimiter or a fragment is redacted now (`#1533`), and an
+unknown session is "no such session" rather than "no matches" (`#1529`). A wrong-typed argument is
+refused instead of being read as absent (`#1530`), and both search modes share one byte budget
+measured *before* formatting, so a small `max_bytes` still prints results and names the cap
+(`#1531`, `#1532`). A subagent's approval request keeps the facts the parent recorded, so the judge
+can still contradict a refusal inside a child (`#1534`), a recorded call line describes the arguments
+the tool actually ran with (`#1535`), and `Fetch` refuses a non-boolean `raw` instead of ignoring it
+(`#1536`).
+
+### Runtime, stream, compaction, sessions
+
+The SSE accumulator has a ceiling across `data:` lines, so a server that never sends a blank line can
+no longer grow an event without bound (`#1541`). Compaction drops whole call/result pairs by id
+rather than skipping past a second call in the same message (`#1542`), and it counts characters
+consistently (`#1543`). A registry with no `shell` tool refuses a recipe instead of asking for a
+consent that cannot be carried out (`#1519`). The recall line counts what went into the prompt rather
+than what the bank returned (`#1540`), a bot's tab opens its newest live conversation (`#1544`), and a
+flare cancelled by the parent's own Esc closes as cancelled instead of failed (`#1539`). `#1545` is a
+comment: `origin` is provenance since `#1494`, and the doc says so.
+
+### Media, wire, extensions
+
+An attachment's derived copy is measured before it becomes the working file, so an oversized one no
+longer poisons every later attach (`#1546`). Only `audio/*` counts as speech (`#1547`). A redirect is
+vetted against the hop it leaves, so `http → https → http` is caught (`#1548`), and a URL's `#section`
+or a `?q=a:b` is no longer read as a scheme (`#1549`). A skill directory is digested before it is moved
+into place, so a digest error cannot leave an unmanaged directory behind (`#1550`, `#1551`), and an MCP
+HTTP exchange is told about a cancel instead of completing a network call and an OAuth refresh after
+the run it belonged to is gone (`#1552`).
+
+### CLI and TUI
+
+An unknown `-s` is refused before the screen is cleared and before MCP servers start, which is what its
+own comment always claimed (`#1553`); a flare's session is protected from the sweep (`#1554` — the `-s`
+half as reported was not a defect, and was closed with the line that disproved it). Wrapping and the
+prompt window measure grapheme clusters rather than characters, so a ZWJ emoji no longer over-counts or
+splits (`#1555`, `#1556`), and tables pad in cells, so a CJK name no longer shifts every later column
+(`#1557`).
+
+### Config, setup, provider
+
+A refused `.env` value is named by its key and never quoted back — the old message printed the secret
+into terminals and pasted bug reports (`#1558`). The standard preset writes `patch = "ask"`, which is
+what the shipped file has always said and what the struct's own default does not (`#1561`). A `.env`
+save holds a lock and keeps a line another writer added in the meantime (`#1559`), and a provider
+failure redacts the credential sitting in its base URL (`#1560`).
+
+### Loops, checkpoints, goals
+
+A one-shot loop ends when its moment has run, instead of re-arming to the same past instant and firing
+on every sweep (`#1563`). Checkpoint pruning names the store rather than a workspace that may no longer
+exist (`#1562`), a goal's continuation prompt says why the last "done" was rejected by the gate
+(`#1564`), and a rollback that only deletes rewrites the ledger so it stops listing files that are gone
+(`#1565`).
+
+### Documentation
+
+Eight claims the tree did not keep, corrected: the read-only preset decides eight policies rather than
+denying all eight (`#1566`), `TODO.md`'s status header (`#1567`), the three binaries `install.sh` links
+(`#1568`), caveats that still described the 0.9.0 alpha (`#1569`), which commands are TUI-only
+(`#1570`), the composer's five working rows (`#1571`), MCP's Streamable HTTP transport (`#1572`), and
+`origin`'s six values (`#1573`). The thirteen sentences the audit deliberately deferred until the code
+they describe had merged — `/resume`'s snapshot rule, the grant a moved chat forgets, the recipe's
+child environment, the file pane's four new rules, the 404 on an unknown `session_id`, the boot order,
+the `patch` default, `/reasoning`'s agent, and the reaction's one-attempt policy — are in this release
+too.
+
+### The identity layer
+
+`#1584` was filed the day the audit closed. On a profile with `[memory] backend = "hindsight"`,
+`MEMORY.md` was injected into every prompt under its absolute path and the model was told it owned the
+file — and no tool could touch it: `memory patch` and `remove` refused with "has no edit verb",
+`write_file` fenced the memory directory out, and `read_file` refused the path. A stale line stayed in
+every turn while the correction went to a bank the prompt never reads. `add` still follows the backend,
+because that is where a new fact belongs; `patch` and `remove` now edit the file through the same lock,
+budget and atomic rename the `file` backend uses, a banked `list` prints both layers, and `read_file`
+can open the path the prompt names. The write root is unchanged on purpose: the memory verbs are the
+only writer, because `shell` and `write_file` would bypass both the lock and the character budget.
+
 ## [0.30.0] — 2026-12-11
 
 The session model changed shape, and one decision was reversed on purpose. A Telegram lane holds a
