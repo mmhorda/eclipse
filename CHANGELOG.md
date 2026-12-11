@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.3] — 2026-12-11
+
 ### A reload is not a stop
 
 A dashboard run died the moment the page was reloaded. `#851` put the run's own `Cancel` in the
