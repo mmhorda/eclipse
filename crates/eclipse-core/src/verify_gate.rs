@@ -67,6 +67,14 @@ pub struct Budget {
     /// The run has already been judged against a declared recipe. A recipe file this run writes
     /// from here on is not a new promise — it is the check being replaced by the thing checked.
     pub held: bool,
+    /// The bytes of the recipe this run is being held to, as a digest (`#1514`).
+    ///
+    /// `held` alone cannot tell a rewrite from a restore: provenance is path-cumulative for the
+    /// whole run, and a file written back byte-for-byte still carries a timestamp after
+    /// `run_started`. So a model told to "put it back the way it was" could do exactly that and
+    /// still be refused, with the gate's own advice impossible to follow. What a recipe *says* is
+    /// the promise; this is what it said when the run agreed to run it.
+    pub promise: Option<u64>,
 }
 
 /// Whether this run may execute a shell command it did not type.
@@ -210,7 +218,21 @@ pub async fn gate(
     let (at, loaded) = match nearest(&root, workspace) {
         // A recipe that cannot be read is a finding in itself, and worth saying once. It does not
         // retry: the model cannot fix a file it was not asked to write.
-        Err(why) => return Decision::Notify(format!("verification: {why}")),
+        //
+        // `#1537`: unless this run is already being held to it. Then the same edit is the exam
+        // being torn up — `#1377`'s rewrite in its other spelling — and ending the `block` loop
+        // here would leave the failing tree behind, so it spends a retry like any other rewrite.
+        Err(why) => {
+            return if budget.held && mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                budget.attempts += 1;
+                Decision::Retry {
+                    note: unreadable_recipe_note(&root, &why),
+                    sentence: format!("verification: {why}"),
+                }
+            } else {
+                Decision::Notify(format!("verification: {why}"))
+            };
+        }
         // Nothing declared anywhere up to the workspace: said once, because a project nobody
         // declared a way to check is the reason this gate exists. Silence here was the whole
         // failure - a 33 KB game, no recipe, and nothing said.
@@ -242,7 +264,7 @@ pub async fn gate(
     //
     // A recipe that appears in a project that had none is a promise for the *next* run: said once,
     // run never, and never handed back — there is nothing to fix.
-    if written_by_this_run(&loaded.path, wrote, run_started) && !budget.held {
+    if written_by_this_run(&loaded.path, wrote, run_started, budget.promise) && !budget.held {
         return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
     // A recipe rewritten while the run is already being judged by one is not a new promise at all:
@@ -250,7 +272,7 @@ pub async fn gate(
     // part that matters in `block` — it does not *end* the run either. Ending there would make the
     // blocking loop escapable by editing the exam, which is the one thing it exists to stop: the
     // model would leave a failing `test` behind without ever fixing the code.
-    if written_by_this_run(&loaded.path, wrote, run_started) {
+    if written_by_this_run(&loaded.path, wrote, run_started, budget.promise) {
         let sentence = rewritten_recipe_sentence(&loaded.recipe.name);
         return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
             budget.attempts += 1;
@@ -262,24 +284,27 @@ pub async fn gate(
             Decision::Notify(sentence)
         };
     }
-    // From here on this run is held to a promise, so one it writes later is a rewrite of it.
-    budget.held = true;
     // And nothing else runs unattended either. `ask` puts the commands on the run's own card, and
     // a refusal is a refusal: the recipe is left for a person, and the report says nothing was
     // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
     let may_run = match consent {
         Consent::Granted => Ok(()),
-        Consent::Ask => match approved(approver, &loaded.recipe, &at).await {
-            true => Ok(()),
-            false => Err("the command was not approved"),
-        },
+        Consent::Ask => approved(approver, &loaded.recipe, &at).await,
         Consent::Refused => Err(
             "this run may not execute shell commands (`tools.shell` is not `allow`), so it was \
-             left for you: run `eclipse verify` in that directory",
+             left for you: run `eclipse verify` in that directory"
+                .to_string(),
         ),
     };
     let report = match may_run {
         Ok(()) => {
+            // `#1518`: the run is held to a promise from the moment a promise is *kept*, not from
+            // the moment one was found. A run whose `tools.shell` refused the recipe — or whose card
+            // was declined — never ran it, so a recipe it writes afterwards is a new promise rather
+            // than a replaced check, and diagnosing it as a rewrite is a sentence about something
+            // that never happened (and, in `block`, a retry spent on a promise nobody made).
+            budget.held = true;
+            budget.promise = digest(&loaded.path);
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
             // `select!`'s cancel arm could not win, Stop looked ignored for the length of a
@@ -293,8 +318,12 @@ pub async fn gate(
             let loaded = loaded.clone();
             let wrote = wrote.to_vec();
             let stop = stop.cloned();
+            // The same promise the pre-run check used: `inspect` asks the same question after the
+            // recipe has run, and answering it from the mtime alone would report the run as having
+            // written a recipe it restored (`#1514`).
+            let promise = budget.promise;
             match tokio::task::spawn_blocking(move || {
-                inspect(&at, &loaded, &wrote, run_started, stop.as_ref())
+                inspect(&at, &loaded, &wrote, run_started, promise, stop.as_ref())
             })
             .await
             {
@@ -308,7 +337,7 @@ pub async fn gate(
                 }
             }
         }
-        Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
+        Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, &why)),
     };
     let decision = decide(mode, &report, budget.attempts);
     if matches!(decision, Decision::Retry { .. }) {
@@ -423,6 +452,7 @@ pub fn inspect(
     loaded: &verify::Loaded,
     wrote: &[PathBuf],
     run_started: SystemTime,
+    promise: Option<u64>,
     stop: Option<&crate::cancel::Cancel>,
 ) -> Report {
     let opts = verify::Options {
@@ -430,7 +460,7 @@ pub fn inspect(
         ..verify::Options::default()
     };
     let mut report = verify::run(at, &loaded.recipe, &opts);
-    if written_by_this_run(&loaded.path, wrote, run_started) {
+    if written_by_this_run(&loaded.path, wrote, run_started, promise) {
         report.written_this_run = true;
         // A pass cannot survive this: the run that wrote the exam does not get to sit it.
         report.verdict = report.verdict.max(verify::Verdict::Unverified);
@@ -440,23 +470,80 @@ pub fn inspect(
 
 /// Whether the recipe file was written by this run: by a tool that said so, or (for a file a
 /// `shell` wrote, which no tool names) by being newer than the moment the run began.
-fn written_by_this_run(recipe: &Path, wrote: &[PathBuf], run_started: SystemTime) -> bool {
+///
+/// `promise` is the digest of the recipe this run is already being held to. A file that still says
+/// exactly that has not been rewritten, whatever its timestamp now is: putting the recipe back is
+/// the advice `rewritten_recipe_note` hands the model, and it has to be advice it can follow
+/// (`#1514`). A recipe this process cannot read back is counted as changed, because "the same
+/// promise" is not something to assume.
+fn written_by_this_run(
+    recipe: &Path,
+    wrote: &[PathBuf],
+    run_started: SystemTime,
+    promise: Option<u64>,
+) -> bool {
     let key = normalise(recipe);
-    wrote.iter().any(|path| normalise(path) == key) || written_at_or_after(recipe, run_started)
+    let touched =
+        wrote.iter().any(|path| normalise(path) == key) || written_at_or_after(recipe, run_started);
+    touched && promise.is_none_or(|agreed| digest(recipe) != Some(agreed))
+}
+
+/// The digest of a file's bytes: FNV-1a, the same dependency-free hash `verify::path_key` uses.
+///
+/// What matters here is only that the same bytes give the same number within one run — but the
+/// stable-everywhere version costs nothing and does not tempt the next caller into `DefaultHasher`.
+fn digest(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+/// How much room the card's command list has before the card is refused instead of clipped.
+///
+/// Not a message limit: a card is a menu, and consent to a menu somebody was shown part of is not
+/// consent. Under this the listing is complete; over it nothing runs and the sentence says why
+/// (`#1513`).
+const CARD_LISTING_MAX: usize = 1800;
+
+/// The listing a card shows, or the reason it cannot be shown in full.
+fn card_listing(commands: &[String]) -> Result<String, String> {
+    let listing = commands.join("\n");
+    let width = listing.chars().count();
+    if width <= CARD_LISTING_MAX {
+        return Ok(listing);
+    }
+    Err(format!(
+        "the recipe declares {} commands, and naming every one on a single card would take {width} \
+         characters — past the {CARD_LISTING_MAX} this card has. Nothing was run rather than put a \
+         card in front of you listing only some of what it would execute",
+        commands.len()
+    ))
 }
 
 /// Put the recipe on the run's own approval gate, once, naming every command it would run.
 ///
 /// One card rather than one per phase: a person answering "may this run build and test itself" is
 /// answering one question, and four prompts in a row is how that question stops being read.
-async fn approved(approver: &dyn Approver, recipe: &verify::Recipe, at: &Path) -> bool {
+///
+/// `Err` is a card that was declined, or one that could not be asked honestly at all (`#1513`) —
+/// the listing used to be cut at 600 characters with no marker, so `build`, `start` and `test`
+/// could fall off the card entirely and the person consented to commands they never saw.
+async fn approved(
+    approver: &dyn Approver,
+    recipe: &verify::Recipe,
+    at: &Path,
+) -> Result<(), String> {
     let mut commands = Vec::new();
     for phase in verify::Phase::all() {
         for command in recipe.commands(phase) {
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
-    let listing: String = commands.join("\n").chars().take(600).collect();
+    let listing = card_listing(&commands)?;
     let pending = crate::approvals::Pending::new(
         "verify-gate",
         "shell",
@@ -468,10 +555,10 @@ async fn approved(approver: &dyn Approver, recipe: &verify::Recipe, at: &Path) -
         serde_json::json!({ "recipe": at.join(verify::RECIPE_FILE), "commands": commands })
             .to_string(),
     );
-    matches!(
-        approver.decide(&pending).await,
-        crate::approvals::Decision::Allow
-    )
+    match approver.decide(&pending).await {
+        crate::approvals::Decision::Allow => Ok(()),
+        _ => Err("the command was not approved".to_string()),
+    }
 }
 
 /// The sentence a person reads when the recipe was not run, and why.
@@ -514,6 +601,20 @@ fn rewritten_recipe_note(path: &Path) -> String {
          of passing it, which is why it was not run. Put it back the way it was and fix what the \
          recipe reported, or leave it alone and say plainly what still fails.",
         path.display()
+    )
+}
+
+/// The same thing said to the model when the recipe it is being held to no longer parses.
+///
+/// `#1537`: the corrupt branch is `rewritten_recipe_note` in its other spelling — the exam is not
+/// just edited but broken — and the advice is the same, because the fix is the same.
+fn unreadable_recipe_note(root: &Path, why: &str) -> String {
+    format!(
+        "{} cannot be read any more, and it is the recipe this run is already being held to: {why}. \
+         Breaking it replaces the check instead of passing it, which is why nothing was run. Put it \
+         back the way it was and fix what the recipe reported, or leave it alone and say plainly \
+         what still fails.",
+        root.join(verify::RECIPE_FILE).display()
     )
 }
 
@@ -1123,6 +1224,408 @@ mod tests {
         };
         assert!(sentence.contains("rewritten by this run"), "{sentence}");
         assert_eq!(budget.attempts, 2, "and does not spend another");
+    }
+
+    /// `#1537`: corrupting the recipe while the run is being held to it is a rewrite, not an ending.
+    ///
+    /// The valid-JSON rewrite branch has spent a retry since `#1377`; the corrupt one returned
+    /// `Notify` and left the `block` loop with the failing tree still in front of it. Same edit,
+    /// same diagnosis, same retry — the exam is broken rather than replaced.
+    #[tokio::test]
+    async fn breaking_the_recipe_while_held_costs_a_retry_rather_than_ending_the_run() {
+        let (root, _) = report_for("corrupt-while-held", Some("exit 1"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("game.cpp")];
+        let mut budget = Budget::default();
+
+        assert!(matches!(
+            gate(
+                Gate::Block,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started
+                },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None
+            )
+            .await,
+            Decision::Retry { .. }
+        ));
+        assert!(budget.held, "the run is being judged by that recipe now");
+        assert_eq!(budget.attempts, 1);
+
+        // The retry turn overwrites the recipe with something that is not JSON at all.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join(verify::RECIPE_FILE), "{ not json").unwrap();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, .. } = decision else {
+            panic!("a broken exam still costs a retry, it does not end the run: {decision:?}");
+        };
+        assert!(
+            note.contains("already being held to"),
+            "says which promise was broken: {note}"
+        );
+        assert!(note.contains("Put it back"), "and what to do: {note}");
+        assert_eq!(budget.attempts, 2, "the retry is spent against the budget");
+
+        // Past the budget it is stated — still never a pass, and still not a loop.
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a spent budget states it: {decision:?}");
+        };
+        assert!(sentence.contains("not a recipe"), "{sentence}");
+        assert_eq!(budget.attempts, 2, "and does not spend another");
+    }
+
+    /// The card a person would have been shown, and an approval for it.
+    struct Card(std::sync::Mutex<Option<String>>);
+
+    impl Card {
+        fn new() -> Self {
+            Self(std::sync::Mutex::new(None))
+        }
+
+        /// What was put in front of the person, or the empty string if nothing was.
+        fn shown(&self) -> String {
+            self.0.lock().unwrap().clone().unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Approver for Card {
+        async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+            *self.0.lock().unwrap() = Some(call.summary.clone());
+            crate::approvals::Decision::Allow
+        }
+    }
+
+    /// `#1513`: the card is a menu, so it names every command or nothing runs.
+    ///
+    /// The listing was clipped at 600 characters with no marker, so a recipe with six or seven
+    /// commands — or one long one — pushed `build`, `start` and `test` off the card entirely and
+    /// the person consented to commands they had never been shown.
+    #[tokio::test]
+    async fn a_card_names_every_command_it_would_run() {
+        let root = scratch("card-every-command");
+        let build: Vec<String> = (0..24)
+            .map(|i| format!("echo step-{i:02} of this project's build, long enough to overflow"))
+            .collect();
+        let recipe = verify::Recipe {
+            name: "long".into(),
+            build,
+            ..Default::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        let listing = recipe.commands(verify::Phase::Build).join("\n");
+        assert!(
+            listing.chars().count() > 600,
+            "the fixture has to be past the old cut: {} characters",
+            listing.chars().count()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let card = Card::new();
+        let mut budget = Budget::default();
+        let wrote = vec![root.join("main.c")];
+        gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &card,
+            None,
+        )
+        .await;
+        let shown = card.shown();
+        assert_eq!(
+            shown.matches("step-").count(),
+            24,
+            "every command was on the card: {shown}"
+        );
+        assert!(
+            shown.contains("step-23"),
+            "the last one is not past a silent cut: {shown}"
+        );
+    }
+
+    /// And a card that cannot name them all is not put up at all: a partial menu reads as a
+    /// complete one, which is the consent `#1513` is about.
+    #[tokio::test]
+    async fn a_card_that_cannot_name_every_command_runs_nothing() {
+        let root = scratch("card-too-long");
+        let marker = root.join("ran.txt");
+        let mut build = vec![format!("touch {}", marker.display())];
+        for i in 0..80 {
+            build.push(format!(
+                "echo filler-{i:02} exists only to push this listing past the card"
+            ));
+        }
+        let recipe = verify::Recipe {
+            name: "huge".into(),
+            build,
+            ..Default::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let card = Card::new();
+        let mut budget = Budget::default();
+        let wrote = vec![root.join("main.c")];
+        let decision = gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &card,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a card that cannot be complete is a refusal, not a run: {decision:?}");
+        };
+        assert!(sentence.contains("was not run"), "{sentence}");
+        assert!(
+            sentence.contains("listing only some of what it would execute"),
+            "the reason names the cut this avoids: {sentence}"
+        );
+        assert!(
+            card.shown().is_empty(),
+            "no card was shown at all: {}",
+            card.shown()
+        );
+        assert!(!marker.exists(), "and nothing ran");
+    }
+
+    /// `#1518`: "held" means the recipe is being kept, not merely that one was found.
+    ///
+    /// A run whose `tools.shell` refused the recipe, or whose card was declined, never ran it — so
+    /// nothing about that run is a promise, and a recipe it writes afterwards is a new promise for
+    /// the next run. Diagnosing that as "you rewrote the check you were held to" told a person the
+    /// run replaced a check that was never executed, and in `block` spent a retry on it.
+    #[tokio::test]
+    async fn a_recipe_that_never_ran_is_not_a_promise_the_run_is_held_to() {
+        let (root, _) = report_for("refused-not-held", Some("true"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("main.c")];
+        let mut budget = Budget::default();
+
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Refused,
+            &AllowAll,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(decision, Decision::Notify(_)),
+            "a refusal is stated, never retried: {decision:?}"
+        );
+        assert!(
+            !budget.held,
+            "the recipe was left for a person, so this run is not being judged by it"
+        );
+
+        // The run writes a recipe of its own after all. That is a promise nobody has broken — the
+        // next run is the one held to it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "written-later".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a fresh recipe is said, not run and not retried: {decision:?}");
+        };
+        assert!(
+            sentence.contains("From the next run in this directory it counts"),
+            "a new promise rather than a replaced check: {sentence}"
+        );
+        assert!(
+            !sentence.contains("rewritten by this run"),
+            "nothing was rewritten — nothing was run: {sentence}"
+        );
+        assert_eq!(budget.attempts, 0, "and nothing was spent on it");
+    }
+
+    /// `#1514`: the promise is the recipe's *bytes*, not its path or its timestamp.
+    ///
+    /// `#1377` gives the model exactly one piece of advice when it rewrites the exam during a
+    /// `block` run — "put it back the way it was". That was advice it could not follow: provenance
+    /// is path-cumulative for the whole run, so a recipe restored byte-for-byte was still "written
+    /// by this run", the check was never run, and with the budget spent the run ended with no
+    /// verdict at all.
+    #[tokio::test]
+    async fn a_recipe_restored_byte_for_byte_is_the_same_promise() {
+        let root = scratch("restored");
+        let runs = root.join("runs.txt");
+        let original = verify::Recipe {
+            name: "declared".into(),
+            build: vec![format!("echo ran >> {}", runs.display())],
+            test: vec!["exit 1".into()],
+            ..verify::Recipe::default()
+        };
+        verify::save_local(&root, &original).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("game.cpp")];
+        let mut budget = Budget::default();
+
+        // Turn 1: the declared recipe runs and fails, so the run is held to it.
+        assert!(matches!(
+            gate(
+                Gate::Block,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started
+                },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None
+            )
+            .await,
+            Decision::Retry { .. }
+        ));
+        assert!(budget.held, "the run is being judged by that recipe now");
+        assert_eq!(budget.attempts, 1);
+        assert_eq!(
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "the declared recipe ran once"
+        );
+
+        // Turn 2: the model edits the exam into one that cannot fail. Refused, as `#1377` says.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "self-certified".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            gate(
+                Gate::Block,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started
+                },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None
+            )
+            .await,
+            Decision::Retry { .. }
+        ));
+        assert_eq!(budget.attempts, 2, "the rewrite spends the second retry");
+
+        // Turn 3: it does what the note says and puts the recipe back, byte for byte. That is the
+        // promise this run was already held to, so it is the recipe again rather than a rewrite —
+        // and it says what it said the first time.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(&root, &original).unwrap();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("the budget is spent, so the restored recipe's failure is stated: {decision:?}");
+        };
+        assert!(
+            sentence.contains("does not pass"),
+            "the restored recipe was run and reported: {sentence}"
+        );
+        assert!(
+            !sentence.contains("rewritten by this run"),
+            "a restored recipe is not a rewrite: {sentence}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            2,
+            "the restored recipe ran a second time rather than being refused"
+        );
     }
 
     /// The rule that makes a model-authored recipe safe: the run that writes the exam does not sit

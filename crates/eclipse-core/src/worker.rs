@@ -1161,9 +1161,14 @@ impl Worker {
     }
 
     /// End it: the protocol's own stop, a moment for it, then the group.
-    pub fn stop(&mut self) {
+    ///
+    /// The answer is whether this call had to *kill* it. That is the one thing the caller cannot see
+    /// afterwards — a `SIGKILL` and a worker that died on its own both come back as signal 9 — and
+    /// it is what separates "we ended a worker that had already said `done`" from "the worker
+    /// crashed" (`#1517`).
+    pub fn stop(&mut self) -> bool {
         if self.stopped {
-            return;
+            return false;
         }
         self.stopped = true;
         // Bound first: `cancel` borrows the adapter mutably, `write` borrows the worker mutably.
@@ -1182,7 +1187,7 @@ impl Worker {
                 // call that ends it — returning here left the daemon running with the pipe.
                 #[cfg(unix)]
                 crate::tools::pgroup::kill_now(self.child.id());
-                return;
+                return false;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1190,6 +1195,7 @@ impl Worker {
         crate::tools::pgroup::kill_now(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        true
     }
 }
 
@@ -1252,6 +1258,9 @@ struct Finished {
     success: bool,
     /// The signal that ended it, where the platform has them.
     signal: Option<i32>,
+    /// `#1517`: this process ended it, rather than watching it end. A signal we sent after the
+    /// worker said `done` is the ending that was asked for, not a crash.
+    killed: bool,
     stderr: String,
     calls: usize,
 }
@@ -1301,7 +1310,7 @@ pub async fn run(
         );
         // Ended first — a `done` leaves the worker waiting for a prompt that will never come —
         // then reaped, so the status is this worker's own and not a group's.
-        worker.stop();
+        let killed = worker.stop();
         let status = worker
             .child
             .try_wait()
@@ -1317,6 +1326,7 @@ pub async fn run(
             exit,
             success,
             signal,
+            killed,
             stderr,
             calls,
         }
@@ -1399,6 +1409,7 @@ fn verdict(name: &str, finished: Finished) -> Outcome {
         exit,
         success,
         signal,
+        killed,
         stderr,
         calls,
     } = finished;
@@ -1409,7 +1420,12 @@ fn verdict(name: &str, finished: Finished) -> Outcome {
     // process a signal killed — so a worker with `SIGSEGV`, or one that hung until `Worker::stop()`
     // sent `SIGKILL`, had already said `done` and was recorded as a success. The status's own
     // answer decides now; `exit` only supplies the number when there is one.
-    if !success {
+    //
+    // `#1517`: but a signal *this process* sent, after the worker said `done`, is not the crash
+    // `#1373` was about — it is `stop`'s own 300 ms deadline running out on a worker that was
+    // tearing a session down, and reading it as a death threw its answer away. A kill we did not
+    // send (`killed == false`) still fails here, whatever it said first.
+    if !success && !(killed && ending.done.is_some()) {
         let how = match (exit, signal) {
             (Some(code), _) => format!("exited with status {code}"),
             (None, Some(number)) => format!("was killed by signal {number}"),
@@ -1650,6 +1666,10 @@ for line in sys.stdin:
     /// by a signal. `status.code()` is `None` for a signal death, so the old
     /// `exit.filter(|code| *code != 0)` had nothing to test and reported a crashed worker as a
     /// pass. The pause after the `done` line is the point: the run has read it before the kill.
+    ///
+    /// The pause is short on purpose (`#1517`): this is the case where *nobody here* sent the
+    /// signal, so the death has to land inside `stop`'s 300 ms grace — otherwise the parent's own
+    /// kill wins the race and the test would be asserting the opposite rule.
     #[cfg(unix)]
     const KILLED_AFTER_DONE: &str = r#"#!/usr/bin/env python3
 import json, os, signal, sys, time
@@ -1662,7 +1682,7 @@ for line in sys.stdin:
         continue
     sys.stdout.write(json.dumps({"type": "done", "text": "everything worked"}) + "\n")
     sys.stdout.flush()
-    time.sleep(0.3)
+    time.sleep(0.05)
     os.kill(os.getpid(), signal.SIGKILL)
 "#;
 
@@ -1695,6 +1715,86 @@ for line in sys.stdin:
             "what it printed on the way out is not an answer: {why}"
         );
         assert_eq!(outcome.exit, None, "there is no exit code to report");
+    }
+
+    /// `#1517`: says `done`, then needs longer than `stop`'s 300 ms to shut down (an `npx` teardown,
+    /// a session flush). The answer is already read; the kill is ours.
+    const SLOW_AFTER_DONE: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": "everything worked"}) + "\n")
+    sys.stdout.flush()
+    time.sleep(1.5)
+"#;
+
+    /// `#1517`: a kill *this process* sent, after the worker said `done`, is the ending that was
+    /// asked for — not the crash `#1373` is about.
+    #[tokio::test]
+    async fn a_kill_we_sent_after_a_worker_said_done_keeps_its_answer() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "slow", SLOW_AFTER_DONE, Protocol::Jsonl);
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            outcome.answer.as_deref(),
+            Ok("everything worked"),
+            "a worker that said `done` and then took its time lost its answer: {outcome:?}"
+        );
+        assert!(
+            !outcome.failed(),
+            "a shut-down we ended ourselves is not a hard failure: {outcome:?}"
+        );
+    }
+
+    /// The other half, and the reason the two cannot be one rule: an `error` event fails the call
+    /// even when the process was killed by us afterwards.
+    #[tokio::test]
+    async fn a_kill_we_sent_does_not_rescue_a_worker_that_reported_a_failure() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(
+            tmp.path(),
+            "slow-error",
+            &SLOW_AFTER_DONE.replace(
+                r#"{"type": "done", "text": "everything worked"}"#,
+                r#"{"type": "error", "message": "the provider rejected the request"}"#,
+            ),
+            Protocol::Jsonl,
+        );
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        let why = outcome
+            .answer
+            .expect_err("a worker that said it failed has failed, whatever ended it");
+        assert!(
+            why.contains("the provider rejected the request"),
+            "the reason it gave is the answer: {why}"
+        );
     }
 
     /// The other half: exit 0, but the worker says it failed.
