@@ -289,13 +289,11 @@ pub async fn gate(
     // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
     let may_run = match consent {
         Consent::Granted => Ok(()),
-        Consent::Ask => match approved(approver, &loaded.recipe, &at).await {
-            true => Ok(()),
-            false => Err("the command was not approved"),
-        },
+        Consent::Ask => approved(approver, &loaded.recipe, &at).await,
         Consent::Refused => Err(
             "this run may not execute shell commands (`tools.shell` is not `allow`), so it was \
-             left for you: run `eclipse verify` in that directory",
+             left for you: run `eclipse verify` in that directory"
+                .to_string(),
         ),
     };
     let report = match may_run {
@@ -339,7 +337,7 @@ pub async fn gate(
                 }
             }
         }
-        Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
+        Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, &why)),
     };
     let decision = decide(mode, &report, budget.attempts);
     if matches!(decision, Decision::Retry { .. }) {
@@ -504,18 +502,48 @@ fn digest(path: &Path) -> Option<u64> {
     Some(hash)
 }
 
+/// How much room the card's command list has before the card is refused instead of clipped.
+///
+/// Not a message limit: a card is a menu, and consent to a menu somebody was shown part of is not
+/// consent. Under this the listing is complete; over it nothing runs and the sentence says why
+/// (`#1513`).
+const CARD_LISTING_MAX: usize = 1800;
+
+/// The listing a card shows, or the reason it cannot be shown in full.
+fn card_listing(commands: &[String]) -> Result<String, String> {
+    let listing = commands.join("\n");
+    let width = listing.chars().count();
+    if width <= CARD_LISTING_MAX {
+        return Ok(listing);
+    }
+    Err(format!(
+        "the recipe declares {} commands, and naming every one on a single card would take {width} \
+         characters — past the {CARD_LISTING_MAX} this card has. Nothing was run rather than put a \
+         card in front of you listing only some of what it would execute",
+        commands.len()
+    ))
+}
+
 /// Put the recipe on the run's own approval gate, once, naming every command it would run.
 ///
 /// One card rather than one per phase: a person answering "may this run build and test itself" is
 /// answering one question, and four prompts in a row is how that question stops being read.
-async fn approved(approver: &dyn Approver, recipe: &verify::Recipe, at: &Path) -> bool {
+///
+/// `Err` is a card that was declined, or one that could not be asked honestly at all (`#1513`) —
+/// the listing used to be cut at 600 characters with no marker, so `build`, `start` and `test`
+/// could fall off the card entirely and the person consented to commands they never saw.
+async fn approved(
+    approver: &dyn Approver,
+    recipe: &verify::Recipe,
+    at: &Path,
+) -> Result<(), String> {
     let mut commands = Vec::new();
     for phase in verify::Phase::all() {
         for command in recipe.commands(phase) {
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
-    let listing: String = commands.join("\n").chars().take(600).collect();
+    let listing = card_listing(&commands)?;
     let pending = crate::approvals::Pending::new(
         "verify-gate",
         "shell",
@@ -527,10 +555,10 @@ async fn approved(approver: &dyn Approver, recipe: &verify::Recipe, at: &Path) -
         serde_json::json!({ "recipe": at.join(verify::RECIPE_FILE), "commands": commands })
             .to_string(),
     );
-    matches!(
-        approver.decide(&pending).await,
-        crate::approvals::Decision::Allow
-    )
+    match approver.decide(&pending).await {
+        crate::approvals::Decision::Allow => Ok(()),
+        _ => Err("the command was not approved".to_string()),
+    }
 }
 
 /// The sentence a person reads when the recipe was not run, and why.
@@ -1275,6 +1303,133 @@ mod tests {
         };
         assert!(sentence.contains("not a recipe"), "{sentence}");
         assert_eq!(budget.attempts, 2, "and does not spend another");
+    }
+
+    /// The card a person would have been shown, and an approval for it.
+    struct Card(std::sync::Mutex<Option<String>>);
+
+    impl Card {
+        fn new() -> Self {
+            Self(std::sync::Mutex::new(None))
+        }
+
+        /// What was put in front of the person, or the empty string if nothing was.
+        fn shown(&self) -> String {
+            self.0.lock().unwrap().clone().unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Approver for Card {
+        async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+            *self.0.lock().unwrap() = Some(call.summary.clone());
+            crate::approvals::Decision::Allow
+        }
+    }
+
+    /// `#1513`: the card is a menu, so it names every command or nothing runs.
+    ///
+    /// The listing was clipped at 600 characters with no marker, so a recipe with six or seven
+    /// commands — or one long one — pushed `build`, `start` and `test` off the card entirely and
+    /// the person consented to commands they had never been shown.
+    #[tokio::test]
+    async fn a_card_names_every_command_it_would_run() {
+        let root = scratch("card-every-command");
+        let build: Vec<String> = (0..24)
+            .map(|i| format!("echo step-{i:02} of this project's build, long enough to overflow"))
+            .collect();
+        let recipe = verify::Recipe {
+            name: "long".into(),
+            build,
+            ..Default::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        let listing = recipe.commands(verify::Phase::Build).join("\n");
+        assert!(
+            listing.chars().count() > 600,
+            "the fixture has to be past the old cut: {} characters",
+            listing.chars().count()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let card = Card::new();
+        let mut budget = Budget::default();
+        let wrote = vec![root.join("main.c")];
+        gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &card,
+            None,
+        )
+        .await;
+        let shown = card.shown();
+        assert_eq!(
+            shown.matches("step-").count(),
+            24,
+            "every command was on the card: {shown}"
+        );
+        assert!(
+            shown.contains("step-23"),
+            "the last one is not past a silent cut: {shown}"
+        );
+    }
+
+    /// And a card that cannot name them all is not put up at all: a partial menu reads as a
+    /// complete one, which is the consent `#1513` is about.
+    #[tokio::test]
+    async fn a_card_that_cannot_name_every_command_runs_nothing() {
+        let root = scratch("card-too-long");
+        let marker = root.join("ran.txt");
+        let mut build = vec![format!("touch {}", marker.display())];
+        for i in 0..80 {
+            build.push(format!(
+                "echo filler-{i:02} exists only to push this listing past the card"
+            ));
+        }
+        let recipe = verify::Recipe {
+            name: "huge".into(),
+            build,
+            ..Default::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let card = Card::new();
+        let mut budget = Budget::default();
+        let wrote = vec![root.join("main.c")];
+        let decision = gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &card,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a card that cannot be complete is a refusal, not a run: {decision:?}");
+        };
+        assert!(sentence.contains("was not run"), "{sentence}");
+        assert!(
+            sentence.contains("listing only some of what it would execute"),
+            "the reason names the cut this avoids: {sentence}"
+        );
+        assert!(
+            card.shown().is_empty(),
+            "no card was shown at all: {}",
+            card.shown()
+        );
+        assert!(!marker.exists(), "and nothing ran");
     }
 
     /// `#1518`: "held" means the recipe is being kept, not merely that one was found.
