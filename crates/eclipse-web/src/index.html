@@ -438,6 +438,13 @@
   .switchrow.dim .switchlabel { color:var(--dim); }
   .switchrow:disabled { cursor:default; }
   .switchrow:disabled .track { opacity:.45; }
+  /* `#1631`: this switch lives inside `#models`, whose own row rule is `#models button` — an id
+     selector, so it beat `.switchrow`'s `display:flex` and left the row a block. `span.track` then
+     stayed inline, where width and height are ignored: the pill painted nothing and only its
+     absolutely-positioned 12 px knob was still drawn — a bare dot, `--bg` when on and `--dim` when
+     off, on the panel where neither reads as a control. Naming the menu as well as the class is
+     what puts the two children back in a row, and it keeps the menu's own padding and hover. */
+  #models .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   #attachmenu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:300px;
     background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:6px;
     box-shadow:0 16px 40px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:2px; }

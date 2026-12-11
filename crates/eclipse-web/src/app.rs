@@ -17358,6 +17358,34 @@ mod tests {
         );
     }
 
+    /// `#1631`: the switch is drawn inside `#models`, whose row rule is `#models button` — an id
+    /// selector, so it beat `.switchrow`'s `display:flex`. The row went back to a block, `span.track`
+    /// stayed inline, a browser ignores width and height on an inline box, and the switch painted as
+    /// a bare 12 px knob in its own colour — `--bg` on, `--dim` off — with no pill behind it. Both
+    /// states looked wrong for one reason: the track that carries the state was never drawn. The
+    /// rule that fixes it has to name the menu as well as the class, or it loses the same fight.
+    #[test]
+    fn the_reasoning_switch_keeps_its_track_inside_the_model_menu() {
+        let styles = INDEX_HTML.split("</style>").next().unwrap_or_default();
+        assert!(
+            styles.contains("#models button {"),
+            "the menu's row rule is what the switch has to out-weigh"
+        );
+        let rule = styles
+            .split("#models .switchrow")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("a .switchrow rule that names the menu as well as the class");
+        assert!(
+            rule.contains("display:flex"),
+            "the row is a flex row here, or the track collapses: {rule:?}"
+        );
+        assert!(
+            rule.contains("justify-content:space-between"),
+            "the label and the track are the two ends of the row: {rule:?}"
+        );
+    }
+
     /// `#275`: a pick is a fact about this dashboard run. The file is byte-identical afterwards
     /// and the settings page still reports what the file says — the durable path is that page,
     /// and it takes effect on the next start.
