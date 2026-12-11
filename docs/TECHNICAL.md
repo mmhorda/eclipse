@@ -257,7 +257,27 @@ break them, so they are not hooks. `max_consecutive_malformed_tool_calls` (defau
 counts tool calls that could not even be attempted — unknown tool, or arguments that are not
 JSON — and fails the run once the count is reached, because a model stuck in a JSON loop
 otherwise spins to `max_iterations` and reports "no final answer", which points at the model
-instead of at the loop.
+instead of at the loop. `max_identical_tool_calls` (default 3, `0` = off) is the other half of the
+same guarantee: it counts calls that were perfectly *usable* and identical — the tool's name plus
+its arguments after the JSON is normalised, so re-spacing or re-ordering the keys is still the same
+call — warns the model once at the threshold and stops the run at twice it. A repeated call cannot
+have a different answer, so a streak of them is either a model that lost track (worth one sentence,
+which is cheaper than ending a run it could still finish) or one that is degenerating (worth
+ending).
+
+A script's licence is the third of these guarantees rather than a setting
+(`tools_compose.rs`, `#1639`). A call from inside `execute_code` reaches the registry through
+`tools_bridge.rs`, and a scripted call has nowhere to pause, so an `ask` tool met there used to be
+refused outright. The licence fixes the granularity, not the gate: the execution's own card names
+the tools `[tools] compose` grants, and `ToolRegistry::dispatch_authorised` skips the prompt only
+for a tool that grant covers. Three facts make it safe rather than a blanket pass. The licence is
+`Some` only when a **person** answered — `Decider::User`, not `--yes`, `/yolo` or a `Policy::Allow`,
+which is why the decider travels into the tool through `CallScope::authority`. Durable-state names
+(`DURABLE`, plus `memory`'s write actions) are refused by the grant whatever the config says, and a
+name the config got wrong is dropped with a sentence from `config check` rather than failing the
+file. And the bridge bounds one execution at `MAX_CALLS_PER_EXECUTION`, because
+`max_identical_tool_calls` is a model-loop guarantee and never sees a script — so a script
+retrying a refusal stops in seconds and the refusal says a retry cannot help.
 
 `documents` and `history` are applied by the loop before the provider is asked (the provider
 trait does not grow new fields for them): the system prompt is kept, the conversation after it
@@ -5411,6 +5431,22 @@ not a write, and the file is edited by `eclipse config set` or by hand. The repo
 its source while no session override is in force, and names the session's override and the file's
 value when one is. The dashboard reads the same key through the same catalogue `/settings` writes,
 so the page and the file cannot disagree about the words.
+
+**The tool-call display** (`#1626`) is `config::ToolDisplay` — `Folded` (default), `Full`, `Hidden` —
+read once per surface, and deliberately without a per-session dial: a call row is not something a
+person asks to see mid-run, and a row already in a terminal's scrollback cannot be unprinted. The
+three words are the same three `reasoning_display` uses, and the promise is the same one — a display
+choice is not a deletion, so every call still lands in the session store and `eclipse sessions show`
+still prints it. Each surface applies it where the call is *made* rather than where it is drawn, so a
+hidden call costs no layout either: `tui/view.rs` skips the row (`hidden`) or pushes the arguments
+under it (`full`) at the one place a `Block::Tool` is turned into lines; `ui.rs::EventPrinter` skips
+or widens its `→ name(args)` line (clipped to `FULL_ARGS_CHARS` rather than one row); the page's
+`addCall` builds the card and never appends it, keeping a detached node so a verdict or a diff still
+has somewhere to land, and `full` simply opens what `folded` folds; and the lane's `Progress` drops
+the `Call` piece *and* the `Verdict` under it, while flushing `pending` into a `Said` so the model's
+commentary survives. `full` never repeats an argument a call already draws — a command, a written
+file — because the same content twice is noise, and `#166`'s rule (the payload never reaches the
+phone as JSON) is narrowed by this key rather than repealed: `folded` still sends no arguments.
 
 **The profile sees the model and the endpoint** (#245). `ProviderProfile` carries a
 `RequestPolicy` alongside the reasoning control: `num_ctx` (and `num_ctx_field`, because

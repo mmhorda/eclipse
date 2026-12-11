@@ -572,6 +572,7 @@ pub fn about(path: &str) -> &'static str {
         ("agent.context_file_max_chars", "Truncate one context file past this many characters, keeping its head and tail; 0 = no per-file cap"),
         ("agent.context_files_budget_chars", "Total character ceiling across all context files; whole files drop past it, broadest first (0 = no cap)"),
         ("agent.max_consecutive_malformed_tool_calls", "Stop the run after this many consecutive unusable tool calls (unknown tool or invalid JSON); 0 = off"),
+        ("agent.max_identical_tool_calls", "Warn after this many repeats of one unchanged tool call in a row, and stop the run at twice this; 0 = off"),
         ("agent.max_iterations", "Max model-and-tool round trips per turn; `0`, `-1`, absent or `unlimited` (default) = no cap"),
         ("agent.output_schema", "JSON Schema path or inline JSON every `eclipse run` reply must satisfy; ignored interactively, empty = none"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
@@ -596,6 +597,7 @@ pub fn about(path: &str) -> &'static str {
         ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
         ("cli.mcp_startup", "What `eclipse` prints while MCP servers start: `lines`, `summary` or `off`; a failure is always named"),
         ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default), `full` or `hidden`; `/reasoning` still overrides it for the process"),
+        ("cli.tool_display", "How tool calls are drawn in the terminal and the REPL: `folded` (default, the phrase row), `full` (plus the arguments), `hidden` (no row)"),
         // [context]
         ("context.compact_at", "0–1 share of the window (`context.window_tokens`, else server-advertised) that triggers compaction; 0 = off; `provider.context_budget_tokens` overrides"),
         ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff replacing dropped turns (minimum 200; refused below)"),
@@ -608,6 +610,7 @@ pub fn about(path: &str) -> &'static str {
         ("gateway.api_session_ttl_hours", "Hours to keep sessions created by `POST /v1/chat/completions` before sweeping; 0 = keep forever"),
         ("gateway.check_interval_hours", "Hours between gateway update checks (log-only, never auto-upgrades); 0 = off"),
         ("gateway.telegram_poll_timeout_secs", "Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (clamped to 1–50; hard HTTP ceiling is 10 s higher)"),
+        ("gateway.tool_display", "How tool calls are drawn in a chat lane's progress block: `folded` (default), `full` (plus clipped arguments), `hidden` (no call rows)"),
         // [hooks]
         // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
         // opposite of what this sentence used to say — an operator who wrote
@@ -730,6 +733,7 @@ pub fn about(path: &str) -> &'static str {
         ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
         ("flares.routes", "Ordered routes a flare fan-out may use; unset = every declared route; empty, duplicate or unknown name refused at load"),
         // [tools]
+        ("tools.compose", "Tools one `execute_code` execution may call under its single approval card (`[]` = none); durable-state names are dropped with a sentence"),
         ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),
         ("tools.deferred", "Name/source globs (`*`, `plugin:mcp:*`) hidden from schemas until found via `tool_search`; `[]` = none"),
         ("tools.delegate", "Policy (`allow`/`ask`/`deny`) to spawn a child agent; `ask` prompts in CLI/web and refuses unattended"),
@@ -787,6 +791,7 @@ pub fn about(path: &str) -> &'static str {
         ("web.host", "The address the dashboard binds; loopback only"),
         ("web.port", "The port the dashboard listens on"),
         ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
+        ("web.tool_display", "How tool calls are drawn in the page: `folded` (default, the call card), `full` (open, with the arguments), `hidden` (no card)"),
         ("web.session_ttl_hours", "Hours a browser session stays signed in; 0 = default (12 hours)"),
         ("web.terminal", "Whether the dashboard draws a terminal pane: the reader's own shell in the workspace, off unless asked for"),
         ("web.files_write", "Whether the file pane may upload into the workspace and move files to the trash; off unless asked for"),
@@ -976,7 +981,10 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "cli.clear_on_exit" => &["screen", "all", "off"],
         "cli.mcp_startup" => &["lines", "summary", "off"],
         "cli.reasoning_display" => &["folded", "full", "hidden"],
+        "cli.tool_display" => &["folded", "full", "hidden"],
         "web.reasoning_display" => &["folded", "full", "hidden"],
+        "web.tool_display" => &["folded", "full", "hidden"],
+        "gateway.tool_display" => &["folded", "full", "hidden"],
         "tools.fetch_html" => &["text", "raw"],
         // Two words, and a settings form that offers nothing for a key that only accepts them is
         // the trap `#424` was filed about (`#1619`).

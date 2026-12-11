@@ -352,6 +352,10 @@ pub struct Setup {
     pub update: Option<eclipse_core::update::Watch>,
     /// What the exit does to the screen: `[cli] clear_on_exit`.
     pub clear_on_exit: eclipse_core::config::ClearOnExit,
+    /// `#1626`: how much of a tool call the transcript draws — `[cli] tool_display`. Read once,
+    /// at start: there is no `/tool` dial, because a call row is not something a person asks to
+    /// see mid-run, and a row already printed cannot be unprinted.
+    pub tool_display: eclipse_core::config::ToolDisplay,
     /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
     /// so a line on stderr would garble the screen or be lost; these are shown as notes when
     /// the run that produced them is done.
@@ -439,6 +443,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         sandbox,
         spawner,
         reasoning,
+        tool_display,
     } = setup;
     // Before the terminal is touched, so there is no window where raw mode is on and the signal
     // that arrives is still the default one.
@@ -447,6 +452,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
+    app.tool_display = tool_display;
     if let Some((dial, control, config, at, display)) = &reasoning {
         app.reasoning_control = control.clone();
         app.reasoning = Some(crate::reasoning_cli::Live::new(

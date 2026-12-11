@@ -1014,6 +1014,7 @@ approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux 
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
 # reasoning_display = "folded"  # "full" draws every reasoning block; "hidden" draws none
+# tool_display = "folded"       # "full" adds each call's arguments; "hidden" draws no call row
 # mcp_startup = "lines"         # "summary" is one line when MCP settles; "off" is failures only
 
 [web]
@@ -3506,6 +3507,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   block already in the terminal's scrollback keeps the shape it was printed at — `/reasoning`
   governs what comes next, for the same reason `^T` prints an old block again instead of reaching
   back into it. The dashboard reads the same key, so the page and the file agree.
+- **The calls have their own display key, in the same three words.** `[cli] tool_display` draws the
+  terminal and the REPL's `→ read_file(…)` lines, `[web] tool_display` the page's call cards, and
+  `[gateway] tool_display` the Telegram lane's progress block. `folded` is the default and is
+  byte-for-byte what every surface drew before the key existed — the call row with its phrase and
+  its preview — because the tool-call display is wanted; the key exists so it can be *quieted*, not
+  replaced. `full` adds the arguments (the JSON the model actually wrote, under the row, or in the
+  card, or in the block's `<pre>`), and `hidden` draws no call at all. Hiding a call is a display
+  choice, never a deletion: every call is still in the session, `eclipse sessions show` prints it,
+  and a lane that hides the call keeps the model's commentary and the answer — and drops the
+  verdict with the call, because a `✔ 12 lines` under nothing is a sentence about something you
+  never saw. Unlike `reasoning_display` there is no per-session key for this one: a call row is not
+  something you ask to see mid-run, and a row already printed cannot be unprinted.
 - `/status` says `effort: high (this session; config.toml says low)` only while the two differ.
 
 ### Where the per-backend knowledge lives
@@ -4074,12 +4087,43 @@ done
 ```
 
 That is the difference between a script and a shell command: the loop lives where a loop belongs,
-and the model sees one tool result instead of twenty. The call is dispatched through exactly the
-same path as one the model made — the same policy, the same `[tools] disabled` list, the same
-hooks, the same approval prompt, the same output cap — so a script is a *transport*, not a
-privilege. A tool that would ask still asks, and the prompt appears mid-script.
+and the model sees one tool result instead of twenty. A call from inside a script goes through the
+same funnel as one the model made — the same `[tools] disabled` list, the same hooks, the same
+output cap, the same sandbox — so a script is a *transport*, not a privilege.
 
-`eclipse tool` exits 0 when the tool ran, 1 when it refused or failed, and 2 when there is no
+**One approval per execution, and the card names what it covers (`#1639`).** A call from inside a
+script has nowhere to pause: the turn is inside the `execute_code` call, so an approval prompt
+appearing half way through has nobody to answer it. Rather than asking fifty times, the execution
+asks **once**, and the card lists the tools the script may call — `[tools] compose`:
+
+```toml
+[tools]
+compose = ["read_file", "search_files", "shell", "write_file", "patch", "execute_code",
+           "skill_view", "memory"]
+```
+
+That is the default and it is the safe set. `shell` gets its own line on the card, because one card
+that green-lights a program is the largest thing this hands over. Inside the grant a gated tool
+runs without asking again; **outside** it the call is refused — the answer names the tool, the
+grant and the reason, the script carries on with its next line, and a retry cannot change it,
+because the grant was fixed before the script started. Widen the grant with a config edit, never
+with a release.
+
+Two limits sit *below* the key, so a config line cannot lift them:
+
+- **Durable state is never granted.** `skill_manage`, `cronjob_manage`, `question`, `speak`,
+  `transcribe` and `delegate` are dropped from `compose` with a sentence from `config check`, and
+  the file still loads — the rest of the list stands. `memory` is the partial case: a script may
+  `recall` and `list`, never `add`, `patch`, `remove` or `reflect`. A card at the execution cannot
+  stand for a write that outlives it.
+- **No card, no licence.** The grant is spent by the approval a *person* gave. With
+  `execute_code = "allow"` or `/yolo`, nobody was asked, so the script gets no licence at all and
+  its nested calls fall back to their own policies — so a gated one is still refused. Otherwise
+  "one approval per execution" would quietly become "one approval for everything it can reach".
+
+An execution is also bounded at 1000 bridge calls, so a script that retries a refused call stops:
+the model's repeated-call guard (`[agent] max_identical_tool_calls`) counts *model* calls and never
+sees a script. `eclipse tool` exits 0 when the tool ran, 1 when it refused or failed, and 2 when there is no
 bridge (you ran it outside a run) — so `&&` chains behave.
 
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for

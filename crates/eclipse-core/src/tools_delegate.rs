@@ -447,6 +447,8 @@ impl Approver for ChildApprover<'_> {
 pub struct DelegateSettings {
     pub max_output_bytes: usize,
     pub max_malformed_calls: usize,
+    /// `#1632`: a child that loops on one call burns its own budget exactly like a parent does.
+    pub max_identical_calls: usize,
     pub tool_concurrency: usize,
     pub lock_wait: Duration,
 }
@@ -1110,6 +1112,7 @@ impl DelegateTool {
         )
         .with_context_budget(route.context_budget_tokens)
         .with_max_malformed_calls(self.settings.max_malformed_calls)
+        .with_max_identical_calls(self.settings.max_identical_calls)
         .with_tool_concurrency(self.settings.tool_concurrency)
         .with_lock_wait(self.settings.lock_wait)
         .with_hooks(self.hooks.clone());
@@ -1303,6 +1306,7 @@ for line in sys.stdin:
             DelegateSettings {
                 max_output_bytes: 4096,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },
@@ -1439,6 +1443,7 @@ for line in sys.stdin:
             DelegateSettings {
                 max_output_bytes: 4096,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },
@@ -1583,6 +1588,7 @@ for line in sys.stdin:
             DelegateSettings {
                 max_output_bytes: 4096,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },
@@ -1638,6 +1644,7 @@ for line in sys.stdin:
                 run,
                 registry: &registry,
                 call_id: None,
+                authority: Default::default(),
             },
         )
         .await
@@ -2355,6 +2362,7 @@ for line in sys.stdin:
             DelegateSettings {
                 max_output_bytes: 4096,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },

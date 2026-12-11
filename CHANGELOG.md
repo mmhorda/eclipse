@@ -6,6 +6,71 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-12
+
+A quiet release in size and not in behaviour: two issues that both exist because the interfaces
+were the one part of the product with no setting, and a config shape that moves twice. Every key
+added here defaults to exactly what shipped before it, so an upgrade changes nothing on screen
+until the file asks.
+
+### One approval per `execute_code` execution, naming what it may call (`#1639`)
+
+The issue's premise did not survive recon: a script was never offered fifty approval cards, it was
+**refused the first time** it reached anything gated, so a composition that needed `shell` or
+`patch` could not exist at all. The fix is a bounded licence granted up front, not a quieter gate.
+`[tools] compose` (default `read_file`, `search_files`, `shell`, `write_file`, `patch`, nested
+`execute_code`, `skill_view`, memory recall) is what the one card grants; inside it a tool runs
+without asking again, outside it the call is refused and the script carries on with an answer that
+names the tool, the grant and the reason — and says a retry cannot change it. Durable state
+(`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`, `delegate`, memory writes) is
+never granted and is dropped from the list with a sentence from `config check` rather than failing
+the file. A licence only exists if a **person** answered the card, so `execute_code = "allow"` and
+`/yolo` hand a script nothing, and `shell` gets its own line on the card. The bridge also bounds one
+execution at 1000 calls, because `max_identical_tool_calls` never sees a script.
+
+### A dial for how much of a tool call a surface draws (`#1626`)
+
+The call row is wanted, so it stays the default — but it was the one part of the transcript with no
+quiet setting at all. `[cli] tool_display`, `[web] tool_display` and `[gateway] tool_display` now
+take the same three words `reasoning_display` takes: `folded` (the default, byte-for-byte what every
+surface drew before), `full` (the call plus the arguments the model actually wrote — under the
+terminal's row, open in the page's card, in the phone's block), and `hidden` (no call row at all).
+Hiding is a display choice and never a deletion: every call is still recorded and `eclipse sessions
+show` still prints it, which is the promise `reasoning_display = hidden` already made. Two details
+matter in practice: a hidden verdict goes with its call, because a `✔ 12 lines` under nothing is a
+sentence about something you never saw; and a lane that hides calls keeps the model's own
+commentary. `full` never repeats an argument the call already draws as a block — a command, a
+written file — and `folded` still sends no arguments to Telegram at all (`#166` stands). There is no
+per-session key, unlike `/reasoning`: a call row is not something you ask to see mid-run, and a row
+already printed cannot be unprinted. The config shape goes to **26**.
+
+### One card per script execution, naming what it may call (`#1639`)
+
+A call from inside `execute_code` has nowhere to pause, so an `ask` tool met there was not asked
+about fifty times — it was **refused the first time**, and a composition that needed `shell` or
+`patch` could not be written at all. The fix is a bounded licence granted up front rather than a
+quieter gate: the execution asks **once**, and the card names the tools it may call, from
+`[tools] compose` (default: `read_file`, `search_files`, `shell`, `write_file`, `patch`, nested
+`execute_code`, `skill_view`, memory recall). Inside that grant a gated tool runs without asking
+again; outside it the call is refused, the script carries on, and the answer names the tool, the
+grant and the reason — and says a retry cannot change it. Two limits sit below the key: durable
+state (`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`, `delegate`, and
+`memory`'s write actions) is never granted and is dropped from the list with a sentence from
+`config check` rather than failing the file; and a licence only exists if a **person** answered the
+card, so `execute_code = "allow"` and `/yolo` hand a script nothing. `shell` gets its own line on
+the card. The bridge also bounds one execution at 1000 calls, because
+`max_identical_tool_calls` never sees a script. The config shape goes to **25**.
+
+### A repeated call is stopped before it can spend the run (`#1632`)
+
+The malformed-call guard only ever saw calls that could not be used at all, so a model that kept
+asking a perfectly valid question — same tool, same arguments, same answer — burned turns with
+nothing to stop it. `[agent] max_identical_tool_calls` (default **3**, `0` = off) counts one call
+repeated unchanged in a row, arguments compared after the JSON is normalised, so re-spacing or
+re-ordering the keys is still the same call. At the threshold the run tells the model, in the
+transcript, that the answer will not change and to try something else; at twice the threshold it
+stops, and a child run (`delegate`) carries the same guard. The config shape goes to **24**.
+
 ## [0.32.0] — 2026-12-11
 
 A release about what happens *after* an edit. Three new sections — `[tools] format`,

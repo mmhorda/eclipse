@@ -1297,8 +1297,10 @@ async fn run_prompt(
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
     // Markdown is on by default only where colour is: in a pipe, `#` and `*` are the
     // characters the reader wants, not italics that were silently dropped.
-    let printer =
-        EventPrinter::new(err_style).with_markdown(markdown_on(cfg.cli.markdown, out_style));
+    let printer = EventPrinter::new(err_style)
+        .with_markdown(markdown_on(cfg.cli.markdown, out_style))
+        // `#1626`: `[cli] tool_display` — the REPL's own rows, on stderr.
+        .with_tool_display(cfg.cli.tool_display);
     // Usage is data for the status line, not output: collect it, print nothing here.
     let samples = std::sync::Mutex::new(Vec::new());
     let sink = |e: AgentEvent| {
@@ -3711,6 +3713,11 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // and nothing said so. The same finding reaches the text output and `--json`, and nothing here
     // edits the chain: appending a hop is a decision about money and about where text may go.
     let unreachable = cfg.routes_outside_chain();
+    // `#1639`: names `[tools] compose` asked for and did not get. Not a fatal finding — the rest of
+    // the list stands and the file is never bricked over one line — but a person who wrote
+    // `skill_manage` there believes a script may call it, so the sentence says why it may not.
+    let compose_dropped = eclipse_core::tools_compose::Compose::resolve(&cfg.tools.compose).1;
+    let nothing_to_report = found.is_empty() && compose_dropped.is_empty();
     if json {
         let mut rows: Vec<serde_json::Value> = found
             .iter()
@@ -3733,6 +3740,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 "reaches": format!("--route {name}"),
             }));
         }
+        for dropped in &compose_dropped {
+            rows.push(serde_json::json!({
+                "kind": "compose-not-granted",
+                "table": "tools",
+                "key": "compose",
+                "name": dropped.name,
+                "why": dropped.why,
+            }));
+        }
         if let Some(aux) = cfg.aux_is_shadowed() {
             rows.push(serde_json::json!({
                 "kind": "unread-key",
@@ -3743,14 +3759,14 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             }));
         }
         println!("{}", serde_json::Value::Array(rows));
-    } else if found.is_empty() {
+    } else if nothing_to_report {
         let what = match files.len() {
             0 => "no config file to check".to_string(),
             1 => format!("checked {}", files[0].display()),
             n => format!("checked {n} files"),
         };
         println!("{} every key is read ({what})", style.green("ok:"));
-    } else {
+    } else if !found.is_empty() {
         let mut last: Option<&Path> = None;
         for (path, key) in &found {
             if last != Some(path.as_path()) {
@@ -3778,6 +3794,19 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         );
     }
     if !json {
+        // `#1639`: a `[tools] compose` name that was not granted. The file is not broken and the
+        // rest of the list stands, so this is a note, not a failure — but it is the one place the
+        // sentence explaining why lives, and the tool that runs the next script is the one that
+        // would have been granted.
+        for dropped in &compose_dropped {
+            println!(
+                "{} `tools.compose` names `{}`, which this build does not grant: {} — the name is \
+                 ignored and the rest of the list stands",
+                style.yellow("note:"),
+                dropped.name,
+                dropped.why
+            );
+        }
         for name in &unreachable {
             println!(
                 "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \
@@ -5691,7 +5720,9 @@ async fn real_main() -> Result<()> {
             let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
             // Markdown is for a person reading; `eclipse approve … | …` was getting ANSI escapes on
             // stdout because this printer was built from stderr's style (#591).
-            let printer = EventPrinter::new(out).with_markdown(markdown_on(cfg.cli.markdown, out));
+            let printer = EventPrinter::new(out)
+                .with_markdown(markdown_on(cfg.cli.markdown, out))
+                .with_tool_display(cfg.cli.tool_display);
             let sink = |e: AgentEvent| printer.handle(&e);
             let cancel = Cancel::new();
             let watcher = watch_for_interrupt(cancel.clone());
@@ -6183,6 +6214,8 @@ async fn real_main() -> Result<()> {
                     place: Some(cfg.where_am_i(&process_env, read_from.as_deref())),
                     update: eclipse_core::update::Watch::for_env(&process_env, &cfg.update),
                     clear_on_exit: cfg.cli.clear_on_exit,
+                    // `#1626`: how much of a call the transcript draws, from the file.
+                    tool_display: cfg.cli.tool_display,
                     hook_notes,
                     spawner: spawner.clone(),
                     // The same sandbox the model's `shell` gets: a bang command is the human's,

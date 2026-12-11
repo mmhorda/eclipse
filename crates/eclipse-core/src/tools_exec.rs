@@ -232,6 +232,9 @@ pub struct ExecuteCode {
     /// The policy `shell` enforces, so code the agent writes runs under the same containment
     /// (#550). `off` until a registry hands in the profile's own sandbox.
     sandbox: crate::sandbox::Sandbox,
+    /// `#1639`: what this execution may call, from `[tools] compose`. The card names it and the
+    /// bridge grants it; nothing else about the run changes.
+    compose: crate::tools_compose::Compose,
 }
 
 impl ExecuteCode {
@@ -249,7 +252,14 @@ impl ExecuteCode {
             max_bytes,
             kill_grace,
             sandbox: crate::sandbox::Sandbox::off(),
+            compose: crate::tools_compose::Compose::default_safe(),
         }
+    }
+
+    /// `#1639`: what a script run by this tool may call without a second card.
+    pub fn with_compose(mut self, compose: crate::tools_compose::Compose) -> Self {
+        self.compose = compose;
+        self
     }
 
     /// Run this tool's code under the same sandbox the `shell` tool got (#550).
@@ -362,9 +372,12 @@ impl Tool for ExecuteCode {
     fn description(&self) -> &str {
         "Run a short program you write here, in a temporary file that is deleted afterwards. For \
          work a loop does better than many tool calls: read forty files look for those that \
-         disagree, rename nine, compute something. The code can call any tool with `eclipse tool \
-         <name> '{json}'`, which goes through the same policy and approvals as a direct call. \
-         Use `script` instead when the program should exist again next time."
+         disagree, rename nine, compute something. Repetitive multi-step tool work belongs in one \
+         of these, not in fifty calls. The code reaches tools with `eclipse tool <name> '{json}'` \
+         — the tools `[tools] compose` grants, which the approval card names, and those run \
+         without asking again because the card already did. A tool outside that grant is refused \
+         and the script carries on; writes that outlive the run (skills, cron, memory writes) are \
+         never granted. Use `script` instead when the program should exist again next time."
     }
 
     fn parameters(&self) -> Value {
@@ -386,9 +399,14 @@ impl Tool for ExecuteCode {
         // The program, not its first line (#866): `import os` followed by forty lines of anything
         // used to be what a person approved, with the rest behind an ellipsis. Long code keeps its
         // head and its tail, and the hash names the exact text that was approved.
+        //
+        // `#1639`: the card names the **grant**, not a call count — how many calls a script will
+        // make is not knowable before it runs — and `shell` is called out on its own line, because
+        // one card that green-lights a program is the largest thing this grants.
         format!(
-            "execute_code {language}: {lines} line(s), {chars} chars, {} —\n{}",
+            "execute_code {language}: {lines} line(s), {chars} chars, {} —\n{}\n{}",
             digest(code),
+            self.compose.card(),
             shown_code(code)
         )
     }
@@ -480,6 +498,27 @@ impl Tool for ExecuteCode {
             &[bridge.dir().to_path_buf()],
         );
         let plan = plan?;
+        // `#1639`: the licence this execution hands its script. It exists only when a **person**
+        // paid for it — this call's own card, or the licence the execution that made this call
+        // already held (a script calling `execute_code` from inside itself). An execution that ran
+        // without a card (`execute_code = "allow"`, `/yolo`) passes `None` down, so its nested
+        // calls fall back to their own policies and a gated one is refused exactly as before.
+        let licence = (scope.authority.person || scope.authority.licence.is_some()).then_some(
+            crate::tools_compose::Licence {
+                compose: &self.compose,
+            },
+        );
+        let inner = CallScope {
+            approver: scope.approver,
+            run: scope.run,
+            registry: scope.registry,
+            call_id: scope.call_id,
+            authority: crate::tools::Authority {
+                // The script's own calls are not approved one by one: the licence is the approval.
+                person: false,
+                licence,
+            },
+        };
         // Built inside the closure, not before it: a start refused with `ETXTBSY` is retried, and
         // the retry needs a fresh `Command` (#740).
         let out = crate::tools_bridge::run_with_bridge(
@@ -495,7 +534,7 @@ impl Tool for ExecuteCode {
             self.timeout,
             self.kill_grace,
             &self.sandbox,
-            scope,
+            &inner,
         )
         .await?;
         // `#1110`: the result names the interpreter that ran. A program started under one it did
@@ -561,7 +600,265 @@ mod tests {
             run,
             registry,
             call_id: None,
+            authority: Default::default(),
         }
+    }
+
+    /// A tool a grant can name, standing in for `read_file` or anything else (`#1639`).
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "named"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String, crate::tools::ToolError> {
+            Ok(format!("{} ran", self.0))
+        }
+    }
+
+    /// Counts the cards a run puts in front of a person, and answers them as the person would.
+    struct Cards(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Approver for Cards {
+        async fn decide(&self, _call: &crate::approvals::Pending) -> crate::approvals::Decision {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::approvals::Decision::Allow
+        }
+    }
+
+    /// A program that speaks the bridge protocol over the socket, as `eclipse tool` does.
+    ///
+    /// Written in Python because the point of the test is the *protocol and the grant*, not the
+    /// client: this is the same one-JSON-line-each-way the CLI implements, and it keeps the test
+    /// free of a built `eclipse` binary.
+    const BRIDGE_CLIENT: &str = r#"
+import json, os, socket
+
+def call(name, args):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.environ["ECLIPSE_TOOL_SOCKET"])
+    s.sendall((json.dumps({"name": name, "arguments": args}) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.decode())
+"#;
+
+    /// `#1639`: a script calling an in-grant tool gets **one card in total** — the execution's own —
+    /// and the call inside it runs instead of being refused. Before the licence this call could not
+    /// run at all: a scripted call has nowhere to pause, so a gated tool was refused outright.
+    #[tokio::test]
+    async fn a_script_calling_an_in_grant_tool_gets_one_card_in_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = crate::tools::ToolRegistry::new(4096);
+        registry.register(
+            std::sync::Arc::new(Named("read_file")),
+            crate::config::Policy::Ask,
+        );
+        registry.register(
+            std::sync::Arc::new(tool(dir.path())),
+            crate::config::Policy::Ask,
+        );
+        let run = crate::tools::RunScope::default();
+        let cards = Cards(std::sync::atomic::AtomicUsize::new(0));
+        let code = format!(
+            r#"{BRIDGE_CLIENT}
+answer = call("read_file", {{"path": "notes.txt"}})
+print("granted:" + json.dumps(answer))
+"#
+        );
+        let out = registry
+            .dispatch_scoped(
+                "execute_code",
+                &json!({"code": code, "language": "python3"}).to_string(),
+                &cards,
+                None,
+                &run,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("granted:{\"ok\": true"),
+            "the in-grant call ran: {}",
+            out.output
+        );
+        assert!(out.output.contains("read_file ran"), "{}", out.output);
+        assert_eq!(
+            cards.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one card for the execution, and none for the call inside it: {}",
+            out.output
+        );
+    }
+
+    /// `#1639` decision 3: an out-of-grant call is refused, the refusal names the tool, and **the
+    /// script carries on** — a batch rename should skip one out-of-scope file, not die.
+    #[tokio::test]
+    async fn an_out_of_grant_call_is_refused_and_the_script_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = crate::tools::ToolRegistry::new(4096);
+        registry.register(
+            std::sync::Arc::new(Named("web_search")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(
+            std::sync::Arc::new(tool(dir.path())),
+            crate::config::Policy::Ask,
+        );
+        let run = crate::tools::RunScope::default();
+        let cards = Cards(std::sync::atomic::AtomicUsize::new(0));
+        let code = format!(
+            r#"{BRIDGE_CLIENT}
+answer = call("web_search", {{"query": "x"}})
+print("refused:" + json.dumps(answer))
+print("after")
+"#
+        );
+        let out = registry
+            .dispatch_scoped(
+                "execute_code",
+                &json!({"code": code, "language": "python3"}).to_string(),
+                &cards,
+                None,
+                &run,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("refused:{\"ok\": false"),
+            "the call was refused: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("`web_search`"),
+            "the refusal names the tool: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("after"),
+            "the script carried on: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("web_search ran"),
+            "and the tool did not run: {}",
+            out.output
+        );
+        assert_eq!(
+            cards.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "still one card: the refusal is not a prompt"
+        );
+    }
+
+    /// `#1639` decision 5: an execution that ran **without a card** hands its script no licence, so
+    /// a gated call inside it still reaches the gate — and a gate that is a script has nowhere to
+    /// pause, so it is refused exactly as it was before the feature. Otherwise a blanket
+    /// `execute_code = "allow"` would turn one rule into "everything the execution can reach".
+    #[tokio::test]
+    async fn an_execution_without_a_card_hands_its_script_no_licence() {
+        /// Nobody can answer from inside a script: the gate is consulted and says so.
+        struct Defers(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Defers {
+            async fn decide(
+                &self,
+                _call: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::approvals::Decision::Defer
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = crate::tools::ToolRegistry::new(4096);
+        registry.register(
+            std::sync::Arc::new(Named("read_file")),
+            crate::config::Policy::Ask,
+        );
+        // `Allow` for `execute_code` itself: no card is shown, so nothing licenses the script.
+        registry.register(
+            std::sync::Arc::new(tool(dir.path())),
+            crate::config::Policy::Allow,
+        );
+        let run = crate::tools::RunScope::default();
+        let asked = Defers(std::sync::atomic::AtomicUsize::new(0));
+        let code = format!(
+            r#"{BRIDGE_CLIENT}
+answer = call("read_file", {{"path": "notes.txt"}})
+print("answer:" + json.dumps(answer))
+"#
+        );
+        let out = registry
+            .dispatch_scoped(
+                "execute_code",
+                &json!({"code": code, "language": "python3"}).to_string(),
+                &asked,
+                None,
+                &run,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(
+            asked.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "without a licence the nested call still reaches the gate, which is today's behaviour"
+        );
+        assert!(
+            out.output.contains("answer:{\"ok\": false"),
+            "and there it is refused: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("cannot wait"),
+            "with the reason `#453` established: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("read_file ran"),
+            "the tool did not run: {}",
+            out.output
+        );
+    }
+
+    /// The card names the grant, not a count — and `shell` gets its own line, because one card that
+    /// green-lights a program is the largest thing this feature hands over (`#1639` decision 4).
+    #[test]
+    fn the_approval_card_names_the_grant_and_calls_out_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = tool(dir.path()).describe_call(&json!({"code": "echo hi"}));
+        assert!(card.contains("may call without another card"), "{card}");
+        assert!(card.contains("read_file"), "{card}");
+        assert!(
+            card.lines().any(|line| line.starts_with("shell: yes")),
+            "{card}"
+        );
+        assert!(
+            card.contains("echo hi"),
+            "and still shows the program: {card}"
+        );
+
+        let narrowed = tool(dir.path()).with_compose(
+            crate::tools_compose::Compose::resolve(&["read_file".to_string(), "patch".to_string()])
+                .0,
+        );
+        let card = narrowed.describe_call(&json!({"code": "echo hi"}));
+        assert!(
+            card.lines().any(|line| line.starts_with("shell: no")),
+            "a grant without shell says so: {card}"
+        );
     }
 
     /// `#1110`: an explicit `language` still wins — the caller has stated its intent, and the

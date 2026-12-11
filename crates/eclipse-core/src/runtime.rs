@@ -474,6 +474,10 @@ pub struct Agent {
     hooks: Arc<crate::hooks::LoopHooks>,
     /// Stop the run after this many consecutive tool calls that could not be used (0 = off).
     max_malformed_calls: usize,
+    /// `#1632`: how many times one unchanged call may repeat in a row before the model is told,
+    /// and twice this before the run stops (0 = off). Separate from the guard above because that
+    /// one counts calls that could not be used at all, and a repeated call is usable every time.
+    max_identical_calls: usize,
     /// How many of one turn's tool calls may be in flight at once (1 = one at a time).
     tool_concurrency: usize,
     /// The context files this agent was built with: kept so `eclipse context show` can print
@@ -767,6 +771,7 @@ fn registry_sharing_model(
                 crate::tools_delegate::DelegateSettings {
                     max_output_bytes: cfg.tools.max_output_bytes,
                     max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
+                    max_identical_calls: cfg.agent.max_identical_tool_calls,
                     tool_concurrency: cfg.tools.concurrency,
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
@@ -1096,6 +1101,7 @@ impl Agent {
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
             max_malformed_calls: 0,
+            max_identical_calls: 3,
             tool_concurrency: 1,
             context: crate::context_files::Context::default(),
             bank: None,
@@ -1288,6 +1294,12 @@ impl Agent {
     /// Stop the run after `n` consecutive unusable tool calls. 0 leaves it off.
     pub fn with_max_malformed_calls(mut self, n: usize) -> Self {
         self.max_malformed_calls = n;
+        self
+    }
+
+    /// `#1632`: warn after `n` repeats of one unchanged call, stop the run at `2n`. 0 leaves it off.
+    pub fn with_max_identical_calls(mut self, n: usize) -> Self {
+        self.max_identical_calls = n;
         self
     }
 
@@ -2676,6 +2688,7 @@ impl Agent {
             store
         }))
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
+        .with_max_identical_calls(cfg.agent.max_identical_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
         .with_judgement(
@@ -4418,6 +4431,13 @@ impl Agent {
             std::collections::HashMap::new();
         // Consecutive unusable tool calls; reset by any call that parses.
         let mut malformed_in_a_row = 0usize;
+        // `#1632`: the last call the model made and how many times in a row it has run unchanged.
+        // A repeat is not malformed — it parses, it executes, it returns the same answer — so the
+        // counter above never sees it, and a degenerating model can spend a whole budget asking the
+        // same question. `identical_stop` is set when the warning was ignored in the same streak.
+        let mut last_call: Option<(String, String)> = None;
+        let mut identical_in_a_row = 0usize;
+        let mut identical_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
         // The reply the schema refused and why, kept for the case where the budget runs out before
@@ -5184,6 +5204,42 @@ impl Agent {
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
                 history.push(msg);
+                // `#1632`: the same call with the same arguments cannot have a different answer, so
+                // a streak of them is either a model that lost track or one that is degenerating.
+                // The first case is worth a sentence — it is cheaper than ending a run the model
+                // could still finish — and a model that reads that sentence and repeats anyway is
+                // the second case, which the end of the round ends.
+                let key = call_identity(name, &call.function.arguments);
+                if last_call.as_ref() == Some(&key) {
+                    identical_in_a_row += 1;
+                } else {
+                    identical_in_a_row = 1;
+                    last_call = Some(key);
+                }
+                if self.max_identical_calls > 0 {
+                    if identical_in_a_row == self.max_identical_calls {
+                        let note = Message::user(format!(
+                            "You have made {} identical `{name}` calls in a row with the same \
+                             arguments, and each one will return what the last one returned. Stop \
+                             and take a different approach — a different argument, a different tool \
+                             — or, if this is the answer you needed, use it and answer.",
+                            identical_in_a_row
+                        ));
+                        self.store.append(session_id, &note)?;
+                        history.push(note);
+                    } else if identical_in_a_row >= self.max_identical_calls.saturating_mul(2) {
+                        identical_stop = Some((name.clone(), identical_in_a_row));
+                    }
+                }
+            }
+            // `#1632`: the warning was given and the model repeated the call anyway. Ending here is
+            // the point of the guard — the next thing that streak would burn is the rest of the run.
+            if let Some((name, count)) = identical_stop {
+                *turns = turn + 1;
+                return Err(Error::Stopped(format!(
+                    "{count} identical `{name}` calls in a row with the same arguments, after a \
+                     warning; the model is looping rather than working"
+                )));
             }
             // The turn stops here: the calls that ran are in the transcript, the ones nobody
             // answered are already on record — written as each one was collected — and a later
@@ -5235,6 +5291,19 @@ fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
         _ => return None,
     };
     Some(std::path::PathBuf::from(path.trim()))
+}
+
+/// What makes two tool calls "the same call" for the repeat guard (`#1632`): the tool's name and
+/// its arguments with the JSON's own spelling normalised away, so `{"a":1,"b":2}` and
+/// `{ "b": 2, "a": 1 }` are one call and a model that only re-orders its keys is still looping.
+/// Arguments that are not JSON keep their trimmed text: a call the model could not spell is the
+/// malformed-call guard's business, not this one's.
+fn call_identity(name: &str, arguments: &str) -> (String, String) {
+    let args = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| serde_json::to_string(&value).ok())
+        .unwrap_or_else(|| arguments.trim().to_string());
+    (name.to_string(), args)
 }
 
 /// Cut `text` to `max` characters, on a character boundary, with the ellipsis that says so.
@@ -7070,6 +7139,66 @@ mod tests {
             Error::Stopped(reason) => assert!(reason.contains("could not be used"), "{reason}"),
             other => panic!("expected the malformed-call guard, got {other:?}"),
         }
+    }
+
+    /// `#1632`: the guard above counts calls that could not be used, so it never fires on the
+    /// commoner degeneration — a perfectly valid call repeated with the same arguments, which parses,
+    /// runs and returns the same answer every time. Three in a row earn one sentence saying the
+    /// answer will not change; a model that reads it and repeats anyway is stopped at twice that,
+    /// rather than spending the rest of the budget on the answer it already has.
+    #[tokio::test]
+    async fn a_model_that_repeats_one_call_is_warned_and_then_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        // The same call, spelled two ways: a model that only re-spaces its arguments is still
+        // asking the same question, so the guard has to see through the JSON's own spelling.
+        let ask = |n: usize| {
+            let arguments = if n.is_multiple_of(2) {
+                r#"{"path":"note.txt"}"#
+            } else {
+                r#"{ "path" : "note.txt" }"#
+            };
+            let mut reply = Message::assistant("reading it again");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: arguments.into(),
+                },
+            }];
+            reply
+        };
+        let p = Scripted::new((0..6).map(ask).collect());
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(3);
+        let err = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(reason.contains("identical `read_file`"), "{reason}");
+                assert!(reason.contains("after a warning"), "{reason}");
+            }
+            other => panic!("expected the repeat guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run's own session")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        let warnings = saved
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("identical `read_file` calls in a row"))
+            })
+            .count();
+        assert_eq!(warnings, 1, "one warning per streak, not one per repeat");
     }
 
     #[tokio::test]

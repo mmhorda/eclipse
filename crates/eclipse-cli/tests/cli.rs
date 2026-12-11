@@ -176,6 +176,46 @@ fn config_check_names_a_key_nothing_reads_and_strict_makes_it_fail() {
     );
 }
 
+/// `#1639`: a `[tools] compose` line naming something that is never granted is reported, and the
+/// file still loads — the whole point of drop-and-report is that one bad entry cannot brick a
+/// config, and a person who wrote the line is told why it did nothing.
+#[test]
+fn config_check_reports_a_compose_name_that_is_not_granted() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let cfg = home.path().join(".eclipse").join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[provider]\nmodel = \"m\"\n\n[tools]\nworkspace_root = \"/tmp\"\n\
+         compose = [\"read_file\", \"skill_manage\"]\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["config", "check"]);
+    assert!(out.status.success(), "one bad name is not fatal: {out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("`tools.compose` names `skill_manage`"),
+        "{text}"
+    );
+    assert!(text.contains("durable state"), "the why is named: {text}");
+    assert!(text.contains("the rest of the list stands"), "{text}");
+    assert!(
+        !text.contains("every key is read"),
+        "and the file is not called clean: {text}"
+    );
+
+    let json = run(home.path(), &["config", "check", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    let kinds: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["compose-not-granted"], "{rows}");
+}
+
 /// The overlay is a file too, and it is the file a profile's typo is in.
 #[test]
 fn config_check_reads_the_profile_overlay_as_well_as_the_base() {

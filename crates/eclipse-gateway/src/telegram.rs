@@ -4311,12 +4311,18 @@ async fn bot_turn(
     let drew = Arc::new(tokio::sync::Notify::new());
     // `#1174`: a tool this build has never heard of is described by the tool itself, so the block
     // needs the registry the run dispatches through.
+    // `#1626`: `[gateway] tool_display` is read from the same file the agent is running with, so
+    // the block draws what that config says rather than what the process that spawned it had.
+    let display = lane_config(&state)
+        .map(|cfg| cfg.gateway.tool_display)
+        .unwrap_or_default();
     let progress = tokio::spawn(progress_block(
         lane.clone(),
         Some(Arc::clone(agent.tools())),
         reactor.clone(),
         progress_rx,
         Arc::clone(&drew),
+        display,
     ));
     // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
     // same channel from a task that outlives the run — and the block is what draws its line.
@@ -4507,12 +4513,23 @@ struct Progress {
     /// described by the tool itself, which is what keeps a plugin or an MCP server from being
     /// drawn as the JSON it was called with. `None` in a test that feeds its own events.
     registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
+    /// `#1626`: how much of a call this block draws — `[gateway] tool_display`. `folded` is what it
+    /// has always drawn, `full` puts the arguments in the block under the call, and `hidden` keeps
+    /// the commentary and the answer and draws no call at all. The verdict line goes with the call:
+    /// a `✔ 14 lines` with nothing above it is a sentence about a call the reader cannot see.
+    display: eclipse_core::config::ToolDisplay,
 }
 
 impl Progress {
     /// Draw from a registry, so a tool this file has never heard of speaks for itself.
     fn with_registry(mut self, registry: Arc<eclipse_core::tools::ToolRegistry>) -> Self {
         self.registry = Some(registry);
+        self
+    }
+
+    /// `#1626`: `[gateway] tool_display` — how much of a call the block draws.
+    fn with_display(mut self, display: eclipse_core::config::ToolDisplay) -> Self {
+        self.display = display;
         self
     }
 
@@ -4542,13 +4559,25 @@ impl Progress {
                 // rather than being pushed under it. Popping (rather than editing in place) also
                 // leaves the repeat check below looking at the *previous* call, which is where a
                 // second identical `📄 Reading` has to land.
-                if matches!(self.pieces.last(), Some(Piece::Composing { .. })) {
+                let popped = if matches!(self.pieces.last(), Some(Piece::Composing { .. })) {
                     self.pieces.pop();
-                }
+                    true
+                } else {
+                    false
+                };
                 let said = std::mem::take(&mut self.pending);
                 let said = said.trim();
                 if !said.is_empty() {
                     self.pieces.push(Piece::Said(clip_units(said, 400)));
+                }
+                // `#1626`: `[gateway] tool_display = "hidden"` draws no call in the block. The
+                // clock line goes with it — a placeholder for a row that will never arrive is
+                // worse than nothing — but the commentary stays, because those are the model's
+                // words and not the call's. Taking `pending` above is what keeps a hidden call
+                // from carrying its predecessor's sentence into the next visible one.
+                if self.display == eclipse_core::config::ToolDisplay::Hidden {
+                    self.calls.remove(&call_id);
+                    return popped || !said.is_empty();
                 }
                 // `#1174`: the phrase, from core, with the tool's own one-liner for a name this
                 // build has never heard of. The arguments never reach the chat as JSON.
@@ -4556,7 +4585,17 @@ impl Progress {
                     .registry
                     .as_ref()
                     .and_then(|registry| registry.describe(&name, &arguments));
-                let call = eclipse_core::present::call(&name, &arguments, described.as_deref());
+                let mut call = eclipse_core::present::call(&name, &arguments, described.as_deref());
+                // `#1626`: `full` is the call **plus its arguments**. A call that already draws
+                // them — a command, a program — keeps its own block: the same content twice is
+                // noise, which is the rule the page and the terminal follow for this key.
+                if self.display == eclipse_core::config::ToolDisplay::Full
+                    && call.block.is_none()
+                    && arguments.trim() != "{}"
+                    && !arguments.trim().is_empty()
+                {
+                    call.block = Some(clip_units(&arguments, 400));
+                }
                 // The same call again — a loop asking for one file forty times — is that row with
                 // a count, not forty rows.
                 if let Some(Piece::Call {
@@ -4592,6 +4631,12 @@ impl Progress {
                 output,
                 is_error,
             } => {
+                // `#1626`: the verdict belongs under its call; with `hidden` there is no call, and
+                // a `✔ 14 lines` under nothing is a sentence about something the reader never saw.
+                if self.display == eclipse_core::config::ToolDisplay::Hidden {
+                    self.calls.remove(&call_id);
+                    return false;
+                }
                 let piece = Piece::Verdict {
                     ok: !is_error,
                     text: eclipse_core::present::verdict(&name, &output, is_error),
@@ -4651,6 +4696,12 @@ impl Progress {
             // tool name, so the line cannot name one. `PROGRESS_BUDGET_UNITS` is untouched because
             // this line is replaced by the call, never added beside it.
             AgentEvent::ToolCallDelta { json, .. } => {
+                // `#1626`: the clock line is a call being drawn, so `hidden` draws none of it. The
+                // call it belongs to will be dropped too, and a placeholder that never becomes a
+                // row is the one thing worse than silence.
+                if self.display == eclipse_core::config::ToolDisplay::Hidden {
+                    return false;
+                }
                 let arrived = json.chars().count();
                 match self.pieces.last_mut() {
                     Some(Piece::Composing { chars, .. }) => *chars += arrived,
@@ -5049,11 +5100,13 @@ async fn progress_block(
     reactor: Reactor,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     drew: Arc<tokio::sync::Notify>,
+    display: eclipse_core::config::ToolDisplay,
 ) -> Option<i64> {
     let mut state = match registry {
         Some(registry) => Progress::default().with_registry(registry),
         None => Progress::default(),
-    };
+    }
+    .with_display(display);
     let mut message_id: Option<i64> = None;
     let mut flavour = Flavour::Html;
     // What the chat is currently showing: an edit that repeats it is a Bot API call for nothing.
@@ -6663,6 +6716,7 @@ mod tests {
             reactor,
             rx,
             Arc::new(tokio::sync::Notify::new()),
+            Default::default(),
         ));
         tx.send(AgentEvent::Delta("let me look that up".into()))
             .unwrap();
@@ -9782,6 +9836,66 @@ allowed_chats = []
         assert_eq!(drawn.block, None, "and it is not the command block");
     }
 
+    /// `#1626`: `[gateway] tool_display` on the lane's own block. `folded` is the block this lane
+    /// has always drawn; `full` adds the arguments as its block; `hidden` draws no call and no
+    /// verdict — but the words the model said before the call still arrive, because they are the
+    /// model's, not the call's. A hidden call is still in the session.
+    #[test]
+    fn the_lane_draws_the_call_display_the_file_asks_for() {
+        let args = r#"{"path":"/w/notes.txt"}"#;
+        let hidden = {
+            let mut block =
+                Progress::default().with_display(eclipse_core::config::ToolDisplay::Hidden);
+            // The model's own words before the call: the block turns a `Delta` into `Said` when
+            // the call lands beside it, so this is the path the commentary takes.
+            block.apply(AgentEvent::Delta("checking the file".into()));
+            // The call itself draws no row — the change the block does see is the commentary
+            // turning from pending text into a line, which is the model's sentence, not the call.
+            block.apply(call_event("c1", "read_file", args));
+            assert!(
+                !block.apply(delta_event(0, "{\"path\":")),
+                "no clock line for a row that will never arrive"
+            );
+            assert!(
+                !block.apply(result_event("c1", "read_file", "2 lines", false)),
+                "and no verdict under nothing"
+            );
+            block.render(Flavour::Html)
+        };
+        assert!(!hidden.contains("Reading"), "no call row: {hidden}");
+        assert!(
+            !hidden.contains("2 lines"),
+            "and no verdict under nothing: {hidden}"
+        );
+        assert!(
+            hidden.contains("checking the file"),
+            "the commentary stays: {hidden}"
+        );
+
+        let full = {
+            let mut block =
+                Progress::default().with_display(eclipse_core::config::ToolDisplay::Full);
+            block.apply(call_event("c1", "read_file", args));
+            block.render(Flavour::Html)
+        };
+        assert!(full.contains("Reading"), "{full}");
+        assert!(
+            full.contains("\"path\""),
+            "`full` is the call plus its arguments: {full}"
+        );
+
+        // `folded` — the default — is the phrase and no arguments, exactly as before the key.
+        let folded = {
+            let mut block = Progress::default();
+            block.apply(call_event("c1", "read_file", args));
+            block.render(Flavour::Html)
+        };
+        // The phrase names the file — that is the row everyone already gets. The arguments are
+        // the JSON, and they stay off the phone until the file asks for `full`.
+        assert!(folded.contains("Reading"), "{folded}");
+        assert!(!folded.contains("\"path\""), "{folded}");
+    }
+
     /// The rule the block is written to: a call is a phrase, never its arguments as JSON.
     #[test]
     fn a_tool_call_reads_as_a_phrase_not_as_json() {
@@ -9848,6 +9962,7 @@ allowed_chats = []
             Reactor::new(lane, 1, false),
             rx,
             Arc::clone(&drew),
+            Default::default(),
         ));
 
         // The run is over with its write in flight, and the block has drawn nothing yet.

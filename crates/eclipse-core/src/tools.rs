@@ -230,6 +230,24 @@ pub struct CallScope<'a> {
     /// it — a nested row is then matchable by `approvals::decision_for` on resume, which otherwise
     /// looks for `""` and finds nothing. A tool that makes a call of its own leaves this `None`.
     pub call_id: Option<&'a str>,
+    /// `#1639`: what this call was granted, and who paid for it.
+    pub authority: Authority<'a>,
+}
+
+/// What a call may do without asking again, and by whose leave (`#1639`).
+///
+/// Two different facts, kept together because they travel together: one is about **this** call (a
+/// person answered its card), the other is about the `execute_code` execution it came out of (a
+/// person answered the execution's card, which named a grant).
+#[derive(Clone, Copy, Default)]
+pub struct Authority<'a> {
+    /// This call's own approval card was answered by a **person** (`Decider::User`). A rule's
+    /// `allow` — `--yes`, `/yolo`, `[tools] execute_code = "allow"` — is not one, and a script's
+    /// licence is only ever paid for by a person (`#1639` decision 5).
+    pub person: bool,
+    /// The licence the execution this call came out of holds. `None` outside a script, and inside
+    /// one that ran without a card — where the nested calls fall back to their own policies.
+    pub licence: Option<crate::tools_compose::Licence<'a>>,
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
@@ -884,7 +902,11 @@ impl ToolRegistry {
                         cfg.max_output_bytes,
                         SHELL_KILL_GRACE,
                     )
-                    .with_sandbox(sandbox.clone()),
+                    .with_sandbox(sandbox.clone())
+                    // `#1639`: the grant is resolved once, here, because the card and the bridge
+                    // must never disagree about what the execution may call. Durable-state and
+                    // unknown names come back as `Dropped` and `config check` is what reports them.
+                    .with_compose(crate::tools_compose::Compose::resolve(&cfg.compose).0),
                 ),
                 execute_code,
             );
@@ -1271,6 +1293,26 @@ impl ToolRegistry {
         call_id: Option<&str>,
         run: &RunScope,
     ) -> ToolOutcome {
+        self.dispatch_authorised(name, raw_args, approver, call_id, run, Authority::default())
+            .await
+    }
+
+    /// [`dispatch_scoped`](Self::dispatch_scoped) for a call that arrives with a licence (`#1639`).
+    ///
+    /// The only difference from a model's own call is the gate: a tool the enclosing execution's
+    /// grant already names is not asked about again — that single card is the feature — while a
+    /// tool outside it falls through to its own policy, which for a script means the bridge's
+    /// refusal. Everything else — `[tools] disabled`, `deny`, the hooks, the checkpoints, the
+    /// output cap — is the same funnel, unchanged.
+    pub async fn dispatch_authorised(
+        &self,
+        name: &str,
+        raw_args: &str,
+        approver: &dyn Approver,
+        call_id: Option<&str>,
+        run: &RunScope,
+        authority: Authority<'_>,
+    ) -> ToolOutcome {
         let Some(entry) = self.tools.get(name) else {
             return ToolOutcome::unusable(format!("unknown tool `{name}`"));
         };
@@ -1305,37 +1347,53 @@ impl ToolRegistry {
                 .after(name, &args, ToolOutcome::err(reason), call_id)
                 .await;
         }
+        // `#1639`: whether a **person** answered this call's own card. A licence for a script is
+        // only ever spent by one, so the fact has to reach `execute_code` through the scope.
+        let mut person = false;
         if entry.policy == Policy::Ask && entry.tool.needs_approval_scoped(&args, run) {
-            let summary = entry.tool.describe_call_scoped(&args, run);
-            // `#1112`: the gate gets the state a ruling needs, from the tool that owns the root.
-            let pending = crate::approvals::Pending::new(
-                call_id.unwrap_or_default(),
-                name,
-                summary.clone(),
-                // `#1461`: the row a resumed run replays carries the **coerced** arguments, which
-                // is the promise `Pending::args` makes — "the arguments as the call will run".
-                serde_json::to_string(&args).unwrap_or_else(|_| raw_args.to_string()),
-            )
-            .with_facts(entry.tool.facts(&args));
-            let answered = approver.answer(&pending).await;
-            match answered.decision {
-                crate::approvals::Decision::Allow => {}
-                crate::approvals::Decision::Deny(reason) => {
-                    // `#825`: the sentence names the decider. A judge's refusal used to reach the
-                    // model as the person's, and the model repeated that to the person.
-                    return ToolOutcome::err(crate::approvals::declined(
-                        name,
-                        answered.by,
-                        &reason,
-                    ));
-                }
-                crate::approvals::Decision::Defer => {
-                    // Not run, and not answered: the caller records the call and stops the turn.
-                    // Returning a normal result here would tell the model the tool ran or failed,
-                    // which is the one thing nobody knows yet.
-                    return ToolOutcome::awaiting(format!(
-                        "`{name}` is not approved yet; the call is waiting for an answer"
-                    ));
+            // `#1639`: a licence the execution already paid for covers this call. Asking again is
+            // exactly the per-call tax the licence exists to remove — and the card named this
+            // tool, so the person has seen what it may do.
+            let covered = authority
+                .licence
+                .is_some_and(|licence| licence.refusal(name, &args).is_none());
+            if !covered {
+                let summary = entry.tool.describe_call_scoped(&args, run);
+                // `#1112`: the gate gets the state a ruling needs, from the tool that owns the root.
+                let pending = crate::approvals::Pending::new(
+                    call_id.unwrap_or_default(),
+                    name,
+                    summary.clone(),
+                    // `#1461`: the row a resumed run replays carries the **coerced** arguments, which
+                    // is the promise `Pending::args` makes — "the arguments as the call will run".
+                    serde_json::to_string(&args).unwrap_or_else(|_| raw_args.to_string()),
+                )
+                .with_facts(entry.tool.facts(&args));
+                let answered = approver.answer(&pending).await;
+                match answered.decision {
+                    crate::approvals::Decision::Allow => {
+                        // `#1639`: a **person's** `Allow` is what a script's licence is spent by.
+                        // A rule's `allow` (`--yes`, `/yolo`) is not one, so it buys the script
+                        // nothing — that is decision 5, and it is why the decider travels here.
+                        person = answered.by == crate::approvals::Decider::User;
+                    }
+                    crate::approvals::Decision::Deny(reason) => {
+                        // `#825`: the sentence names the decider. A judge's refusal used to reach the
+                        // model as the person's, and the model repeated that to the person.
+                        return ToolOutcome::err(crate::approvals::declined(
+                            name,
+                            answered.by,
+                            &reason,
+                        ));
+                    }
+                    crate::approvals::Decision::Defer => {
+                        // Not run, and not answered: the caller records the call and stops the turn.
+                        // Returning a normal result here would tell the model the tool ran or failed,
+                        // which is the one thing nobody knows yet.
+                        return ToolOutcome::awaiting(format!(
+                            "`{name}` is not approved yet; the call is waiting for an answer"
+                        ));
+                    }
                 }
             }
         }
@@ -1350,6 +1408,12 @@ impl ToolRegistry {
             run,
             registry: self,
             call_id,
+            // `#1639`: this call's own fact, and the licence it inherited — a nested
+            // `execute_code` keeps the licence the outer execution paid for.
+            authority: Authority {
+                person,
+                licence: authority.licence,
+            },
         };
         let outcome = match entry.tool.call_output(args.clone(), &scope).await {
             Ok(out) => ToolOutcome::ok_with(out.text, out.images),
@@ -3451,6 +3515,144 @@ mod tests {
         let mut r = ToolRegistry::new(64);
         r.register(Arc::new(Echo), policy);
         r
+    }
+
+    /// A tool that answers to a name `[tools] compose` grants, and records whether the person
+    /// themselves answered its card (`#1639`).
+    struct Named {
+        name: &'static str,
+        person: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "named"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn call(&self, _: Value) -> Result<String, ToolError> {
+            Ok("ok".to_string())
+        }
+        async fn call_scoped(&self, _: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
+            self.person.store(scope.authority.person, Ordering::SeqCst);
+            Ok("ok".to_string())
+        }
+    }
+
+    /// `#1639`: the execution's card is the only one. A tool the grant names is not put in front of
+    /// the person a second time — that per-call prompt is exactly what the licence removes — while
+    /// the same call without a licence still asks, which is the model's own path and unchanged.
+    #[tokio::test]
+    async fn a_call_covered_by_the_executions_licence_is_not_asked_about_again() {
+        let compose = crate::tools_compose::Compose::default_safe();
+        let licence = crate::tools_compose::Licence { compose: &compose };
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r = ToolRegistry::new(64);
+        r.register(
+            Arc::new(Named {
+                name: "read_file",
+                person: seen.clone(),
+            }),
+            Policy::Ask,
+        );
+        let cards = CountingApprover(AtomicUsize::new(0), true);
+        let run = RunScope::default();
+
+        let alone = r
+            .dispatch_scoped("read_file", "{}", &cards, None, &run)
+            .await;
+        assert!(!alone.is_error, "{}", alone.output);
+        assert_eq!(cards.0.load(Ordering::SeqCst), 1, "a plain call is asked");
+        assert!(seen.load(Ordering::SeqCst), "and a person answered it");
+
+        let covered = r
+            .dispatch_authorised(
+                "read_file",
+                "{}",
+                &cards,
+                None,
+                &run,
+                Authority {
+                    person: false,
+                    licence: Some(licence),
+                },
+            )
+            .await;
+        assert!(!covered.is_error, "{}", covered.output);
+        assert_eq!(
+            cards.0.load(Ordering::SeqCst),
+            1,
+            "the licence covered it: one card for the execution, none for the call"
+        );
+        assert!(
+            !seen.load(Ordering::SeqCst),
+            "a licensed call was not answered by anyone, and must not claim it was"
+        );
+    }
+
+    /// A licence says what it covers: a tool outside the grant is still gated, so the grant cannot
+    /// silently become "everything this execution can reach".
+    #[tokio::test]
+    async fn a_call_outside_the_licence_is_still_asked_about() {
+        let compose = crate::tools_compose::Compose::default_safe();
+        let licence = crate::tools_compose::Licence { compose: &compose };
+        let mut r = ToolRegistry::new(64);
+        r.register(
+            Arc::new(Named {
+                name: "web_search",
+                person: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            Policy::Ask,
+        );
+        let cards = CountingApprover(AtomicUsize::new(0), true);
+        let out = r
+            .dispatch_authorised(
+                "web_search",
+                "{}",
+                &cards,
+                None,
+                &RunScope::default(),
+                Authority {
+                    person: false,
+                    licence: Some(licence),
+                },
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(
+            cards.0.load(Ordering::SeqCst),
+            1,
+            "`web_search` is not in the default grant, so it is asked about"
+        );
+    }
+
+    /// `#1639` decision 5: a **rule's** `allow` is not a licence. `--yes`, `/yolo` and a
+    /// `Policy::Allow` all run the call without a person, so nothing may claim a person answered.
+    #[tokio::test]
+    async fn a_rules_allow_is_not_a_persons_allow() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut r = ToolRegistry::new(64);
+        r.register(
+            Arc::new(Named {
+                name: "read_file",
+                person: seen.clone(),
+            }),
+            Policy::Ask,
+        );
+        // `AllowAll` answers with `Decider::Policy` — the rule, not the person.
+        let out = r
+            .dispatch_scoped("read_file", "{}", &AllowAll, None, &RunScope::default())
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !seen.load(Ordering::SeqCst),
+            "an auto-approval is a rule's yes, and a rule's yes buys a script no licence"
+        );
     }
 
     /// What the model actually reads. `dispatch` hands the whole output on (`#414`: the redaction
