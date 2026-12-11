@@ -192,7 +192,132 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_config_version(cfg, env, &mut found);
     check_context_rail(cfg, &mut found);
     check_judge(cfg, env, &mut found);
+    check_formatters(cfg, &mut found);
+    check_lsp(cfg, &mut found);
     found
+}
+
+/// The language servers a run could reach (`#1621`).
+///
+/// Three states, one line each: **found** (on `PATH`, with the extensions it answers for),
+/// **absent** (not on `PATH` — and nothing is ever installed, so it stays absent until a person
+/// puts it there), and **broken** (it started and did not finish the handshake, or would not start
+/// at all, this session — with the one timeout it cost). The broken set is process-wide because the
+/// clients are: a dashboard that has been up for an hour knows more than a one-shot CLI does, and
+/// this reads whichever of the two is true.
+fn check_lsp(cfg: &Config, found: &mut Vec<Finding>) {
+    let lsp = &cfg.lsp;
+    if !lsp.enabled {
+        found.push(Finding::new(
+            Level::Note,
+            "lsp",
+            "lsp: off ([lsp] enabled = false), so no language server runs and no edit waits for one",
+        ));
+        return;
+    }
+    if lsp.server.is_empty() {
+        found.push(Finding::new(
+            Level::Warn,
+            "lsp",
+            "lsp: enabled with no [[lsp.server]] declared, so no edit is checked — nothing is ever installed for you",
+        ));
+        return;
+    }
+    for server in &lsp.server {
+        let extensions: Vec<&str> = server.extensions.iter().map(String::as_str).collect();
+        let program = server.program().unwrap_or("?");
+        let (level, detail) = match crate::lsp::program_on_path(program) {
+            Some(path) => (
+                Level::Note,
+                format!(
+                    "lsp: `{}` found at {} for {}",
+                    server.name,
+                    path.display(),
+                    extensions.join(" ")
+                ),
+            ),
+            None => (
+                Level::Warn,
+                format!(
+                    "lsp: `{}` absent from PATH ({program}) for {} — nothing is ever installed, so \
+                     it costs one {} ms timeout per session",
+                    server.name,
+                    extensions.join(" "),
+                    lsp.wait_timeout
+                ),
+            ),
+        };
+        found.push(Finding::new(level, "lsp", detail));
+    }
+    for (key, broken) in crate::lsp::registry::global().broken() {
+        found.push(Finding::new(
+            Level::Warn,
+            "lsp",
+            format!(
+                "lsp: {} is broken this session ({}) after one {:.1} s timeout; it is not retried{}",
+                key,
+                broken.why,
+                broken.cost.as_secs_f64(),
+                if cfg.lsp.broken_retry_seconds == 0 {
+                    String::new()
+                } else {
+                    format!(" for {} s", cfg.lsp.broken_retry_seconds)
+                }
+            ),
+        ));
+    }
+}
+
+/// The formatter binaries a write can reach, in one line (`#1619`).
+///
+/// A read of `PATH` and nothing else: no project, no detection, nothing installed. When an edit
+/// lands unformatted the question is always "is there a formatter here at all", and a person who
+/// has to guess that from the tool's own sentence is being asked to debug a `PATH` they cannot see.
+const FORMATTERS: &[&str] = &[
+    "rustfmt",
+    "prettier",
+    "biome",
+    "clang-format",
+    "ruff",
+    "gofmt",
+];
+
+fn check_formatters(cfg: &Config, found: &mut Vec<Finding>) {
+    let probes: Vec<String> = FORMATTERS
+        .iter()
+        .map(|bin| match version_of(bin) {
+            Some(Some(version)) => format!("{bin} {version}"),
+            // It ran, so it is installed; `gofmt` has no `--version` and answers usage instead.
+            Some(None) => format!("{bin} present"),
+            None => format!("{bin} absent"),
+        })
+        .collect();
+    let mut line = format!("formatters: {}", probes.join(", "));
+    if cfg.tools.format == crate::format::Mode::Off {
+        line.push_str(" — but [tools] format = \"off\", so nothing formats");
+    }
+    found.push(Finding::new(Level::Note, "formatters", line));
+}
+
+/// `None` = the binary could not be run at all; `Some(None)` = it ran but named no version;
+/// `Some(Some(v))` = the version token it printed.
+fn version_of(bin: &str) -> Option<Option<String>> {
+    let output = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return Some(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    // The first token carrying a digit: `rustfmt 1.8.0-stable (…)` answers `1.8.0-stable`,
+    // `prettier 3.3.3` answers `3.3.3`, and `clang-format version 18.1.3` answers `18.1.3`.
+    Some(
+        line.split_whitespace()
+            .find(|token| token.chars().any(|c| c.is_ascii_digit()))
+            .map(str::to_string),
+    )
 }
 
 /// How many of the newest sessions the judge row reads (`#1310`). The count is evidence about a

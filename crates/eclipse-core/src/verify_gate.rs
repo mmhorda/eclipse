@@ -368,7 +368,13 @@ pub async fn gate(
 ///
 /// One file in `workspace/game/` is the project `workspace/game`. Two files in `game/` and one in
 /// the workspace root resolve to the workspace, because there is no narrower answer that is true.
-fn project_root(wrote: &[std::path::PathBuf], workspace: &Path) -> Option<std::path::PathBuf> {
+///
+/// `#1620`: `pub(crate)` because `diagnostics` asks the same question before it builds — the tool
+/// and the gate must name the same project, or a diagnostic would come from a tree nobody edited.
+pub(crate) fn project_root(
+    wrote: &[std::path::PathBuf],
+    workspace: &Path,
+) -> Option<std::path::PathBuf> {
     // `#1272`: `.` and `..` are resolved before the filter runs. `Path::starts_with` compares
     // components, so a write to `workspace/../outside/x` kept its `..` and passed a filter meant to
     // keep it out — and the gate then went looking for a recipe outside the workspace, on a write
@@ -420,7 +426,13 @@ fn normalise(path: &Path) -> PathBuf {
 ///
 /// Two halves on purpose: finding a recipe is one question, running it another, and the gate has to
 /// answer the second one (did this run write it, may this run run it) before it does.
-fn nearest(root: &Path, workspace: &Path) -> Result<Option<(PathBuf, verify::Loaded)>, String> {
+///
+/// `#1620`: `pub(crate)` for `diagnostics`, which has to find the same recipe before it can run the
+/// same `build` phase — a second lookup with its own rules would be a second answer.
+pub(crate) fn nearest(
+    root: &Path,
+    workspace: &Path,
+) -> Result<Option<(PathBuf, verify::Loaded)>, String> {
     let workspace = normalise(workspace);
     let mut at = Some(normalise(root));
     while let Some(dir) = at {
@@ -493,7 +505,7 @@ pub fn inspect(
 /// the advice `rewritten_recipe_note` hands the model, and it has to be advice it can follow
 /// (`#1514`). A recipe this process cannot read back is counted as changed, because "the same
 /// promise" is not something to assume.
-fn written_by_this_run(
+pub(crate) fn written_by_this_run(
     recipe: &Path,
     wrote: &[PathBuf],
     run_started: SystemTime,
@@ -554,12 +566,51 @@ async fn approved(
     recipe: &verify::Recipe,
     at: &Path,
 ) -> Result<(), String> {
+    ask(
+        approver,
+        recipe,
+        at,
+        card_commands(recipe, &verify::Phase::all()),
+    )
+    .await
+}
+
+/// The same card for the one phase `diagnostics` may run (`#1620`).
+///
+/// A card naming a `test` command this call will not run is a menu of things that do not happen:
+/// `#1513` is about a person consenting to what they were shown, and a `diagnostics` call shows
+/// them the build and runs the build.
+pub(crate) async fn approved_build(
+    approver: &dyn Approver,
+    recipe: &verify::Recipe,
+    at: &Path,
+) -> Result<(), String> {
+    ask(
+        approver,
+        recipe,
+        at,
+        card_commands(recipe, &[verify::Phase::Build]),
+    )
+    .await
+}
+
+fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<String> {
     let mut commands = Vec::new();
-    for phase in verify::Phase::all() {
-        for command in recipe.commands(phase) {
+    for phase in phases {
+        for command in recipe.commands(*phase) {
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
+    commands
+}
+
+/// Put `commands` on the run's own gate as one card, and run them only if it is allowed.
+async fn ask(
+    approver: &dyn Approver,
+    recipe: &verify::Recipe,
+    at: &Path,
+    commands: Vec<String>,
+) -> Result<(), String> {
     let listing = card_listing(&commands)?;
     let pending = crate::approvals::Pending::new(
         "verify-gate",

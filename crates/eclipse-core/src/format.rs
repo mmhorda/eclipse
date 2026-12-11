@@ -1,0 +1,1170 @@
+//! What formats a project's files, and what the formatter did to them (`#1619`).
+//!
+//! A run that writes Rust lands the model's own indentation, byte for byte, and the first thing
+//! that has an opinion about it is `cargo fmt` inside the gate — one red gate and a whole model
+//! round trip spent re-indenting code, with clippy's real findings never printed that round. The
+//! formatter is a local binary, ~10 ms, no model, no network, so it belongs to the *edit*: both
+//! write tools run it before they answer, and the answer says what it did.
+//!
+//! ## Three decisions worth stating
+//!
+//! **A project that never opted into a formatter must not have to opt out.** A built-in entry runs
+//! only when its *requirement* is met — a `Cargo.toml` for `rustfmt`, the dependency or a config
+//! file for `prettier`, `go.mod` for `gofmt` — never merely because the command exists on PATH. A
+//! requirement that is not met is silence, not a failure, and nothing is ever installed to satisfy
+//! one.
+//!
+//! **Resolution is argv, never a shell string.** A candidate is an array of arguments with a
+//! literal `$FILE` element, replaced in place. There is no interpolation surface: the file path is
+//! one argument, not text spliced into a command line.
+//!
+//! **A formatter never fails an edit.** Every outcome is a sentence appended to what the tool
+//! already returns; a formatter that fails leaves the bytes exactly as the model wrote them. The
+//! changed-line count is not decoration — reformatting moves the anchors the model's next `patch`
+//! depends on, so the result has to say the bytes on disk are no longer the bytes it wrote.
+//!
+//! ## The two rules a recipe's `format` command inherits (`#1272`)
+//!
+//! A project's own `format` command is *project data that runs a program*, so it gets both halves
+//! of the rule `verify_gate` earned: a `.eclipse/environment.json` this run wrote is reported and
+//! **not executed** (reusing [`crate::verify_gate::written_by_this_run`], not a second copy of the
+//! rule), and it needs the consent a typed command needs (`tools.shell`). An edit cannot raise an
+//! approval card of its own, so `ask` means the built-in table still runs — the model already asked
+//! for the write, and the table is this tool completing it — while a recipe's command does not.
+//! `deny` means nothing runs at all, and the sentence says why rather than leaving the edit looking
+//! unformatted for no stated reason.
+
+use crate::verify;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// How long one formatter may take before it is killed and the file left as written.
+///
+/// A formatter that hangs must never hold the edit lock open: `write_file` and `patch` hold one
+/// guard per path across their whole read-modify-write, so a wedged child would block every later
+/// edit of that file for the life of the process.
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `[tools] format`: whether the write tools format what they wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Built-ins by detection, and the project's own `format` command when it declares one.
+    #[default]
+    Auto,
+    /// The blunt switch: nothing formats, in any project, for any reason.
+    Off,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Off => "off",
+        }
+    }
+}
+
+/// What a formatter did, in the one shape a tool's sentence can carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// It ran and moved these lines. `lines_changed` is 0 when it rewrote bytes identically.
+    Formatted { name: String, lines_changed: usize },
+    /// No entry matches this file, or nothing's requirement is met. Silence is *not* the answer:
+    /// the model is told there is no formatter, so it stops expecting one to have run.
+    Unsupported { ext: String },
+    /// It was tried and did not succeed, so the bytes on disk are the model's own.
+    Failed { name: String, code: Option<i32> },
+    /// Something said not to run it, and the sentence says what — a denied shell, a recipe this
+    /// run wrote, a `format` command with no `$FILE`.
+    Skipped { why: String },
+    /// `[tools] format = "off"`, or the project's recipe says `format: []`. A person's own answer,
+    /// said once in the config rather than on every edit.
+    Off,
+}
+
+impl Outcome {
+    /// The parenthesis a write tool appends to its sentence; `None` when there is nothing to say.
+    pub fn note(&self) -> Option<String> {
+        Some(match self {
+            Outcome::Formatted {
+                name,
+                lines_changed,
+            } => format!(
+                "({name}: {lines_changed} line{} changed)",
+                if *lines_changed == 1 { "" } else { "s" }
+            ),
+            Outcome::Unsupported { ext } if ext.is_empty() => {
+                "(no formatter for this file type)".to_string()
+            }
+            Outcome::Unsupported { ext } => format!("(no formatter for {ext})"),
+            Outcome::Failed {
+                name,
+                code: Some(code),
+            } => {
+                format!("({name} exited {code}; file left as written)")
+            }
+            Outcome::Failed { name, code: None } => {
+                format!("({name} could not be run; file left as written)")
+            }
+            Outcome::Skipped { why } => format!("({why})"),
+            Outcome::Off => return None,
+        })
+    }
+}
+
+/// One way of formatting a file: a program name, its argv with `$FILE` already replaced, and
+/// whether it came from the project's recipe (project data, so it needs consent) rather than from
+/// the built-in table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub from_recipe: bool,
+}
+
+impl Candidate {
+    /// The command, with the child's environment scrubbed exactly as a recipe command's is
+    /// (`#1378`, `#1515`): a formatter needs `PATH`, and a toolchain in `CARGO_HOME` or
+    /// `RUSTUP_HOME` needs the variables the project declared, never this process's keys.
+    pub fn command(&self, root: &Path, recipe: &verify::Recipe) -> Command {
+        // `argv[0]` is the program — an absolute path when the project named one — and `name` is
+        // only what the sentence calls it.
+        let mut cmd = Command::new(self.argv.first().map(String::as_str).unwrap_or(&self.name));
+        cmd.args(self.argv.iter().skip(1)).current_dir(root);
+        crate::childenv::scrub(&mut cmd);
+        verify::pass_env(&mut cmd, &recipe.env);
+        cmd
+    }
+}
+
+/// What makes a built-in entry eligible: the project's own evidence that it wants this formatter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    /// A `Cargo.toml` found walking up from the file.
+    CargoToml,
+    /// `prettier` in the nearest `package.json`'s dependencies, or a prettier config beside it.
+    Prettier,
+    /// A `biome.json` or `biome.jsonc` walking up.
+    Biome,
+    /// A `.clang-format` walking up.
+    ClangFormat,
+    /// A Ruff config, or `[tool.ruff]` in `pyproject.toml`.
+    Ruff,
+    /// A `go.mod` walking up.
+    GoMod,
+}
+
+/// The built-in table: the file extensions an entry claims, its argv, and what has to be true
+/// before it runs.
+///
+/// Order is the fallback order. `prettier` before `biome` because a project that has both has a
+/// preference and it is the one it configured first; a command that exits non-zero falls through
+/// to the next entry, and the sentence names the one that failed.
+const BUILTINS: &[(&[&str], &[&str], &str, Needs)] = &[
+    (
+        &[".rs"],
+        &["rustfmt", "--edition", "2021", "$FILE"],
+        "rustfmt",
+        Needs::CargoToml,
+    ),
+    (
+        &[
+            ".js", ".jsx", ".ts", ".tsx", ".json", ".css", ".scss", ".md", ".yaml", ".yml", ".html",
+        ],
+        &["prettier", "--write", "$FILE"],
+        "prettier",
+        Needs::Prettier,
+    ),
+    (
+        &[
+            ".js", ".jsx", ".ts", ".tsx", ".json", ".css", ".scss", ".md", ".yaml", ".yml", ".html",
+        ],
+        &["biome", "format", "--write", "$FILE"],
+        "biome",
+        Needs::Biome,
+    ),
+    (
+        &[".c", ".h", ".cc", ".cpp", ".hpp"],
+        &["clang-format", "-i", "$FILE"],
+        "clang-format",
+        Needs::ClangFormat,
+    ),
+    (&[".py"], &["ruff", "format", "$FILE"], "ruff", Needs::Ruff),
+    (&[".go"], &["gofmt", "-w", "$FILE"], "gofmt", Needs::GoMod),
+];
+
+/// The literal argument a file path replaces. An argv without it is a config error, not a command
+/// to run with the path appended somewhere the project did not ask for it.
+pub const FILE: &str = "$FILE";
+
+/// Resolve what formats `path`, in the project rooted at `root`.
+///
+/// `None` = nothing to run: no entry claims the extension, no requirement is met, the recipe turned
+/// formatting off, or there is no `$FILE` in the recipe's command. The first candidate is what
+/// [`run`] would try first; [`candidates`] is the whole fallback chain.
+pub fn resolve(root: &Path, recipe: &verify::Recipe, path: &Path) -> Option<Command> {
+    let first = candidates(root, recipe, path).into_iter().next()?;
+    Some(first.command(root, recipe))
+}
+
+/// Every candidate for `path`, in the order they would be tried.
+pub fn candidates(root: &Path, recipe: &verify::Recipe, path: &Path) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    if let Some(argv) = &recipe.format {
+        // `format: ["rustfmt", "$FILE"]` is one argv. Present and empty is the project's opt-out,
+        // which beats the table below; present without `$FILE` is a config error the caller names.
+        if argv.is_empty() {
+            return out;
+        }
+        if let Some(argv) = substitute(argv, path) {
+            out.push(Candidate {
+                name: program(argv[0].as_str()),
+                argv,
+                from_recipe: true,
+            });
+        }
+        return out;
+    }
+    let ext = extension(path);
+    for (exts, argv, name, needs) in BUILTINS {
+        if !exts.contains(&ext.as_str()) || !met(*needs, root, path) {
+            continue;
+        }
+        if let Some(argv) = substitute(argv, path) {
+            out.push(Candidate {
+                name: (*name).to_string(),
+                argv,
+                from_recipe: false,
+            });
+        }
+    }
+    out
+}
+
+/// The argv with every `$FILE` replaced by the file's absolute path.
+///
+/// `None` when the argv is empty or names no `$FILE` at all: running a formatter on the wrong
+/// subject is worse than not running one.
+fn substitute<S: AsRef<str>>(argv: &[S], path: &Path) -> Option<Vec<String>> {
+    if argv.is_empty() || !argv.iter().any(|arg| arg.as_ref().contains(FILE)) {
+        return None;
+    }
+    let file = path.to_string_lossy().into_owned();
+    Some(
+        argv.iter()
+            .map(|arg| arg.as_ref().replace(FILE, &file))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The formatter's own name, from argv[0]: `/usr/local/bin/prettier` answers `prettier`.
+fn program(argv: &str) -> String {
+    Path::new(argv)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| argv.to_string())
+}
+
+/// `.rs` from `src/lib.rs`; empty for a file with no extension.
+fn extension(path: &Path) -> String {
+    path.extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
+}
+
+/// Whether the project shows the evidence this entry needs. Every check walks up from the file, so
+/// a project's root is found from any depth.
+fn met(needs: Needs, root: &Path, path: &Path) -> bool {
+    let dirs = walk_up(path, root);
+    match needs {
+        Needs::CargoToml => dirs.iter().any(|dir| dir.join("Cargo.toml").is_file()),
+        Needs::Biome => dirs
+            .iter()
+            .any(|dir| dir.join("biome.json").is_file() || dir.join("biome.jsonc").is_file()),
+        Needs::ClangFormat => dirs.iter().any(|dir| dir.join(".clang-format").is_file()),
+        Needs::GoMod => dirs.iter().any(|dir| dir.join("go.mod").is_file()),
+        Needs::Ruff => dirs.iter().any(|dir| {
+            dir.join("ruff.toml").is_file()
+                || dir.join(".ruff.toml").is_file()
+                || std::fs::read_to_string(dir.join("pyproject.toml"))
+                    .map(|text| text.contains("[tool.ruff"))
+                    .unwrap_or(false)
+        }),
+        Needs::Prettier => dirs.iter().any(|dir| {
+            PRETTIER_CONFIGS.iter().any(|name| dir.join(name).is_file())
+                || std::fs::read_to_string(dir.join("package.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .map(|json| {
+                        ["dependencies", "devDependencies", "peerDependencies"]
+                            .iter()
+                            .any(|table| json.get(*table).and_then(|t| t.get("prettier")).is_some())
+                    })
+                    .unwrap_or(false)
+        }),
+    }
+}
+
+/// The files that are themselves a project saying "prettier formats this tree".
+const PRETTIER_CONFIGS: &[&str] = &[
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.json5",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.toml",
+    ".prettierrc.js",
+    ".prettierrc.cjs",
+    ".prettierrc.mjs",
+    "prettier.config.js",
+    "prettier.config.cjs",
+    "prettier.config.mjs",
+    "prettier.config.ts",
+];
+
+/// The directories to look in, from the file's own directory up to the project root.
+///
+/// Bounded at `root` on purpose: a `Cargo.toml` in `/tmp` when the workspace is a `tempfile::TempDir`
+/// is somebody else's project, and a formatter chosen from outside the project the edit belongs to
+/// is a surprise, not a detection.
+fn walk_up(path: &Path, root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        dirs.push(current.to_path_buf());
+        if current == root {
+            break;
+        }
+        dir = current.parent();
+    }
+    // A file outside `root` (a scripts directory is the one way) still resolves against its own
+    // neighbourhood rather than nothing at all.
+    if dirs.is_empty() {
+        if let Some(parent) = path.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// Run the first candidate that succeeds, bounded by [`TIMEOUT`].
+///
+/// A non-zero exit falls through to the next candidate and is remembered: when every candidate
+/// fails, the sentence names the last one that did. A failed formatter never leaves the file
+/// changed — the bytes are read first and written back on failure, because "exits non-zero" and
+/// "touched nothing" are not the same claim and only one of them is worth making.
+pub async fn run(
+    root: &Path,
+    recipe: &verify::Recipe,
+    path: &Path,
+    candidates: &[Candidate],
+) -> Outcome {
+    let before = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Outcome::Skipped {
+                why: format!(
+                    "{}: could not be read back ({e}), so nothing was formatted",
+                    path.display()
+                ),
+            }
+        }
+    };
+    let mut failed: Option<Outcome> = None;
+    for candidate in candidates {
+        let mut cmd = tokio::process::Command::from(candidate.command(root, recipe));
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let spawned = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                // Not installed, not executable, not on the scrubbed PATH: this entry did not
+                // happen, and the next one might.
+                failed = Some(Outcome::Failed {
+                    name: candidate.name.clone(),
+                    code: None,
+                });
+                continue;
+            }
+        };
+        match tokio::time::timeout(TIMEOUT, spawned.wait_with_output()).await {
+            Ok(Ok(status)) if status.status.success() => {
+                let after = tokio::fs::read(path).await.unwrap_or_default();
+                let lines_changed = lines_changed(
+                    &String::from_utf8_lossy(&before),
+                    &String::from_utf8_lossy(&after),
+                );
+                return Outcome::Formatted {
+                    name: candidate.name.clone(),
+                    lines_changed,
+                };
+            }
+            Ok(Ok(status)) => {
+                // The bytes it may have half-written are the model's again.
+                let _ = tokio::fs::write(path, &before).await;
+                failed = Some(Outcome::Failed {
+                    name: candidate.name.clone(),
+                    code: status.status.code(),
+                });
+            }
+            // The timeout drops the child, and `kill_on_drop` is what makes that a kill.
+            _ => {
+                let _ = tokio::fs::write(path, &before).await;
+                failed = Some(Outcome::Failed {
+                    name: candidate.name.clone(),
+                    code: None,
+                });
+            }
+        }
+    }
+    failed.unwrap_or(Outcome::Unsupported {
+        ext: extension(path),
+    })
+}
+
+/// How many lines differ between two versions of a file.
+///
+/// Line-by-line when the counts match — the case that matters is a formatter that only re-indents,
+/// and there the answer is exactly the number of lines it touched. When the counts differ, a
+/// common prefix and suffix are trimmed first and the rest is the count. No diff crate: the repo
+/// has `regex-automata` and `serde_json`, not a similarity library, and this is not a patch.
+pub fn lines_changed(before: &str, after: &str) -> usize {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    if a.len() == b.len() {
+        return a
+            .iter()
+            .zip(&b)
+            .filter(|(left, right)| left != right)
+            .count();
+    }
+    let mut head = 0;
+    while head < a.len() && head < b.len() && a[head] == b[head] {
+        head += 1;
+    }
+    let mut tail = 0;
+    while tail < a.len() - head
+        && tail < b.len() - head
+        && a[a.len() - 1 - tail] == b[b.len() - 1 - tail]
+    {
+        tail += 1;
+    }
+    (a.len() - head - tail).max(b.len() - head - tail)
+}
+
+/// Which paths this process's write tools have written, and when it started.
+///
+/// The rule a recipe's `format` command inherits (`#1272`) needs to know whether *this run* wrote
+/// the recipe, and a tool call has no way to ask the runtime that accumulated `wrote`. This is the
+/// smallest honest answer: the write tools record what they wrote, and the process's first write is
+/// the moment the run began. It is deliberately conservative — a recipe file written by another
+/// process since this one started counts as this run's, which can only ever mean "do not run its
+/// command".
+#[derive(Clone)]
+pub struct Ledger(Arc<Inner>);
+
+struct Inner {
+    began: SystemTime,
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+static PROCESS: LazyLock<Arc<Inner>> = LazyLock::new(|| {
+    Arc::new(Inner {
+        began: SystemTime::now(),
+        paths: Mutex::new(Vec::new()),
+    })
+});
+
+impl Ledger {
+    /// A ledger that began at `began`, for a caller that knows better than the process does.
+    pub fn new(began: SystemTime) -> Self {
+        Ledger(Arc::new(Inner {
+            began,
+            paths: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// The one ledger in this process.
+    pub fn process() -> Self {
+        Ledger(PROCESS.clone())
+    }
+
+    pub fn record(&self, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut paths = self.0.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    pub fn wrote(&self) -> Vec<PathBuf> {
+        self.0
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn began(&self) -> SystemTime {
+        self.0.began
+    }
+}
+
+/// The formatter, as a write tool holds it: the mode from `[tools] format`, the consent the run's
+/// `shell` policy grants, and the ledger that says what this run wrote.
+#[derive(Clone)]
+pub struct Step {
+    mode: Mode,
+    consent: crate::verify_gate::Consent,
+    ledger: Ledger,
+}
+
+/// What a write tool gets with no configuration at all — a `WriteFile::new` in a test, or a
+/// narrowed registry: built-ins by detection, and no shell policy to consult.
+impl Default for Step {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            consent: crate::verify_gate::Consent::Granted,
+            ledger: Ledger::process(),
+        }
+    }
+}
+
+impl Step {
+    pub fn new(mode: Mode, consent: crate::verify_gate::Consent, ledger: Ledger) -> Self {
+        Self {
+            mode,
+            consent,
+            ledger,
+        }
+    }
+
+    /// The step a run's `[tools]` table describes.
+    pub fn from_config(cfg: &crate::config::ToolsConfig) -> Self {
+        let shell = Some((cfg.shell, cfg.disabled.iter().any(|name| name == "shell")));
+        Self::new(
+            cfg.format,
+            crate::verify_gate::consent(shell),
+            Ledger::process(),
+        )
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Record that this process wrote `path` — before the format step, so a run that just wrote the
+    /// recipe cannot have its `format` command executed this turn.
+    pub fn record(&self, path: &Path) {
+        self.ledger.record(path);
+    }
+
+    /// Format `path` after `written` landed there, inside the caller's edit lock. Never fails: every
+    /// answer is an [`Outcome`] and the edit is already on disk either way.
+    pub async fn apply(
+        &self,
+        root: &Path,
+        loaded: Option<&verify::Loaded>,
+        path: &Path,
+    ) -> Outcome {
+        if self.mode == Mode::Off {
+            return Outcome::Off;
+        }
+        // `deny` is a person saying no program runs on their behalf; an edit is not the place to
+        // argue with it. `ask` is the default, and an edit cannot raise a card — so the built-in
+        // table (this tool completing its own write) still runs and a recipe's command does not.
+        let can_run_recipe = match self.consent {
+            crate::verify_gate::Consent::Granted => true,
+            crate::verify_gate::Consent::Ask => false,
+            crate::verify_gate::Consent::Refused => {
+                return Outcome::Skipped {
+                    why: "formatting skipped: `tools.shell` is deny".to_string(),
+                }
+            }
+        };
+        let no_recipe = verify::Recipe::default();
+        let recipe = loaded.map(|loaded| &loaded.recipe).unwrap_or(&no_recipe);
+        if let Some(loaded) = loaded {
+            if let Some(argv) = &recipe.format {
+                if argv.is_empty() {
+                    // The project's own opt-out: `format: []` beats the table.
+                    return Outcome::Off;
+                }
+                // `#1272`, reused rather than restated: the run that wrote the exam does not get
+                // to sit it, and a command it just wrote is not a command it may run.
+                if crate::verify_gate::written_by_this_run(
+                    &loaded.path,
+                    &self.ledger.wrote(),
+                    self.ledger.began(),
+                    None,
+                ) {
+                    return Outcome::Skipped {
+                        why: format!(
+                            "formatting skipped: this run wrote {}, so its `format` command was \
+                             not run",
+                            loaded.path.display()
+                        ),
+                    };
+                }
+                if !argv.iter().any(|arg| arg.contains(FILE)) {
+                    return Outcome::Skipped {
+                        why: format!(
+                            "formatting skipped: {} declares a `format` command with no `{FILE}`, \
+                             so nothing knew what to format",
+                            loaded.path.display()
+                        ),
+                    };
+                }
+            }
+        }
+        let mut found = candidates(root, recipe, path);
+        if !can_run_recipe {
+            found.retain(|candidate| !candidate.from_recipe);
+            if found.is_empty() {
+                return Outcome::Skipped {
+                    why: "formatting skipped: the project's `format` command needs an approval an \
+                          edit cannot ask for (`tools.shell` is ask)"
+                        .to_string(),
+                };
+            }
+        }
+        if found.is_empty() {
+            return Outcome::Unsupported {
+                ext: extension(path),
+            };
+        }
+        run(root, recipe, path, &found).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify_gate::Consent;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A recipe that declares `format` — or one that declares nothing, which is every project
+    /// written before `#1619`.
+    fn recipe(format: Option<&[&str]>) -> verify::Recipe {
+        verify::Recipe {
+            format: format.map(|argv| argv.iter().map(|a| (*a).to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn project(dir: &Path) {
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    }
+
+    /// An executable fake formatter. It is a shell script rather than a stub because the thing
+    /// under test is a child process: `$FILE` really has to arrive, and the file really has to be
+    /// the one it rewrites.
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    /// A run that began *after* the project's recipe was written, so the recipe on disk is not "a
+    /// recipe this run wrote" — the state every real run is in, and the one a `tempfile` cannot
+    /// produce with the process-wide ledger.
+    fn after_the_recipe() -> Ledger {
+        Ledger::new(SystemTime::now() + Duration::from_secs(3600))
+    }
+
+    /// `.eclipse/environment.json` for `dir`, loaded the way a write tool loads it.
+    fn project_with_recipe(dir: &Path, recipe_json: &str) -> verify::Loaded {
+        let eclipse = dir.join(".eclipse");
+        fs::create_dir_all(&eclipse).unwrap();
+        fs::write(
+            eclipse.join("environment.json"),
+            format!("{{\"version\": 1, \"recipe\": {recipe_json}}}"),
+        )
+        .unwrap();
+        verify::resolve_in(dir, None)
+            .expect("the recipe parses")
+            .expect("the project declares one")
+    }
+
+    #[test]
+    fn rustfmt_needs_a_cargo_toml_found_walking_up_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("app/src");
+        fs::create_dir_all(&src).unwrap();
+        let file = src.join("lib.rs");
+        fs::write(&file, "fn main(){}\n").unwrap();
+        let recipe = recipe(None);
+
+        assert!(
+            resolve(dir.path(), &recipe, &file).is_none(),
+            "a `.rs` file nobody opted into formatting has no formatter"
+        );
+        project(&dir.path().join("app"));
+        let cmd = resolve(dir.path(), &recipe, &file).expect("a Cargo.toml above the file");
+        assert_eq!(cmd.get_program(), "rustfmt");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "--edition");
+        assert_eq!(args[1], "2021");
+        assert_eq!(
+            args[2],
+            file.to_string_lossy(),
+            "`$FILE` is replaced in place, as one argument: {args:?}"
+        );
+    }
+
+    #[test]
+    fn prettier_needs_the_dependency_or_its_own_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app/main.ts");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "const x = 1;\n").unwrap();
+        let recipe = recipe(None);
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+
+        fs::write(
+            dir.path().join("package.json"),
+            "{\"devDependencies\": {\"prettier\": \"^3.0.0\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(dir.path(), &recipe, &file).unwrap().get_program(),
+            "prettier",
+            "the dependency is the project saying it wants prettier"
+        );
+
+        // The other half: a config file, with no dependency entry at all.
+        let bare = tempfile::tempdir().unwrap();
+        let file = bare.path().join("main.css");
+        fs::write(&file, "a{color:red}\n").unwrap();
+        assert!(resolve(bare.path(), &recipe, &file).is_none());
+        fs::write(bare.path().join(".prettierrc.json"), "{}").unwrap();
+        assert_eq!(
+            resolve(bare.path(), &recipe, &file).unwrap().get_program(),
+            "prettier"
+        );
+    }
+
+    #[test]
+    fn biome_needs_a_biome_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/app.tsx");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "export const x = 1\n").unwrap();
+        let recipe = recipe(None);
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+        fs::write(dir.path().join("biome.jsonc"), "{}").unwrap();
+        let found = candidates(dir.path(), &recipe, &file);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "biome");
+        assert_eq!(found[0].argv[1..3], ["format", "--write"]);
+    }
+
+    #[test]
+    fn clang_format_needs_a_clang_format_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/x.cpp");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "int main(){}\n").unwrap();
+        let recipe = recipe(None);
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+        fs::write(dir.path().join(".clang-format"), "BasedOnStyle: LLVM\n").unwrap();
+        assert_eq!(
+            resolve(dir.path(), &recipe, &file).unwrap().get_program(),
+            "clang-format"
+        );
+    }
+
+    #[test]
+    fn ruff_needs_a_ruff_config_or_a_pyproject_declaration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool/x.py");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x=1\n").unwrap();
+        let recipe = recipe(None);
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+
+        // A declaration with nothing in the section is still a declaration.
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"x\"\n\n[tool.ruff]\nline-length = 88\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(dir.path(), &recipe, &file).unwrap().get_program(),
+            "ruff",
+            "`[tool.ruff]` in pyproject.toml is the project opting in"
+        );
+
+        // And a ruff.toml of its own, without a pyproject at all.
+        let bare = tempfile::tempdir().unwrap();
+        let file = bare.path().join("x.py");
+        fs::write(&file, "x=1\n").unwrap();
+        assert!(resolve(bare.path(), &recipe, &file).is_none());
+        fs::write(bare.path().join("ruff.toml"), "line-length = 88\n").unwrap();
+        assert_eq!(
+            resolve(bare.path(), &recipe, &file).unwrap().get_program(),
+            "ruff"
+        );
+    }
+
+    #[test]
+    fn gofmt_needs_a_go_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cmd/x.go");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "package main\n").unwrap();
+        let recipe = recipe(None);
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+        fs::write(dir.path().join("go.mod"), "module x\n").unwrap();
+        assert_eq!(
+            resolve(dir.path(), &recipe, &file).unwrap().get_program(),
+            "gofmt"
+        );
+    }
+
+    /// The rule the issue states as a requirement: a project that never opted into a formatter
+    /// must not have to opt out. Silence in resolution, and a sentence that says there is none.
+    #[test]
+    fn an_unmet_requirement_is_silence_and_the_sentence_says_no_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let rust = dir.path().join("notes/lib.rs");
+        fs::create_dir_all(rust.parent().unwrap()).unwrap();
+        fs::write(&rust, "fn main(){}\n").unwrap();
+        let recipe = recipe(None);
+        assert!(candidates(dir.path(), &recipe, &rust).is_empty());
+        let note = Outcome::Unsupported {
+            ext: extension(&rust),
+        }
+        .note()
+        .unwrap();
+        assert_eq!(note, "(no formatter for .rs)");
+
+        let readme = dir.path().join("README.md");
+        assert_eq!(extension(&readme), ".md");
+        assert_eq!(
+            Outcome::Unsupported {
+                ext: extension(&readme)
+            }
+            .note()
+            .unwrap(),
+            "(no formatter for .md)"
+        );
+        let bare = dir.path().join("Makefile");
+        assert!(extension(&bare).is_empty());
+        assert_eq!(
+            Outcome::Unsupported {
+                ext: extension(&bare)
+            }
+            .note()
+            .unwrap(),
+            "(no formatter for this file type)"
+        );
+    }
+
+    #[test]
+    fn a_recipe_format_command_beats_the_built_in_table() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path());
+        let file = dir.path().join("src/lib.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        let found = candidates(
+            dir.path(),
+            &recipe(Some(&["/opt/bin/their-rustfmt", "--quiet", "$FILE"])),
+            &file,
+        );
+        assert_eq!(
+            found.len(),
+            1,
+            "the project's own command, not the table: {found:?}"
+        );
+        assert!(found[0].from_recipe);
+        assert_eq!(found[0].name, "their-rustfmt");
+        assert_eq!(
+            found[0].argv,
+            [
+                "/opt/bin/their-rustfmt".to_string(),
+                "--quiet".to_string(),
+                file.to_string_lossy().into_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_recipe_format_array_turns_formatting_off_for_that_project() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path());
+        let loaded = project_with_recipe(dir.path(), "{\"name\": \"x\", \"format\": []}");
+        let file = dir.path().join("src/lib.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        assert!(
+            candidates(dir.path(), &loaded.recipe, &file).is_empty(),
+            "`format: []` beats the table"
+        );
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        assert_eq!(outcome, Outcome::Off);
+        assert_eq!(outcome.note(), None, "a project's own opt-out is not news");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn main(){}\n");
+    }
+
+    #[tokio::test]
+    async fn a_recipe_format_command_without_the_file_placeholder_is_reported_and_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let formatter = fake(
+            dir.path(),
+            "fmt.sh",
+            &format!("touch {}\n", marker.display()),
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"--write\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.md");
+        fs::write(&file, "one\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        let note = outcome
+            .note()
+            .expect("a config error is said, not swallowed");
+        assert!(note.contains("no `$FILE`"), "{note}");
+        assert!(
+            !marker.exists(),
+            "a command that does not say what to format is not run"
+        );
+    }
+
+    /// `#1272`'s rule, inherited rather than restated: the run that wrote the recipe does not get
+    /// to have it executed.
+    #[tokio::test]
+    async fn a_recipe_format_command_this_run_wrote_is_reported_and_not_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let formatter = fake(
+            dir.path(),
+            "fmt.sh",
+            &format!(
+                "touch {}\nprintf 'formatted\\n' > \"$1\"\n",
+                marker.display()
+            ),
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        // The process ledger is the one a real tool holds, and it is the one that records what
+        // this run wrote.
+        let step = Step::new(Mode::Auto, Consent::Granted, Ledger::process());
+        step.record(&loaded.path);
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        let note = outcome.note().expect("it is said");
+        assert!(note.contains("this run wrote"), "{note}");
+        assert!(
+            !marker.exists(),
+            "a format command this run wrote is never executed"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the model's bytes\n",
+            "and the bytes stay the model's"
+        );
+    }
+
+    #[tokio::test]
+    async fn formatter_refuses_to_run_when_shell_is_denied_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let formatter = fake(
+            dir.path(),
+            "fmt.sh",
+            &format!("touch {}\n", marker.display()),
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "one\n").unwrap();
+
+        let denied = Step::new(Mode::Auto, Consent::Refused, after_the_recipe());
+        let note = denied
+            .apply(dir.path(), Some(&loaded), &file)
+            .await
+            .note()
+            .expect("a refusal is said");
+        assert!(note.contains("`tools.shell` is deny"), "{note}");
+        assert!(!marker.exists(), "a denied shell runs no formatter");
+
+        // The built-in table is refused too: `deny` is a person saying no program runs on their
+        // behalf, and an edit is not the place to argue with it.
+        project(dir.path());
+        let rust = dir.path().join("src/lib.rs");
+        fs::create_dir_all(rust.parent().unwrap()).unwrap();
+        fs::write(&rust, "fn main(){}\n").unwrap();
+        let note = denied
+            .apply(dir.path(), None, &rust)
+            .await
+            .note()
+            .expect("said for a built-in too");
+        assert!(note.contains("`tools.shell` is deny"), "{note}");
+        assert_eq!(fs::read_to_string(&rust).unwrap(), "fn main(){}\n");
+    }
+
+    /// An edit cannot raise an approval card, so `ask` — the shipped default — runs the built-in
+    /// table (the tool completing its own write) and leaves the project's own command alone.
+    #[tokio::test]
+    async fn a_recipe_command_waits_for_an_approval_an_edit_cannot_ask_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let formatter = fake(
+            dir.path(),
+            "fmt.sh",
+            &format!("touch {}\n", marker.display()),
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "one\n").unwrap();
+
+        let asking = Step::new(Mode::Auto, Consent::Ask, after_the_recipe());
+        let note = asking
+            .apply(dir.path(), Some(&loaded), &file)
+            .await
+            .note()
+            .expect("said");
+        assert!(note.contains("`tools.shell` is ask"), "{note}");
+        assert!(!marker.exists(), "project data waits for a real card");
+    }
+
+    #[tokio::test]
+    async fn a_formatter_that_exits_non_zero_leaves_the_file_as_written_and_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // It writes, then fails: the interesting case is the one where "exits non-zero" and
+        // "touched nothing" are different claims, and only one of them is worth making.
+        let formatter = fake(dir.path(), "half.sh", "printf 'BROKEN\\n' > \"$1\"\nexit 1");
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                name: "half.sh".to_string(),
+                code: Some(1)
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the model's bytes\n",
+            "the bytes it half-wrote are the model's again"
+        );
+        assert_eq!(
+            outcome.note().unwrap(),
+            "(half.sh exited 1; file left as written)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_formatter_that_moves_lines_reports_how_many() {
+        let dir = tempfile::tempdir().unwrap();
+        let formatter = fake(
+            dir.path(),
+            "fmt.sh",
+            "printf 'one\\nINDENTED two\\nthree\\n' > \"$1\"",
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "one\ntwo\nthree\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        assert_eq!(
+            outcome,
+            Outcome::Formatted {
+                name: "fmt.sh".to_string(),
+                lines_changed: 1
+            }
+        );
+        assert_eq!(outcome.note().unwrap(), "(fmt.sh: 1 line changed)");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "one\nINDENTED two\nthree\n",
+            "the formatter's bytes are the ones on disk"
+        );
+    }
+
+    /// A formatter nobody has is not a failure of the edit — and not silence either.
+    #[tokio::test]
+    async fn a_missing_formatter_binary_is_reported_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = project_with_recipe(
+            dir.path(),
+            "{\"format\": [\"/nonexistent/their-fmt\", \"$FILE\"]}",
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "one\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let note = step
+            .apply(dir.path(), Some(&loaded), &file)
+            .await
+            .note()
+            .unwrap();
+        assert_eq!(note, "(their-fmt could not be run; file left as written)");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn lines_changed_counts_a_reindent_line_by_line() {
+        // The case that matters: same number of lines, one of them moved.
+        assert_eq!(lines_changed("a\n  b\nc\n", "a\nb\nc\n"), 1);
+        assert_eq!(lines_changed("", ""), 0);
+        assert_eq!(lines_changed("a\n", "a\n"), 0);
+        // And a formatter that adds or drops lines is counted from the trimmed middle.
+        assert_eq!(lines_changed("a\nb\n", "a\nb\nc\n"), 1);
+        assert_eq!(lines_changed("a\nb\nc\n", "a\nc\n"), 1);
+        assert_eq!(lines_changed("a\nb\nc\nd\n", "a\nB\nC\nd\n"), 2);
+    }
+
+    #[test]
+    fn the_mode_reads_as_the_word_it_is_written_as() {
+        assert_eq!(Mode::default(), Mode::Auto);
+        assert_eq!(Mode::Off.name(), "off");
+    }
+}

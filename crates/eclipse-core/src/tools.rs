@@ -115,6 +115,83 @@ pub struct RunScope {
     /// agent: two runs on the same agent used to clear each other's observations, which approved
     /// a write of untrusted output without a prompt (`#549`).
     pub turn_results: Arc<crate::tools_memory::TurnResults>,
+    /// The paths this run has written, in the order it wrote them (`#1295`).
+    ///
+    /// The same one-ledger rule as `turn_results`, and for the same reason: it was a local `Vec` in
+    /// the run loop until `#1620`, which is fine until a *tool* has to read it. The `diagnostics`
+    /// tool asks "what did this run write", and the only honest answer is the list the verify gate
+    /// already judges — a second copy, or a reconstruction from session history, is a second truth.
+    pub writes: RunWrites,
+}
+
+/// The run's write ledger.
+///
+/// One entry per path, in insertion order — an `IndexSet` without the dependency, because both
+/// readers care about order: the gate's tests assert the order the run wrote in, and the block
+/// `diagnostics` renders names the files as it walked them.
+///
+/// It also remembers whether `diagnostics` has already answered for everything in it, which is how
+/// the run-end rung (`#1620`) avoids running the same build twice in one turn. A write clears the
+/// mark, because after a write the answer is stale by definition.
+#[derive(Debug, Default)]
+pub struct RunWrites {
+    inner: std::sync::Mutex<Writes>,
+}
+
+#[derive(Debug, Default)]
+struct Writes {
+    paths: Vec<PathBuf>,
+    /// The ledger's length when the `diagnostics` tool last answered for it.
+    diagnosed: Option<usize>,
+}
+
+impl RunWrites {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a write that has happened, at the path the tool resolved.
+    pub fn push(&self, path: PathBuf) {
+        let mut inner = self.lock();
+        if !inner.paths.contains(&path) {
+            inner.paths.push(path);
+        }
+        inner.diagnosed = None;
+    }
+
+    /// Every path this run has written, in order.
+    pub fn snapshot(&self) -> Vec<PathBuf> {
+        self.lock().paths.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().paths.is_empty()
+    }
+
+    /// `diagnostics` answered for the ledger as it stands — whatever the answer was, including
+    /// "there is no recipe here": what the mark buys is that the run-end rung does not say the same
+    /// thing again, not that anything was proven.
+    pub fn mark_diagnosed(&self) {
+        let mut inner = self.lock();
+        inner.diagnosed = Some(inner.paths.len());
+    }
+
+    /// Whether `diagnostics` has already answered for every file this run has written — so the
+    /// run-end rung would only repeat it.
+    pub fn diagnosed(&self) -> bool {
+        let inner = self.lock();
+        !inner.paths.is_empty() && inner.diagnosed == Some(inner.paths.len())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Writes> {
+        // A panic while holding the ledger is a bug in a tool call, not a reason for every later
+        // write to fail: the list is still the best record of what happened.
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 impl RunScope {
@@ -124,6 +201,7 @@ impl RunScope {
             children: crate::tools_delegate::ChildLedger::default(),
             cancel: crate::cancel::Cancel::new(),
             turn_results: Arc::default(),
+            writes: RunWrites::new(),
         }
     }
 
@@ -546,6 +624,9 @@ pub struct ToolRegistry {
     /// by the registry rather than by each tool: the dispatcher is the one place every call
     /// passes, so no tool can forget it and the model cannot ask for it.
     checkpoints: Option<std::sync::Arc<crate::checkpoints::Checkpoints>>,
+    /// The language server's opinion of an edit (`#1621`), shared with the two write tools so the
+    /// runtime can drain a verdict that missed the write's own budget.
+    lsp: crate::lsp::write::Slot,
 }
 
 /// The three policies that belong to tools which may never be registered.
@@ -580,6 +661,7 @@ impl ToolRegistry {
             hooks: Hooks::default(),
             deferral: DeferralPolicies::default(),
             checkpoints: None,
+            lsp: crate::lsp::write::Slot::default(),
         }
     }
 
@@ -624,6 +706,38 @@ impl ToolRegistry {
     /// hooks — redaction has to see whole tokens (`#414`).
     pub fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
+    }
+
+    /// `#1621`: the language-server hook both write tools share, set from `[lsp]` by the agent.
+    ///
+    /// A builder rather than a constructor argument: `[lsp]` is not in `[tools]`, and the tool table
+    /// is all `from_config` is given.
+    pub fn with_lsp(self, hook: crate::lsp::write::Hook) -> Self {
+        self.lsp.set(hook);
+        self
+    }
+
+    pub fn lsp_hook(&self) -> crate::lsp::write::Hook {
+        self.lsp.get()
+    }
+
+    /// A verdict that missed the write's own budget rides on the next tool result (`#1621`).
+    ///
+    /// The alternative — waiting for it — is the one thing this feature may not do, and the other
+    /// alternative — dropping it — is a verdict nobody ever sees.
+    pub fn lsp_attach(&self, text: String) -> String {
+        let notes = self.lsp.get().take_notes();
+        if notes.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{}", notes.join("\n\n"))
+        }
+    }
+
+    /// What is still owed when no tool runs again: the turn's closing note, if there is one.
+    pub fn lsp_notes(&self) -> Option<String> {
+        let notes = self.lsp.get().take_notes();
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
     }
 
     /// `#1112`: what a tool says about the paths a call names, for a gate that has to rule on it.
@@ -687,10 +801,17 @@ impl ToolRegistry {
             )),
             cfg.search_files,
         );
+        let format = crate::format::Step::from_config(cfg);
+        // `#1621`: one slot for the registry and both write tools. The hook inside it is set from
+        // `[lsp]` by whoever builds the registry (`ToolRegistry::with_lsp`), because the tool table
+        // does not carry that section.
+        let lsp_slot = r.lsp.clone();
         r.register(
             Arc::new(
                 WriteFile::new(root.clone(), scripts_dir.clone())
-                    .guard_bytes(cfg.rewrite_guard_bytes),
+                    .guard_bytes(cfg.rewrite_guard_bytes)
+                    .with_format(format.clone())
+                    .with_lsp_slot(lsp_slot.clone()),
             ),
             cfg.write_file,
         );
@@ -702,11 +823,19 @@ impl ToolRegistry {
         // `patch` edits a file `write_file` could have written, so it is built over the same
         // roots rather than its own set of rules that could drift.
         r.register(
-            Arc::new(crate::tools_patch::Patch::new(WriteFile::new(
-                root.clone(),
-                scripts_dir.clone(),
-            ))),
+            Arc::new(crate::tools_patch::Patch::new(
+                WriteFile::new(root.clone(), scripts_dir.clone())
+                    .with_format(format)
+                    .with_lsp_slot(lsp_slot),
+            )),
             cfg.patch,
+        );
+        // `#1620`: the project's own build command, filtered to what this run wrote. Registered
+        // beside the two tools that fill its ledger, and built over the same root: a diagnostic
+        // about a file `write_file` could not have written is a diagnostic about another tree.
+        r.register(
+            Arc::new(crate::diagnostics::Diagnostics::new(root.clone())),
+            cfg.diagnostics,
         );
         r.register(
             Arc::new(Shell {
@@ -991,6 +1120,7 @@ impl ToolRegistry {
             hooks: self.hooks.clone(),
             deferral: self.deferral,
             checkpoints: self.checkpoints.clone(),
+            lsp: self.lsp.clone(),
         };
         for (name, entry) in &self.tools {
             if !names.contains(&name.as_str()) {
@@ -1027,6 +1157,7 @@ impl ToolRegistry {
             hooks: self.hooks.clone(),
             deferral: self.deferral,
             checkpoints: self.checkpoints.clone(),
+            lsp: self.lsp.clone(),
         };
         for (name, entry) in &self.tools {
             if names.contains(&name.as_str()) {
@@ -1657,6 +1788,13 @@ pub struct WriteFile {
     /// rest of the session; a 44 KB file rewritten once is ~12k tokens of context forever. 0
     /// switches the guard off.
     guard_bytes: usize,
+    /// What formats this project, and whether this run may run it (`#1619`). Held here rather than
+    /// in `Patch` because `patch` is built over a `WriteFile`: one implementation of the step, so
+    /// the two tools cannot drift on what "formatted" means.
+    format: crate::format::Step,
+    /// The language server's opinion of this edit (`#1621`). Shared with the registry, which is what
+    /// lets the runtime drain a verdict that missed the write's own budget.
+    lsp: crate::lsp::write::Slot,
 }
 
 impl WriteFile {
@@ -1687,7 +1825,44 @@ whole file stays in the conversation afterwards.",
             scripts,
             description,
             guard_bytes: 0,
+            format: crate::format::Step::default(),
+            lsp: crate::lsp::write::Slot::default(),
         }
+    }
+
+    /// Share one language-server slot with the registry (`#1621`).
+    pub(crate) fn with_lsp_slot(mut self, slot: crate::lsp::write::Slot) -> Self {
+        self.lsp = slot;
+        self
+    }
+
+    /// The language server's handle on a write of this file.
+    pub(crate) fn lsp(&self) -> crate::lsp::write::Hook {
+        self.lsp.get()
+    }
+
+    /// The formatter this run's `[tools]` table described (`#1619`).
+    pub(crate) fn with_format(mut self, step: crate::format::Step) -> Self {
+        self.format = step;
+        self
+    }
+
+    /// Format the file this call just wrote, inside the caller's edit lock, and return the note to
+    /// append to its sentence.
+    ///
+    /// The path is recorded first: `#1272`'s rule is that a recipe this run wrote is reported and
+    /// never executed, and the write that created `.eclipse/environment.json` is exactly that case.
+    /// Nothing here can fail — the bytes are on disk before this is called, and a formatter is a
+    /// sentence about them, not a verdict on the edit.
+    pub(crate) async fn format_after_write(&self, path: &Path) -> Option<String> {
+        self.format.record(path);
+        let loaded = crate::verify::resolve_in(&self.root, crate::verify::store_dir().as_deref())
+            .ok()
+            .flatten();
+        self.format
+            .apply(&self.root, loaded.as_ref(), path)
+            .await
+            .note()
     }
 
     /// Refuse to clobber an existing file **at least** `bytes` long unless the call says `force`.
@@ -1935,7 +2110,7 @@ directory ({})",
         // Held from before the stat to after the rename, exactly as `patch` does (#779, #847): a
         // `write_file` and a `patch` of one path in the same turn would otherwise both start from
         // one version of it, and whichever wrote second silently dropped the other's edit.
-        let _edit = lock_for_edit(&path).await;
+        let edit = lock_for_edit(&path).await;
         // A FIFO or a device passes every size check there is — `len()` is 0 — and then
         // `open(O_WRONLY)` waits for a reader that never comes, on a blocking-pool thread that
         // outlives the cancelled call (#847). `patch` refuses the same files.
@@ -1973,6 +2148,15 @@ again with `force: true` if the file really has to be replaced whole.",
                 }
             }
         }
+        // `#1621`: the bytes this write is about to replace, for the language server's baseline.
+        // Only when a server is configured, and only under the snapshot cap — a run with LSP off
+        // pays no read at all, so its writes are byte-identical to what they were.
+        let lsp = self.lsp();
+        let before = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path).await
+        } else {
+            None
+        };
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -1993,11 +2177,34 @@ again with `force: true` if the file really has to be replaced whole.",
                 ))
             })?;
         written?;
-        Ok(format!(
-            "wrote {} bytes to {}",
-            content.len(),
-            path.display()
-        ))
+        // Formatted before the sentence and before the guard is dropped (`#1619`): the guard covers
+        // the formatter too, so a `patch` racing this write never reads a half-formatted file.
+        let note = self.format_after_write(&path).await;
+        // The text this edit left, taken while the guard still holds the path: a formatter may have
+        // moved lines, and by the time a queued check runs another process may have written the
+        // file again — its errors are not this edit's.
+        let after = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path)
+                .await
+                .unwrap_or_else(|| content.to_string())
+        } else {
+            content.to_string()
+        };
+        // `#1621`: the server is asked **after** the lock is released. Inside it, a server round trip
+        // would serialise every edit in the process behind a network-ish wait, and `#1619`'s
+        // formatter already owns that critical section.
+        drop(edit);
+        let verdict = lsp.after_write(&path, before.as_deref(), &after).await;
+        let mut sentence = format!("wrote {} bytes to {}", content.len(), path.display());
+        if let Some(note) = note {
+            sentence.push(' ');
+            sentence.push_str(&note);
+        }
+        if let Some(verdict) = verdict {
+            sentence.push(' ');
+            sentence.push_str(&verdict);
+        }
+        Ok(sentence)
     }
 }
 
@@ -3011,6 +3218,9 @@ pub fn icon(name: &str) -> &'static str {
         "view_image" => "📷",
         "write_file" => "📝",
         "patch" => "🩹",
+        // `#1620`: what the project's own build says about a run's edits. `🩺` is U+1FA7A, *Wide* —
+        // the same rule as `💻` above; a Neutral glyph sits flush against the name it labels.
+        "diagnostics" => "🩺",
         "search_files" => "🔍",
         "list_dir" | "glob" => "📁",
         "fetch" | "web_fetch" | "web_search" | "research" => "🌐",
@@ -3653,6 +3863,7 @@ mod tests {
         assert_eq!(
             r.names(),
             [
+                "diagnostics",
                 "fetch",
                 "patch",
                 "question",
@@ -4776,6 +4987,147 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(workspace.join("notes/a.txt").is_file());
         assert!(!scripts.exists(), "a workspace write must not create it");
+    }
+
+    /// `#1619`: a write of unformatted Rust lands formatted, and the sentence names the formatter
+    /// and how many lines it moved. The real `rustfmt`, once — a fake would prove the plumbing and
+    /// nothing about the thing the plumbing is for.
+    #[tokio::test]
+    async fn write_file_formats_unformatted_rust_and_says_how_many_lines_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\n",
+        )
+        .unwrap();
+        let raw = "fn main(){let x=1;println!(\"{}\",x);}\n";
+        let out = WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "src/lib.rs", "content": raw}))
+            .await
+            .unwrap();
+
+        assert!(out.starts_with("wrote "), "{out}");
+        let note = out
+            .split_once(" (")
+            .map(|(_, note)| note)
+            .unwrap_or_default();
+        assert!(
+            note.starts_with("rustfmt: "),
+            "the sentence names the formatter: {out}"
+        );
+        assert!(
+            note.ends_with("lines changed)") || note.ends_with("line changed)"),
+            "{out}"
+        );
+        let moved: usize = note["rustfmt: ".len()..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(moved >= 1, "and says how much it moved: {out}");
+
+        let on_disk = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        assert_ne!(
+            on_disk, raw,
+            "the bytes on disk are not the bytes the model wrote"
+        );
+        assert!(
+            on_disk.starts_with("fn main() {\n"),
+            "rustfmt's own indentation is on disk: {on_disk:?}"
+        );
+    }
+
+    /// The non-case the issue insists on: nothing matches, the bytes are the model's exactly, and
+    /// the result says `no formatter` rather than leaving it to be guessed.
+    #[tokio::test]
+    async fn a_file_with_no_formatter_lands_byte_identical_and_says_no_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "README.md", "content": "# one\n"}))
+            .await
+            .unwrap();
+        assert!(out.ends_with("(no formatter for .md)"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+            "# one\n"
+        );
+    }
+
+    /// `#1619`: the formatter runs inside `lock_for_edit`, under the same guard as the write, so a
+    /// `patch` on the same path can never read the half-formatted file a formatter writes in place.
+    #[tokio::test]
+    async fn formatting_holds_the_edit_lock_so_a_racing_patch_never_sees_half_formatted_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Empty for a moment, then the real content. That window is exactly what the lock is for:
+        // without it the racing `patch` reads an empty file and reports `old_string not found`.
+        let formatter = dir.path().join("slow.sh");
+        std::fs::write(
+            &formatter,
+            "#!/bin/sh\nprintf '' > \"$1\"\nsleep 0.4\nprintf 'formatted\\n' > \"$1\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&formatter).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&formatter, perms).unwrap();
+
+        let eclipse = dir.path().join(".eclipse");
+        std::fs::create_dir_all(&eclipse).unwrap();
+        std::fs::write(
+            eclipse.join("environment.json"),
+            format!(
+                "{{\"version\":1,\"recipe\":{{\"format\":[\"{}\",\"$FILE\"]}}}}",
+                formatter.display()
+            ),
+        )
+        .unwrap();
+
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+
+        // A run that began after the recipe was written: the state every real run is in.
+        let step = crate::format::Step::new(
+            crate::format::Mode::Auto,
+            crate::verify_gate::Consent::Granted,
+            crate::format::Ledger::new(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            ),
+        );
+        let write = WriteFile::new(dir.path().to_path_buf(), None).with_format(step.clone());
+        let patch = crate::tools_patch::Patch::new(
+            WriteFile::new(dir.path().to_path_buf(), None).with_format(step),
+        );
+
+        let racing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            patch
+                .call(json!({
+                    "path": "a.txt",
+                    "old_string": "formatted\n",
+                    "new_string": "formatted\npatched\n"
+                }))
+                .await
+        };
+        let (wrote, patched) = tokio::join!(
+            write.call(json!({"path": "a.txt", "content": "raw\n"})),
+            racing
+        );
+        let wrote = wrote.expect("the write succeeds");
+        assert!(wrote.contains("(slow.sh: "), "{wrote}");
+        let patched = patched.unwrap_or_else(|e| {
+            panic!("the patch waited for the lock and then found the formatted file: {e}")
+        });
+        assert!(
+            patched.contains("1 edit(s)") && patched.contains("a.txt"),
+            "the patch found the formatted bytes: {patched}"
+        );
+        assert!(
+            patched.contains("-formatted\n+formatted\n+patched"),
+            "the patch read the formatted bytes, never the half-written ones: {patched}"
+        );
+        // The patch's own format step then ran on what it wrote, and this fake always writes the
+        // same line — so the file is the formatter's, which is the point: every write is formatted.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "formatted\n");
     }
 
     /// The expensive mistake this guards against: the model rewrites a 50 KB file to change two

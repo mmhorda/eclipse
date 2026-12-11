@@ -10,20 +10,25 @@ is an archive, not a queue. Nothing in it is open.
 
 ## Where we are
 
-- **0.30.0**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published through
-  `0.29.0`.
-- **225 940 lines of Rust in four crates** — `eclipse-core` 138 339, `eclipse-cli` 50 453,
-  `eclipse-web` 26 319, `eclipse-gateway` 10 829 — plus the hand-written dashboard
-  (`index.html`, 8 584 lines) and a TOML writer that keeps a file's comments.
-- **3 174 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
-  running `./verify.sh`, and MSRV 1.95 compiling every target — for every push.
-- **93 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.30.0` is a GitHub
-  release carrying an x86_64 Linux tarball and `SHA256SUMS`.
-- **Config shape v19** (`CONFIG_VERSION`), so `config migrate` and the stamp in a config file both
-  have something to say, and `doctor` can warn when they disagree.
-- **What is open is the 0.30.0 delta audit's own list**, #1503–#1573: seventy-one findings filed
-  against `v0.28.5..v0.30.0`, being worked in batches. GitHub is the source of truth for how many
-  are left; this file does not keep a count, because a count here is a stale count tomorrow.
+Each number in this block is read off the tree, and each is one command to check again. Everything
+that moves with every commit — Rust line counts and the per-crate split, the dashboard's
+`index.html` length, the test-function count, `CHANGELOG.md`'s section count — is deliberately not
+here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs` files,
+`grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
+`grep -c '^## ' CHANGELOG.md` answer in a second.
+
+- **0.32.0**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published).
+- **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
+  both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
+- **Config shape v23** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+  and the stamp in a config file both have something to say, and `doctor` can warn when they
+  disagree.
+- **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
+  `SHA256SUMS`; the newest is whatever `git tag --sort=-v:refname | head -1` prints.
+- **A TOML writer that keeps a file's comments**, so editing a config is a diff and not a rewrite.
+- **The backlog is the open issues on GitHub**, not a range or a count kept here: this file does not
+  count them, because a count here is a stale count tomorrow.
 
 ## What it is now
 
@@ -33,7 +38,8 @@ loopback dashboard). Sessions in SQLite with search and cross-session recall; ap
 of process plus a third `smart` mode; providers as routes with fallback, an `aux` route and typed
 provider options; skills, plugins (command, and MCP over stdio and Streamable HTTP), profiles,
 scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares; shell
-isolation through bubblewrap; an `eclipse verify` gate that runs after a run writes files.
+isolation through bubblewrap; both write tools formatting what they wrote, and an `eclipse verify`
+gate that runs after a run writes files.
 
 The dashboard is a program, not a viewer: a transcript with folds and a gateway card, a session
 rail, the settings catalogue, a panel above the composer, and three panes on the same workspace —
@@ -67,9 +73,41 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.30.0 is released.** What is next is the 0.30.0 delta audit's seventy-one findings — #1503–#1573,
-filed against `v0.28.5..v0.30.0` — and then the list below and the tails. The next release is cut
-once that list is empty, and the number it carries is Max's call.
+**0.31.5 is released.** What is next is the open list on GitHub — the backlog is the open issues, and
+this file names neither a range nor a count of them — then the design notes below and the tails. The
+next release is cut once that list is empty, and the number it carries is Max's call.
+
+**A run knows what its own edit broke** (`#1620`): the project's declared `build` command, run by a
+`diagnostics` tool the model can call and once more at the end of a run that wrote files, reporting
+only the errors and warnings located in the files that run wrote, errors first and bounded, with a
+20-second budget on the run-end rung so a turn never waits for a compiler. The findings come from
+the bounded tail of the build's output. `[tools] diagnostics` is `allow` by default; `deny` turns
+off both rungs, and the command still needs the consent `[tools] shell` already gives it. The shape
+is v22 for the new key. What is left of the trio is the language server (`#1621`), which reuses this
+sanitizer and is a second opinion on top of the CLI check, not a replacement for it.
+
+**A language server's opinion, on the edit** (`#1621`, both halves): `crates/eclipse-core/src/lsp/`
+speaks LSP by hand — `Content-Length` framing, the handshake with `initializationOptions` passed
+through verbatim, full-text document sync, `publishDiagnostics` routed per URI, the server→client
+requests answered (`workspace/configuration` with nulls, because `rust-analyzer` publishes nothing
+until it gets one), sibling worktrees as separate roots, a multi-root server *attached* rather than
+spawned twice, a broken set that names a failure once, and idle clients reaped on a timer. On the edit,
+`write_file` and `patch` hand the pre- and post-write text to a hook **after** the edit lock is
+dropped; it spawns the check and waits for the verdict for at most `wait_timeout` (80 ms), so a fast
+server's answer rides in the edit's own result and anything slower is delivered on the next tool
+result or the turn's closing note. Only the difference against the pre-write verdict is reported, a
+second edit of one file inherits the first's baseline and replaces its note (reported once), and the
+block is `diagnostics`'s own fence and sanitizer with a language server's header. `[lsp]` is shape
+v23, `enabled = false` ships and is a complete no-op — the test asserts no process starts — and
+`doctor` lists found / absent / broken with the timeout each cost. `wait_mode = "deferred"` is the
+zero-cost mode; `inline` is the 80 ms one, and that is the whole trade.
+
+**Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
+command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it
+wants one — under the edit lock, before the sentence, and the sentence says what moved. A formatter
+never fails an edit. `[tools] format` (`auto`/`off`) turns it off, and the recipe's `format: []` opts
+one project out; the shape is v21 for the new key. What the next round has to decide is whether the
+built-in table grows (Ruby, PHP, Kotlin) or waits for a project to ask.
 
 ### Later — asked for, not scheduled
 
@@ -129,7 +167,14 @@ eclipse-core`, if the change touches `choices()`, `about()` or anything the dash
 
 ## Cutting a release
 
-A version that skips a step is a version that lies. In this order:
+A version that skips a step is a version that lies. **Two numbers on this page are re-read off the
+tree, never edited:** `grep -n '^version' Cargo.toml` and
+`grep -n 'CONFIG_VERSION' crates/eclipse-core/src/config.rs`. The workspace version and the
+`CONFIG_VERSION` line in *Where we are* move in the same commit as the release — editing the previous
+number in a document instead of re-reading it is how this page came to describe 0.30.0 while the tree
+was at 0.31.5.
+
+In this order:
 
 1. `chore(release): X.Y.Z` on a branch off `develop` — the workspace version in `Cargo.toml` with the
    four internal pins (the CLI and the web crate on `eclipse-core`, the gateway on both), `Cargo.lock`,

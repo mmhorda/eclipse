@@ -66,6 +66,9 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
+| `format` | `#1619`: what formats a project's files, and what the formatter did. `Mode` (`auto`/`off`, the `[tools] format` key), `candidates` / `resolve` (the project's own `format` argv first, then the built-in extension table, each built-in gated by a *requirement* the project has to show), `run` (spawn, 10 s bound, restore-on-failure) and `Step`, the formatter as `write_file` and `patch` hold it, with the `Ledger` that stands in for the runtime's `wrote`. |
+| `diagnostics` | `#1620`: what the project's own `build` command says about the files this run wrote. `parse` (rustc's long form and the short form gcc/`--message-format=short`/tsc print, from **both** streams, locations only), `sanitize` (collapse, drop control characters, escape `<`/`>`/`&`, cap — shared with `#1621`), `only_written` (canonical or component-suffix match against the run's ledger), `render` (errors first, 20 per file, a 12 KB block, `…and N more`) and `check`, which runs `verify::run` with `only: Some(vec![Build])`. Public also as the `diagnostics` tool. |
+| `lsp` | `#1621`: a language server's opinion of an edit, off by default. `framing` (`Content-Length` over any byte stream: a byte count, a read is not a frame, a header with no length skipped never guessed), `client` (one child: handshake, full-text document sync, `publishDiagnostics` routed per URI, server→client requests answered, bounded stderr tail, `kill_on_drop`), `registry` (`(server, root)` → one client, multi-root attach through `didChangeWorkspaceFolders`, the broken set with its one timeout, idle reap floored at 30 s, `lock_path` for per-document serialisation) and `LspConfig` (the `[lsp]` table, shape v23). |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
@@ -1570,6 +1573,218 @@ a failing phase gets, so a model that will not declare cannot loop; when it is s
 back to `Notify` and the run ends with it. `warn` never asks.
 
 
+## An edit is formatted, when the project says how (`#1619`)
+
+A run that writes Rust lands the model's own indentation, and the first thing with an opinion about
+it used to be `cargo fmt` inside the gate — one red gate, a whole model round trip spent
+re-indenting, and clippy's real findings never printed that round. `format` moves that to the edit:
+both write tools run the formatter before they answer, inside the edit lock, and the answer carries
+one parenthesis about what it did.
+
+**Why inside the lock.** `write_file` and `patch` each take `lock_for_edit` across their whole
+read-modify-write (`#779`, `#847`). The format step runs inside that guard, after the write and
+before the sentence, so a `patch` racing a `write_file` on one path never reads a half-formatted
+file — and a formatter that hangs can never hold the lock past `TIMEOUT` (10 s, with `kill_on_drop`
+doing the killing). The patch's diff is rendered from the bytes the edit read and spliced, never
+re-read after the formatter moved them: a model shown a diff it did not make learns the wrong lesson
+about its own edit.
+
+**Resolution is argv, and it is the project's answer first.** A candidate is an array of arguments
+with a literal `$FILE` element replaced in place — never a shell string, so there is no
+interpolation surface. A recipe's `"format": ["rustfmt", "--edition", "2021", "$FILE"]` is tried
+first; absent, the built-in table decides by extension (`rustfmt`, `prettier` then `biome`,
+`clang-format`, `ruff`, `gofmt`). An argv with no `$FILE` is reported and not run.
+
+**A requirement is not "the command exists".** A built-in entry runs only when the project shows it
+opted in: a `Cargo.toml` walking up from the file, `prettier` in a `package.json`'s dependencies or a
+prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`.
+The walk is bounded at the workspace root, so a `Cargo.toml` in `/tmp` cannot claim a `TempDir`. A
+project that never opted in must not have to opt out: an unmet requirement is silence in resolution
+and `(no formatter for .md)` in the sentence, never a failure. Nothing is ever installed to satisfy
+one. `format: []` in the recipe is the per-project opt-out and beats the table; `[tools] format =
+"off"` is the blunt switch and beats everything.
+
+**A recipe command is project data that runs a program**, so it inherits `#1272` rather than growing
+a second copy of it. `verify_gate::written_by_this_run` is called with the write tools' own `Ledger`
+— the paths this process wrote and its first write — so a run that just wrote
+`.eclipse/environment.json` is told its `format` command was not run. And it needs the consent a
+typed command needs (`verify_gate::consent` on `[tools] shell`): `deny` stops the whole step, and
+`ask` — the shipped default — still runs the built-in table, because the model has already asked for
+the write and the table is this tool completing it, while the project's own command waits for a card
+an edit cannot raise. Both are said in the sentence rather than failing silently.
+
+**Never a failure, always a sentence.** Every outcome is `Ok`: `(rustfmt: 24 lines changed)`,
+`(no formatter for .md)`, `(rustfmt exited 2; file left as written)`, `(formatting skipped: …)`. A
+formatter that exits non-zero has the pre-format bytes written back, because "exits non-zero" and
+"touched nothing" are different claims and only one of them is worth making. `lines_changed` is
+measured line by line between what the tool wrote and what is on disk — count-for-count when the
+line counts match (a re-indent is the case that matters), else after trimming a common prefix and
+suffix — with no diff crate. The count is not decoration: reformatting moves the anchors the model's
+next `patch` depends on.
+
+**The child gets a recipe command's environment.** `childenv::scrub` plus the recipe's declared
+`env` names, the same two calls `verify::execute` makes, so a formatter needs `PATH` and a toolchain
+in `CARGO_HOME` needs the project to have said so. `doctor` probes the six binaries once and prints
+`formatters: rustfmt 1.8.0, prettier absent`, so a project that gets no formatting says why.
+
+
+## What your edit broke: `diagnostics` (`#1620`)
+
+**Two rungs, one module.** The model may ask — the `diagnostics` tool — and a run that wrote files
+and did not ask is told at the end of its turn. Both go through `diagnostics::check`, which is
+`plan` (resolve the project, find the nearest recipe, refuse in four named cases) then
+`run_planned` (run the `build` phase, parse, filter, render). A tool that made its own build and a
+rung that made its own report would be two answers about one tree.
+
+**The command is the project's, never ours.** `cargo check` invented for a tree that never declared
+it compiles something nobody builds, and its findings are about code no one asked about — the same
+rule `#1229` holds for the gate. A project with no recipe gets the sentence naming
+`.eclipse/environment.json`, and a recipe with no `build` gets the sentence naming the key. There is
+no `check` phase: `Phase` is `Bootstrap | Build | Test | Start`, so the tool runs `build` and says
+so. `Options { only: Some(vec![Phase::Build]) }` reports the siblings as unverified rather than
+pretending they passed.
+
+**One ledger, held by the run.** `wrote` was a local `Vec` in the run loop, which is fine until a
+*tool* has to read it. It is now `RunScope::writes` (`tools::RunWrites`: paths in insertion order,
+one entry each), which is the list the verify gate judges and the list the tool filters against —
+built from the scope at the gate's call site, so `verify_gate::inspect` keeps its `&[PathBuf]`
+signature and neither reader can drift from the other. It is the `#549` lesson applied twice:
+per-run, not per-agent. The ledger also records whether `diagnostics` has already answered for it,
+which is how the run-end rung avoids running one build twice in a turn; a write clears the mark.
+
+**A finding has a location or it is dropped.** Two emit shapes, because a project's declared command
+is not ours to change: `path:line:col: error: msg` (gcc, `cargo --message-format=short`, and tsc's
+`path(line,col): error TS2322: msg`) and rustc's long form, where the location is the ` --> ` line
+after an `error[E0308]:` header. rustc's secondary arrows belong to the same finding, not to a
+second one, and `error: could not compile` has no location and is therefore not a finding — it is
+the *failure* line, and a build that failed for a reason no finding explains says so with its exit
+code and the first line it printed. Otherwise a missing toolchain would read as a clean run.
+
+**`cargo check` writes to stderr.** Both streams are parsed (each separately, so a header on one
+cannot claim an arrow on the other), and both are what `verify::execute` already merges into the
+4 KB tail the report carries — which is the bound the findings come from, not a second capture.
+
+**Only the files this run wrote.** `only_written` canonicalises both sides where the filesystem can
+answer and falls back to a component-suffix match where it cannot, because a compiler prints
+`./src/lib.rs` relative to the directory it ran in while the ledger holds the absolute path a tool
+resolved. Four hundred pre-existing warnings and one new error hand the model the one.
+
+**The output is untrusted text, so the sanitizer shipped with the tool.** `sanitize` collapses
+`\r\n`, drops control characters, escapes `<`, `>` and `&`, and caps; the block is fenced in
+`<diagnostics>`…`</diagnostics>`, a marker a message cannot forge *because* the escaping happens
+first. `#1621` reuses this rather than growing a second one, which is why it is public and knows
+nothing about findings.
+
+**Bounds, and a sentence at the bound.** Errors before warnings, twenty findings per file, a 12 KB
+block, then `…and N more`. A warning flood teaches a model to ignore the block. A clean build names
+the files it checked — an empty string reads as a failure, and "no diagnostics" with no subject is a
+sentence about nothing.
+
+**The run-end rung is bounded, and never extends the turn.** `RUN_END_BUDGET` is 20 s, enforced by
+`verify::Options::timeout`, which kills the child group — so a compiler that hangs costs the turn a
+sentence (`diagnostics: still running (build), no verdict this turn`), not the turn. The rung runs
+only when the run wrote files, `[agent] verify_gate` is not `off`, `[tools] diagnostics` is not
+`deny`, the tool is in this registry, `tools.shell` is `allow` (under `ask` the gate's own card
+already names the same commands, and a second card asking about a subset is the question nobody
+reads), and `diagnostics` has not already answered for this ledger. Its block is stated **before**
+the gate's verdict, through the same `Agent::announce` the gate's sentence uses, so a `warn` run
+says what the edits broke and then what the whole recipe said.
+
+**`#1272` holds through both rungs.** A recipe this run wrote is reported, never executed — by the
+tool and by the rung — and the block says nothing was proven. The tool also decides consent from
+`verify_gate::consent` on the registry's `shell` policy, exactly as the gate does, and asks with
+`approved_build`, a card naming the `build` command only (`#1513`: consent is to what was shown).
+Registration left `diagnostics` out of `flares::READ_TOOLS`/`WRITE_TOOLS` on purpose — a flare holds
+no `shell`, and a read-only flare that can compile arbitrary project code is not read-only — and the
+other tool-name tables (`judge::write_paths`, `compact::FILE_VERBS`, `checkpoints::mutating_path`)
+need no entry because it writes nothing and returns a block rather than a file.
+
+## A language server's opinion, and a write that never waits for it (`#1621`)
+
+**The client is a process, three tasks and 90 lines of framing.** `lsp/framing.rs` is
+`Content-Length` by hand — a byte count, not a character count; a read is not a frame; a header block
+with no length is skipped whole and never guessed at. `lsp/client.rs` is one child with a writer
+draining an unbounded channel into its stdin (so no caller blocks on a pipe a wedged server stopped
+reading), a reader turning stdout into frames, a stderr drain keeping a 4 KB tail for a failure
+sentence, and `kill_on_drop`. `tokio` + `serde_json` were already dependencies; `tower-lsp` and
+`lsp-types` were not pulled, because this client speaks four requests and one notification and the
+protocol's vocabulary is exactly the part that would have to be re-learned on every version.
+
+**A server asking us something gets an answer.** `workspace/configuration` gets an array of `null`s
+of the requested length, `client/registerCapability` gets `null`. This is not politeness:
+`rust-analyzer` waits for its configuration response and publishes nothing until it arrives, so a
+client that ignores server→client requests looks connected and produces no diagnostics at all.
+
+**Full text, never incremental ranges.** `didChange` sends `contentChanges: [{text}]`. A wrong range
+corrupts the server's view of the file and every diagnostic it publishes afterwards is a lie about
+code nobody wrote; full text costs one copy of a file the edit already held.
+
+**Off by default is a complete no-op.** `[lsp] enabled = false` is what ships, and
+`Registry::client_for_edit` answers `Routed::Off` before it looks at a server: no child, no task, no
+`[[lsp.server]]` read for use. `install_strategy = "none"` is the only strategy — nothing is ever
+installed, so a missing binary is absent and `doctor` says so rather than growing a package manager.
+
+**The registry is where the cost goes, once.** One client per `(server, root)`, where the root is the
+nearest ancestor carrying `.git`/`Cargo.toml`/`pyproject.toml`/`package.json`/`go.mod` — which is
+what makes sibling git worktrees two roots, each with its own crate. A server that advertises
+`workspace.workspaceFolders.support` **attaches** the second root through
+`workspace/didChangeWorkspaceFolders` instead of being spawned twice; the process count is the
+assertion, not the intent. A `(server, root)` that fails to spawn or fails to handshake lands in the
+broken set with what it cost, `broken_retry_seconds` decides when it is tried again (`0` = never),
+and the failure sentence is said once (`Failure::Broken { first }`). Idle clients are reaped on a
+timer at `idle_reap_seconds`, floored at 30 s, with a proper `shutdown`/`exit` — never killed
+mid-turn, which is the one way this feature could add latency rather than remove it.
+`Registry::lock_path` gives one guard per document, so two checks of one file never satisfy each
+other's wait, and two files never wait on each other at all.
+
+**Config is `[lsp]`, shape v23.** `enabled`, `wait_mode` (`inline`/`deferred`/`off`), `wait_timeout`
+(ms, 80), `install_strategy` (`none`), `broken_retry_seconds`, `idle_reap_seconds`,
+`max_baselines`, and `server` — the `[[lsp.server]]` array of `name`, `command` (argv, never a shell
+string), `extensions`, `env`, `initialization` (arbitrary JSON, passed through verbatim: the options
+are the server's own vocabulary). Load-time validation refuses a server with no name, no command, no
+extensions, or a name used twice, because each of those is a lifecycle that cannot run.
+`doctor` prints the set — found with its path, absent with the timeout it will cost, broken with the
+one it did cost — and one line saying off is off.
+
+### What a write does with that client (`#1621`, second half)
+
+**The hook runs after the lock is dropped.** `write_file` and `patch` capture the text they are
+replacing (pre-write, under `lock_for_edit`, only when `[lsp] enabled`) and the text they leave (read
+back inside the same guard, because `#1619`'s formatter may have moved lines), then `drop(edit)` and
+call `lsp::write::Hook::after_write`. Inside the guard it would hold the edit lock for the length of
+a server round trip, which is a network-shaped wait serialising every edit in the process.
+
+**A submission, not a call.** `after_write` routes `(server, root)` through the registry, then spawns
+the check as its own task and waits for the result for at most `wait_timeout` (80 ms):
+
+- `inline` (shipped): the verdict rides in the edit's own result when it lands inside the budget;
+- `deferred`: there is no receiver at all, so the task always queues the note;
+- `off`, or `enabled = false`: `after_write` returns before the config is read — no child, no task.
+
+A `SendError` from a closed receiver is the normal deferred path, not an error: the note goes into
+the run's store, which the runtime drains.
+
+**Baseline, and the supersede rule.** `lsp::baseline::Store` holds, per path, the verdict last
+recorded for it and — while a note about it is undelivered — **the baseline that note was diffed
+against**. A check with no note pending diffs against the recorded verdict, which is the previous
+edit's post-write text (nothing else wrote the file: the edit lock held it), so the common case costs
+no extra round trip and can be inline. A check whose predecessor's note is still queued inherits that
+predecessor's baseline instead, and **replaces** the note: this is what keeps an error the first edit
+introduced in the report after the second edit, reported once. A file whose first edit this is has no
+recorded verdict, so the pre-write text is synced to establish one — in the deferred half, where
+nothing waits. A file that did not exist has an empty baseline, correctly.
+
+**Delivery.** The runtime appends any drained note to the next tool result
+(`ToolRegistry::lsp_attach`) and, in the run-end branch, announces what is left as the turn's closing
+note before the verification verdict (`ToolRegistry::lsp_notes`). Every path either returns the text
+to a caller or queues it — a note cannot be silently dropped, which is the whole failure mode.
+
+**Costs, stated as tests.** A verdict past the budget costs the write the budget and no more; a
+deferred mode write against a server that never publishes is within noise of the same write with LSP
+off; a server that cannot start costs nothing and says so once. The inline mode's own 80 ms is the
+documented price of the verdict being in the edit's result — the one number the issue allows this
+feature to spend, and `deferred` is the mode for a person who wants it at zero.
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the
@@ -1880,6 +2095,17 @@ the dashboard's `LiveRun { session, cancel, steer }` are what `esc`, `/stop`,
 `cancel_session_runs` and `POST /api/runs/:id/cancel` take both halves from, so a stopped run drops
 its queue in the same call that ends it: a run that will never reach a boundary must not leave text
 looking like a pending turn.
+
+A waiting message can also be **taken back on its own** (`#1633`): `Steer::remove` drops the first
+message whose words match, and `POST /api/runs/:id/steer/remove` puts that behind the bubble the
+dashboard echoed. The words are the identity rather than a position, because the run drains from the
+front — an index the page computed one frame earlier can name a different message by the time the
+press arrives — and the text is already the key `Steered` carries. Stopping the run used to be the
+only way to withdraw a message, which ends the work the message existed to steer. Three answers, each
+a different fact: `200` with the count still waiting, `404` when the run has settled (there is no
+queue to take anything back from), and `409` when the words are no longer waiting — the run read them
+at the boundary, or a second press got there first. Nothing about the run is cancelled, and the
+transcript keeps the bubble marked `not read`, the same honest row a stopped run leaves.
 
 Fronts: the interface turns Enter while busy into a push (`tui/mod.rs`, `steer`); the dashboard posts
 `POST /api/runs/:id/steer`, echoes the bubble, and on `404` — the run settled between the press and

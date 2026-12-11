@@ -191,6 +191,17 @@ pub struct Recipe {
     pub build: Vec<String>,
     #[serde(default)]
     pub test: Vec<String>,
+    /// How this project's files are formatted, as one argv with a literal `$FILE` element
+    /// (`["rustfmt", "--edition", "2021", "$FILE"]`) — never a shell string, so there is no
+    /// interpolation surface at all (`#1619`).
+    ///
+    /// Absent means "use the built-in table", which decides by extension and only for a project
+    /// that has opted in (a `Cargo.toml`, a `prettier` dependency, a `go.mod`). Present and empty
+    /// means "not this project": `format: []` beats the table, and a project that wants no
+    /// formatting does not have to argue with a default. A command without `$FILE` is reported and
+    /// not run — a formatter pointed at the wrong subject is worse than none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<Vec<String>>,
     #[serde(default)]
     pub start: Option<String>,
     #[serde(default)]
@@ -1241,7 +1252,7 @@ fn fresh_temp_file(prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std:
 /// `childenv::scrub` allows twelve variables and nothing else, on purpose (`#842`). A project whose
 /// toolchain needs one of the others says so in its recipe, and this is the one place that answer
 /// is read — both the `start` phase and `execute` go through it, so the two cannot drift (`#1515`).
-fn pass_env(cmd: &mut Command, names: &[String]) {
+pub(crate) fn pass_env(cmd: &mut Command, names: &[String]) {
     for name in names {
         if let Ok(value) = std::env::var(name) {
             cmd.env(name, value);

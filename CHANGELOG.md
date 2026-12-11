@@ -6,6 +6,79 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-11
+
+A release about what happens *after* an edit. Three new sections — `[tools] format`,
+`[tools] diagnostics`, `[lsp]` — take the config shape from 21 to **23**, so `config migrate` has
+something to say to every existing install, and `doctor` reports which formatters and language
+servers it actually found.
+
+### An edit lands formatted, and says what moved (`#1619`)
+
+`write_file` and `patch` used to return the model's own indentation byte for byte, and the first
+thing with an opinion about it was `cargo fmt` inside the gate — one red gate, a model round trip
+spent re-indenting, and clippy's real findings never printed that round. A `format` module now
+decides what formats a file and runs it inside the edit lock, after the write and before the
+sentence, bounded at 10 s. The command is argv with a literal `$FILE`, never a shell string: the
+project's own `format` array from `.eclipse/environment.json` first, then a built-in table
+(rustfmt, prettier, biome, clang-format, ruff, gofmt) where each entry has a *requirement* the
+project must show — an unmet requirement is silence, and `(no formatter for .md)`. `format: []` is
+the per-project opt-out, `[tools] format` (`auto`/`off`) the blunt switch. A formatter never fails
+an edit: a non-zero exit puts the pre-format bytes back and says so in a sentence. `lines_changed`
+is counted line by line, because reformatting moves the anchors the model's next `patch` depends on.
+
+### The project's own build, asked what this run's edits broke (`#1620`)
+
+`diagnostics` runs the workspace recipe's `build` phase and reports only the findings it locates in
+files **this run** wrote: errors first, twenty per file, a 12 KB block, `…and N more`, escaped and
+fenced because a compiler's output is untrusted text. The same check runs once at the end of a run
+that wrote files, bounded at 20 s so a turn never waits for a compiler. The run's write ledger moved
+into `RunScope::writes`, so the tool and the gate judge one list instead of a copy that could drift.
+A recipe this run wrote is reported and never executed; the command a recipe names needs the consent
+`[tools] shell` already gives it.
+
+### LSP: a write's verdict, inline when it lands and deferred when it does not (`#1621`)
+
+`crates/eclipse-core/src/lsp/` speaks LSP by hand — `Content-Length` framing that counts bytes and
+skips a header block with no length rather than guessing, one child per client with a writer draining
+into its stdin, responses routed by id, `publishDiagnostics` per URI, a 4 KB stderr tail and
+`kill_on_drop`. One client per `(server, root)` where the root is the nearest project marker, so
+sibling worktrees are two roots and a multi-root server attaches the second through
+`workspace/didChangeWorkspaceFolders`; a broken pair is named once and left alone for
+`broken_retry_seconds`; idle clients are reaped with a real `shutdown`/`exit`.
+
+`write_file` and `patch` then hand the text they replaced and the text they left to the hook *after*
+dropping the edit lock. The check is submitted rather than called: a verdict inside `wait_timeout`
+(80 ms) rides in the edit's own result, anything slower is held as a note the runtime drains onto the
+next tool result or the turn's closing note; `wait_mode = "deferred"` waits for nothing. The verdict
+is a **diff** of the pre- and post-write state, so an error already in the file is not reported as
+this edit's, and a second edit of one file inherits the first's baseline instead of appending a
+second note. `enabled = false` is a complete no-op — the test asserts no process starts. Nothing is
+ever installed: `install_strategy` is `none`.
+
+### A queued message can be taken back on its own (`#1633`)
+
+The steer queue (`#646`) was bounded but not editable: a message typed into a run by mistake could
+only be withdrawn by stopping the run, which also threw away the work the message was meant to
+steer. Every queued bubble in the dashboard now carries a ✖, and `POST
+/api/runs/:id/steer/remove` takes that one message out of the run's queue — the run keeps working
+and never sees the line that was withdrawn. `Steer::remove` matches on the words rather than a
+position, because the run drains from the front and an index the page computed one frame earlier can
+name a different message by the time the press arrives; the text is the key `Steered` already
+carries. The bubble stays in the transcript marked `not read: you took it back` — the same honest
+row a stopped run leaves. The three answers are facts, not errors: dropped (`200`, with the count
+still waiting), the run has settled (`404`, no queue left to take anything back from), and the words
+are no longer waiting (`409` — the run read them at the boundary, or a second press got there
+first). Nothing about the run is cancelled.
+
+### The live plan reads its numbers off the tree (`#1622`)
+
+`docs/TODO.md` described 0.30.0 at shape v19 while the tree was 0.31.5 at v23. Its head block now
+names only what a reader acts on — the version, `CONFIG_VERSION`, MSRV — and points at the commands
+that measure everything that moves with every commit, instead of carrying a snapshot that is stale
+by definition. The open-queue paragraph loses its range and its count and points at GitHub, in both
+places it made the claim.
+
 ## [0.31.5] — 2026-12-11
 
 ### `/restart`: a surface that replaces the process serving it

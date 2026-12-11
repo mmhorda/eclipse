@@ -380,7 +380,7 @@ impl Tool for Patch {
         let path = self.files.resolve(path_arg)?;
         // Held from before the read to after the rename (#779): two concurrent edits of one file
         // would otherwise both start from the same old content.
-        let _edit = crate::tools::lock_for_edit(&path).await;
+        let edit = crate::tools::lock_for_edit(&path).await;
         // Stat before reading: `ReadFile` refuses a non-regular file and caps the size up front
         // (#416), and `patch` is the same class of reader. Without this, a FIFO in the workspace
         // blocks the call for ever and a multi-gigabyte file reaches memory before the limit below
@@ -498,7 +498,7 @@ impl Tool for Patch {
         // or network filesystem it used to block a worker for the length of the write, and the
         // event loop shares that runtime. The edit lock above is still held across it.
         let target = path.clone();
-        let body = after;
+        let body = after.clone();
         let Some(written) = tokio::task::spawn_blocking(move || replace_file(&target, &body))
             .await
             .ok()
@@ -510,9 +510,28 @@ impl Tool for Patch {
         };
         written?;
 
+        // The formatter runs inside the same edit lock, and the diff below is still **the model's**
+        // diff: it is rendered from the bytes this edit read and spliced, never re-read after the
+        // formatter moved the file (`#1619`). A model shown a diff it did not make learns the wrong
+        // lesson about its own edit.
+        let note = self.files.format_after_write(&path).await;
+        // `#1621`: the verdict is asked for **after** the edit lock is released (a server round trip
+        // inside it would serialise every edit in the process behind a network-ish wait), and the
+        // text it is asked about is the text this edit left — read back here, while the guard still
+        // holds the path, because a formatter may have moved lines.
+        let lsp = self.files.lsp();
+        let post = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path)
+                .await
+                .unwrap_or_else(|| after.clone())
+        } else {
+            after.clone()
+        };
+        drop(edit);
+        let verdict = lsp.after_write(&path, Some(&before), &post).await;
         let relaxed = found.iter().any(|h| h.relaxed);
         Ok(format!(
-            "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.\n{}",
+            "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.{}{}\n{}",
             path.display(),
             found.len(),
             line_count(old).max(1),
@@ -522,6 +541,10 @@ impl Tool for Patch {
             } else {
                 ""
             },
+            note.map(|note| format!(" {note}")).unwrap_or_default(),
+            verdict
+                .map(|verdict| format!(" {verdict}"))
+                .unwrap_or_default(),
             render_diff(&before, &found, new)
         ))
     }
@@ -543,6 +566,50 @@ mod tests {
 
     async fn contents(dir: &std::path::Path, name: &str) -> String {
         tokio::fs::read_to_string(dir.join(name)).await.unwrap()
+    }
+
+    /// `#1619`: the model's sentence keeps describing the model's edit — a formatter must not make
+    /// the line counts lie — and the note goes after it, before the diff, which stays the diff the
+    /// model made.
+    #[tokio::test]
+    async fn patch_leaves_the_edit_sentence_true_and_appends_the_formatter_note() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\n",
+        )
+        .unwrap();
+        let source = "fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}\n";
+        std::fs::write(dir.path().join("a.rs"), source).unwrap();
+
+        let out = tool(dir.path())
+            .call(json!({
+                "path": "a.rs",
+                "old_string": "let x = 1;",
+                "new_string": "let x=1;"
+            }))
+            .await
+            .unwrap();
+
+        assert!(out.starts_with("patched "), "{out}");
+        assert!(
+            out.contains("1 edit(s), 1 line(s) → 1 line(s) each."),
+            "the sentence still describes the edit: {out}"
+        );
+        let sentence = out.lines().next().unwrap();
+        assert!(
+            sentence.ends_with("(rustfmt: 1 line changed)"),
+            "the formatter's note is appended to it: {out}"
+        );
+        assert!(
+            out.contains("-let x = 1;") && out.contains("+let x=1;"),
+            "the diff is still the model's own: {out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            source,
+            "and the file is formatted again, so the model's next `patch` sees what a person would"
+        );
     }
 
     #[tokio::test]

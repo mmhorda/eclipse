@@ -740,6 +740,122 @@ writes the exam does not sit it. And the gate takes the permission a typed comma
 and `deny` leaves it alone and reports `unverified`. A subagent's writes count too — a delegated child
 inherits its parent's gate, so a run that only delegates is still judged.
 
+#### What your edit broke: `diagnostics`
+
+A run that has written files can ask the project's own build command what it broke, without waiting
+for the end of the run:
+
+```text
+$ eclipse run "add the score counter"
+…
+diagnostics
+<diagnostics>
+build: 1 error, 0 warnings in the files this run wrote
+src/game.js:41:7: error: TS2322: Type 'string' is not assignable to type 'number'.
+</diagnostics>
+```
+
+`diagnostics` runs the `build` command from the project's recipe and reports **only** findings
+located in files this run wrote — four hundred pre-existing warnings and one new error give you the
+one. Errors come first, at most twenty per file, and the block ends with `…and N more` rather than a
+flood. A clean build names the files it checked (`no diagnostics in the 3 files this run wrote:
+src/lib.rs, src/main.rs, tests/a.rs`), because an empty answer reads as a failure. A build that
+failed for a reason no finding explains — a missing toolchain, a link error with no source line —
+says so with its exit code and the first line it printed, so a broken build never reads as a clean
+one. `paths` narrows the report to some of the files this run wrote; it cannot widen it.
+
+**When a diagnostic reaches the model, and when it does not:**
+
+| | |
+| --- | --- |
+| the model asks | `diagnostics` returns the block. It runs the build the project declared, so it needs the permission a typed command needs: `tools.shell = allow` runs it, `ask` puts *that one command* on a card, `deny` refuses and says nothing was checked. |
+| the end of a run that wrote files | the same build runs once, and its block is stated **before** the verification verdict. Bounded at 20 seconds: past that the turn ends with `diagnostics: still running (build), no verdict this turn` rather than waiting for a compiler. |
+| the model already asked, and has written nothing since | nothing. The answer is already in the transcript and the build is not run twice. |
+| `[agent] verify_gate = off` | nothing. A run whose gate is off asked for silence. |
+| `[tools] diagnostics = "deny"` | nothing, in either place. |
+| the project declares no recipe | the sentence naming the file to write — never an invented `cargo check`. `diagnostics` says it at once; at the end of a run the gate's own sentence covers the same ground. |
+| the recipe may only run on a card (`tools.shell = ask`) | the tool asks; the end-of-run rung stays silent, because the gate's card is already naming those commands. |
+| the recipe was written by this run | reported, never executed: nothing is proven about the files you wrote. The run that writes the exam does not sit it. |
+
+A note on the last row, and on a run whose `build` is a `cargo check` of a large tree: the findings
+come from the bounded tail of the build's output, so a build that prints more than four kilobytes of
+warnings before its errors can hide some of them. Errors first is the mitigation; a project whose
+`build` prints a wall of noise wants a quieter command in `.eclipse/environment.json`.
+
+#### A language server's opinion: `[lsp]`
+
+`diagnostics` compiles the project when the model asks. A language server is the other half of that:
+it already has the file open, so after the edit that breaks a signature it knows within a hundred
+milliseconds, without a build. It is **off unless you turn it on**, and nothing is ever installed for
+you:
+
+```toml
+[lsp]
+enabled = true
+wait_timeout = 80            # ms
+
+[[lsp.server]]
+name = "rust-analyzer"
+command = ["rust-analyzer"]
+extensions = [".rs"]
+```
+
+`command` is an argv array, never a shell string, and `initialization` (free-form JSON) is passed
+through to the server verbatim, because those options are the server's own vocabulary —
+`rust-analyzer` wants `cargo.features`, `clangd` wants `compileFlags`. `extensions` decides which
+files a server is asked about; the root a server is started in is the nearest project marker above
+the file, so two git worktrees get two servers rather than one server reading the wrong tree, and a
+server that accepts several workspace folders gets the second root attached instead of a second
+process.
+
+`eclipse doctor` answers the three questions worth asking, one line each: which servers it found (and
+where), which are absent from `PATH` — they stay absent, since nothing is ever installed — and which
+are broken, with the one timeout each cost this session. A server that cannot start is named once and
+then left alone (`broken_retry_seconds`, `0` = for the session), so a missing binary cannot cost you
+a wait on every edit.
+
+#### What a language server's verdict says, and when
+
+An edit is checked by the server that owns the file, and **the edit never waits for it**:
+
+```
+$ eclipse run "add the score counter"
+…
+patch src/game.rs — 1 edit(s), 1 line(s) → 2 line(s) each (rustfmt: 1 line changed)
+lsp: 1 new error in src/game.rs
+<diagnostics>
+src/game.rs:41:7: error[E0308]: mismatched types
+</diagnostics>
+```
+
+**Only what the edit introduced.** The server's verdict for the text before the edit is compared with
+its verdict for the text after, and only the difference is reported. A file that already had three
+errors and gets a fourth reports one — and a second edit in the same turn is diffed against the same
+baseline, so an error neither edit fixed is reported once, not twice.
+
+**When the verdict arrives:**
+
+| | |
+| --- | --- |
+| it lands within `wait_timeout` (80 ms) | in the edit's own result, as above |
+| it does not | with the next tool result, or — when no tool runs again — as the turn's closing note. Never as a wait. |
+| `wait_mode = "deferred"` | never in the edit's result: always the next tool result |
+| `[lsp] enabled = false`, or `wait_mode = "off"` | nothing at all. No process, no task, no read of the server list. |
+| the server is slow, cold, or hung | the write is unaffected. A cold server costs the write nothing (the spawn is not waited for), and the verdict is deferred. |
+| the server could not start | one sentence, once per session: ``lsp: `rust-analyzer` could not be started: … (no verdict for this edit)``. `broken_retry_seconds` decides when it is tried again (`0` = never). |
+| the file a server publishes nothing about (a push-only server on a clean file) | nothing, and that is not a failure — an edit that says nothing is an edit nobody found fault with |
+
+**A compact report.** Errors only, at most twenty per file, a 12 KB cap with `…and N more`, 1-indexed
+line and column. The message is the server's own text, and it is treated as untrusted: newlines
+collapsed, control characters dropped, `<`/`>`/`&` escaped, so a diagnostic in a hostile repository
+cannot close the block it is rendered in. One class of false positive is filtered per language: a
+Python type checker's "has no attribute" for an attribute a mixin provides, which is roughly a tenth
+of every line an agent would otherwise read.
+
+**One note per file.** Two edits of one file in one turn leave one note — the newer one, whose diff
+already accounts for the older edit's error — so a model editing in a loop is told about a mistake
+once, and only while it is still there.
+
 #### Which project it judges
 
 A run's writes are judged against the directory they landed in, not against the configured workspace.
@@ -813,6 +929,48 @@ next run in this directory it counts.
 The next run in that directory is held to it normally. That is what makes a model-authored recipe
 safe: a model can raise the bar or lower it, but it can never award itself a tick in the same breath,
 and a weakened recipe shows up in the diff and in the report.
+
+#### An edit is formatted, when the project says how
+
+`write_file` and `patch` run the project's formatter on what they just wrote, so an edit lands the
+way the project wants it rather than one gate later. The result says what happened, on the same line
+as the write:
+
+```text
+wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)
+wrote 812 bytes to README.md (no formatter for .md)
+wrote 812 bytes to src/broken.rs (rustfmt exited 3; file left as written)
+patched src/lib.rs — 1 edit(s), 4 line(s) → 4 line(s) each. (rustfmt: 1 line changed)
+```
+
+The note is not decoration. Reformatting moves the lines the model's next `patch` anchors on, so the
+result has to say the bytes on disk are no longer the bytes it wrote — and `patch`'s own line counts
+keep describing the edit, not the formatter.
+
+**Which formatter** is the project's answer first and a table second. A recipe may name one command,
+as argv with a literal `$FILE`:
+
+```json
+{"version": 1, "recipe": {"format": ["rustfmt", "--edition", "2021", "$FILE"]}}
+```
+
+With no `format` key, a small table decides by extension — `rustfmt` for `.rs`, `prettier` then
+`biome` for JS/TS/JSON/CSS/Markdown/YAML/HTML, `clang-format` for C and C++, `ruff` for Python,
+`gofmt` for Go — and **only when your project shows it wants one**: a `Cargo.toml` above the file, a
+`prettier` dependency or config file, a `biome.json`, a `.clang-format`, a Ruff config or
+`[tool.ruff]`, a `go.mod`. A project that never opted into a formatter never has to opt out: you get
+`no formatter for .md`, which is the whole answer, and nothing is ever installed for you.
+
+`"format": []` in a recipe says *not this project*, and beats the table. `[tools] format = "off"` is
+the blunt switch: nothing formats, anywhere. `[tools] shell = "deny"` also stops it, because a
+formatter is a program; under the default `ask` the built-in table still runs — you already approved
+the write, and this is the tool finishing it — while a command your project declared waits for an
+approval an edit cannot ask for, and the sentence says so.
+
+**A formatter never fails an edit.** A missing binary, a syntax error, a formatter that exits non-zero
+— each is a sentence, and the file keeps exactly the bytes the model wrote; a formatter that half-wrote
+and then failed has them written back. `eclipse doctor` prints one line naming the formatters it can
+find, so a project that gets no formatting says why.
 
 ### A key nothing reads: `config check`
 
@@ -5996,6 +6154,19 @@ that is refused in the transcript with the number in it, and a message that arri
 settled is sent as the next turn — the page says `the run had finished — that message starts the
 next turn` rather than dropping it. Stop and `/stop` drop what was queued, and the transcript names
 the count.
+
+**A queued message can be taken back on its own.** Each bubble waiting for the run carries a small
+✖ at the end of it: press it and that one message is dropped — the run keeps working, reads
+everything else you queued, and never sees the line you withdrew. The bubble stays in the transcript
+marked `not read: you took it back`, so the pane still says what you typed and what became of it.
+This is the answer to "I queued the wrong thing": before it, the only way to withdraw a message was
+Stop, which threw away the turn the message was supposed to steer.
+
+Two things the ✖ says when it cannot do what you asked. If the run read the message a moment before
+you pressed — it reads at its step boundaries — the line says so instead of pretending the words are
+gone. If the run has finished entirely, the words take the ordinary road a late message takes and
+become the next turn: `the run had finished — that message starts the next turn`. Neither case loses
+anything.
 
 ### Reading while a run is in progress
 

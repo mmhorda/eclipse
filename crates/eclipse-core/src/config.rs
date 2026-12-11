@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 20;
+pub const CONFIG_VERSION: u32 = 23;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1029,6 +1029,17 @@ pub struct ToolsConfig {
     /// The `patch` tool: a targeted edit of a file that already exists. Same default as
     /// `write_file`, because it is the same side effect, more carefully aimed.
     pub patch: Policy,
+    /// Whether `write_file` and `patch` format what they wrote (`#1619`): `auto` runs the project's
+    /// own `format` command from `.eclipse/environment.json`, then the built-in table, for a
+    /// project whose own files say it wants a formatter; `off` stops all of it, in every project.
+    /// A formatter never fails an edit — it is a sentence on the result, not a verdict on the write.
+    pub format: crate::format::Mode,
+    /// The `diagnostics` tool (`#1620`): run the project's own declared `build` command and report
+    /// only the findings it locates in files this run wrote. `allow` by default — it is the point of
+    /// the feature, and it inherits the gate's own rule rather than adding a second one: the command
+    /// it runs is project data, so the `shell` consent still decides whether it may run at all
+    /// (`#1272`). `deny` switches off both the tool and the run-end rung.
+    pub diagnostics: Policy,
     /// The `memory` tool: write a durable fact to `MEMORY.md`, which is loaded into every later
     /// system prompt of the session. `ask` by default: clean writes still run silently, and only
     /// writes carrying a verbatim run from a tool result in the same turn prompt (`#482`).
@@ -1193,6 +1204,10 @@ impl Default for ToolsConfig {
             write_file: Policy::Allow,
             rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
+            format: crate::format::Mode::Auto,
+            // `#1620`: `allow`, because the tool is the feature and it inherits the gate's consent
+            // rule instead of adding one — `shell` still decides whether the command runs.
+            diagnostics: Policy::Allow,
             memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
@@ -1776,6 +1791,11 @@ pub struct Config {
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
+    /// `[lsp]`: a language server's opinion of an edit (`#1621`). `enabled = false` by default, and
+    /// off is a complete no-op: no child, no task, no server parsed for use. A run that wants one
+    /// declares `[[lsp.server]]` entries and switches it on.
+    #[serde(default)]
+    pub lsp: crate::lsp::LspConfig,
     /// `[search]`: the SearXNG instance `web_search` asks. Empty `url` means there is no search
     /// tool at all — not a tool that fails, a tool the model is never told about.
     pub search: SearchConfig,
@@ -2644,6 +2664,9 @@ impl Config {
         cfg.context.validate()?;
         cfg.audio.validate()?;
         cfg.tools.validate()?;
+        // `#1621`: a `[[lsp.server]]` with no command or no extensions can never run, and two
+        // servers with one name make the registry's `(server, root)` key ambiguous.
+        cfg.lsp.validate()?;
         // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
         // that cannot survive either is a startup error rather than a tab that never lists it.
         cfg.validate_bots()?;
@@ -3892,6 +3915,7 @@ const SECTION_ORDER: &[&str] = &[
     "provider",
     "agent",
     "tools",
+    "lsp",
     "checkpoints",
     "search",
     "flares",
