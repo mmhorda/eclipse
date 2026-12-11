@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A repeated call is stopped before it can spend the run (`#1632`)
+
+The malformed-call guard only ever saw calls that could not be used at all, so a model that kept
+asking a perfectly valid question — same tool, same arguments, same answer — burned turns with
+nothing to stop it. `[agent] max_identical_tool_calls` (default **3**, `0` = off) counts one call
+repeated unchanged in a row, arguments compared after the JSON is normalised, so re-spacing or
+re-ordering the keys is still the same call. At the threshold the run tells the model, in the
+transcript, that the answer will not change and to try something else; at twice the threshold it
+stops, and a child run (`delegate`) carries the same guard. The config shape goes to **24**.
+
 ## [0.32.0] — 2026-12-11
 
 A release about what happens *after* an edit. Three new sections — `[tools] format`,

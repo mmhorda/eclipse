@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 23;
+pub const CONFIG_VERSION: u32 = 24;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -903,6 +903,12 @@ pub struct AgentConfig {
     /// tool, or arguments that are not JSON). 0 disables it, which is the default: a model that
     /// slips once should get another chance, and only a repeat is a pattern.
     pub max_consecutive_malformed_tool_calls: usize,
+    /// `#1632`: how many times in a row one call may repeat *unchanged* — same tool, same
+    /// arguments — before the run says so, and twice this before it stops. Default 3, because
+    /// the guard above only sees calls that could not be used, while a perfectly valid call
+    /// repeated is the commoner degeneration: it parses, it runs, it returns the same answer, and
+    /// nothing tells the model that asking again will not help. 0 disables it.
+    pub max_identical_tool_calls: usize,
     pub system_prompt: String,
     /// How many model <-> tool round trips one turn may take. No cap by default: the same
     /// default Hermes' engine uses, and the honest one, because the number that is right for a
@@ -1000,6 +1006,7 @@ Use tools only when they are needed, and explain briefly what you did."
             max_iterations: unlimited_turns(),
             output_schema: None,
             max_consecutive_malformed_tool_calls: 0,
+            max_identical_tool_calls: 3,
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
             trace_content: false,

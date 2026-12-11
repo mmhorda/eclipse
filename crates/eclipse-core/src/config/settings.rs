@@ -572,6 +572,7 @@ pub fn about(path: &str) -> &'static str {
         ("agent.context_file_max_chars", "Truncate one context file past this many characters, keeping its head and tail; 0 = no per-file cap"),
         ("agent.context_files_budget_chars", "Total character ceiling across all context files; whole files drop past it, broadest first (0 = no cap)"),
         ("agent.max_consecutive_malformed_tool_calls", "Stop the run after this many consecutive unusable tool calls (unknown tool or invalid JSON); 0 = off"),
+        ("agent.max_identical_tool_calls", "Warn after this many repeats of one unchanged tool call in a row, and stop the run at twice this; 0 = off"),
         ("agent.max_iterations", "Max model-and-tool round trips per turn; `0`, `-1`, absent or `unlimited` (default) = no cap"),
         ("agent.output_schema", "JSON Schema path or inline JSON every `eclipse run` reply must satisfy; ignored interactively, empty = none"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
