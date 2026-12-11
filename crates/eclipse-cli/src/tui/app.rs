@@ -588,6 +588,9 @@ pub struct App {
     /// built — and the other four cost one line until something opens them, or until they have
     /// news of their own.
     pub panel_open: [bool; 5],
+    /// `#1611`: the store a `write_file` snapshot lands in, so a row can draw what the write
+    /// replaced. `None` in a pane with no store — the write then draws its preview and no diff.
+    pub checkpoints: Option<std::sync::Arc<eclipse_core::checkpoints::Checkpoints>>,
 }
 
 /// Which class a character belongs to for a word motion (`#1302`): a run of letters, digits and
@@ -675,7 +678,10 @@ pub const DIFF_ROWS: usize = 8;
 /// signature of a run stopped mid-tool. The caller says so out loud, because the next run will
 /// answer that call with a placeholder and the model would otherwise find a stranger's answer
 /// in its own history.
-pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bool) {
+pub fn blocks_from(
+    records: &[eclipse_core::session::Record],
+    store: Option<&eclipse_core::checkpoints::Checkpoints>,
+) -> (Vec<Block>, bool) {
     use eclipse_core::message::Role;
 
     let mut blocks: Vec<Block> = Vec::new();
@@ -734,7 +740,7 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
                 match slot {
                     Some(index) => {
                         let rows = match &blocks[index] {
-                            Block::Tool { name, .. } => eclipse_core::diff::of_tool(name, &output),
+                            Block::Tool { name, args, .. } => rows_for(name, args, &output, store),
                             _ => Vec::new(),
                         };
                         if let Block::Tool {
@@ -1010,6 +1016,43 @@ impl Welcome {
     }
 }
 
+/// The rows a call draws: a patch's from its own result, a write's from its arguments and the copy
+/// the checkpoint store kept of the file it replaced (`#1611`).
+///
+/// The store is what tells "a new file" from "a file that was replaced", and it is the only thing
+/// that can: a rewrite drawn as all additions is the lie the issue is about, and a pane that
+/// cannot ask (`None`) draws no rows at all rather than guessing.
+fn rows_for(
+    name: &str,
+    args: &str,
+    result: &str,
+    store: Option<&eclipse_core::checkpoints::Checkpoints>,
+) -> Vec<eclipse_core::diff::Row> {
+    if name != "write_file" {
+        return eclipse_core::diff::of_tool(name, result);
+    }
+    // A write that failed is not a file: its result is the tool's complaint.
+    if !result.starts_with("wrote ") {
+        return Vec::new();
+    }
+    let Some(path) = serde_json::from_str::<serde_json::Value>(args)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+    else {
+        return Vec::new();
+    };
+    let before = match store {
+        Some(store) => store.before_write(std::path::Path::new(&path)),
+        None => eclipse_core::checkpoints::Before::Unknown,
+    };
+    eclipse_core::diff::of_write(args, &before)
+}
+
 impl App {
     pub fn new(status: Status, model: &str, workspace: &str, profile: Option<String>) -> Self {
         Self {
@@ -1062,7 +1105,21 @@ impl App {
             children: Vec::new(),
             flares: Vec::new(),
             panel_open: [true, false, false, false, false],
+            checkpoints: None,
         }
+    }
+
+    /// `#1611`: hand the pane the store its calls snapshot into, so a `write_file` row can draw
+    /// what the write replaced. Read off the agent's own registry once, at start: the two cannot
+    /// be different stores, and a run's snapshots are the ones this pane reads back.
+    ///
+    /// `None` (a pane built without one, every test) is not a fault — a write then draws its
+    /// preview and claims no diff, which is the truth of a pane that cannot ask.
+    pub fn set_checkpoints(
+        &mut self,
+        checkpoints: Option<std::sync::Arc<eclipse_core::checkpoints::Checkpoints>>,
+    ) {
+        self.checkpoints = checkpoints;
     }
 
     /// Ask the disk whether the badge has changed, and say so. Called on a tick: the check that
@@ -1667,7 +1724,14 @@ impl App {
                     });
                 let mut logged = None;
                 if let Some(i) = target {
-                    let rows = eclipse_core::diff::of_tool(&name, &output);
+                    // `#1611`: a write's rows come from its own arguments, and the result event
+                    // does not carry them — the row does.
+                    let rows = match &self.blocks[i] {
+                        Block::Tool { name, args, .. } => {
+                            rows_for(name, args, &output, self.checkpoints.as_deref())
+                        }
+                        _ => Vec::new(),
+                    };
                     if let Block::Tool {
                         state,
                         output: o,
@@ -3162,7 +3226,7 @@ mod tests {
             record(3, Message::tool_result("c1", "hi")),
             record(4, Message::assistant("done")),
         ];
-        let (blocks, interrupted) = blocks_from(&records);
+        let (blocks, interrupted) = blocks_from(&records, None);
         assert_eq!(blocks.len(), 3, "user, one tool, reply: {blocks:#?}");
         assert!(!interrupted);
         match &blocks[1] {
@@ -3200,7 +3264,7 @@ mod tests {
                 ),
             ),
         ];
-        let (blocks, interrupted) = blocks_from(&records);
+        let (blocks, interrupted) = blocks_from(&records, None);
         assert!(interrupted, "the caller has to be able to say so");
         match &blocks[1] {
             Block::Tool { state, output, .. } => {
@@ -3215,7 +3279,7 @@ mod tests {
     fn a_result_with_no_call_is_reported_rather_than_dropped() {
         use eclipse_core::message::Message;
         let records = vec![record(1, Message::tool_result("ghost", "surprise"))];
-        let (blocks, _) = blocks_from(&records);
+        let (blocks, _) = blocks_from(&records, None);
         assert!(
             blocks.iter().any(|b| matches!(
                 b,

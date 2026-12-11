@@ -1048,6 +1048,24 @@ fn build_lines_from(
                         }
                     }
                 }
+                // `#1611`: a write's file, or a program's code, while there is nothing better to
+                // draw. Once the result lands the diff says what changed — which is more than the
+                // new content — so the preview stands only when no rows arrived: while the call is
+                // still running, or when the store could not say what it replaced.
+                if diff.is_empty() {
+                    if let Some(preview) = &phrase.preview {
+                        let room = width.saturating_sub(indent.len() + 6);
+                        for line in preview.lines() {
+                            for piece in wrap(&crate::ui::sanitize(line, false), room) {
+                                out.push(Line::from(vec![
+                                    Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                                    Span::styled("│ ", Style::default().fg(FAINT)),
+                                    Span::styled(piece, Style::default().fg(DIM)),
+                                ]));
+                            }
+                        }
+                    }
+                }
                 // An edit is the one call that draws more than its row (`#656`): the diff is the
                 // deliverable of the turn, and a reader deciding whether to keep it should not
                 // have to open the log. The marker column is the fallback a page or a pipe needs;

@@ -714,6 +714,13 @@
   details.msg > summary { cursor:pointer; padding:6px 12px; list-style:none; }
   details.msg > summary::-webkit-details-marker { display:none; }
   details.msg > summary::marker { content:''; }
+  /* `#1611`: a fold has to say it can open. The marker is hidden above for the transcript's own
+     typography, and the only other hint on the page was a long user turn's `· 2907 chars — click
+     to read`; a 421-line file said nothing at all. `▸` closed, `▾` open — the same glyph the
+     panel's own sections use (`.phead .mark::before`). */
+  details.msg > summary .caret { flex:none; color:var(--faint); margin-right:1px; }
+  details.msg > summary:hover .caret { color:var(--dim); }
+  details.msg > summary .head { white-space:nowrap; }
   details.msg > summary:hover { color:var(--fg); }
   details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
   details.reasoning > summary { font-style:normal; }
@@ -766,6 +773,10 @@
   details.tool .diff .ctx { color:var(--dim); }
   details.tool .diff .sep { color:var(--faint); }
   details.tool .change { color:var(--dim); }
+  /* `#1611`: a row's diff is capped, and the cap is a count rather than a silent cut — the same
+     bargain the terminal's `… N more` row strikes. */
+  details.tool .diff .more { margin-top:2px; padding:4px 8px 6px; border-top:1px solid var(--line);
+    color:var(--faint); }
   #thinkbar { padding:8px 20px 0; }
   #thinkbar[hidden] { display:none; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -1554,6 +1565,11 @@
   let deferredLine = null; // a `/` line whose echo waits for the server's answer (#254)
   let thinking = null; // reasoning block currently being filled by `reasoning` events
   let composing = null; // tool block whose arguments are still arriving
+  // `#1611`: what has arrived of those arguments, and since when. The payload itself is never
+  // drawn (`#166`), but how much of it there is and how long it has been coming is the only honest
+  // thing a placeholder can say before the call has a name.
+  let composingChars = 0;
+  let composingSince = 0;
   // `#1020`: what has arrived of the reply being streamed, and the span showing the line that
   // has not closed yet. `mdSoFar` is the whole segment (the fence count needs it); `mdFences`
   // is how many ``` markers are in it, recomputed on the deltas that carry one.
@@ -1565,11 +1581,40 @@
   // finished reasoning block never collects the reply that follows it.
   function endBlocks() {
     thinking = null;
-    composing = null;
+    dropComposing();
     live = null;
     // `#1020`: a block that ends takes its unfinished line with it, so a tool-call turn cannot
     // leave a fragment of prose standing above the call.
     mdTailReset();
+  }
+
+  // `#1611`: the placeholder has to be able to die, and it takes its node with it.
+  //
+  // `endBlocks` and the three text cases used to null the pointer and leave the node on screen, so
+  // a turn that started arguments and then ended without that call ever being dispatched — a
+  // cancel, an `error`, a truncated stream, or a provider that streams arguments and then a plain
+  // reply — left `→ working out a tool call…` standing there forever, looking exactly like a
+  // wedged agent. `replaceWith` on the following `tool_call` was the only thing that ever cleared
+  // it, and a turn with no such call has none.
+  function dropComposing() {
+    if (composing) {
+      composing.remove();
+      composing = null;
+    }
+  }
+
+  // `#1611`: what the placeholder says while a call is being written. A count of characters and a
+  // clock, not the arguments: `#166` removed the wall of JSON for a reason, and neither of these
+  // is a byte of it.
+  function composingText() {
+    const seconds = Math.max(0, Math.round((Date.now() - composingSince) / 1000));
+    return '→ working out a tool call… ' + humanChars(composingChars) + ' chars · ' + seconds + 's';
+  }
+
+  // `13.2k`, not `13208`: past the first decimal the digits are noise in a line that changes
+  // several times a second.
+  function humanChars(n) {
+    return n < 1000 ? String(n) : (n / 1000).toFixed(1) + 'k';
   }
 
   // Who owns the scroll (#339). The pane followed the run unconditionally — nine call sites each
@@ -1764,6 +1809,12 @@
   function clearLog() {
     stopMedia(log);
     log.textContent = '';
+    // `#1611`: the pointers name nodes that no longer exist. A `composing` left over from a run
+    // this pane stopped watching would be `replaceWith`'d by the next `tool_call` — on a detached
+    // node, so the new call would never appear.
+    composing = null;
+    live = null;
+    thinking = null;
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
     pinned = true;
@@ -1772,11 +1823,44 @@
   }
 
   function thinkingHeader(body) {
+    const el = body.parentElement;
     const text = body.textContent;
     const n = text ? text.split('\n').length : 0;
-    body.parentElement.querySelector('summary').textContent =
-      '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+    // `#1611`: the summary is a caret and a head, so a repaint of the count must not take the
+    // caret with it — `textContent` on the summary itself did exactly that.
+    const head = el && el.querySelector('summary .head');
+    if (head) head.textContent = '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+    if (el) syncCaret(el);
   }
+
+  // `#1611`: the mark that says a row folds, and which way it is. A `<details>` with its marker
+  // hidden is a row nobody knows they can open.
+  function caretSpan() {
+    const caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.textContent = '▸';
+    return caret;
+  }
+
+  function syncCaret(el) {
+    const caret = el && el.querySelector('summary .caret');
+    if (caret) caret.textContent = el.open ? '▾' : '▸';
+  }
+
+  // One row open at a time (`#1611`). A turn with fifteen writes must not be a wall, and the call
+  // being waited on must not need a click: the newest previewable row opens, and every older one
+  // folds back to its caret line, one click away. On a reload the same rule runs from the top, so
+  // the last call in the session is the one left open.
+  function openNewest(el) {
+    for (const other of log.querySelectorAll('details.tool[open]')) {
+      if (other !== el) other.open = false;
+      syncCaret(other);
+    }
+    el.open = true;
+    syncCaret(el);
+  }
+
+  const DIFF_ROWS = 24;
 
   function addThinking(text) {
     // `hidden` draws no block at all: nothing to fold, nothing to expand. The thinking itself is
@@ -1786,10 +1870,14 @@
     el.className = 'msg reasoning';
     if (displayMode === 'full') el.open = true;
     const summary = document.createElement('summary');
+    const head = document.createElement('span');
+    head.className = 'head';
+    summary.append(caretSpan(), head);
     const body = document.createElement('div');
     body.className = 'think';
     body.textContent = text || '';
     el.append(summary, body);
+    el.addEventListener('toggle', () => syncCaret(el));
     log.appendChild(el);
     thinkingHeader(body);
     noteThinking();
@@ -1834,8 +1922,12 @@
     if (c.verdict) verdict.textContent = c.verdict;
     const count = document.createElement('span');
     count.className = 'count';
-    line.append(mark, face, phrase, verdict, count);
+    line.append(caretSpan(), mark, face, phrase, verdict, count);
     el.append(line);
+    // `#1611`: a call that says a row opens. Every call and every reasoning block is a fold — the
+    // marker is hidden by this page's own typography — so the caret is the only thing on the row
+    // that says so, and it is kept in step with the state by one listener.
+    el.addEventListener('toggle', () => syncCaret(el));
     // The command goes in its own block, whole: the first line of a shell call is rarely the whole
     // of it, and a block may wrap but must not lie about what ran.
     if (c.block) {
@@ -1844,6 +1936,10 @@
       block.textContent = c.block;
       el.append(block);
     }
+    // `#1611`: the file a write is writing, or the code a program is running — clipped in core, and
+    // in its own field. Not `block`: a command is drawn by every lane, Telegram included, and
+    // twelve lines of somebody's HTML in a chat is the one thing this is not for.
+    if (c.preview) el.append(previewBox(c.preview, null));
     // The arguments stay one click away: they are the page of JSON nobody asked for, kept because a
     // call that failed is usually understood by reading them.
     const body = document.createElement('pre');
@@ -1869,8 +1965,41 @@
       return prev;
     }
     log.appendChild(el);
+    // `#1611`: the newest previewable call is the one being waited on, so it opens itself and the
+    // one before it goes back to its caret line.
+    if (c.preview) openNewest(el);
     follow();
     return el;
+  }
+
+  // `#1611`: the content a call carries — a written file, a program — drawn on a screen with room.
+  // `note` is the sentence that keeps a preview from reading as a diff: it is drawn when the store
+  // could not say what the file held before the call, and there is therefore no diff to draw.
+  function previewBox(text, note) {
+    const box = document.createElement('div');
+    box.className = 'preview';
+    if (note) {
+      const head = document.createElement('div');
+      head.className = 'note';
+      head.textContent = note;
+      box.appendChild(head);
+    }
+    const pre = document.createElement('pre');
+    pre.textContent = text;
+    box.appendChild(pre);
+    return box;
+  }
+
+  // `#1611`: the sentence that keeps a preview from passing as a diff. It is drawn when the write
+  // ended and no rows arrived — the checkpoint store is off, or it kept no copy of this path from
+  // before the call — so all the page can honestly show is the file as it now stands.
+  function notePreview(row) {
+    const box = row && row.querySelector('.preview');
+    if (!box || box.querySelector('.note')) return;
+    const note = document.createElement('div');
+    note.className = 'note';
+    note.textContent = 'the new file, not a diff — nothing was kept of what it replaced';
+    box.insertBefore(note, box.firstChild);
   }
 
   function callState(el, state) {
@@ -1907,6 +2036,10 @@
   // Rust (`eclipse_core::diff`) and travel beside the result, live and on reload, so this page
   // paints them instead of re-reading the output — a rule in JavaScript would be a rule no test
   // in this repository can check. The count is the server's `label`, never formatted here.
+  //
+  // `#1611`: this is also where a `write_file` earns its file. The rows arrive with the result —
+  // from the arguments and the checkpoint store's before-copy — and they replace the preview that
+  // was standing in for them: a diff says what changed, which a preview of the new content cannot.
   function applyChange(el, change) {
     if (!el || !change) return;
     const summary = el.querySelector('summary');
@@ -1918,6 +2051,8 @@
     }
     const old = el.querySelector('.out');
     if (old) old.remove();
+    const stood = el.querySelector('.preview');
+    if (stood) stood.remove();
     let box = el.querySelector('.diff');
     if (!box) {
       box = document.createElement('div');
@@ -1925,7 +2060,8 @@
       el.appendChild(box);
     }
     box.textContent = '';
-    for (const row of change.rows || []) {
+    const rows = change.rows || [];
+    for (const row of rows.slice(0, DIFF_ROWS)) {
       const line = document.createElement('div');
       line.className = 'row ' +
         (row.kind === 'add' ? 'add' : row.kind === 'remove' ? 'del' :
@@ -1933,6 +2069,15 @@
       line.textContent = row.text;
       box.appendChild(line);
     }
+    // The cap is a count, never a silent cut (`#1611`), the same bargain the terminal's `… N more`
+    // row strikes.
+    if (rows.length > DIFF_ROWS) {
+      const more = document.createElement('div');
+      more.className = 'more';
+      more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
+      box.appendChild(more);
+    }
+    openNewest(el);
   }
 
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
@@ -3054,7 +3199,8 @@
       const info = calls[i] || {};
       const row = addCall({
         name: c.function.name, args: c.function.arguments, phrase: info.phrase,
-        block: info.block, state: info.state, icon: info.icon, callId: c.id,
+        block: info.block, preview: info.preview, state: info.state, icon: info.icon,
+        callId: c.id,
       });
       // `#1179`: a reloaded card carries the same count a live one ended with.
       if (info.verdict) setVerdict(row, info.verdict);
@@ -5697,7 +5843,7 @@
         follow();
         break;
       case 'delta':
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         if (!live) live = add('assistant', '');
         // `#901`: once the server has handed over spans, the answer is drawn from them and the
         // raw text is not appended as well. The partial line waits for its newline, exactly as it
@@ -5707,7 +5853,7 @@
         follow();
         break;
       case 'md':
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         if (!live) { mdTailReset(); live = add('assistant', ''); }
         mdPaint(live, data.lines || []);
         // `#1020`: `text` is this chunk's raw text and `lines` are the lines it completed. The
@@ -5716,13 +5862,22 @@
         break;
       case 'tool_call_delta':
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
-        // row that does not exist yet, so the placeholder says that and nothing else: streaming
-        // the payload onto the screen was the wall of text this change removes.
+        // row that does not exist yet, so the placeholder says what is happening and nothing of
+        // what is in it: streaming the payload onto the screen was the wall of text `#166`
+        // removed.
+        //
+        // `#1611`: it says *how much* and *how long*, which is not the payload — a counter is not
+        // a reversal of `#166`, it is the honest remainder of a call that is being written and
+        // cannot yet be named (`tool_call_delta` carries an index and a fragment, no tool name).
         thinking = null; sealLive();
         if (!composing) {
-          composing = add('tool', '→ working out a tool call…');
+          composing = add('tool', '');
           composing.classList.add('composing');
+          composingChars = 0;
+          composingSince = Date.now();
         }
+        composingChars += (data.json || '').length;
+        composing.textContent = composingText();
         // Every arriving chunk, `follow()` included, is the difference between "the pane follows the
         // run" and "the pane follows the run until you touch it" (#339).
         follow();
@@ -5730,8 +5885,10 @@
       case 'tool_call': {
         const row = addCall({
           name: data.name, args: data.arguments, phrase: data.phrase, block: data.block,
-          state: 'running', callId: data.call_id, icon: data.icon,
+          preview: data.preview, state: 'running', callId: data.call_id, icon: data.icon,
         });
+        // The call takes the placeholder's place, which is the point of the placeholder: the row
+        // appears where the clock stood, not under it.
         if (composing) { composing.replaceWith(row); composing = null; }
         // `#1028`: the words streamed before a call are that call's own commentary, and core
         // sends `message` only for a reply with no tool calls, so this text never gets an event of
@@ -5780,6 +5937,9 @@
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
         if (data.change) applyChange(row, data.change);
         else attachOutput(row, data.output);
+        // `#1611`: a write whose before-state nobody kept shows its preview and says so, rather
+        // than borrowing the diff's authority for a claim it cannot make.
+        if (!data.change && row.dataset.name === 'write_file') notePreview(row);
         if (data.file) applyFile(row, data.file);
         follow();
         break;
@@ -5787,7 +5947,7 @@
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed. The parse comes with
         // it, so the answer on screen is the answer a reload would draw (`#901`).
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         {
           const box = live || add('assistant', '');
           live = null;

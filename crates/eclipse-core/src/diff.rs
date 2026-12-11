@@ -25,6 +25,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkpoints::Before;
+
 /// What one row of a diff is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,10 +156,9 @@ pub fn preview(rows: &[Row], cap: usize) -> (&[Row], usize) {
 
 /// The rows a tool result should be drawn as, or nothing.
 ///
-/// Only `patch` speaks this shape today. A tool that failed is not a change, and a result with no
-/// `+`/`-` row is not one either — drawing either as a diff would claim an edit that did not
-/// happen. `write_file` stays out (`#656`): it returns no diff, and a rewrite's diff is the whole
-/// file on both sides.
+/// This reads the *result* text, which is why only `patch` speaks this shape: a tool that failed is
+/// not a change, a result with no `+`/`-` row is not one either, and a `write_file` result does not
+/// carry the file it wrote. A write's rows come from its arguments instead — [`of_write`].
 ///
 /// The rule lives here, not in each renderer, so the terminal, the page and the pipe cannot
 /// disagree about which results are edits.
@@ -172,6 +173,62 @@ pub fn of_tool(tool: &str, result: &str) -> Vec<Row> {
     } else {
         rows
     }
+}
+
+/// The rows a `write_file` call should be drawn as (`#1611`).
+///
+/// The content comes from the call's own `arguments.content` — the file the model wrote, which no
+/// result string carries. What was there *before* comes from the checkpoint store
+/// ([`crate::checkpoints::Checkpoints::before_write`]), and the three answers are three different
+/// drawings:
+///
+/// * [`Before::Absent`] — nothing existed, so every line is an addition. That is not a summary of a
+///   diff; it is the file.
+/// * [`Before::Diff`] — the store held a copy, and its own unified diff is parsed here with the one
+///   parser this module has. Removals stay removals: a rewrite drawn as a file that appeared from
+///   nowhere is the lie this function exists to prevent.
+/// * [`Before::Unknown`] — no rows. The caller draws the plain preview and says it is a preview; a
+///   count nobody computed is worse than no count.
+pub fn of_write(arguments: &str, before: &Before) -> Vec<Row> {
+    match before {
+        Before::Unknown => Vec::new(),
+        Before::Diff(text) => {
+            let rows = parse(text);
+            let (added, removed) = change(&rows);
+            if added + removed == 0 {
+                Vec::new()
+            } else {
+                rows
+            }
+        }
+        Before::Absent => content(arguments)
+            .lines()
+            .enumerate()
+            .map(|(index, line)| Row {
+                kind: Kind::Add,
+                old: None,
+                // A person counts the first line of a file as 1.
+                new: Some(index as u32 + 1),
+                text: line.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// `arguments.content` of a `write_file` call, or `""`.
+///
+/// A `write_file` that arrived without its content (a truncated stream, a call that never reached
+/// the tool) is not a file, and drawing nothing is the only honest answer.
+fn content(arguments: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 fn sep(line: &str) -> Row {
@@ -393,5 +450,35 @@ mod tests {
         assert!(of_tool("patch", "replaced 3 occurrence(s)").is_empty());
         assert!(of_tool("patch", "").is_empty());
         assert_eq!(of_tool("patch", "@@ -1 +1 @@\n-a\n+b\n").len(), 3);
+        // A write's rows are its arguments, not its result, so this door stays shut for it.
+        assert!(of_tool("write_file", "wrote 37408 bytes to index.html").is_empty());
+    }
+
+    /// `#1611`: a write is an edit, and which *kind* of edit is the store's answer — not the
+    /// renderer's optimism.
+    #[test]
+    fn a_write_is_its_content_and_a_rewrite_is_its_diff() {
+        let rows = of_write(r#"{"path":"a.md","content":"one\ntwo\n"}"#, &Before::Absent);
+        assert_eq!(kinds(&rows), [Kind::Add, Kind::Add]);
+        assert_eq!(texts(&rows), ["one", "two"]);
+        assert_eq!(label(&rows), "+2 \u{2212}0");
+
+        // A rewrite: the store's own diff, parsed here, removals intact.
+        let diff = "@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+        let rows = of_write(r#"{"content":"keep\nnew\n"}"#, &Before::Diff(diff.into()));
+        assert_eq!(
+            kinds(&rows),
+            [Kind::Sep, Kind::Context, Kind::Remove, Kind::Add]
+        );
+        assert_eq!(change(&rows), (1, 1));
+
+        // No copy, no claim: not one row and not one count.
+        assert!(of_write(r#"{"content":"x\n"}"#, &Before::Unknown).is_empty());
+        // A write that wrote what was already there changed nothing, and says so.
+        assert!(of_write(r#"{"content":"x\n"}"#, &Before::Diff(String::new())).is_empty());
+        // A call that arrived without its content has no lines to draw.
+        assert!(of_write(r#"{"path":"a.md"}"#, &Before::Absent).is_empty());
+        // An empty file is a real write with nothing in it.
+        assert!(of_write(r#"{"content":""}"#, &Before::Absent).is_empty());
     }
 }

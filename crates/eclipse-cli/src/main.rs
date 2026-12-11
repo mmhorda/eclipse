@@ -6062,7 +6062,14 @@ async fn real_main() -> Result<()> {
                 // `#1495`: a named session has already been proved to exist at boot, so a miss
                 // here is not a case any more — the screen never opens on an unknown id.
                 let history = match cli.session.as_deref() {
-                    Some(id) => Some(tui::app::blocks_from(&agent.store().load_records(id)?)),
+                    Some(id) => {
+                        let records = agent.store().load_records(id)?;
+                        // `#1611`: the store, so a resumed write row draws its diff.
+                        Some(tui::app::blocks_from(
+                            &records,
+                            agent.tools().checkpoints().map(|c| c.as_ref()),
+                        ))
+                    }
                     None => None,
                 };
                 let model = status.model.clone();
