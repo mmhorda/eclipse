@@ -235,6 +235,16 @@ pub const COMMANDS: &[Command] = &[
         help: "restart the gateway (it says what that drops, then does it)",
         fronts: &[Tui, Repl, Web, Telegram],
     },
+    // `#1612`: `eclipse upgrade` as a command. `check` is the read half and takes no card — it
+    // deliberately does not take the session lock, so asking mid-turn is not a conflict. The apply
+    // half queues the binary outside the gateway's cgroup and reports back when it is up.
+    Command {
+        name: "/upgrade",
+        aliases: &[],
+        args: Args::Shown("[check]"),
+        help: "move to the newest build (`check` asks whether there is one)",
+        fronts: &[Tui, Repl, Web, Telegram],
+    },
     Command {
         name: "/goal",
         aliases: &[],
@@ -682,6 +692,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -718,6 +729,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -822,6 +834,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -920,6 +933,7 @@ mod tests {
                 "/model",
                 "/id",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/loop",
                 "/cron",

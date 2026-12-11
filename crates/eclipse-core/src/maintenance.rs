@@ -567,6 +567,52 @@ pub fn binary(env: crate::config::EnvFn) -> PathBuf {
     PathBuf::from("eclipse")
 }
 
+/// Is there anything newer, asked of the binary that knows how (`eclipse upgrade --check`)?
+///
+/// A read, and the only maintenance question that never needs a card: `--check` deliberately does
+/// not take the lock, so asking it mid-turn is not a conflict (`#1612`).
+pub fn check(bin: &Path) -> Result<String> {
+    check_with(bin, |bin| {
+        std::process::Command::new(bin)
+            .args(["upgrade", "--check"])
+            .stdin(std::process::Stdio::null())
+            .output()
+    })
+}
+
+/// [`check`], with the one call that leaves the process handed in.
+///
+/// The parsing is the part worth proving — stdout, stderr, an exit code that is not zero, and a
+/// binary that is not there at all are four different sentences — and none of them needs a child
+/// to be forked. That matters here rather than being tidiness: a fork in this test binary can hand
+/// a copy of another test's lock to a child, which is exactly what `session::remove_stale_lock`'s
+/// test cannot survive (see `#1066`).
+fn check_with(
+    bin: &Path,
+    run: impl FnOnce(&Path) -> std::io::Result<std::process::Output>,
+) -> Result<String> {
+    let out = run(bin).map_err(|e| {
+        crate::error::Error::provider(format!(
+            "could not run `{} upgrade --check`: {e}",
+            bin.display()
+        ))
+    })?;
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        if text.is_empty() {
+            text = err.clone();
+        } else if !err.is_empty() {
+            text.push('\n');
+            text.push_str(&err);
+        }
+    }
+    if text.is_empty() {
+        text = "`upgrade --check` said nothing".to_string();
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +659,44 @@ mod tests {
         // of turns somebody should worry about.
         assert!(cost(Verb::Upgrade, &[]).contains("at once"));
         assert!(cost(Verb::Restart, &[]).contains("nothing is dropped"));
+    }
+
+    /// One `Output`, built without forking: `remove_stale_lock`'s test cannot survive a fork in this
+    /// binary (`#1066`), so a test that needs a process answer makes one up.
+    fn said(code: i32, out: &str, err: &str) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: out.as_bytes().to_vec(),
+            stderr: err.as_bytes().to_vec(),
+        })
+    }
+
+    /// `#1612`: asking whether there is something newer is a read — it asks the binary and consults
+    /// no lock at all, which is what makes `/upgrade check` answerable mid-turn. What it does with
+    /// the answer is the part with four branches in it, and each one is a sentence a person reads.
+    #[test]
+    fn check_turns_the_binarys_answer_into_one_sentence() {
+        let bin = Path::new("/usr/local/bin/eclipse");
+        let good = check_with(bin, |_| said(0, "3 new commits on origin/develop\n", "")).unwrap();
+        assert_eq!(good, "3 new commits on origin/develop");
+        // Not zero with nothing on stdout: the stderr is the answer, not an empty card.
+        let only_err = check_with(bin, |_| said(1, "", "not a git checkout\n")).unwrap();
+        assert_eq!(only_err, "not a git checkout");
+        // Both: neither is thrown away, because the two halves say different things.
+        let both = check_with(bin, |_| said(1, "asking origin\n", "no network\n")).unwrap();
+        assert_eq!(both, "asking origin\nno network");
+        // Nothing at all is still a sentence, not a blank card.
+        let silent = check_with(bin, |_| said(0, "  \n", "")).unwrap();
+        assert!(silent.contains("said nothing"), "{silent}");
+        // And a binary that cannot be run names what could not be asked.
+        let missing = check_with(bin, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("could not run"), "{missing}");
+        assert!(missing.contains("/usr/local/bin/eclipse"), "{missing}");
     }
 
     /// `#1612`: the unit asks `systemd-run` for a transient user unit that runs the *binary's* own

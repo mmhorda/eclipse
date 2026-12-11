@@ -1254,16 +1254,31 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     Ok(report.trim_end().to_string())
                                 });
                             }
-                            // `#1613`: the answer comes back as a note, and the queue is inside
-                            // the report rather than on the loop thread — the unit is queued after
-                            // the line that says so exists.
-                            Command::Maintenance(_) => {
+                            Command::Maintenance(word) => {
                                 spawn_report(&l, app.place.clone(), move |place| {
-                                    queued_or_refused(crate::maintenance_answer(
-                                        place.as_ref(),
-                                        eclipse_core::commands::Front::Tui,
-                                        eclipse_core::maintenance::Verb::Restart,
-                                    ))
+                                    use eclipse_core::maintenance::Verb;
+                                    let arg = word
+                                        .strip_prefix("/upgrade")
+                                        .map(str::trim)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    if word.starts_with("/restart") {
+                                        return queued_or_refused(crate::maintenance_answer(
+                                            place.as_ref(),
+                                            eclipse_core::commands::Front::Tui,
+                                            Verb::Restart,
+                                        ));
+                                    }
+                                    match arg.as_str() {
+                                        "check" => crate::maintenance_check()
+                                            .map_err(|why| format!("{why:#}")),
+                                        "" => queued_or_refused(crate::maintenance_answer(
+                                            place.as_ref(),
+                                            eclipse_core::commands::Front::Tui,
+                                            Verb::Upgrade,
+                                        )),
+                                        _ => Err("/upgrade takes `check`, or nothing".to_string()),
+                                    }
                                 });
                             }
                             Command::Cron(arg) => {
@@ -2835,9 +2850,13 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     .to_string(),
             )
         }
-        // `#1613`: the verb forks a `systemd-run` and then waits on nothing, so it is the loop's to
-        // run rather than the pane's — see `Command::Maintenance`.
+        // `#1613`/`#1612`: both maintenance verbs fork, so they are the loop's to run — see
+        // `Command::Maintenance`. The word is kept whole because `/upgrade check` is a different
+        // question from `/upgrade`, and it is the read half that never needs a card.
         "/restart" => return Command::Maintenance("/restart".to_string()),
+        "/upgrade" => {
+            return Command::Maintenance(format!("/upgrade {}", arg.trim()).trim_end().to_string())
+        }
         // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
         // one directory both surfaces read.
         "/cron" => return Command::Cron(arg.trim().to_string()),
@@ -4873,6 +4892,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -5000,11 +5020,11 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 28 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
-        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` beside
-        // `/gateway` (`#1613`), and this asserts the menu shows every command the interface has
-        // rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 28, "back to the bare slash");
+        // 29 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` and `/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`), and this asserts the menu shows every command the
+        // interface has rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 29, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -5031,7 +5051,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            28,
+            29,
             "and all the way back to everything"
         );
 
@@ -5047,10 +5067,10 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 28: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
-        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` beside
-        // `/gateway` (`#1613`).
-        assert_eq!(menu_names(&a).len(), 28);
+        // 29: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart`/`/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`).
+        assert_eq!(menu_names(&a).len(), 29);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

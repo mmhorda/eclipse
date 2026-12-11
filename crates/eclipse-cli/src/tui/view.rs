@@ -4549,8 +4549,8 @@ mod tests {
         app.refilter_menu();
         let total = app.menu.as_ref().expect("the menu is up").items.len();
         assert_eq!(
-            total, 28,
-            "the command list, /activity, /cancel and /restart included"
+            total, 29,
+            "the command list, /activity, /cancel, /restart and /upgrade included"
         );
 
         let mut term =
@@ -4567,8 +4567,8 @@ mod tests {
             "seven command rows, not three and seven of chrome:\n{screen}"
         );
         assert!(
-            screen.contains("… 21 more"),
-            "the twenty-one that did not fit are counted:\n{screen}"
+            screen.contains("… 22 more"),
+            "the twenty-two that did not fit are counted:\n{screen}"
         );
         // The band under the box is untouched: the rule, the composer and the readout.
         assert!(
@@ -4715,7 +4715,7 @@ mod tests {
             .count();
         assert_eq!(command_rows, 6, "one row fewer than at thirteen:\n{screen}");
         assert!(
-            screen.contains("… 22 more"),
+            screen.contains("… 23 more"),
             "the count stays true:\n{screen}"
         );
         assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");

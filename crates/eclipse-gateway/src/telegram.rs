@@ -3902,11 +3902,33 @@ async fn lane_command(
         Parsed::Run(command, arg) if command.name == "/resume" => {
             Some(resume_in_lane(&state, bot_name, chat, arg).await)
         }
-        // `#1613`: this verb replaces the process serving this chat, and a message is one slip away
-        // from restarting a production gateway — so the lane asks first, in the same card the
-        // pickers use, and states what it will drop.
-        Parsed::Run(command, _) if command.name == "/restart" => {
-            let verb = eclipse_core::maintenance::Verb::Restart;
+        // `#1612`: `check` is a read — no card, and `--check` deliberately does not take the lock,
+        // so a chat can ask mid-run. It is answered off the worker: `upgrade --check` fetches.
+        Parsed::Run(command, arg) if command.name == "/upgrade" && arg.trim() == "check" => {
+            let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
+            let said = tokio::task::spawn_blocking(move || eclipse_core::maintenance::check(&bin))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| {
+                    "could not ask whether there is a newer build: `upgrade --check` did not \
+                     answer"
+                        .to_string()
+                });
+            Some(LaneAnswer::Text(said))
+        }
+        Parsed::Run(command, arg) if command.name == "/upgrade" && !arg.trim().is_empty() => Some(
+            LaneAnswer::Text("/upgrade takes `check`, or nothing".to_string()),
+        ),
+        // `#1613`, `#1612`: both verbs replace the process serving this chat, and a message is one
+        // slip away from restarting a production gateway — so the lane asks first, in the same card
+        // the pickers use, and states what it will drop.
+        Parsed::Run(command, _) if command.name == "/restart" || command.name == "/upgrade" => {
+            let verb = if command.name == "/restart" {
+                eclipse_core::maintenance::Verb::Restart
+            } else {
+                eclipse_core::maintenance::Verb::Upgrade
+            };
             Some(maintenance_card(&state, bot_name, chat, verb))
         }
         Parsed::Run(command, arg) => {
@@ -10534,7 +10556,7 @@ allowed_chats = []
             &st,
             "nox",
             42,
-            eclipse_core::maintenance::Verb::Restart,
+            eclipse_core::maintenance::Verb::Upgrade,
             Err("`systemd-run` is not on PATH here — nothing was queued".to_string()),
         );
         let LaneAnswer::Text(said) = answer else {
@@ -10604,7 +10626,7 @@ allowed_chats = []
             &st,
             "nox",
             42,
-            eclipse_core::maintenance::Verb::Restart,
+            eclipse_core::maintenance::Verb::Upgrade,
             Ok(()),
         );
         let LaneAnswer::Card { markup, .. } = answer else {
@@ -10623,5 +10645,21 @@ allowed_chats = []
         assert!(text.contains("cancelled"), "{text}");
         assert!(text.contains("gateway is unchanged"), "{text}");
         assert!(pressed.after.is_none(), "a cancel owes no work");
+    }
+
+    /// `#1612`: `check` takes no card — it is a read, and the lane answers it as words. The apply
+    /// half is the one that asks, in the card above.
+    #[tokio::test]
+    async fn upgrade_check_is_answered_in_words_without_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        // A path that is not `check` is refused by name rather than guessed at.
+        let answer = lane_command(st.clone(), "nox", 42, "/upgrade now")
+            .await
+            .expect("a command");
+        let LaneAnswer::Text(said) = answer else {
+            panic!("a refusal, not a card");
+        };
+        assert!(said.contains("takes `check`"), "{said}");
     }
 }

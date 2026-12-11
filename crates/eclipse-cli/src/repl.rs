@@ -351,6 +351,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
