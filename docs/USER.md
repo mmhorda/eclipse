@@ -6111,7 +6111,7 @@ the top of this file).
   word (`/set <key> <value>` shows the shape to fill in), and `Escape` closes the menu and leaves
   your line exactly as typed — a message that merely starts with `/` is still a message.
 - **`+` attaches something to the turn.** The control at the left of the composer opens five rows,
-  three of which do something today. **file…** opens a picker: the page reads the file itself and
+  all five of which attach something. **file…** opens a picker: the page reads the file itself and
   sends its text with the turn (a browser is handed bytes, never a path, which is why "attach by
   path" is a separate row). **path…** takes a path you type and spells it into the message as a
   reference — the agent's own `read_file` is what confines a path to the workspace, and this page
