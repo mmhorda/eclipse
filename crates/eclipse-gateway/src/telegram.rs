@@ -941,6 +941,19 @@ fn run_lane_thread(
                                     message_id: id,
                                 },
                             );
+                    } else if let LaneAnswer::Card {
+                        slot: Some(slot), ..
+                    } = &answer
+                    {
+                        // `#1523`: the send failed, so there is no message to press — and the
+                        // token it minted is now unreachable: `CARDS` would hold it for the life of
+                        // the process. The slot has nothing to point at either (it is only written
+                        // on success), so both halves go.
+                        cards()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&slot.token);
+                        forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
                     }
                 });
             }
@@ -2417,13 +2430,42 @@ impl Reactor {
             }
         }
     }
+
+    /// Paint the turn's last stage without making anybody wait for it (`#1505`).
+    ///
+    /// The answer is ready the moment the run returns, and a mark explaining that the run is over
+    /// is worth at most one round trip to somebody else's server — not one the person's answer
+    /// queues behind. The stage machine is shared and the clone paints into the same one slot, so
+    /// the ordering rule above still decides what the chat ends up showing: a background retain's
+    /// 🧠 that lands after this cannot walk a finished turn back to busy.
+    fn finish(&self, stage: Stage) {
+        if !self.enabled {
+            return;
+        }
+        let reactor = self.clone();
+        tokio::spawn(async move { reactor.set(stage).await });
+    }
 }
+
+/// How long one mark may cost the turn (`#1505`).
+///
+/// A reaction is a courtesy drawn on somebody else's message: it says what the turn is doing
+/// without costing a message, a notification or a scroll. That is worth one attempt on a short
+/// clock — not the retry policy the card calls share (`#1143`), whose failures lose something.
+/// A mark that fails is already muted for the rest of the turn.
+const REACT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Put one glyph on a message (`#1487`; Bot API 7.0+).
 ///
 /// One call, never remove-then-add: Telegram keeps at most one reaction *per bot per message*, so
 /// a second one replaces the first. (Another agent does remove-then-add because it also speaks
 /// platforms that stack a sender's reactions; this lane speaks Telegram and nothing else.)
+///
+/// `#1505`: one attempt, straight through [`attempt`], never `call_with_retry`. A 429 on a
+/// reaction used to spend three attempts and two `retry_after` sleeps under the reactor's mutex —
+/// up to a minute and a half on the answer's critical path — and the glyph it was drawing is
+/// replaced by the next stage anyway. The ⚡ before `ingest` is the same call, so a throttled
+/// mark also used to hold a 300 s attachment download.
 async fn set_message_reaction(lane: &Lane, message_id: i64, stage: Stage) -> Result<(), String> {
     let payload = serde_json::json!({
         "chat_id": lane.chat_id,
@@ -2432,16 +2474,13 @@ async fn set_message_reaction(lane: &Lane, message_id: i64, stage: Stage) -> Res
         "is_big": stage.big(),
     });
     let url = format!("{}/bot{}/setMessageReaction", lane.api_base, lane.token);
-    call_with_retry(
-        &lane.client,
-        &lane.token,
-        &url,
-        &payload,
-        lane.timeout,
-        "setMessageReaction",
-    )
-    .await
-    .map(|_| ())
+    let clock = lane.timeout.min(REACT_TIMEOUT);
+    match attempt(&lane.client, &lane.token, &url, &payload, clock).await {
+        Attempted::Ok(_) => Ok(()),
+        Attempted::Asked(_, said) | Attempted::Failed(said) => {
+            Err(format!("setMessageReaction answered {said}"))
+        }
+    }
 }
 
 /// Acknowledge a button press (`#1095`).
@@ -2595,16 +2634,23 @@ fn answer_messages(answer: &LaneAnswer) -> Vec<String> {
     }
 }
 
-/// A card's text, clipped to `max` UTF-16 units with the cut said in the body (`#1293`).
+/// A card's text, clipped to `max` UTF-16 units with the size of the cut said in the body
+/// (`#1293`, `#1522`).
 ///
 /// The mark is inside the message on purpose: a body that stops mid-sentence reads as the whole
-/// answer, and a person deciding on a button under it cannot see the part that was dropped.
+/// answer, and a person deciding on a button under it cannot see the part that was dropped. It
+/// names how much was dropped as well as that something was: "clipped" alone leaves the reader
+/// guessing whether a clause or a page went missing.
 fn clip_card(text: &str, max_units: usize) -> String {
-    const MARK: &str = "\n… (clipped)";
-    if text.encode_utf16().count() <= max_units {
+    let total = text.encode_utf16().count();
+    if total <= max_units {
         return text.to_string();
     }
-    let room = max_units.saturating_sub(MARK.encode_utf16().count());
+    // Room for the mark at its widest — a count that never fits inside the ceiling it is there to
+    // respect would be the same 400 in a smaller box.
+    const HEAD: &str = "\n… (clipped, ";
+    const TAIL: &str = " more)";
+    let room = max_units.saturating_sub(HEAD.len() + TAIL.len() + 12);
     let mut out = String::new();
     let mut used = 0usize;
     for ch in text.chars() {
@@ -2615,7 +2661,7 @@ fn clip_card(text: &str, max_units: usize) -> String {
         out.push(ch);
         used += width;
     }
-    out.push_str(MARK);
+    out.push_str(&format!("{HEAD}{}{TAIL}", total - used));
     out
 }
 
@@ -3056,11 +3102,37 @@ fn retoken(bot: &str, chat: i64, api_base: &str, token: &str) {
 
 /// A card that has been answered is no longer a picker: the message stays, the slot goes
 /// (`#1127`), so the next `/model` draws a fresh card instead of editing a dead one.
-fn forget_card(bot: &str, chat: i64, api_base: &str) {
-    card_slots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&slot_key(bot, chat, api_base));
+///
+/// `#1523`: only when the slot still names *this* card. The slot is per conversation while `CARDS`
+/// is per token, so a press on an older card (or on a gate card, which never takes a slot) must not
+/// take the live picker's slot with it — that is the same dead slot from the other direction.
+fn forget_card(bot: &str, chat: i64, api_base: &str, token: &str) {
+    let mut slots = card_slots().lock().unwrap_or_else(|e| e.into_inner());
+    let key = slot_key(bot, chat, api_base);
+    if slots.get(&key).is_some_and(|slot| slot.token == token) {
+        slots.remove(&key);
+    }
+}
+
+/// A press whose card becomes a plain message (`#1523`): the outcome, the text, and no slot.
+///
+/// Every arm that answers without a keyboard is a card nobody can press again — a route that
+/// listed no models, a bot that cannot run, an archive the store refused. Leaving the slot behind
+/// meant the *next* `/model` or `/new` in that chat rewrote the dead message in place and the
+/// person never saw a fresh card.
+fn settled(
+    bot: &str,
+    chat: i64,
+    api_base: &str,
+    token: &str,
+    toast: String,
+    text: String,
+) -> Pressed {
+    forget_card(bot, chat, api_base, token);
+    Pressed {
+        toast,
+        redraw: Some((text, no_keyboard())),
+    }
 }
 
 /// One press on one card (`#1095`): a route chosen, a model chosen, back, or nothing.
@@ -3096,10 +3168,7 @@ async fn press(
             // `#1205`: the card is live, so it is redrawn without buttons rather than left as a
             // picker that cannot act.
             let said = format!("bot `{}` cannot run: {why}", card.bot);
-            return Pressed {
-                toast: said.clone(),
-                redraw: Some((said, no_keyboard())),
-            };
+            return settled(&card.bot, chat, api_base, token, said.clone(), said);
         }
         None => return stale_press(),
     };
@@ -3154,6 +3223,9 @@ async fn press(
             if let Some(reply) = reply {
                 let _ = reply.send(i);
             }
+            // A gate card never takes a slot (the run that drew it is the one waiting), so this
+            // only keeps a *press on it* from being the exception to the rule above (`#1523`).
+            forget_card(&card.bot, chat, api_base, token);
             Pressed {
                 toast: String::new(),
                 redraw: Some((done[i].clone(), no_keyboard())),
@@ -3165,13 +3237,14 @@ async fn press(
             };
             let route = rows[i].id.clone();
             match eclipse_web::verb::models_on(agent, Some(&route)).await {
-                Ok(models) if models.is_empty() => Pressed {
-                    toast: format!("route `{route}` lists no models"),
-                    redraw: Some((
-                        format!("route `{route}` lists no models — /model <name> still sets one"),
-                        no_keyboard(),
-                    )),
-                },
+                Ok(models) if models.is_empty() => settled(
+                    &card.bot,
+                    chat,
+                    api_base,
+                    token,
+                    format!("route `{route}` lists no models"),
+                    format!("route `{route}` lists no models — /model <name> still sets one"),
+                ),
                 Ok(models) => {
                     let Some(token) = card_token() else {
                         return stale_press();
@@ -3201,13 +3274,14 @@ async fn press(
                         redraw: Some((format!("route: `{route}`\npick the model:"), markup)),
                     }
                 }
-                Err(why) => Pressed {
-                    toast: "the endpoint would not list its models".to_string(),
-                    redraw: Some((
-                        format!("the endpoint would not list its models on `{route}`: {why}"),
-                        no_keyboard(),
-                    )),
-                },
+                Err(why) => settled(
+                    &card.bot,
+                    chat,
+                    api_base,
+                    token,
+                    "the endpoint would not list its models".to_string(),
+                    format!("the endpoint would not list its models on `{route}`: {why}"),
+                ),
             }
         }
         CardKind::Models {
@@ -3245,7 +3319,7 @@ async fn press(
             let model = options[i].clone();
             // The card has been answered: the message becomes the answer and stops being a
             // picker (`#1127`).
-            forget_card(&card.bot, chat, api_base);
+            forget_card(&card.bot, chat, api_base, token);
             match eclipse_web::verb::pick_model(agent, &model, route.as_deref()).await {
                 Ok(said) => Pressed {
                     toast: "model switched".to_string(),
@@ -3261,14 +3335,25 @@ async fn press(
             // The press *is* the confirmation (`#1462`): this is the only place the grants go and
             // the row gets filed, which is what makes a slip recoverable.
             Some(0) => {
-                forget_grants(&card.bot, chat);
+                // `#1503`: the card names the row it was drawn for, and the chat can have moved
+                // since — a `/resume` neither invalidates a `NewSession` card nor takes its slot.
+                // Filing the row named on a card nobody is looking at any more, with the grants of
+                // the row they *are* on, is three wrong outcomes out of one stale press.
+                if !still_on(&state, &card.bot, chat, &archive) {
+                    let said = format!(
+                        "⌛ this card was drawn for `{archive}` and this chat is no longer on it — \
+                         nothing was filed. `/new` draws a fresh card."
+                    );
+                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
+                }
+                // `#1504`: the grants go only once the row really was filed. Taken first, a store
+                // error left the chat's standing approvals gone and the conversation they were
+                // given for still open and still answering.
                 if let Err(why) = state.store.set_archived(&archive, true) {
                     let said = format!("could not start a new session: {why}");
-                    return Pressed {
-                        toast: said.clone(),
-                        redraw: Some((said, no_keyboard())),
-                    };
+                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
                 }
+                forget_grants(&card.bot, chat);
                 // `#1494`: the row that was filed is the row this chat was pointed at, so the
                 // pointer goes with it — a pointer at a filed conversation is not followed, and
                 // leaving it behind would say "this chat is on X" about a transcript it left.
@@ -3286,7 +3371,7 @@ async fn press(
                 // message again: a read-out has nothing to press, so it carries no card and no
                 // keyboard (`#1480`). The slot goes with the card — nothing here can be answered,
                 // and a live `✖ Close` was a button whose only job was deleting the message.
-                forget_card(&card.bot, chat, api_base);
+                forget_card(&card.bot, chat, api_base, token);
                 let (toast, text) =
                     match session_readout(&state, &card.bot, None, Some(&archive)).await {
                         Ok(text) => ("new session".to_string(), text),
@@ -3300,7 +3385,7 @@ async fn press(
             Some(1) => {
                 // Saying so is the whole of the cancel: the store row is still open and the grants
                 // are still there, because nothing in this arm touched either.
-                forget_card(&card.bot, chat, api_base);
+                forget_card(&card.bot, chat, api_base, token);
                 Pressed {
                     toast: "the session is untouched".to_string(),
                     redraw: Some((
@@ -3411,6 +3496,29 @@ async fn serve_press(
     // (`#1205`), and a second one would be refused and dropped.
 }
 
+/// The conversation this chat is on, as the store holds it right now — `None` when it has none
+/// (`#1507`).
+///
+/// Read, never created. `lane_session` answers the same question by *minting* the bot's row when
+/// the bot has none, so asking it "is there anything to file?" answered "yes" on a chat that had
+/// never spoken — and `/new` asked a person to confirm filing a row it had just created. The
+/// pointer rule is `lane_session`'s: a pointer at a filed or deleted row is not followed.
+fn lane_row(state: &Shared, bot: &str, chat: i64) -> Option<eclipse_core::session::SessionInfo> {
+    let rows = state.store.list_all_with_archived().ok()?;
+    match state.store.lane_pointer(bot, chat).ok().flatten() {
+        Some(id) => rows.into_iter().find(|row| row.id == id && !row.archived),
+        None => {
+            let own = state.store.bot_conversation(bot).ok().flatten()?;
+            rows.into_iter().find(|row| row.id == own)
+        }
+    }
+}
+
+/// Whether this chat is still on `id` — the row a card was drawn for (`#1503`).
+fn still_on(state: &Shared, bot: &str, chat: i64, id: &str) -> bool {
+    lane_row(state, bot, chat).is_some_and(|row| row.id == id)
+}
+
 /// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
 ///
 /// The table in `eclipse_core::commands` decides what exists and which fronts have it. This
@@ -3431,7 +3539,11 @@ async fn lane_command(
     // The conversation is the row this chat is pointed at, or the bot's own when nothing is
     // (`#1494`), so a command acts on the transcript the person is actually reading — the rule
     // `/compress` follows in the dashboard (`#573`).
-    let session = state.store.lane_session(bot_name, chat).ok();
+    //
+    // `#1507`: read, never create. This was `lane_session`, which *mints* the bot's row on demand,
+    // so every command in a fresh chat left an empty conversation behind and `/new` could never
+    // tell "nothing to file" from "a row exists". Both lookups here are reads.
+    let session = lane_row(&state, bot_name, chat).map(|row| row.id);
     match commands::parse(&line, Front::Telegram) {
         // `/model` is the lane's own (`#1095`): it draws a picker, and it acts on the *bot's*
         // agent. `verb::serve` would answer with the dashboard's read-out sentence and, worse,
@@ -3469,7 +3581,12 @@ async fn lane_command(
         // row alone, because filing somebody else's conversation is the one thing here that can
         // lose work. No card: nothing is about to be filed, so there is nothing to confirm.
         Parsed::Run(command, arg) if command.name == "/new" => {
-            let Some(id) = session.clone().filter(|id| !id.is_empty()) else {
+            // `#1507`: the lookup that guards "nothing to file" must not be the one that creates
+            // the row it tests — `lane_session` falls back to `bot_session`, which INSERTs. A row
+            // with no messages is not a conversation yet either (the rule `/resume`'s list
+            // applies), so a chat that has never spoken gets the promise instead of a card asking
+            // it to confirm filing an empty row, which the ✅ then archived.
+            let Some(row) = lane_row(&state, bot_name, chat).filter(|row| row.messages > 0) else {
                 // No conversation to file and no grant to drop: the answer is the promise it always
                 // was, and a card asking about nothing would be friction with no slip to prevent.
                 let answer = eclipse_web::verb::serve(
@@ -3483,6 +3600,7 @@ async fn lane_command(
                 .await;
                 return Some(LaneAnswer::Text(answer.text));
             };
+            let id = row.id;
             if !state.store.owns_bot_row(bot_name, &id) {
                 return Some(LaneAnswer::Text(unpoint(&state, bot_name, chat, &id)));
             }
@@ -3566,12 +3684,37 @@ async fn lane_command(
     }
 }
 
+/// The `/resume` list each chat was last shown (`#1506`), by `(store, bot, chat)`.
+///
+/// `n → id` is a promise about the message on screen, so it has to be the list that message drew.
+/// Re-reading the store when the number arrives renumbers the rows under the person's thumb: their
+/// own next message, another chat or the CLI appending, or a pin moves every row by one, and the
+/// chat lands on a transcript nobody chose. The same snapshot rule `TECHNICAL.md` states for the
+/// model picker ("re-reading the endpoint between the card and the press could renumber what the
+/// person is looking at").
+type ResumeRows = Mutex<HashMap<(std::path::PathBuf, String, i64), Vec<String>>>;
+
+static RESUME_ROWS: OnceLock<ResumeRows> = OnceLock::new();
+
+fn resume_rows() -> &'static ResumeRows {
+    RESUME_ROWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The key a chat's list lives under: a numbering is a view of *a* store, and two stores in one
+/// process (a test binary, a second front) must not share one (`#1506`).
+fn resume_key(state: &Shared, bot: &str, chat: i64) -> (std::path::PathBuf, String, i64) {
+    (state.store.dir().to_path_buf(), bot.to_string(), chat)
+}
+
 /// `/resume` in the lane (`#1494`): the numbered list, and the move.
 ///
 /// A chat has no picker, so `commands.rs` keeps `/resume` off every front without a screen — this
 /// is the same promise without a keyboard: `1..N` of the store's conversations, and `<n|id>` to
 /// move this chat onto one. The pointer it writes belongs to `(bot, chat)`, which is the key the
 /// standing grants already use, so a group and a DM with the same bot keep separate conversations.
+///
+/// `#1506`: the list is drawn once and remembered, and a number resolves against *that* — see
+/// [`resume_rows`].
 async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> LaneAnswer {
     // `#1494`: the same list a person reads everywhere else — a lane's own conversation is in it,
     // badged, so `/resume` can move this chat back onto one it filed.
@@ -3591,6 +3734,15 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
         // The list is capped: a chat message is not a page, and an id is the precise form for
         // anything this does not reach.
         const SHOWN: usize = 20;
+        // `#1506`: remember the whole list, not just the twenty printed — every number that worked
+        // before still works, and each one now means the row it meant when the message went out.
+        resume_rows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                resume_key(state, bot, chat),
+                rows.iter().map(|row| row.id.clone()).collect(),
+            );
         let mut text = format!(
             "🗂 {} stored — `/resume <n>` moves this chat onto one\n\n",
             rows.len()
@@ -3607,7 +3759,25 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
         return LaneAnswer::Text(text);
     }
     let id = match arg.parse::<usize>() {
-        Ok(n) if n >= 1 && n <= rows.len() => rows[n - 1].id.clone(),
+        Ok(n) => {
+            // `#1506`: the number resolves against the list this chat was shown, not against a
+            // fresh read of the store. A chat that has not listed anything since this process
+            // started has no numbers to count from, and guessing would be the same bug with a
+            // different ordering.
+            let listed = resume_rows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&resume_key(state, bot, chat))
+                .cloned();
+            match listed {
+                Some(ids) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
+                _ => {
+                    return LaneAnswer::Text(format!(
+                        "no session at `{n}` — `/resume` with no argument lists them"
+                    ))
+                }
+            }
+        }
         _ => {
             // An id is the precise form, and the only way to reach a row the list leaves out —
             // a filed one, which is exactly what `/new`'s read-out names.
@@ -3627,6 +3797,12 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
     if let Err(why) = state.store.point_lane(bot, chat, &id) {
         return LaneAnswer::Text(format!("could not resume `{id}`: {why}"));
     }
+    // `#1520`: the standing answers go with the pointer. "Allow for this session" was given about
+    // the conversation this chat was on, and a resumed row is a different one — auto-approving a
+    // tool in a transcript nobody was asked about is the one thing a grant must never do. `/new`
+    // and `unpoint` already clear them; a move is the same event, and only after it succeeded
+    // (`#1504`).
+    forget_grants(bot, chat);
     let label = match state.store.title(&id).ok().flatten() {
         Some(title) if !title.trim().is_empty() => title,
         _ => id.clone(),
@@ -3638,15 +3814,21 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
 
 /// Drop the pointer `/new` was pointed at, and say what that did — and did not — do (`#1494`).
 fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str) -> String {
-    // The grants go with it: "for this session" was answered about a conversation this chat is
-    // leaving, and re-asking is the fail-closed side of that.
-    forget_grants(bot, chat);
     match state.store.drop_lane_pointer(bot, chat) {
-        Ok(()) => format!(
-            "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
-             pointer is dropped and that conversation is untouched; the next message starts one \
-             of mine."
-        ),
+        Ok(()) => {
+            // `#1504`: the grants go only once the pointer really went. Taken first, a store error
+            // left the chat's standing approvals gone and the conversation they were given for
+            // still the one it answers into — fail-closed, but silently, and nothing said so.
+            //
+            // "For this session" was answered about a conversation this chat is leaving, and
+            // re-asking is the fail-closed side of that.
+            forget_grants(bot, chat);
+            format!(
+                "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
+                 pointer is dropped and that conversation is untouched; the next message starts one \
+                 of mine."
+            )
+        }
         Err(why) => format!("could not start a new session: {why}"),
     }
 }
@@ -3753,13 +3935,16 @@ async fn run_bot_turn(
     .await;
     // `#1487`: the last stage, painted by the frame that knows how the turn really ended. A
     // stopped run keeps the stage it had: 💀 would blame the model for somebody's `/stop`.
+    //
+    // `#1505`: painted *after* the answer, not before it. This used to be `set(stage).await`, so a
+    // reaction Telegram was throttling held a finished reply behind its own `retry_after` sleeps.
     if !stopped {
         let stage = if outcome.is_ok() {
             Stage::Done
         } else {
             Stage::Failed
         };
-        reactor.set(stage).await;
+        reactor.finish(stage);
     }
     outcome
 }
@@ -3830,6 +4015,8 @@ async fn bot_turn(
     // synchronous `Fn(AgentEvent)`, so the one thing it can do is hand the event to a task — that
     // task owns the message, and the answer waits for it at the end of the turn.
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    // `#1521`: whether the block has said its first word yet, so the turn knows when it may detach.
+    let drew = Arc::new(tokio::sync::Notify::new());
     // `#1174`: a tool this build has never heard of is described by the tool itself, so the block
     // needs the registry the run dispatches through.
     let progress = tokio::spawn(progress_block(
@@ -3837,6 +4024,7 @@ async fn bot_turn(
         Some(Arc::clone(agent.tools())),
         reactor.clone(),
         progress_rx,
+        Arc::clone(&drew),
     ));
     // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
     // same channel from a task that outlives the run — and the block is what draws its line.
@@ -3879,11 +4067,36 @@ async fn bot_turn(
     // to finish.
     drop(opts);
     drop(progress_tx);
-    let mut progress = progress;
-    if retain_started.load(Ordering::Relaxed) {
+    settle_progress(progress, drew, retain_started.load(Ordering::Relaxed)).await;
+    (
+        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
+        // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
+        // message keeps whatever stage it had.
+        cancel.is_cancelled(),
+    )
+}
+
+/// Finish the block before the answer goes out (`#1170`, `#1485`, `#1521`).
+///
+/// A turn with no write to report settles its block, then answers. A turn that handed a memory
+/// write to the background cannot: the write's 🧠 line arrives after the run, and an answer that
+/// overtook it put "🧠 retaining…" below the reply as a second notification ping.
+///
+/// So the block is detached instead — but only once it has said its first word. It used to be
+/// detached the moment the run returned, which was before its first `sendMessage` had come back,
+/// and the answer went out during it (`#1521`). `drew` is what the block notifies when that
+/// attempt has been made, successfully or not; the wait is bounded, because a Telegram that
+/// stopped answering must not hold the answer.
+async fn settle_progress(
+    mut progress: tokio::task::JoinHandle<Option<i64>>,
+    drew: Arc<tokio::sync::Notify>,
+    retain_started: bool,
+) {
+    if retain_started {
         // `#1485`: the block's last line is the write's, and the write can take half a minute — the
         // answer is ready now and must not wait for a bank. An edit does not notify, so the block
         // gains its line where it sits, above the answer, and costs no second ping.
+        let _ = tokio::time::timeout(PROGRESS_SETTLE, drew.notified()).await;
         tokio::spawn(async move {
             tokio::select! {
                 _ = &mut progress => {}
@@ -3891,18 +4104,11 @@ async fn bot_turn(
             }
         });
     } else {
-        // Unchanged: a turn with no write to report settles its block, then the answer goes out.
         tokio::select! {
             _ = &mut progress => {}
             _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
         }
     }
-    (
-        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
-        // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
-        // message keeps whatever stage it had.
-        cancel.is_cancelled(),
-    )
 }
 
 /// How often the progress block may be rewritten while a turn runs (`#1170`).
@@ -4463,6 +4669,10 @@ fn clip_units(text: &str, max: usize) -> String {
 /// the one thing it can do is hand the event over. This is the task on the other end, and the task
 /// the answer waits for.
 ///
+/// `drew` is notified once the block has *attempted* its first message (`#1521`): the turn detaches
+/// the block when a memory write is in flight, and it must not do that while that first
+/// `sendMessage` is still on the wire — the 🧠 line would land below the answer as a second ping.
+///
 /// `#1174`: drawn in HTML, with a plain rendering of the same entries behind it. The fallback is
 /// not `send_message`'s — dropping a parse mode off an HTML payload shows a person `<blockquote>`
 /// for the rest of the turn — so the block owns both and stays plain once it has fallen back.
@@ -4471,6 +4681,7 @@ async fn progress_block(
     registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
     reactor: Reactor,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    drew: Arc<tokio::sync::Notify>,
 ) -> Option<i64> {
     let mut state = match registry {
         Some(registry) => Progress::default().with_registry(registry),
@@ -4508,6 +4719,10 @@ async fn progress_block(
                         message_id = drawn.message_id;
                         flavour = drawn.flavour;
                         shown = drawn.text;
+                        // `#1521`: the first word is in the chat (or the chat refused it, which is
+                        // just as final). The turn's own task is waiting on this before it lets the
+                        // answer go.
+                        drew.notify_one();
                     }
                 }
             },
@@ -4791,6 +5006,11 @@ impl Lane {
             .enumerate()
             .map(|(i, label)| (label.clone(), format!("{token}:{i}")))
             .collect();
+        // `#1522`: a card is one message (`#1293`), and a question the person cannot see is a
+        // question that was never asked — `sendMessage` answers 400 to a body past 4096 units, a
+        // 400 is not retried, and this returned `None`, which reads as "nobody answered" and
+        // denies the call. The command list in an approval card is as long as the command is.
+        let body = clip_card(text, TELEGRAM_MAX_MESSAGE_CHARS);
         let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
         // `#1140`: everything from here to the answer is owned by one guard, so a cancelled run
         // cannot leave a live card behind.
@@ -4817,7 +5037,7 @@ impl Lane {
             &self.token,
             self.chat_id,
             Reply::card(
-                text,
+                &body,
                 None,
                 self.thread,
                 &if inline {
@@ -5201,6 +5421,9 @@ mod tests {
         /// A gate a test can hold `deleteMessage` open with (`#1143`): the press cannot finish
         /// until the test says so.
         held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// A gate a test can hold the *closing* mark open with (`#1505`): the answer must not wait
+        /// for the stage that only says the turn is over.
+        held_reaction: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
         /// Methods a test has asked to refuse with a 429 once (`#1143`), by method name.
         throttle: Arc<Mutex<HashMap<String, usize>>>,
     }
@@ -5227,6 +5450,8 @@ mod tests {
             let downloads = Arc::new(AtomicUsize::new(0));
             let held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
                 Arc::new(Mutex::new(None));
+            let held_reaction: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
             let throttle = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
 
             let q = Arc::clone(&queue);
@@ -5245,6 +5470,7 @@ mod tests {
             let hold_dl = Arc::clone(&held_download);
             let fetched = Arc::clone(&downloads);
             let hold_del = Arc::clone(&held_delete);
+            let hold_react = Arc::clone(&held_reaction);
             let thr = Arc::clone(&throttle);
             // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
             // one route open and then joins the lane blocks its *own* runtime in the join; a stub
@@ -5281,6 +5507,7 @@ mod tests {
                     let hold_dl = Arc::clone(&hold_dl);
                     let fetched = Arc::clone(&fetched);
                     let hold_del = Arc::clone(&hold_del);
+                    let hold_react = Arc::clone(&hold_react);
                     let thr = Arc::clone(&thr);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
@@ -5366,7 +5593,21 @@ mod tests {
                                     let parse_mode = v["parse_mode"].as_str().map(str::to_string);
                                     let markup =
                                         v.get("reply_markup").filter(|m| !m.is_null()).cloned();
-                                    if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst) {
+                                    // `#1522`: the ceiling, the way Telegram enforces it — a body
+                                    // past 4096 UTF-16 units is a 400 the lane does not retry, so a
+                                    // card that went out whole never went out at all.
+                                    let units =
+                                        v["text"].as_str().unwrap_or("").encode_utf16().count();
+                                    if units > TELEGRAM_MAX_MESSAGE_CHARS {
+                                        (
+                                            "400 Bad Request",
+                                            format!(
+                                                "{{\"ok\":false,\"description\":\"Bad Request: \
+                                                 message is too long ({units})\"}}"
+                                            ),
+                                        )
+                                    } else if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst)
+                                    {
                                         // Telegram's own answer to unbalanced markdown.
                                         (
                                             "400 Bad Request",
@@ -5474,6 +5715,16 @@ mod tests {
                                     v["is_big"].as_bool().unwrap_or(false),
                                 ));
                             }
+                            // `#1505`: a test can hold the *closing* mark open, so "the answer
+                            // did not wait for the stage that only says the turn is over" is a
+                            // fact and not a stopwatch. The first mark of a turn (⚡) is the one
+                            // the lane is allowed to wait for: it precedes the download.
+                            let held = hold_react.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                if reacted.lock().unwrap().len() >= 2 {
+                                    let _ = sem.acquire().await;
+                                }
+                            }
                             let turned_down = refused
                                 .lock()
                                 .unwrap()
@@ -5560,6 +5811,7 @@ mod tests {
                 held_download,
                 downloads,
                 held_delete,
+                held_reaction,
                 throttle,
             }
         }
@@ -5568,6 +5820,15 @@ mod tests {
         fn hold_delete(&self) -> Arc<tokio::sync::Semaphore> {
             let sem = Arc::new(tokio::sync::Semaphore::new(0));
             *self.held_delete.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
+        }
+
+        /// Make the *second* `setMessageReaction` of a turn wait until the test hands back a
+        /// permit (`#1505`). The first one is ⚡, which the lane may wait for; the second is the
+        /// mark that says the turn is over, and the answer must not queue behind it.
+        fn hold_closing_mark(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_reaction.lock().unwrap() = Some(Arc::clone(&sem));
             sem
         }
 
@@ -5693,6 +5954,25 @@ mod tests {
         Arc::new(st)
     }
 
+    /// A `Shared` over `store`, for the tests that need a store which cannot answer (`#1504`).
+    fn state_on(store: SessionStore) -> Shared {
+        let agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        Arc::new(AppState::new(
+            Some(agent),
+            store,
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        ))
+    }
+
     /// One stubbed update carrying a text message, optionally in a forum topic.
     fn update_text(id: i64, text: &str, thread: Option<i64>) -> serde_json::Value {
         let mut message = serde_json::json!({
@@ -5777,6 +6057,23 @@ mod tests {
         }
     }
 
+    /// Wait for `n` marks on the stub (`#1505`). The closing mark is painted off the turn's own
+    /// path now, so a test cannot read the list the instant the answer lands.
+    async fn wait_for_marks(tg: &FakeTelegram, n: usize) -> Vec<(i64, String, bool)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let marks = tg.reactions.lock().unwrap().clone();
+            if marks.len() >= n {
+                return marks;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} marks; got {marks:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// `#1487`: the lane marks the message it was given — ⚡ the moment it accepts it, 🔥 when the
     /// turn is done — and never more than one mark at a time.
     ///
@@ -5813,7 +6110,7 @@ mod tests {
         wait_for_sends(&tg, 1).await;
         adapters.shutdown();
 
-        let marks = tg.reactions.lock().unwrap().clone();
+        let marks = wait_for_marks(&tg, 2).await;
         let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
         assert_eq!(
             glyphs,
@@ -5912,6 +6209,70 @@ mod tests {
         assert_eq!(marks[0].1, REACT_ACCEPTED);
     }
 
+    /// `#1505`: a mark Telegram answers with `429` is asked for once. `call_with_retry` spent three
+    /// attempts and two `retry_after` sleeps on it, and it did that under the reactor's mutex — on
+    /// the path the answer travels, both before `ingest` (⚡) and after the run (🔥).
+    #[tokio::test]
+    async fn a_throttled_mark_costs_the_turn_one_attempt() {
+        let tg = FakeTelegram::start(vec![]).await;
+        tg.throttle_next("setMessageReaction", 3);
+        let reactor = Reactor::new(reaction_lane(&tg, 42), 7, true);
+
+        let started = tokio::time::Instant::now();
+        reactor.set(Stage::Accepted).await;
+        let took = started.elapsed();
+
+        // The stub answers 429 `times` times and then stops; a mark that is asked for once leaves
+        // two of those three on the counter. The glyphs are not recorded on a throttled call — the
+        // 429 is answered before the payload is even looked at.
+        let left = *tg
+            .throttle
+            .lock()
+            .unwrap()
+            .get("setMessageReaction")
+            .unwrap_or(&0);
+        assert_eq!(left, 2, "a 429 on a mark was retried");
+        assert!(
+            took < Duration::from_millis(800),
+            "the turn waited {took:?} on a mark the next stage replaces anyway"
+        );
+    }
+
+    /// `#1505`: the closing mark is painted after the answer, not before it. The stub holds the
+    /// second `setMessageReaction` open, and the reply arrives regardless — the turn used to await
+    /// that mark under the reactor's mutex, so a throttled one held a finished answer behind its
+    /// own `retry_after` sleeps.
+    #[tokio::test]
+    async fn the_answer_does_not_wait_for_the_closing_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            320,
+            "is anyone there?",
+            None
+        )])])
+        .await;
+        let held = tg.hold_closing_mark();
+        let adapters = spawn_test_lane(st, &tg, &["nox"]);
+
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            !sent.is_empty(),
+            "the answer queued behind the closing mark"
+        );
+        // Let the mark finish so the stub is not left holding a request open.
+        held.add_permits(1);
+        adapters.shutdown();
+
+        let marks = wait_for_marks(&tg, 2).await;
+        assert_eq!(
+            marks.len(),
+            2,
+            "the closing mark still lands, it just lands last: {marks:?}"
+        );
+    }
+
     /// `#1487`: the block is what watches the run's events, so it is what turns ⚡ into 🧠 — a
     /// memory write (`#1485`'s event) or the model reaching for the `memory` tool. Everything else
     /// leaves the mark alone.
@@ -5921,7 +6282,13 @@ mod tests {
         let lane = reaction_lane(&tg, 42);
         let reactor = Reactor::new(lane.clone(), 9, true);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let block = tokio::spawn(progress_block(lane, None, reactor, rx));
+        let block = tokio::spawn(progress_block(
+            lane,
+            None,
+            reactor,
+            rx,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
         tx.send(AgentEvent::Delta("let me look that up".into()))
             .unwrap();
         tx.send(AgentEvent::ToolCall {
@@ -6112,6 +6479,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
         let before = st.store.bot_session("nox").unwrap();
+        // `#1507`: a row with no messages is not a conversation to file — the card asks about a
+        // transcript, so the fixture needs one.
+        st.store
+            .append(&before, &Message::user("something worth filing"))
+            .unwrap();
 
         let tg =
             FakeTelegram::start(vec![serde_json::json!([update_text(320, "/new", None,)])]).await;
@@ -6346,6 +6718,100 @@ mod tests {
         assert!(
             json.contains("\"tok:x\""),
             "and the way out is the close payload: {json}"
+        );
+    }
+
+    /// `#1523`: a card that never reached the chat leaves no token behind. `CARDS` is keyed by
+    /// token, so a failed `sendMessage` used to strand an entry no press can ever reach, for the
+    /// life of the process.
+    #[tokio::test]
+    async fn a_card_that_never_reached_the_chat_leaves_no_token_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        // A bot name of its own: `CARDS` is process-wide and the suite runs in parallel.
+        let st =
+            test_state_with_provider(dir.path(), "nox-undrawn", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox-undrawn"]);
+        // Every attempt to answer is refused, so the card is never in the chat.
+        tg.throttle_next("sendMessage", 3);
+
+        let ours = || -> Vec<String> {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, card)| card.bot == "nox-undrawn")
+                .map(|(token, _)| token.clone())
+                .collect()
+        };
+        // The card is minted when the lane answers `/model`, and its `sendMessage` then fails:
+        // the 429 gives it a ~2 s window, so a 10 ms poll sees it before it goes.
+        tg.push(serde_json::json!([update_text(730, "/model", None)]));
+        let drawn = tokio::time::timeout(Duration::from_secs(10), async {
+            while ours().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(drawn.is_ok(), "`/model` never drew a card");
+
+        let gone = tokio::time::timeout(Duration::from_secs(15), async {
+            while !ours().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        adapters.shutdown();
+        assert!(
+            gone.is_ok(),
+            "a card that was never sent kept its token live: {:?}",
+            ours()
+        );
+    }
+
+    /// `#1523`: a press that turns a card into a plain message takes the card's slot with it, so
+    /// the next `/model` in that chat draws a fresh card instead of rewriting the dead message.
+    #[tokio::test]
+    async fn a_pressed_card_stops_being_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox-slot", &format!("{}/v1", tg.base_url));
+        let card = model_card(&st, "nox-slot", 95).await;
+        let LaneAnswer::Card { slot, .. } = card else {
+            panic!("`/model` draws a card");
+        };
+        let slot = slot.expect("a slot");
+        // The card is in the chat, which is what gives the slot a message.
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key(&slot.key.0, 95, &tg.base_url),
+                LiveCard {
+                    token: slot.token.clone(),
+                    message_id: 4242,
+                },
+            );
+
+        // A press that answers without a keyboard (here: the ✖ Close path's "closed" arm is not
+        // reachable from a bare card, so this is the Routes step with an endpoint that says
+        // nothing) must clear the slot.
+        let pressed = settled(
+            "nox-slot",
+            95,
+            &tg.base_url,
+            &slot.token,
+            "no".into(),
+            "no".into(),
+        );
+        assert!(pressed.redraw.is_some());
+        assert!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox-slot", 95, &tg.base_url))
+                .is_none(),
+            "a plain message kept the picker's slot"
         );
     }
 
@@ -7175,7 +7641,10 @@ mod tests {
     async fn new_on_a_shared_row_drops_the_pointer_and_leaves_the_row_open() {
         let dir = tempfile::tempdir().unwrap();
         let mine = "1796939987426-1677740-6";
+        // `#1506`: a number is only meaningful against the list the chat was shown, so the chat
+        // lists before it picks — which is also what a person does.
         let tg = FakeTelegram::start(vec![
+            serde_json::json!([update_text(719, "/resume", None)]),
             serde_json::json!([update_text(720, "/resume 1", None)]),
             serde_json::json!([update_text(721, "/new", None)]),
         ])
@@ -7183,7 +7652,7 @@ mod tests {
         let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
         st.store.append(mine, &Message::user("mine")).unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
-        let sent = wait_for_sends(&tg, 2).await;
+        let sent = wait_for_sends(&tg, 3).await;
         adapters.shutdown();
 
         assert!(
@@ -7281,6 +7750,203 @@ mod tests {
             );
             assert_eq!(st.store.lane_pointer("nox", 42).unwrap(), None);
         }
+    }
+
+    /// `#1507`: "nothing to file" is reachable. The lookup that guarded it was `lane_session` →
+    /// `bot_session`, which *creates* the bot's row — so a chat that had never spoken was asked to
+    /// confirm filing the empty row that lookup had just minted, and the ✅ archived it into the
+    /// store as a zero-message conversation.
+    #[tokio::test]
+    async fn new_in_a_chat_that_never_spoke_files_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+
+        // No pointer, no bot row: exactly the state of a chat that has just been added.
+        let answer = lane_command(st.clone(), "nox", 42, "/new")
+            .await
+            .expect("`/new` is a command");
+        assert!(
+            matches!(answer, LaneAnswer::Text(_)),
+            "a card asking about a row that does not exist"
+        );
+        assert!(
+            st.store.bot_conversation("nox").unwrap().is_none(),
+            "answering `/new` minted the row it was asking about"
+        );
+
+        // A row that exists and is still empty is not a conversation to file either — the rule
+        // `/resume`'s list already applies (`messages > 0`).
+        let minted = st.store.bot_session("nox").expect("a row");
+        let answer = lane_command(st.clone(), "nox", 42, "/new")
+            .await
+            .expect("`/new` is a command");
+        assert!(
+            matches!(answer, LaneAnswer::Text(_)),
+            "an empty row is not something to file"
+        );
+        assert_eq!(
+            st.store.bot_conversation("nox").unwrap().as_deref(),
+            Some(minted.as_str()),
+            "the empty row was filed by a `/new` that promised nothing was"
+        );
+    }
+
+    /// `#1504`: the grants go only once the state change succeeded. A store that cannot write (a
+    /// full, read-only or busy state dir) used to take the chat's standing approvals and leave the
+    /// conversation they were given for still open and still answering — every later identical call
+    /// asks again, and nothing said what was lost.
+    #[test]
+    fn a_failed_pointer_drop_keeps_the_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        // A store that cannot open: the path is a file, so every write fails the way a full or
+        // read-only state directory does.
+        let path = dir.path().join("state");
+        std::fs::write(&path, b"not a directory").unwrap();
+        let st = state_on(SessionStore::new(path));
+
+        grant_for_chat("nox", 91, "shell");
+        let said = unpoint(&st, "nox", 91, "1796939987426-1-1");
+        assert!(
+            said.starts_with("could not start a new session"),
+            "a store that cannot write answered `{said}`"
+        );
+        assert!(
+            chat_granted("nox", 91, "shell"),
+            "the grants went with a pointer that never moved"
+        );
+        forget_grants("nox", 91);
+    }
+
+    /// `#1503`: a `/new` card names the row it was drawn for, and a press is only about that row.
+    /// `/resume` between the card and the ✅ neither invalidates the card nor takes its slot, so the
+    /// press used to archive a row nobody was looking at — and drop the grants of the row the chat
+    /// was actually on.
+    #[tokio::test]
+    async fn a_new_press_after_a_resume_files_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        let drawn = st.store.new_id();
+        st.store.begin_bot(&drawn, "nox").expect("the bot's row");
+        st.store
+            .append(&drawn, &Message::user("what the card is about"))
+            .unwrap();
+        let elsewhere = st.store.new_id();
+        st.store
+            .append(&elsewhere, &Message::user("where the chat moves"))
+            .unwrap();
+
+        let answer = lane_command(st.clone(), "nox", 42, "/new").await;
+        let Some(LaneAnswer::Card { text, slot, .. }) = answer else {
+            panic!("`/new` on a live conversation asks first");
+        };
+        assert!(
+            text.contains(&drawn),
+            "the card names what it files: {text}"
+        );
+        let token = slot.expect("the card has a slot").token;
+
+        // The chat moves before anybody presses, and the standing answer is given where it moved
+        // to — a resume clears what the chat had before (`#1520`).
+        let moved = resume_in_lane(&st, "nox", 42, &elsewhere).await;
+        assert!(matches!(&moved, LaneAnswer::Text(t) if t.contains(&elsewhere)));
+        grant_for_chat("nox", 42, "shell");
+
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &format!("{token}:0")).await;
+        assert!(
+            pressed.toast.contains("no longer on it"),
+            "the stale press answered `{}`",
+            pressed.toast
+        );
+        assert!(
+            st.store
+                .list_all_with_archived()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == drawn && !row.archived),
+            "the press filed the row the card was drawn for"
+        );
+        assert!(
+            chat_granted("nox", 42, "shell"),
+            "the press dropped the grants of the conversation the chat was actually on"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap().as_deref(),
+            Some(elsewhere.as_str()),
+            "a stale press moved the chat"
+        );
+        forget_grants("nox", 42);
+    }
+
+    /// `#1520`: a chat moved onto another conversation does not carry its standing answers with it.
+    /// "Allow for this session" was given about the session it is leaving, and auto-approving a
+    /// tool in a transcript nobody was asked about is the one thing a grant must never do. `/new`
+    /// and `unpoint` already cleared them; a resume is the same move.
+    #[tokio::test]
+    async fn a_resumed_conversation_does_not_inherit_the_grants_of_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let other = st.store.new_id();
+        st.store
+            .append(&other, &Message::user("the one being resumed"))
+            .unwrap();
+        grant_for_chat("nox", 92, "shell");
+
+        let moved = resume_in_lane(&st, "nox", 92, &other).await;
+        assert!(
+            matches!(&moved, LaneAnswer::Text(t) if t.contains(&other)),
+            "the resume did not happen"
+        );
+        assert!(
+            !chat_granted("nox", 92, "shell"),
+            "the resumed conversation inherited a standing grant from the one the chat left"
+        );
+    }
+
+    /// `#1506`: a number resolves against the list the chat was *shown*. Re-reading the store when
+    /// the number arrives renumbers the rows under the person's thumb — their own next message, a
+    /// pin, or another front's write moves every row by one — and the chat lands on a transcript
+    /// nobody chose.
+    #[tokio::test]
+    async fn a_number_means_the_row_the_list_showed_even_after_the_store_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        // A few milliseconds apart: the listing breaks a tie on `rowid`, and two rows written in
+        // the same millisecond are not the fixture this test is about.
+        let first = st.store.new_id();
+        st.store
+            .append(&first, &Message::user("the older one"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        let second = st.store.new_id();
+        st.store
+            .append(&second, &Message::user("the newer one"))
+            .unwrap();
+
+        // Row 1 of the list this draws is `second`.
+        let listed = resume_in_lane(&st, "nox", 93, "").await;
+        assert!(matches!(&listed, LaneAnswer::Text(t) if t.contains(&second)));
+
+        // Something writes to the older row, so a fresh read would put *it* first.
+        std::thread::sleep(Duration::from_millis(3));
+        st.store
+            .append(&first, &Message::user("and now this is the newest"))
+            .unwrap();
+        assert_eq!(
+            st.store.list().unwrap()[0].id,
+            first,
+            "the fixture did not move the list"
+        );
+
+        let moved = resume_in_lane(&st, "nox", 93, "1").await;
+        assert!(
+            matches!(&moved, LaneAnswer::Text(t) if t.contains(&second)),
+            "`/resume 1` followed the store instead of the list it drew"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 93).unwrap().as_deref(),
+            Some(second.as_str())
+        );
     }
 
     /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
@@ -7492,6 +8158,53 @@ mod tests {
         )
         .await
         .expect("a card is rewritten on the retry");
+    }
+
+    /// `#1522`: a gate card past the ceiling is clipped, not lost. `sendMessage` refuses a body over
+    /// 4096 UTF-16 units with a 400 that is not retried, so an unclipped card never appeared — and
+    /// `Lane::gate` read that as "nobody answered" and denied the call.
+    #[tokio::test]
+    async fn a_gate_card_past_the_ceiling_is_clipped_and_still_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new(
+            "",
+            "shell",
+            "rm -rf /tmp/x ".repeat(600),
+            "{\"forever\":true}".to_string(),
+        );
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert_eq!(sent.len(), 1, "the card never reached the chat: {sent:?}");
+        assert!(
+            sent[0].text.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+            "the card went out over the ceiling: {}",
+            sent[0].text.encode_utf16().count()
+        );
+        assert!(
+            sent[0].text.contains("(clipped, "),
+            "the card does not say it was cut: {}",
+            sent[0].text
+        );
+
+        // And it is still a question: the button allows the call.
+        let data = button_at(&sent[0], 0).expect("an Allow button");
+        let pressed = press(st, None, 42, &tg.base_url, &data).await;
+        assert_eq!(
+            pressed.redraw.expect("the card is rewritten").0,
+            "✅ allowed — running it"
+        );
+        assert!(
+            matches!(asked.await.unwrap().decision, Decision::Allow),
+            "a clipped card could not be answered"
+        );
     }
 
     /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
@@ -8633,6 +9346,40 @@ allowed_chats = []
         }
     }
 
+    /// `#1521`: a turn that hands its memory write to the background detaches the progress block —
+    /// but only once the block has put its first message in the chat. Detached sooner, the answer
+    /// went out during that `sendMessage` and the 🧠 line arrived under the reply as a second
+    /// notification.
+    #[tokio::test]
+    async fn a_write_in_flight_is_announced_before_the_answer_goes_out() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let drew = Arc::new(tokio::sync::Notify::new());
+        let block = tokio::spawn(progress_block(
+            lane.clone(),
+            None,
+            Reactor::new(lane, 1, false),
+            rx,
+            Arc::clone(&drew),
+        ));
+
+        // The run is over with its write in flight, and the block has drawn nothing yet.
+        let settle = tokio::spawn({
+            let drew = Arc::clone(&drew);
+            async move { settle_progress(block, drew, true).await }
+        });
+        tx.send(AgentEvent::Retain { report: None }).unwrap();
+        settle.await.expect("the tail settles");
+
+        // The answer is sent straight after this: the block must already be in the chat.
+        let sent = tg.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|s| s.text.contains("retaining")),
+            "the turn detached before the block said anything: {sent:?}"
+        );
+    }
+
     /// `#1485`: the memory write is one line at the bottom of the block, replaced in place when the
     /// bank answers — never two lines, and never silence when it failed.
     #[test]
@@ -8936,7 +9683,10 @@ allowed_chats = []
             "over the ceiling: {}",
             clipped.encode_utf16().count()
         );
-        assert!(clipped.contains("(clipped)"), "the body says it: {clipped}");
+        assert!(
+            clipped.contains("(clipped, "),
+            "the body says it, and says how much: {clipped}"
+        );
         assert!(clipped.starts_with("model: big"), "the head survives");
     }
 
@@ -8952,7 +9702,7 @@ allowed_chats = []
             clipped.encode_utf16().count()
         );
         assert!(clipped.contains('𝕏'), "the pair survived the cut");
-        assert!(clipped.contains("(clipped)"), "the body says it");
+        assert!(clipped.contains("(clipped, "), "the body says it");
         assert_eq!(
             clipped.chars().filter(|ch| *ch == 'x').count(),
             4_000,
