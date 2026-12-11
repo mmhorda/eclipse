@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-11
+
+The session model changed shape, and one decision was reversed on purpose. A Telegram lane holds a
+pointer per chat (`(bot, chat) → session id`) instead of deriving the bot's single row, so a
+conversation started on one front is reachable from the others: `sessions list`, the `/resume` picker
+and the dashboard sidebar carry a lane's rows, badged `[bot · name]`. The reversal is **the front
+decides who answers** — `origin` becomes provenance — so a `bot:` transcript read in the dashboard
+runs on the dashboard's agent. The Bots tab follows it: `open` is `read`, and nothing there mints a
+conversation. `-s` with an id the store does not hold now refuses at boot instead of opening an empty
+session under a stranger's id.
+
 ### Changed
 
 - **The front decides who answers; `origin` is provenance.** This reverses `#509` on purpose
