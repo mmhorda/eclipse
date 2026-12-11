@@ -5168,7 +5168,11 @@ async fn real_main() -> Result<()> {
                     // A dry run prunes nothing: `startup_auto_prune` deletes stored sessions, and
                     // "dispatch nothing" is what `--dry-run` says it does (#592).
                     if !*dry_run {
-                        startup_auto_prune(&cfg, None);
+                        // The session the run was told to use is protected from the sweep, which is
+                        // what every other front already passes here; `None` left `flares run -s
+                        // <id>` able to prune the very conversation it was about to write to
+                        // (`#1554`).
+                        startup_auto_prune(&cfg, cli.session.as_deref());
                     }
                     // "Call no tool" in the prompt is a request, not a rule — a model that decided
                     // to write a file anyway was fully tooled. A dry run gets a gate that cannot be
