@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.4] — 2026-12-11
+
 ### The card's third answer, on every surface, and above the judge
 
 The dashboard's approval card offered two answers, so a task that edits one file twelve times cost
