@@ -820,6 +820,16 @@ impl Approver for Judge<'_> {
         if self.failures.load(Ordering::Relaxed) >= FAILURES_BEFORE_QUIET {
             return self.inner.answer(call).await;
         }
+        // `#1607`: the person already said yes for this tool, this run. Their answer outranks a
+        // ruling — the judge is here for when nobody answered, not to overrule somebody who did —
+        // and it is asked before the refusal check, because a standing yes is the strongest form
+        // of "cannot run without a card" that exists.
+        if self.inner.allowed(&call.tool) {
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
+        }
         // `#1271`: a write this turn already refused cannot come back through another carrier
         // without the person seeing it. Decided before the consult, because "cannot run without a
         // card" is a promise a second ruling could otherwise undo.
@@ -1484,6 +1494,75 @@ mod tests {
                 by: Decider::User,
             }
         }
+    }
+
+    /// A gate that already holds the person's standing yes for one tool (`#1607`).
+    struct Standing {
+        tool: &'static str,
+        reached: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Approver for Standing {
+        async fn decide(&self, _: &Pending) -> Decision {
+            *self.reached.lock().unwrap() += 1;
+            Decision::Allow
+        }
+
+        fn allowed(&self, tool: &str) -> bool {
+            tool == self.tool
+        }
+    }
+
+    /// `#1607`: a standing yes is the person's answer, so it is asked above the judge.
+    ///
+    /// The judge wraps the gate that would ask, so a person who said "allow `patch` for this run"
+    /// used to pay a ruling per call — and could still be denied one. Their answer wins now.
+    #[tokio::test]
+    async fn a_standing_allowance_is_not_put_to_the_judge() {
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(Vec::new())));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let standing = Standing {
+            tool: "patch",
+            reached: std::sync::Mutex::new(0),
+        };
+        let judge = Judge::new(
+            &aux,
+            "build the toy",
+            std::time::Duration::from_secs(5),
+            &standing,
+        );
+        let patch = Pending::new(
+            "call_1",
+            "patch",
+            "patch index.html".to_string(),
+            serde_json::json!({"path": "index.html"}).to_string(),
+        );
+        let answered = crate::tools::Approver::answer(&judge, &patch).await;
+        assert!(matches!(answered.decision, Decision::Allow));
+        assert_eq!(answered.by, Decider::User, "the person's yes, not a ruling");
+        assert_eq!(
+            *standing.reached.lock().unwrap(),
+            0,
+            "the gate that would ask was not even reached"
+        );
+
+        // A tool without the standing yes still goes to the judge, which proves the short circuit
+        // is the allowance and not a judge that stopped ruling: `Scripted` is empty, so a consult
+        // answers "this call should never have reached the judge" — and that is what comes back.
+        let shell = Pending::new(
+            "call_2",
+            "shell",
+            "run it".to_string(),
+            serde_json::json!({"command": "ls"}).to_string(),
+        );
+        let denied = crate::tools::Approver::answer(&judge, &shell).await;
+        assert!(
+            matches!(denied.decision, Decision::Deny(_)),
+            "a judging still happens: {:?}",
+            denied.decision
+        );
+        assert_eq!(denied.by, Decider::Judge);
     }
 
     /// `#1271`: the second half of the reported incident. The judge refused `write_file

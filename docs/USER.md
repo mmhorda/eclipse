@@ -918,6 +918,16 @@ a card it raised has been answered: a person who allowed it is not asked about t
 on the next call. Before `#1603` the entry outlived the answer, and one turn spent twelve cards on a
 single file the person had already allowed.
 
+**Every card has three answers, and the middle one is the one that makes a run usable.** Allow, then
+`Allow <tool> for this run` (the dashboard), `Allow <tool> for this session` (the terminal), or
+`🟢 Allow for this session` (Telegram), then deny. The middle answer covers **one tool**, so a task
+that edits one file twelve times is one decision rather than twelve, and the next thing that needs
+its own judgement still asks. It is the front's own memory and nothing else: the dashboard's dies
+with the run, the terminal's and the chat's with the session, and none of it is written to
+`config.toml` — the rule `/yolo` follows, for the same reason. It also **outranks the judge**: a
+person who has already said yes is not overruled by a cheap model on the next call, which is what
+made the answer feel like it did nothing.
+
 **A card waits `[cli] approval_timeout_secs` seconds** — 120 by default, `0` waits forever — in the
 interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in

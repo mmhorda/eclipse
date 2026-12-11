@@ -2623,6 +2623,15 @@ Decisions the shape is built around:
   slash-only words as the empty path — twelve cards in one turn, every one of them about `//`. The
   entry is dropped when the person answers `Allow` to the card it raised (`forget_refusal`): the
   promise was "cannot run *without a card*", and the card has been answered.
+- **A standing yes is asked above the judge (`#1607`).** `Approver::allowed(tool)` is the person's
+  own middle answer — `Allow <tool> for this run` on the dashboard, `for this session` in the
+  terminal, the same words in a Telegram chat. `Judge::answer` reads it first and answers `Allow`
+  with `Decider::User`: the judge is wrapped *around* the gate that would ask, so checking the
+  allowance inside `decide` (where the terminal and the chat kept it) meant the judge was consulted
+  first and could deny a tool the person had already allowed. Each front owns its set and only its
+  set: `Approvals.allowed` keyed by run id and dropped in `RunScope::drop` (the dashboard),
+  `SessionAllows` in `approve.rs` (the interface), `chat_granted` keyed by bot and chat (Telegram).
+  None of them is a config key, and a `deny` policy never reaches an approver at all.
 - **It is installed per run, and only where a card can appear (`#826`).**
   `Agent::run_checked` wraps the caller's approver when `judge_approvals` is set — because the
   context the judge needs, the user's ask, is a run's, and because every front (REPL, interface,

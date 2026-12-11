@@ -5214,6 +5214,14 @@ impl Approver for TelegramApprover {
         true
     }
 
+    /// `#1607`: `🟢 Allow for this session` is the person's own answer, so it is asked *above* the
+    /// judge. It was only checked inside `decide`, which the judge reaches after a ruling — the
+    /// grant stopped the card and not the ruling, so a tool the chat had allowed could still be
+    /// denied by a model on the next call.
+    fn allowed(&self, tool: &str) -> bool {
+        chat_granted(&self.lane.bot, self.lane.chat_id, tool)
+    }
+
     /// `#1095`: the question tool's menu, as one button per option. A `multi` question is
     /// answered with one label — the chat has no way to collect several presses before the run
     /// moves on — and the card says so rather than pretending to be a checklist.

@@ -22,7 +22,7 @@ use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -189,16 +189,30 @@ async fn bounded(limit: Option<Duration>) {
     }
 }
 
+/// What the person clicked (`#1607`). The middle answer is the one that makes a run usable:
+/// twelve edits to one file are one decision, not twelve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Once,
+    /// `Allow <tool> for this run`: this call, and every later call of that tool in this run.
+    ForRun,
+    Deny,
+}
+
 struct Pending {
     run: u64,
-    decide: oneshot::Sender<bool>,
+    decide: oneshot::Sender<Approval>,
 }
 
 /// Approval requests waiting for a click. Each belongs to one agent run and is removed
 /// when it is answered, times out, or its run ends, so nothing outlives the run.
+///
+/// `allowed` is the standing yes from a `ForRun` answer, keyed by run (`#1607`): it is the run's
+/// memory and dies with it, and it is never written anywhere a later run could read.
 #[derive(Default)]
 struct Approvals {
     pending: Mutex<HashMap<String, Pending>>,
+    allowed: Mutex<HashMap<u64, HashSet<String>>>,
     next_run: AtomicU64,
 }
 
@@ -208,14 +222,40 @@ impl Approvals {
     }
 
     /// Deliver a decision. `false` if the id is unknown, already answered or expired.
-    fn resolve(&self, id: &str, approved: bool) -> bool {
+    fn resolve(&self, id: &str, answer: Approval) -> bool {
         match self.lock().remove(id) {
             Some(p) => {
-                let _ = p.decide.send(approved);
+                let _ = p.decide.send(answer);
                 true
             }
             None => false,
         }
+    }
+
+    /// Record `tool` as allowed for the rest of `run`.
+    fn allow(&self, run: u64, tool: &str) {
+        self.allowed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(run)
+            .or_default()
+            .insert(tool.to_string());
+    }
+
+    fn allows(&self, run: u64, tool: &str) -> bool {
+        self.allowed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run)
+            .is_some_and(|set| set.contains(tool))
+    }
+
+    /// The run is over: what it was allowed to run unasked goes with it.
+    fn forget_run(&self, run: u64) {
+        self.allowed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&run);
     }
 
     #[cfg(test)]
@@ -353,6 +393,8 @@ impl Drop for ForeignRun {
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
+        // `#1607`: what this run was allowed to do unasked is the run's, and the run is over.
+        self.state.approvals.forget_run(self.run);
         // A question whose run has ended is not answerable: its card goes, and nobody is told
         // anything — the run is over, which the page has already drawn.
         self.state.questions.lock().retain(|_, q| q.run != self.run);
@@ -367,6 +409,8 @@ impl Drop for RunScope {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Approved,
+    /// `#1607`: allowed for this run, so the rest of the run does not ask about this tool again.
+    ApprovedForRun,
     Denied,
     TimedOut,
     Cancelled,
@@ -376,6 +420,7 @@ impl Verdict {
     fn as_str(self) -> &'static str {
         match self {
             Verdict::Approved => "approved",
+            Verdict::ApprovedForRun => "allow_run",
             Verdict::Denied => "denied",
             Verdict::TimedOut => "timeout",
             Verdict::Cancelled => "cancelled",
@@ -424,6 +469,14 @@ impl Approver for WebApprover {
                 by: Decider::Policy,
             };
         }
+        // `#1607`: the person answered "allow this tool for the run" earlier in this same run.
+        // They are not asked again, and nothing is counted as unasked: this is a person's yes.
+        if self.state.approvals.allows(self.run, tool) {
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
+        }
         let (decide, answer) = oneshot::channel();
         // Registered before the event goes out so the answer can never beat it.
         self.state.approvals.lock().insert(
@@ -448,8 +501,9 @@ impl Approver for WebApprover {
         } else {
             tokio::select! {
                 r = answer => match r {
-                    Ok(true) => Verdict::Approved,
-                    Ok(false) => Verdict::Denied,
+                    Ok(Approval::Once) => Verdict::Approved,
+                    Ok(Approval::ForRun) => Verdict::ApprovedForRun,
+                    Ok(Approval::Deny) => Verdict::Denied,
                     Err(_) => Verdict::Cancelled,
                 },
                 _ = bounded(self.state.approval_timeout()) => Verdict::TimedOut,
@@ -464,6 +518,15 @@ impl Approver for WebApprover {
                 decision: Decision::Allow,
                 by: Decider::User,
             },
+            // `#1607`: the standing yes is recorded before the answer goes back, so the very next
+            // call of this tool already finds it.
+            Verdict::ApprovedForRun => {
+                self.state.approvals.allow(self.run, tool);
+                Answered {
+                    decision: Decision::Allow,
+                    by: Decider::User,
+                }
+            }
             // A prompt somebody had in front of them and let lapse is a "no" — fail-closed, and
             // the model reads it as one. The browser going away is different: nobody saw the
             // question, so the call stays on record and the panel shows it waiting when someone
@@ -479,6 +542,12 @@ impl Approver for WebApprover {
                 by: Decider::User,
             },
         }
+    }
+
+    /// `#1607`: the standing yes from `Allow <tool> for this run`, asked above the judge so a
+    /// person's answer is not overruled by a ruling on the next call.
+    fn allowed(&self, tool: &str) -> bool {
+        self.state.approvals.allows(self.run, tool)
     }
 
     /// `#714`: the question, as a card above the composer.
@@ -7634,6 +7703,22 @@ enum Out {
 #[derive(Deserialize)]
 struct Decision {
     approved: bool,
+    /// `#1607`: the middle answer — `Allow <tool> for this run`. Absent means `once`, so an older
+    /// page that posts only `approved` keeps working.
+    #[serde(default)]
+    allow_for_run: bool,
+}
+
+impl Decision {
+    /// What the click was, in the gate's own words.
+    fn answer(&self) -> Approval {
+        match (self.approved, self.allow_for_run) {
+            (true, true) => Approval::ForRun,
+            (true, false) => Approval::Once,
+            // A refusal is a refusal: `allow_for_run` beside `approved: false` asks to deny.
+            (false, _) => Approval::Deny,
+        }
+    }
 }
 
 /// `POST /api/runs/:id/cancel` stops a chat run. The id is the `run_id` from the `session`
@@ -7739,7 +7824,9 @@ pub(crate) struct Stopped {
     pub steers: usize,
 }
 
-/// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
+/// `POST /api/approvals/:id` `{"approved": bool, "allow_for_run": bool}` answers a pending
+/// `approval_request`. `allow_for_run` is the third answer (`#1607`): the tool runs unasked for
+/// the rest of this run, and the answer dies with it.
 async fn decide_approval(
     State(st): State<Shared>,
     Path(id): Path<String>,
@@ -7748,7 +7835,7 @@ async fn decide_approval(
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return error(StatusCode::BAD_REQUEST, "invalid approval id").into_response();
     }
-    if st.approvals.resolve(&id, decision.approved) {
+    if st.approvals.resolve(&id, decision.answer()) {
         Json(json!({"ok": true})).into_response()
     } else {
         error(
@@ -16222,10 +16309,149 @@ mod tests {
             .remove(&id)
             .expect("the pending call")
             .decide;
-        let _ = sender.send(true);
+        let _ = sender.send(Approval::Once);
         assert!(
             matches!(asked.await.unwrap(), Decision::Allow),
             "an explicit yes is still an allow"
+        );
+    }
+
+    /// `#1607`: `Allow <tool> for this run` answers this call, the next one, and dies with the run.
+    #[tokio::test]
+    async fn allow_for_run_answers_this_call_and_the_next_without_a_card() {
+        use eclipse_core::approvals::{Decision, Pending};
+        use eclipse_core::tools::Approver;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[provider]\nbase_url = \"http://h:1/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), cfg, Default::default());
+        let st = match Arc::try_unwrap(st) {
+            Ok(st) => Arc::new(st.with_config_path(Some(dir.path().join("config.toml")), None)),
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        let call = |id: &str, tool: &str| Pending {
+            call_id: id.into(),
+            tool: tool.into(),
+            summary: format!("{tool} index.html"),
+            args: "{}".into(),
+            facts: Vec::new(),
+        };
+
+        // The first call parks, and the page is sent the card.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 41,
+            events: tx,
+        };
+        let asked = tokio::spawn(async move { approver.decide(&call("c1", "patch")).await });
+        let id = match rx.recv().await.expect("an approval request") {
+            Out::ApprovalRequest { id, .. } => id,
+            _ => panic!("the approver did not ask before running the call"),
+        };
+        assert!(st.approvals.resolve(&id, Approval::ForRun));
+        assert!(
+            matches!(asked.await.unwrap(), Decision::Allow),
+            "the click runs this call"
+        );
+
+        // The next call of that tool in the same run: allowed, and nothing is sent to the page.
+        // Bounded, because the failure mode is a card nobody can answer from a test — a hang.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 41,
+            events: tx,
+        };
+        let fast = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            approver.decide(&call("c2", "patch")),
+        )
+        .await;
+        assert!(
+            matches!(fast, Ok(Decision::Allow)),
+            "a tool the run was allowed is not asked again: {fast:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a tool the run allowed does not put a second card on screen"
+        );
+        assert!(
+            approver.allowed("patch"),
+            "and the gate reports it, which is what the judge asks"
+        );
+
+        // A different tool is a different question.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 41,
+            events: tx,
+        };
+        let asked = tokio::spawn(async move { approver.decide(&call("c3", "shell")).await });
+        let id = match rx
+            .recv()
+            .await
+            .expect("an approval request for the other tool")
+        {
+            Out::ApprovalRequest { id, .. } => id,
+            _ => panic!("a tool the run was not allowed must still ask"),
+        };
+        assert!(st.approvals.resolve(&id, Approval::Deny));
+        assert!(
+            matches!(asked.await.unwrap(), Decision::Deny(_)),
+            "and a refusal is still a refusal"
+        );
+
+        // The run ends, and the answer goes with it: the same tool asks again next turn.
+        st.approvals.forget_run(41);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 41,
+            events: tx,
+        };
+        let asked = tokio::spawn(async move { approver.decide(&call("c4", "patch")).await });
+        let id = match rx.recv().await.expect("the next run must ask again") {
+            Out::ApprovalRequest { id, .. } => id,
+            _ => panic!("a standing answer outlived the run it was given for"),
+        };
+        assert!(st.approvals.resolve(&id, Approval::Once));
+        assert!(matches!(asked.await.unwrap(), Decision::Allow));
+    }
+
+    /// `#1607`: the card's three answers over the wire, and the one field that carries the third.
+    #[test]
+    fn the_card_offers_all_three_answers() {
+        let once: Decision = serde_json::from_value(json!({ "approved": true })).unwrap();
+        assert_eq!(once.answer(), Approval::Once, "an older page still works");
+        let run: Decision =
+            serde_json::from_value(json!({ "approved": true, "allow_for_run": true })).unwrap();
+        assert_eq!(run.answer(), Approval::ForRun);
+        let no: Decision =
+            serde_json::from_value(json!({ "approved": false, "allow_for_run": true })).unwrap();
+        assert_eq!(no.answer(), Approval::Deny, "a refusal is a refusal");
+        // And the page draws and posts it.
+        assert!(
+            INDEX_HTML.contains("'Allow ' + d.tool + ' for this run'"),
+            "the middle answer is drawn"
+        );
+        assert!(
+            INDEX_HTML.contains("allow_for_run: !!allowForRun"),
+            "and posted as its own field"
+        );
+        assert!(
+            INDEX_HTML.contains("allow_run: 'Allowed for this run'"),
+            "and the card says which answer it was"
         );
     }
 
