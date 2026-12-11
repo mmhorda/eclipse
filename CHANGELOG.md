@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-12
+
+A quiet release in size and not in behaviour: two issues that both exist because the interfaces
+were the one part of the product with no setting, and a config shape that moves twice. Every key
+added here defaults to exactly what shipped before it, so an upgrade changes nothing on screen
+until the file asks.
+
+### One approval per `execute_code` execution, naming what it may call (`#1639`)
+
+The issue's premise did not survive recon: a script was never offered fifty approval cards, it was
+**refused the first time** it reached anything gated, so a composition that needed `shell` or
+`patch` could not exist at all. The fix is a bounded licence granted up front, not a quieter gate.
+`[tools] compose` (default `read_file`, `search_files`, `shell`, `write_file`, `patch`, nested
+`execute_code`, `skill_view`, memory recall) is what the one card grants; inside it a tool runs
+without asking again, outside it the call is refused and the script carries on with an answer that
+names the tool, the grant and the reason — and says a retry cannot change it. Durable state
+(`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`, `delegate`, memory writes) is
+never granted and is dropped from the list with a sentence from `config check` rather than failing
+the file. A licence only exists if a **person** answered the card, so `execute_code = "allow"` and
+`/yolo` hand a script nothing, and `shell` gets its own line on the card. The bridge also bounds one
+execution at 1000 calls, because `max_identical_tool_calls` never sees a script.
+
 ### A dial for how much of a tool call a surface draws (`#1626`)
 
 The call row is wanted, so it stays the default — but it was the one part of the transcript with no
