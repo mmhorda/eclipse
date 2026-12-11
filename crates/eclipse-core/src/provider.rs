@@ -441,6 +441,16 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// A URL as a failure message may print it.
+///
+/// A configured base URL can carry a credential in its userinfo (`https://user:pw@gw.internal/v1`)
+/// or in a secret-named query parameter, and every one of these messages is read in a terminal, a
+/// dashboard pane, or a bug report pasted from either (`#539`, `#1560`). The shape — scheme, host,
+/// path and the *names* of the parameters — is kept, because that is what makes the message useful.
+fn printable_url(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
 /// Why a request got no answer, in words an operator can act on. The deepest cause is the
 /// useful part: reqwest's own message is `error sending request for url (<url>)`, and the
 /// url is already in the failure.
@@ -967,7 +977,7 @@ impl OpenAiProvider {
                     // The server accepted the connection and said nothing for a whole budget.
                     // That is the one wait worth giving up on.
                     return Err(Error::Provider(ProviderFailure::Transport {
-                        url: self.url.clone(),
+                        url: printable_url(&self.url),
                         message: format!("the endpoint said nothing for {} s", wait.as_secs()),
                         sent: true,
                     }));
@@ -977,7 +987,7 @@ impl OpenAiProvider {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => self.classify_http(resp, body).await,
                 Err(e) => ProviderFailure::Transport {
-                    url: self.url.clone(),
+                    url: printable_url(&self.url),
                     message: describe_transport(&e),
                     sent: !e.is_connect(),
                 },
@@ -1419,7 +1429,7 @@ pub async fn list_models(
     }
     let resp = req.send().await.map_err(|e| {
         Error::Provider(ProviderFailure::Transport {
-            url: url.clone(),
+            url: printable_url(&url),
             message: describe_transport(&e),
             sent: !e.is_connect(),
         })
@@ -1445,7 +1455,7 @@ pub async fn list_models(
     }
     let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
         Error::Provider(ProviderFailure::Response {
-            message: format!("{url} did not answer with JSON: {e}"),
+            message: format!("{} did not answer with JSON: {e}", printable_url(&url)),
             body: Some(text.chars().take(300).collect()),
         })
     })?;
@@ -3697,6 +3707,48 @@ mod tests {
         .expect_err("404 is not a model list");
         assert!(err.to_string().contains("404"), "{err}");
         serving.join().unwrap();
+    }
+
+    /// `#1560`: a base URL can carry a credential in its userinfo, and both of `list_models`'
+    /// failures printed it — the unreadable-answer one in the message, the transport one in the
+    /// `url` field that `Display` prints as `could not reach {url}`. Both are read by a person.
+    #[tokio::test]
+    async fn a_models_probe_never_prints_the_credential_in_its_base_url() {
+        let (base, server) =
+            serve_script(vec![("200 OK", "", "<html>not a model list</html>")]).await;
+        let credentialed = base.replace("http://", "http://user:s3cret-token@");
+        let err = list_models(&credentialed, None, std::time::Duration::from_secs(2))
+            .await
+            .expect_err("an HTML page is not a model list");
+        let said = err.to_string();
+        assert!(said.contains("did not answer with JSON"), "{said}");
+        assert!(
+            said.contains("127.0.0.1"),
+            "and the failure still says which endpoint answered: {said}"
+        );
+        assert!(
+            !said.contains("s3cret-token"),
+            "the credential stays out of the message: {said}"
+        );
+        server.await.unwrap();
+
+        // The transport half: the same credentialed base, with nothing listening on it.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let err = list_models(
+            &format!("http://user:s3cret-token@{addr}/v1"),
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect_err("nothing is listening there");
+        let said = err.to_string();
+        assert!(said.contains("could not reach"), "{said}");
+        assert!(
+            !said.contains("s3cret-token"),
+            "nor out of the transport failure: {said}"
+        );
     }
 
     // ---- M10: the failure taxonomy, the retry policy and the typed options --------------

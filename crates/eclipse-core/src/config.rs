@@ -5481,10 +5481,62 @@ pub fn parse_text(text: &str) -> Result<Config> {
     Ok(cfg)
 }
 
+/// An advisory lock beside a `.env`, held for the whole read-edit-rename a save performs.
+///
+/// Two surfaces write this file by reading it, editing the text in memory and renaming the result
+/// over it: this library (`setup`, `config set`) and, through the dashboard, a second process. With
+/// no lock the later writer publishes the snapshot it read *before* the other one landed, so a
+/// freshly rotated key, or one added in another terminal, disappears with no error anywhere
+/// (`#1559`).
+///
+/// The lock is beside the target, not on it, because [`write_private`] renames a new inode over the
+/// path: a lock on the old inode would protect a file nobody is looking at any more. The kernel
+/// drops it when the handle closes, so a save that is killed leaves nothing holding the file.
+fn lock_beside(path: &Path) -> Result<std::fs::File> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lock = dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|e| Error::Config(format!("{}: {e}, so nothing was written", lock.display())))?;
+    lock_exclusive(&file)
+        .map_err(|e| Error::Config(format!("{}: {e}, so nothing was written", lock.display())))?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the fd belongs to this live `File` and the call takes no pointer; the lock lives as
+    // long as the file description does.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Set `KEY=value` in a `.env`, creating it `0600` if it does not exist. An existing line for
 /// that key is replaced; every other line, comment included, is kept. Values are written raw:
 /// a `.env` is not TOML and the loader takes the rest of the line as the value.
 pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
+    // Held to the last line of the function: the read below is only a snapshot, and a save that
+    // publishes it without the lock can drop whatever another writer landed in between (`#1559`).
+    let _lock = lock_beside(path)?;
     // A line break is not part of a value: it would write a second line into the file, and in a
     // `.env` a stray line is another secret (`#538`).
     if key.contains(['\n', '\r']) || value.contains(['\n', '\r']) {
@@ -5549,13 +5601,16 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         .map(|a| a.value);
     match proof {
         Some(got) if got == value => {}
-        Some(got) => {
+        Some(_) => {
+            // `#1558`: this used to print the value and its read-back, which is a secret in a
+            // terminal, a dashboard pane and any bug report pasted from either. The key names the
+            // failure; what the value *is* never leaves here.
             return Err(Error::Config(format!(
-                "{key} would read back as {got:?}, not {value:?}: a `.env` value cannot be written \
-                 raw when it holds an inline `#` or starts with a quote, so nothing was written and \
-                 {} is as it was",
+                "{key} would not read back as the value given, so nothing was written and {} is as \
+                 it was. A `.env` value cannot be written raw when it holds an inline `#` or starts \
+                 with a quote; the value itself is not repeated here because it is a secret",
                 path.display()
-            )))
+            )));
         }
         None => {
             return Err(Error::Config(format!(
@@ -5575,9 +5630,10 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         .map(|a| a.value);
     match back {
         Some(got) if got == value => Ok(()),
-        Some(got) => Err(Error::Config(format!(
-            "{}: {key} was written but reads back as {got:?}, not {value:?}; the rest of the file is \
-             intact, so fix that line by hand",
+        Some(_) => Err(Error::Config(format!(
+            "{}: {key} was written but does not read back as the value given; the rest of the file \
+             is intact, so fix that line by hand. The value is not repeated here because it is a \
+             secret",
             path.display()
         ))),
         None => Err(Error::Config(format!(
@@ -7975,6 +8031,40 @@ timeout_secs = 900
         );
     }
 
+    #[test]
+    fn a_dotenv_save_waits_for_another_writer_and_keeps_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "").unwrap();
+
+        // The other writer's whole window: it holds the lock, then replaces the file. A save that
+        // does not wait for it reads the empty file, publishes its one line, and is then overwritten
+        // — so the key it saved is gone with no error anywhere.
+        let other = dotenv.clone();
+        let (took_it, took_it_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _held = lock_beside(&other).expect("the other writer takes the lock");
+            took_it.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(&other, "FROM_THE_OTHER_WRITER=1\n").unwrap();
+        });
+        took_it_rx.recv().unwrap();
+
+        save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-1").unwrap();
+        writer.join().unwrap();
+
+        let body = std::fs::read_to_string(&dotenv).unwrap();
+        assert!(
+            body.contains("FROM_THE_OTHER_WRITER=1"),
+            "the line the other writer landed must survive: {body:?}"
+        );
+        assert_eq!(
+            dotenv_var(&dotenv, "ECLIPSE_API_KEY").as_deref(),
+            Some("sk-1"),
+            "and so must ours: {body:?}"
+        );
+    }
+
     /// And the file that survives a save is the file the loader reads: comments, quotes, `export` and
     /// a duplicate key all come through untouched.
     #[test]
@@ -7995,6 +8085,35 @@ timeout_secs = 900
             assert!(after.contains(line), "{line:?} did not survive:\n{after}");
         }
         assert!(after.contains("ECLIPSE_WEB_AUTH_TOKEN=tok"), "{after}");
+    }
+
+    /// `#1558`: the refusal quoted the value it refused — `would read back as {got:?}, not
+    /// {value:?}` — so a key that could not be written was printed in full to a terminal, a
+    /// dashboard pane, and any bug report pasted from either.
+    #[test]
+    fn a_refused_dotenv_value_is_named_by_its_key_and_never_quoted_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=tok\n").unwrap();
+
+        // Each of these reads back as something else: the tail is a comment, the quotes go.
+        for secret in ["sk-live-9f2a #tail", "\"sk-live-9f2a\"", "'sk-live-9f2a'"] {
+            let err = save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", secret).unwrap_err();
+            let said = err.to_string();
+            assert!(
+                said.contains("ECLIPSE_API_KEY"),
+                "{secret:?}: the key is what names the failure: {said}"
+            );
+            assert!(
+                !said.contains("sk-live-9f2a"),
+                "{secret:?}: the value is a secret and is not echoed back: {said}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&dotenv).unwrap(),
+                "ECLIPSE_WEB_AUTH_TOKEN=tok\n",
+                "{secret:?}: and nothing was written"
+            );
+        }
     }
 
     /// `#538`: the reader answered the first duplicate, kept the quotes, and called `KEY=` a value —
