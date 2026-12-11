@@ -4090,6 +4090,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 bank: bank.bank.clone(),
                 url: bank.url.clone(),
                 items: 0,
+                operation: None,
                 error: Some(
                     "the run was cancelled while the bank was answering; the write may not have \
                      landed"
@@ -4146,12 +4147,13 @@ async fn retain_and_record(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let report = match bank.retain(&items).await {
-        Ok(count) => crate::memory_bank::RetainReport {
+        Ok(ack) => crate::memory_bank::RetainReport {
             at_ms,
             ok: true,
             bank: bank.bank.clone(),
             url: bank.url.clone(),
-            items: count,
+            items: ack.items,
+            operation: ack.operation,
             error: None,
         },
         Err(error) => {
@@ -4162,6 +4164,7 @@ async fn retain_and_record(
                 bank: bank.bank.clone(),
                 url: bank.url.clone(),
                 items: 0,
+                operation: None,
                 error: Some(error),
             }
         }
@@ -5842,6 +5845,7 @@ mod tests {
             bank: "eclipse".into(),
             budget_tokens: 800,
             timeout: std::time::Duration::from_secs(5),
+            retain_async: true,
         }
     }
 
@@ -8066,6 +8070,7 @@ mod tests {
             bank: "memory-test".into(),
             budget_tokens: 800,
             timeout: std::time::Duration::from_secs(30),
+            retain_async: true,
         });
         a.retain = crate::config::RetainWhen::Settled;
         a.state_dir = Some(dir.path().to_path_buf());
@@ -8160,6 +8165,7 @@ mod tests {
             bank: "memory-test".into(),
             budget_tokens: 800,
             timeout: std::time::Duration::from_secs(30),
+            retain_async: true,
         });
         a.retain = crate::config::RetainWhen::Settled;
         a.state_dir = Some(dir.path().to_path_buf());

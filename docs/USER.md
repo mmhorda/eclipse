@@ -1791,6 +1791,7 @@ bank = "hermes-default"
 bank_budget_tokens = 1200                     # what one recall may answer with
 bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
 bank_retain = "off"                           # `settled` also sends each finished run's turn
+bank_retain_async = true                      # hand it over and walk away; `false` waits for extraction
 bank_timeout_secs = 20
 bank_recall = false                           # `true` opens every turn with what the bank found
 bank_recall_tokens = 800                      # what that recall may put in the prompt
@@ -1839,6 +1840,17 @@ off this box is the largest egress the program makes. `bank_retain = "settled"` 
 that sends something without a tool call — the run's own prompt and answer, once, after it finishes
 — and it is off unless you ask. Every retain is passed through the `redact-secrets` patterns first,
 so a key in a transcript does not leave the machine.
+
+**A retain is not the answer, so it does not wait for the bank.** `bank_retain_async = true` (the
+default) posts the finished run's turn and returns as soon as the bank accepts it: measured on this
+box, an acceptance is 0.02 s and the extraction the bank then runs takes 14 s — thirty seconds to
+three minutes on a long turn, because that is a model reading the document and writing facts out of
+it. Waiting for that puts the bank's work in front of every answer, which is what a `settled` retain
+used to do. The price of not waiting is the claim: `memory-retain.json`, `doctor` and `problems` now
+say the bank *took* the document and name the operation it queued, instead of saying it was written.
+Set `bank_retain_async = false` to get the verifying form back — the run then waits, and
+`bank_timeout_secs` decides how long it is willing to, with a long turn able to outlast it while the
+bank keeps working.
 
 **Two refusals at load, not at first use.** `bank_url` is a base address and nothing more: the
 client appends `/v1/default/banks/<bank>` to it, so a URL carrying a query, a fragment or a base

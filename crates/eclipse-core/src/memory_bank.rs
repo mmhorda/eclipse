@@ -68,6 +68,19 @@ pub struct RetainItem {
     pub document_id: Option<String>,
 }
 
+/// What a bank said when it took a retain (`#1591`).
+///
+/// Two facts, not one: how many documents it accepted, and the operation it named for the work
+/// that follows. A bank that answered synchronously names no operation because nothing is
+/// pending — the extraction it just did is why the call took as long as it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainAck {
+    /// Documents the bank accepted. On an asynchronous retain this is *accepted*, not *stored*.
+    pub items: usize,
+    /// The bank's own id for the extraction it queued, when it named one.
+    pub operation: Option<String>,
+}
+
 /// What a bank says about itself: how much it holds and when it last changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -84,6 +97,8 @@ pub struct Bank {
     pub bank: String,
     pub budget_tokens: usize,
     pub timeout: Duration,
+    /// Whether a retain is handed over and walked away from, or waited for (`#1591`).
+    pub retain_async: bool,
 }
 
 impl Bank {
@@ -93,6 +108,7 @@ impl Bank {
             bank: cfg.bank.trim().to_string(),
             budget_tokens: cfg.bank_budget_tokens.max(64),
             timeout: Duration::from_secs(cfg.bank_timeout_secs.max(1)),
+            retain_async: cfg.bank_retain_async,
         }
     }
 
@@ -296,9 +312,18 @@ impl Bank {
     /// `POST …/memories`: hand one document over for extraction, redacted first. The bank does the
     /// reading and the fact extraction, so this is a write, not a query — and it is the one call
     /// whose body leaves the machine.
-    pub async fn retain(&self, items: &[RetainItem]) -> Result<usize, String> {
+    ///
+    /// `async` in the body is the difference between "the bank took it" and "the bank finished
+    /// with it" (`#1591`). The accept costs milliseconds; the extraction that follows costs 10 s–3
+    /// min of the bank's own model, and a front that waits for it is a front that shows a spinner
+    /// behind every answer. [`RetainAck::operation`] is what the caller records instead of a
+    /// duration it did not wait for.
+    pub async fn retain(&self, items: &[RetainItem]) -> Result<RetainAck, String> {
         if items.is_empty() {
-            return Ok(0);
+            return Ok(RetainAck {
+                items: 0,
+                operation: None,
+            });
         }
         // Redaction happens here so a caller cannot send a fixture key by forgetting a step.
         let clean: Vec<Value> = items
@@ -316,7 +341,7 @@ impl Bank {
                 object
             })
             .collect();
-        let body = json!({ "items": clean });
+        let body = json!({ "items": clean, "async": self.retain_async });
         let (client, deadline) = self.client()?;
         let value = self
             .json(
@@ -334,7 +359,7 @@ impl Bank {
         // `#1430`: a 200 that carries no count has not said what it wrote, and reporting
         // `items.len()` for it invented a confirmation — the one direction that hides a lost
         // write. `stats_of` refuses the same silent default for `total_nodes` (`#978`).
-        value
+        let count = value
             .get("items_count")
             .and_then(Value::as_u64)
             .map(|count| count as usize)
@@ -346,7 +371,26 @@ impl Bank {
                     self.url,
                     clip(&value.to_string(), 240)
                 )
-            })
+            })?;
+        // The id the bank named for the work it took on. Absent on a bank that answered
+        // synchronously (nothing is pending) and on one too old to name it — neither is a reason
+        // to call a write that was accepted a failure.
+        let operation = value
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .get("operation_ids")
+                    .and_then(Value::as_array)
+                    .and_then(|ids| ids.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        Ok(RetainAck {
+            items: count,
+            operation,
+        })
     }
 
     /// `GET …/stats`: how much the bank holds. A 404 here is the one answer that names the bank
@@ -496,7 +540,12 @@ pub struct RetainReport {
     pub ok: bool,
     pub bank: String,
     pub url: String,
+    /// Documents the bank accepted (`#1591`: accepted, not necessarily extracted — see
+    /// [`MemoryConfig::bank_retain_async`](crate::config::MemoryConfig::bank_retain_async)).
     pub items: usize,
+    /// The bank's id for the extraction it queued, when the retain was asynchronous and it named
+    /// one. `None` means "no pending work known", which a synchronous retain also reports.
+    pub operation: Option<String>,
     pub error: Option<String>,
 }
 
@@ -512,6 +561,7 @@ impl RetainReport {
             "bank": self.bank,
             "url": self.url,
             "items": self.items,
+            "operation": self.operation,
             "error": self.error,
         });
         crate::atomic::write_file_atomically(&Self::path(state_dir), &body.to_string())
@@ -534,6 +584,10 @@ impl RetainReport {
                 .unwrap_or("")
                 .to_string(),
             items: value.get("items").and_then(Value::as_u64).unwrap_or(0) as usize,
+            operation: value
+                .get("operation")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             error: value
                 .get("error")
                 .and_then(Value::as_str)
@@ -542,12 +596,23 @@ impl RetainReport {
     }
 
     /// The line `problems` prints, and the one `doctor` shows under its row.
+    ///
+    /// `#1591`: it says the bank *took* the document, not that it stored it. An asynchronous
+    /// retain cannot claim more than the acceptance it actually saw, and the operation id is the
+    /// only handle on what happens next.
     pub fn line(&self) -> String {
         match &self.error {
-            None => format!(
-                "the last retain wrote {} item(s) to bank `{}` at {}",
-                self.items, self.bank, self.url
-            ),
+            None => match &self.operation {
+                Some(operation) => format!(
+                    "the last retain handed {} item(s) to bank `{}` at {}; the bank is extracting \
+                     them (operation {operation})",
+                    self.items, self.bank, self.url
+                ),
+                None => format!(
+                    "the last retain wrote {} item(s) to bank `{}` at {}",
+                    self.items, self.bank, self.url
+                ),
+            },
             Some(error) => format!(
                 "the last retain to bank `{}` at {} failed: {error}",
                 self.bank, self.url
@@ -634,6 +699,7 @@ mod tests {
             bank: id.to_string(),
             budget_tokens: 800,
             timeout: Duration::from_secs(5),
+            retain_async: true,
         }
     }
 
@@ -788,9 +854,9 @@ mod tests {
             context: Some("session s-1".into()),
             document_id: Some("eclipse:s-1".into()),
         }];
-        let count = bank(&url, "memory-test").retain(&items).await.unwrap();
+        let ack = bank(&url, "memory-test").retain(&items).await.unwrap();
         let request = server.await.unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(ack.items, 1);
         assert!(
             !request.contains("sk-live-abcdefghijklmnopqrstuvwx"),
             "the key must not be in the body: {request}"
@@ -799,6 +865,67 @@ mod tests {
         assert!(
             request.contains("\"document_id\":\"eclipse:s-1\""),
             "{request}"
+        );
+    }
+
+    /// `#1591`: a retain says `async` in the body, so the bank accepts the document and does the
+    /// extraction on its own clock.
+    ///
+    /// This is the difference between a turn that shows a spinner for 30 s and one that answers:
+    /// the acceptance is milliseconds, the extraction behind it is the bank's model working
+    /// through the document. The report records the operation id because that is the only thing
+    /// left to ask about.
+    #[tokio::test]
+    async fn a_retain_is_accepted_rather_than_waited_for() {
+        let (url, server) = serve_once(
+            "200 OK",
+            r#"{"success":true,"bank_id":"memory-test","items_count":1,"async":true,"operation_id":"0d3f0f7e-6f2e-4f4c-9c0e-1f8f0e1a2b3c"}"#,
+        )
+        .await;
+        let items = vec![RetainItem {
+            content: "one fact".into(),
+            context: None,
+            document_id: None,
+        }];
+        let ack = bank(&url, "memory-test").retain(&items).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(
+            request.contains("\"async\":true"),
+            "the bank is asked not to make the turn wait: {request}"
+        );
+        assert_eq!(ack.items, 1);
+        assert_eq!(
+            ack.operation.as_deref(),
+            Some("0d3f0f7e-6f2e-4f4c-9c0e-1f8f0e1a2b3c"),
+            "the id of the work the bank took on is what a report can name"
+        );
+    }
+
+    /// The other half of the same key: `false` asks the bank to finish before it answers.
+    ///
+    /// A bank that answered this way names no operation, because by the time it replied there was
+    /// nothing left pending — and the report must not invent one.
+    #[tokio::test]
+    async fn a_synchronous_retain_asks_the_bank_to_finish_first() {
+        let (url, server) = serve_once(
+            "200 OK",
+            r#"{"success":true,"bank_id":"memory-test","items_count":1,"async":false}"#,
+        )
+        .await;
+        let mut waiting = bank(&url, "memory-test");
+        waiting.retain_async = false;
+        let items = vec![RetainItem {
+            content: "one fact".into(),
+            context: None,
+            document_id: None,
+        }];
+        let ack = waiting.retain(&items).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.contains("\"async\":false"), "{request}");
+        assert_eq!(ack.items, 1);
+        assert_eq!(
+            ack.operation, None,
+            "nothing is pending on a bank that answered"
         );
     }
 
@@ -952,7 +1079,14 @@ mod tests {
             context: None,
             document_id: None,
         }];
-        assert_eq!(bank(&url, "memory-test").retain(&items).await.unwrap(), 2);
+        assert_eq!(
+            bank(&url, "memory-test")
+                .retain(&items)
+                .await
+                .unwrap()
+                .items,
+            2
+        );
         let _ = server.await;
     }
 
@@ -965,6 +1099,7 @@ mod tests {
             bank: "hermes-default".into(),
             url: "http://127.0.0.1:9177".into(),
             items: 0,
+            operation: None,
             error: Some("the memory bank at http://127.0.0.1:9177 did not answer".into()),
         };
         report.write(dir.path()).unwrap();
