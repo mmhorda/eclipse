@@ -5105,6 +5105,11 @@ impl Agent {
                 outcomes = pending => outcomes,
             };
             let mut deferred: Vec<crate::approvals::Pending> = Vec::new();
+            // `#1685`: the repeated-call warning is held here and appended once the turn's
+            // results are all committed. Appended inside the loop it landed *between* two
+            // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
+            // OpenAI-compatible provider accepts, so the next request could 400 the turn.
+            let mut repeat_warning: Option<Message> = None;
             for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
@@ -5218,19 +5223,22 @@ impl Agent {
                 }
                 if self.max_identical_calls > 0 {
                     if identical_in_a_row == self.max_identical_calls {
-                        let note = Message::user(format!(
+                        repeat_warning = Some(Message::user(format!(
                             "You have made {} identical `{name}` calls in a row with the same \
                              arguments, and each one will return what the last one returned. Stop \
                              and take a different approach — a different argument, a different tool \
                              — or, if this is the answer you needed, use it and answer.",
                             identical_in_a_row
-                        ));
-                        self.store.append(session_id, &note)?;
-                        history.push(note);
+                        )));
                     } else if identical_in_a_row >= self.max_identical_calls.saturating_mul(2) {
                         identical_stop = Some((name.clone(), identical_in_a_row));
                     }
                 }
+            }
+            // `#1685`: after the turn's results, never among them.
+            if let Some(note) = repeat_warning {
+                self.store.append(session_id, &note)?;
+                history.push(note);
             }
             // `#1632`: the warning was given and the model repeated the call anyway. Ending here is
             // the point of the guard — the next thing that streak would burn is the rest of the run.
@@ -7139,6 +7147,58 @@ mod tests {
             Error::Stopped(reason) => assert!(reason.contains("could not be used"), "{reason}"),
             other => panic!("expected the malformed-call guard, got {other:?}"),
         }
+    }
+
+    /// `#1685`: the warning is one `Message::user` for the whole turn, and it goes after every
+    /// `tool` result. Appended from inside the per-call loop it split the turn — `tool(1) → user
+    /// → tool(2)` — which is an order no OpenAI-compatible provider accepts, so the next request
+    /// could 400 the turn.
+    #[tokio::test]
+    async fn the_repeat_warning_lands_after_every_result_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        let read = |n: usize| crate::message::ToolCall {
+            id: format!("call_{n}"),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"note.txt"}"#.into(),
+            },
+        };
+        let mut first = Message::assistant("reading it three times");
+        first.tool_calls = vec![read(1), read(2), read(3)];
+        let p = Scripted::new(vec![first, Message::assistant("done")]);
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(2);
+        let r = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap();
+        let saved = a.store().load(&r.session_id).unwrap();
+        let warn = saved
+            .iter()
+            .position(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("identical `read_file`"))
+            })
+            .expect("the warning");
+        assert!(
+            matches!(saved[warn].role, crate::message::Role::User),
+            "{saved:#?}"
+        );
+        assert_eq!(
+            saved[..warn]
+                .iter()
+                .filter(|m| matches!(m.role, crate::message::Role::Tool))
+                .count(),
+            3,
+            "every result of the turn comes before the warning: {saved:#?}"
+        );
+        assert!(
+            saved[warn + 1..]
+                .iter()
+                .all(|m| !matches!(m.role, crate::message::Role::Tool)),
+            "no result follows the warning: {saved:#?}"
+        );
     }
 
     /// `#1632`: the guard above counts calls that could not be used, so it never fires on the
