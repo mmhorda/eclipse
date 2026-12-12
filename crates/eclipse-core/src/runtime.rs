@@ -4436,7 +4436,7 @@ impl Agent {
         // counter above never sees it, and a degenerating model can spend a whole budget asking the
         // same question. `identical_stop` is set when the warning was ignored in the same streak.
         let mut last_call: Option<(String, String)> = None;
-        let mut identical_in_a_row = 0usize;
+        let mut repeats_in_a_row = 0usize;
         let mut identical_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
@@ -5105,6 +5105,11 @@ impl Agent {
                 outcomes = pending => outcomes,
             };
             let mut deferred: Vec<crate::approvals::Pending> = Vec::new();
+            // `#1685`: the repeated-call warning is held here and appended once the turn's
+            // results are all committed. Appended inside the loop it landed *between* two
+            // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
+            // OpenAI-compatible provider accepts, so the next request could 400 the turn.
+            let mut repeat_warning: Option<Message> = None;
             for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
@@ -5211,26 +5216,35 @@ impl Agent {
                 // the second case, which the end of the round ends.
                 let key = call_identity(name, &call.function.arguments);
                 if last_call.as_ref() == Some(&key) {
-                    identical_in_a_row += 1;
+                    repeats_in_a_row += 1;
                 } else {
-                    identical_in_a_row = 1;
+                    // `#1686`: the first call of a new streak repeats nothing, so the counter
+                    // holds the number of *repeats* — 0 on the first call. Started at 1 it made
+                    // `max_identical_tool_calls = 1` warn on a call that was not a repeat.
+                    repeats_in_a_row = 0;
                     last_call = Some(key);
                 }
+                let in_a_row = repeats_in_a_row + 1;
                 if self.max_identical_calls > 0 {
-                    if identical_in_a_row == self.max_identical_calls {
-                        let note = Message::user(format!(
-                            "You have made {} identical `{name}` calls in a row with the same \
-                             arguments, and each one will return what the last one returned. Stop \
-                             and take a different approach — a different argument, a different tool \
-                             — or, if this is the answer you needed, use it and answer.",
-                            identical_in_a_row
-                        ));
-                        self.store.append(session_id, &note)?;
-                        history.push(note);
-                    } else if identical_in_a_row >= self.max_identical_calls.saturating_mul(2) {
-                        identical_stop = Some((name.clone(), identical_in_a_row));
+                    // The config counts *repeats* (`Warn after this many repeats`), so the warning
+                    // fires on the `max + 1`-th identical call and the stop at twice as many.
+                    if repeats_in_a_row == self.max_identical_calls {
+                        repeat_warning = Some(Message::user(format!(
+                            "You have made {in_a_row} identical `{name}` calls in a row with the \
+                             same arguments, and each one will return what the last one returned. \
+                             Stop and take a different approach — a different argument, a \
+                             different tool — or, if this is the answer you needed, use it and \
+                             answer."
+                        )));
+                    } else if repeats_in_a_row >= self.max_identical_calls.saturating_mul(2) {
+                        identical_stop = Some((name.clone(), in_a_row));
                     }
                 }
+            }
+            // `#1685`: after the turn's results, never among them.
+            if let Some(note) = repeat_warning {
+                self.store.append(session_id, &note)?;
+                history.push(note);
             }
             // `#1632`: the warning was given and the model repeated the call anyway. Ending here is
             // the point of the guard — the next thing that streak would burn is the rest of the run.
@@ -5280,12 +5294,17 @@ impl Agent {
 /// it costs one string parse where guessing costs a wrong verdict.
 fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
     let path = match tool {
-        // `#1619`: the sentence now carries a formatter note after the path
-        // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what the
-        // ledger needs — not the note. Cut at the note rather than at the end of the line.
         "write_file" => {
             let rest = output.strip_prefix("wrote ")?.split_once(" to ")?.1;
-            rest.split(" (").next().unwrap_or(rest)
+            // `#1619`: the sentence may carry a formatter note after the path
+            // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what
+            // the ledger needs — not the note. `#1687`: only a note that *ends* the sentence is a
+            // note; the path itself may contain `" ("` (`notes (1).md`), so cut from the right
+            // instead of at the first one, which silently truncated those paths to `notes`.
+            match rest.rsplit_once(" (") {
+                Some((path, note)) if note.ends_with(')') => path,
+                _ => rest,
+            }
         }
         "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
         _ => return None,
@@ -7141,11 +7160,93 @@ mod tests {
         }
     }
 
+    /// `#1685`: the warning is one `Message::user` for the whole turn, and it goes after every
+    /// `tool` result. Appended from inside the per-call loop it split the turn — `tool(1) → user
+    /// → tool(2)` — which is an order no OpenAI-compatible provider accepts, so the next request
+    /// could 400 the turn.
+    #[tokio::test]
+    async fn the_repeat_warning_lands_after_every_result_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        let read = |n: usize| crate::message::ToolCall {
+            id: format!("call_{n}"),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"note.txt"}"#.into(),
+            },
+        };
+        let mut first = Message::assistant("reading it three times");
+        first.tool_calls = vec![read(1), read(2), read(3)];
+        let p = Scripted::new(vec![first, Message::assistant("done")]);
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(2);
+        let r = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap();
+        let saved = a.store().load(&r.session_id).unwrap();
+        let warn = saved
+            .iter()
+            .position(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("identical `read_file`"))
+            })
+            .expect("the warning");
+        assert!(
+            matches!(saved[warn].role, crate::message::Role::User),
+            "{saved:#?}"
+        );
+        assert_eq!(
+            saved[..warn]
+                .iter()
+                .filter(|m| matches!(m.role, crate::message::Role::Tool))
+                .count(),
+            3,
+            "every result of the turn comes before the warning: {saved:#?}"
+        );
+        assert!(
+            saved[warn + 1..]
+                .iter()
+                .all(|m| !matches!(m.role, crate::message::Role::Tool)),
+            "no result follows the warning: {saved:#?}"
+        );
+    }
+
+    /// `#1686`: `max_identical_tool_calls = 1` asks for a warning on the *second* identical call.
+    /// A counter that starts at 1 warns on the first one, which is not a repeat of anything.
+    #[tokio::test]
+    async fn one_identical_call_is_not_a_repeat_of_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        let mut first = Message::assistant("reading it");
+        first.tool_calls = vec![crate::message::ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"note.txt"}"#.into(),
+            },
+        }];
+        let p = Scripted::new(vec![first, Message::assistant("done")]);
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(1);
+        let r = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap();
+        let saved = a.store().load(&r.session_id).unwrap();
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("identical `read_file`"))),
+            "one call is not a streak: {saved:#?}"
+        );
+    }
+
     /// `#1632`: the guard above counts calls that could not be used, so it never fires on the
     /// commoner degeneration — a perfectly valid call repeated with the same arguments, which parses,
-    /// runs and returns the same answer every time. Three in a row earn one sentence saying the
-    /// answer will not change; a model that reads it and repeats anyway is stopped at twice that,
-    /// rather than spending the rest of the budget on the answer it already has.
+    /// runs and returns the same answer every time. The repeats the config names earn one sentence
+    /// saying the answer will not change; a model that reads it and repeats anyway is stopped at
+    /// twice that, rather than spending the rest of the budget on the answer it already has.
     #[tokio::test]
     async fn a_model_that_repeats_one_call_is_warned_and_then_stopped() {
         let dir = tempfile::tempdir().unwrap();
@@ -7171,7 +7272,7 @@ mod tests {
             }];
             reply
         };
-        let p = Scripted::new((0..6).map(ask).collect());
+        let p = Scripted::new((0..7).map(ask).collect());
         let a = agent(p, dir.path(), 10).with_max_identical_calls(3);
         let err = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap_err();
         match err {
@@ -11419,6 +11520,28 @@ memory = {memory:?}
         );
         assert_eq!(written_path("write_file", "refused: nope"), None);
         assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
+    }
+
+    /// `#1687`: a path may itself contain `" ("` — a copy suffix is not a formatter note. The
+    /// ledger must keep the whole path, and still drop a note that ends the sentence.
+    #[test]
+    fn a_parenthesis_in_the_path_is_not_a_notes_marker() {
+        assert_eq!(
+            written_path("write_file", "wrote 9 bytes to /w/notes (1).md").as_deref(),
+            Some(std::path::Path::new("/w/notes (1).md"))
+        );
+        assert_eq!(
+            written_path(
+                "write_file",
+                "wrote 9 bytes to /w/notes (1).md (rustfmt: 2 lines changed)"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/w/notes (1).md"))
+        );
+        assert_eq!(
+            written_path("write_file", "wrote 9 bytes to /w/src/foo (copy).rs").as_deref(),
+            Some(std::path::Path::new("/w/src/foo (copy).rs"))
+        );
     }
 
     /// `#1277`: a `block` gate that spends its last turn hands the model a failure and then has no
