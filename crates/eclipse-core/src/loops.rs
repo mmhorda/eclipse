@@ -209,6 +209,13 @@ impl State {
         })
     }
 
+    /// Whether this loop was given one moment and has no second one (`#1684`): the sweep has to
+    /// know that a one-shot whose turn ran is finished, not failed, when its record cannot be
+    /// written.
+    pub fn is_once(&self) -> bool {
+        matches!(self.schedule(), Ok(Schedule::Once { .. }))
+    }
+
     /// Whether a tick is owed now.
     pub fn due(&self, now_ms: i64) -> bool {
         self.status == Status::Running && now_ms >= self.next_due_ms

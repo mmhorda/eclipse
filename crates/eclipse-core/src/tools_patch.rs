@@ -523,12 +523,20 @@ impl Tool for Patch {
         let post = if lsp.enabled() {
             crate::lsp::write::snapshot(&path)
                 .await
+                .as_text()
+                .map(str::to_string)
                 .unwrap_or_else(|| after.clone())
         } else {
             after.clone()
         };
         drop(edit);
-        let verdict = lsp.after_write(&path, Some(&before), &post).await;
+        let verdict = lsp
+            .after_write(
+                &path,
+                crate::lsp::write::Before::Text(before.clone()),
+                &post,
+            )
+            .await;
         let relaxed = found.iter().any(|h| h.relaxed);
         Ok(format!(
             "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.{}{}\n{}",

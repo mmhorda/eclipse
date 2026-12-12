@@ -4985,8 +4985,9 @@ them; the guard is what makes the invariant hold in that window.
 The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `/v1`, driven by
 `[bots.<name>]` (`adapter = "telegram"`, `token_env = "<VAR>"`). No second runtime and no second
 session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
-and reuses `SessionStore::lane_session(<name>, <chat>)` (`#1494`) — the conversation this chat is
-pointed at, or its own `origin = "bot:<name>"` row when it points at nothing.
+and reuses `SessionStore::lane_session(<name>, <chat>)` (`#1494`, `#1672`) — the conversation this
+chat is pointed at, or an `origin = "bot:<name>"` row of its own, adopted or minted and pointed at
+in the same transaction.
 
 **One registry per process, N+1 agents (`#1325`).** A bot agent is a second `Agent`, and the ordinary
 constructor builds a plugin registry — so `Agent::for_bot` used to start every `[[mcp]]` server a
@@ -5050,9 +5051,13 @@ serves `/status`, and `/help@bot_username` loses its target before it is parsed.
 **A lane holds a pointer, not a derivation (`#1494`).** `lane_pointers(bot, chat, session, at_ms)`
 is `(bot, chat) → session id` — the key the standing grants already use (`(bot, chat, tool)`), so a
 DM and every group the same bot answers are separate conversations. `SessionStore::lane_session`
-answers it: the pointer when it names a row that is there and not archived, otherwise
-`bot_session(<name>)`, which is what every message got before this existed — so an empty pointer is
-today's behaviour and nothing changes for someone who never resumes anything. It is written by
+answers it: the pointer when it names a row that is there and not archived, otherwise a row of this
+chat's own, and it writes the pointer before returning. `#1672`: falling through to
+`bot_session(<name>)` gave every chat of one bot the same transcript while each chat kept its own
+`(bot, chat)` grants, so a DM and a group read each other's history and `/new` in one filed the row
+the other was talking in. The first chat to speak **adopts** the bot's conversation no chat is on
+yet — one chat keeps the transcript it already had — and a row some chat points at is never adopted
+by another. It is written by
 `/resume` in the lane (`resume_in_lane`): no screen, so no picker — `1..N` of
 `SessionStore::list_all` with the empty rows dropped (`#1494`: the same list a person reads
 everywhere, and a row with no messages is not a conversation yet — the lane's own row exists from

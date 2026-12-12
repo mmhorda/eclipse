@@ -1070,8 +1070,12 @@ fn remove_path(
         .map_err(|e| format!("could not make {}: {e}", into.display()))?;
     let mut dest = into.join(&name);
     // Two files of one name in one second: keep both rather than replacing the one already there.
+    // `#1692`: `exists()` follows the link and answers false for a dangling symlink, so two removals
+    // of same-named dangling links in one second both chose `1-<name>` — the second overwrote the
+    // first in the trash, and across filesystems it failed with `AlreadyExists`. The link's own
+    // metadata is the question.
     let mut n = 1;
-    while dest.exists() {
+    while dest.symlink_metadata().is_ok() {
         dest = into.join(format!("{n}-{name}"));
         n += 1;
     }
@@ -1740,6 +1744,45 @@ mod tests {
         )
         .expect("told about them, the person may still move the folder");
         assert!(!root.path().join("secrets").exists());
+    }
+
+    /// `#1692`: two same-named dangling links removed in one second are two things in the trash, not
+    /// one. `Path::exists()` follows the link and answers `false` for a dangling one, so the second
+    /// remove reused the slot the first had just filled and renamed over it.
+    #[test]
+    fn two_dangling_links_of_one_name_both_reach_the_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        for dir in ["a", "b"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::os::unix::fs::symlink("gone", root.path().join(dir).join("link")).unwrap();
+        }
+        for dir in ["a", "b"] {
+            remove_path(
+                &scope,
+                &format!("{dir}/link"),
+                &RemoveBody::default(),
+                trash.path(),
+            )
+            .unwrap_or_else(|e| panic!("{dir}/link: {e}"));
+        }
+        let mut kept = 0;
+        for stamp in std::fs::read_dir(trash.path()).unwrap().flatten() {
+            for row in std::fs::read_dir(stamp.path()).unwrap().flatten() {
+                assert!(
+                    row.path()
+                        .symlink_metadata()
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "a link is what moved: {}",
+                    row.path().display()
+                );
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 2, "the second link overwrote the first in the trash");
     }
 
     /// `#1527`: the remove resolved the row through `canonicalize`, so a link's *target* went to the

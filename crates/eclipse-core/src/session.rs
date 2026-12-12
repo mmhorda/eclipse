@@ -2196,38 +2196,75 @@ impl SessionStore {
         })
     }
 
-    /// The session this conversation's next turn belongs to (`#1494`): the pointer when it names a
-    /// row that is still there and still live, otherwise the bot's own conversation, created when
-    /// it has none.
+    /// The session this conversation's next turn belongs to (`#1494`, `#1672`): the pointer when it
+    /// names a row that is still there and still live, otherwise a row this chat owns — one the bot
+    /// already has and no chat is on yet, or a fresh one — and the pointer is written before this
+    /// returns.
     ///
     /// A pointer at a filed or deleted row is not followed. Filing something is not a way to keep
     /// talking to it, and following a dead id would append a turn to a row nobody can see.
+    ///
+    /// `#1672`: the pointer is what makes a conversation this chat's. Falling through to
+    /// `bot_session` gave every chat of one bot the same transcript while each chat kept its own
+    /// `(bot, chat)` grants, so a DM and a group read each other's history and `/new` in one filed
+    /// the row the other was talking in. The first chat to speak adopts the bot's own conversation,
+    /// so an install with one chat keeps the transcript it is already reading; a row some chat
+    /// points at is never adopted by another.
+    ///
+    /// One `IMMEDIATE` transaction, for the reason `#871` gives on `bot_session`: two messages
+    /// arriving together must not read "nothing pointed" and mint two rows.
     pub fn lane_session(&self, bot: &str, chat: i64) -> Result<String> {
-        if let Some(id) = self.lane_pointer(bot, chat)? {
-            if self.live(&id) {
-                return Ok(id);
-            }
-        }
-        self.bot_session(bot)
-    }
-
-    /// Whether `id` names a row that is there and not archived.
-    fn live(&self, id: &str) -> bool {
-        if validate_id(id).is_err() {
-            return false;
-        }
+        let origin = format!("{BOT_ORIGIN}{bot}");
+        let candidate = self.new_id();
         self.with_db(|db| {
-            let archived: Option<i64> = db
+            let tx = db
                 .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let pointed: Option<String> = tx
                 .query_row(
-                    "SELECT archived FROM sessions WHERE id = ?1",
-                    params![id],
+                    "SELECT s.id FROM lane_pointers p JOIN sessions s ON s.id = p.session
+                     WHERE p.bot = ?1 AND p.chat = ?2 AND s.archived = 0",
+                    params![bot, chat],
                     |r| r.get(0),
                 )
                 .optional()?;
-            Ok(archived == Some(0))
+            if let Some(id) = pointed {
+                return Ok(id);
+            }
+            // No live pointer: adopt a row of this bot's that no chat is on, which is the bot's own
+            // conversation as it was before a lane could hold a pointer. Newest first, because a
+            // store that has several unpointed rows has them from cleared conversations, and the
+            // newest is the one the person was reading.
+            let adopted: Option<String> = tx
+                .query_row(
+                    "SELECT s.id FROM sessions s
+                     WHERE s.origin = ?1 AND s.archived = 0
+                       AND NOT EXISTS (SELECT 1 FROM lane_pointers p WHERE p.session = s.id)
+                     ORDER BY s.updated_ms DESC, s.rowid DESC LIMIT 1",
+                    params![origin],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = match adopted {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                         VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                         ON CONFLICT(id) DO NOTHING",
+                        params![candidate, now_ms() as i64, origin],
+                    )?;
+                    candidate.clone()
+                }
+            };
+            tx.execute(
+                "INSERT INTO lane_pointers (bot, chat, session, at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(bot, chat) DO UPDATE SET session = ?3, at_ms = ?4",
+                params![bot, chat, id, now_ms() as i64],
+            )?;
+            tx.commit()?;
+            Ok(id)
         })
-        .unwrap_or(false)
     }
 
     /// Every conversation `name` has that is still open, newest first: what clearing a bot
@@ -6500,6 +6537,64 @@ mod tests {
         // Only a row that exists can be pointed at.
         assert!(store.point_lane("nox", 7, "1796000000000-4242-0").is_err());
         assert_eq!(store.lane_pointer("nox", 7).unwrap(), None);
+    }
+
+    /// `#1672`: two chats that have never moved still get a conversation each. Before this, both
+    /// fell through to `bot_session`, so a DM and a group on one bot read and wrote one
+    /// transcript while holding separate `(bot, chat)` grants — and `/new` in either filed the row
+    /// the other was still reading.
+    #[test]
+    fn two_chats_that_never_moved_get_a_conversation_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+
+        let dm = store.lane_session("nox", 42).unwrap();
+        let group = store.lane_session("nox", -1001).unwrap();
+        assert_ne!(dm, group, "a DM and a group shared one transcript");
+        assert_eq!(
+            store.lane_pointer("nox", 42).unwrap(),
+            Some(dm.clone()),
+            "the chat was left without a pointer to the row its turns land on"
+        );
+        assert_eq!(
+            store.lane_pointer("nox", -1001).unwrap(),
+            Some(group.clone())
+        );
+
+        // Asking again is the same conversation, not a third row.
+        assert_eq!(store.lane_session("nox", 42).unwrap(), dm);
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), group);
+
+        // Filing one leaves the other where it is.
+        store.set_archived(&dm, true).unwrap();
+        store.drop_lane_pointer("nox", 42).unwrap();
+        let after = store.lane_session("nox", 42).unwrap();
+        assert_ne!(
+            after, group,
+            "one chat's /new moved the other chat onto its conversation"
+        );
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), group);
+    }
+
+    /// `#1672`: the bot's own conversation is adopted by the first chat that speaks — decided on
+    /// the issue — so an install with one chat keeps the transcript it is reading today. A row
+    /// some chat already points at is never adopted by another.
+    #[test]
+    fn the_first_chat_to_speak_adopts_the_bots_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let own = store.bot_session("nox").unwrap();
+        store
+            .append(&own, &Message::user("the history one chat already has"))
+            .unwrap();
+
+        assert_eq!(
+            store.lane_session("nox", 42).unwrap(),
+            own,
+            "the first chat to speak was cut off from the conversation it had"
+        );
+        let group = store.lane_session("nox", -1001).unwrap();
+        assert_ne!(group, own, "the second chat adopted a row already in use");
     }
 
     /// `#1494`: a lane may file its own conversation and nothing else.

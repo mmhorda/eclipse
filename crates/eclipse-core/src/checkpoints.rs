@@ -1003,12 +1003,27 @@ impl Checkpoints {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
         }
+        // `#1695`: a deletion that fails half-way used to return before the ledger was written, so
+        // the disk was rolled back and the ledger still described the tree as it was. The next safe
+        // restore then read the rollback's own work as somebody's hand-edit and skipped it. Deleting
+        // stops at the first failure, but what was deleted is recorded before the error is returned.
+        let mut deleted: Vec<String> = Vec::new();
+        let mut failure: Option<String> = None;
         for rel in &remove {
             let path = dir.join(rel);
             // A directory is not something the agent created as a file; leave it and say nothing.
             if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
-                fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    // Gone already is what the caller asked for.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        failure = Some(format!("{}: {e}", path.display()));
+                        break;
+                    }
+                }
             }
+            deleted.push(rel.clone());
         }
         // What is on disk now came from the snapshot, so the ledger has to say so: a second safe
         // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
@@ -1019,9 +1034,9 @@ impl Checkpoints {
         // `restored`, so a `--all` rollback that deleted and put nothing back left its entries
         // behind, and the next safe restore read a file the agent had written as one that must
         // still be on disk.
-        if !report.restored.is_empty() || !report.removed.is_empty() {
+        if !put_back.is_empty() || !deleted.is_empty() {
             let mut updated = ledger;
-            for rel in &remove {
+            for rel in &deleted {
                 updated.remove(rel);
             }
             for rel in &put_back {
@@ -1033,6 +1048,9 @@ impl Checkpoints {
                 }
             }
             self.save_ledger(&dir, &updated)?;
+        }
+        if let Some(why) = failure {
+            return Err(why);
         }
         report.restored.sort();
         report.skipped.sort();
@@ -2929,6 +2947,45 @@ mod tests {
 
         let why = result.expect_err("a restore that cannot record what it did must fail");
         assert!(why.contains("ledgers"), "{why}");
+    }
+
+    /// `#1695`: a deletion that failed part-way returned before the ledger was saved, so the disk
+    /// came back rolled back while the ledger still described the tree as it was — and the next
+    /// safe restore read its own work as somebody's hand-edit and skipped it. What was done is what
+    /// gets recorded, and the failure is still a failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_that_cannot_finish_deleting_records_the_deletions_it_made() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("restore-partial");
+        let dir = &work.0;
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        cp.take(dir, "first", now_secs()).expect("first");
+        // Two files written after the snapshot, both the agent's: a `--all` rollback deletes both.
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        cp.record_agent_write(&dir.join("b.txt"));
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("c.txt"), "three\n").unwrap();
+        cp.record_agent_write(&locked.join("c.txt"));
+
+        // The directory refuses the unlink: `b.txt` goes, `locked/c.txt` cannot.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = cp.restore(dir, "1", None, true);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let why = result.expect_err("a deletion that cannot happen is an error");
+        assert!(why.contains("c.txt"), "{why}");
+        assert!(!dir.join("b.txt").exists(), "the first deletion happened");
+        assert!(
+            !cp.load_ledger(dir).contains_key("b.txt"),
+            "and the ledger says so, or the next safe restore reads its own deletion as a hand \
+             edit: {:?}",
+            cp.load_ledger(dir)
+        );
     }
 
     /// A completed snapshot leaves no index behind, and one a killed run abandoned is swept

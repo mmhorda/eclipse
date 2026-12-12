@@ -840,6 +840,10 @@ pub struct Worker {
     /// `[[worker]]` it was started from so the card is not always the answer.
     policy: Policy,
     stopped: bool,
+    /// `#1679`: whether a `stop()` had to send `SIGKILL`. Remembered because `next_line` ends a
+    /// worker on cancellation, and the `stop()` that reaps it afterwards sees `stopped` and used to
+    /// answer `false` — so a worker we killed was reported as one that crashed on signal 9.
+    killed: bool,
 }
 
 impl Worker {
@@ -950,6 +954,7 @@ impl Worker {
             timeout: spec.timeout(),
             policy: spec.policy,
             stopped: false,
+            killed: false,
         })
     }
 
@@ -1168,7 +1173,7 @@ impl Worker {
     /// crashed" (`#1517`).
     pub fn stop(&mut self) -> bool {
         if self.stopped {
-            return false;
+            return self.killed;
         }
         self.stopped = true;
         // Bound first: `cancel` borrows the adapter mutably, `write` borrows the worker mutably.
@@ -1195,6 +1200,7 @@ impl Worker {
         crate::tools::pgroup::kill_now(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.killed = true;
         true
     }
 }
@@ -2078,6 +2084,15 @@ for line in sys.stdin:
     /// `#1280`: a worker that floods while nobody is reading must be stopped by the queue, not by
     /// the heap. The counter file is the proof: with an unbounded channel the reader drains every
     /// line into memory and the worker runs to its end.
+    /// A worker that will not end when asked: it reads no stdin and ignores `SIGTERM`.
+    const STUBBORN: &str = r#"#!/usr/bin/env python3
+import signal, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+while True:
+    time.sleep(0.05)
+"#;
+
     const FLOODER: &str = r#"#!/usr/bin/env python3
 import sys
 
@@ -2089,6 +2104,27 @@ for _ in range(20000):
 with open(counter, "a") as f:
     f.write("END\n")
 "#;
+
+    /// `#1679`: `next_line` ends a worker on cancellation, and the `stop()` that reaps it
+    /// afterwards saw `stopped` and answered `false` — so a worker this process had killed was
+    /// reported as one that crashed on signal 9, with "was cancelled" as the only clue.
+    #[test]
+    fn a_stop_that_had_to_kill_says_so_to_every_later_caller() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "stubborn", STUBBORN, Protocol::Jsonl);
+        let mut worker = Worker::start(&spec, tmp.path()).unwrap();
+        assert!(
+            worker.stop(),
+            "a worker that ignores its stdin and its TERM has to be killed"
+        );
+        assert!(
+            worker.stop(),
+            "and the caller that reaps it afterwards is told what happened, not `false`"
+        );
+    }
 
     #[test]
     fn a_flooding_worker_blocks_on_the_queue() {

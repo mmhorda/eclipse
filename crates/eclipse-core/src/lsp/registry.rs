@@ -280,7 +280,19 @@ impl Registry {
         for key in &idle_keys {
             let client = self.clients.lock().await.remove(key);
             self.last_used.lock().await.remove(key);
-            if let Some(client) = client {
+            let Some(client) = client else { continue };
+            // `#1656`: one `Arc<Client>` can be attached to several roots (a server that declares
+            // `workspaceFolders`), and reaping one key must not kill the server another root is
+            // still editing through — the check in flight there would read `None` from
+            // `publish_after`, which reads as clean, and the key left behind would point at a dead
+            // process for the rest of the session. The process goes when the last key does.
+            let still_held = self
+                .clients
+                .lock()
+                .await
+                .values()
+                .any(|other| Arc::ptr_eq(other, &client));
+            if !still_held {
                 client.shutdown().await;
             }
         }

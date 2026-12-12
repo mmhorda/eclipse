@@ -103,33 +103,10 @@ impl Hook {
     /// `before` is the text this write replaced (`None` when the file did not exist — every error is
     /// then this edit's) and `after` is the text it left, both taken while the caller still held the
     /// path. Nothing here blocks for longer than `wait_timeout`.
-    pub async fn after_write(
-        &self,
-        path: &Path,
-        before: Option<&str>,
-        after: &str,
-    ) -> Option<String> {
+    pub async fn after_write(&self, path: &Path, before: Before, after: &str) -> Option<String> {
         if !self.enabled() {
             return None;
         }
-        let client = match registry::global()
-            .client_for_edit(&self.cfg, path, &self.workspace)
-            .await
-        {
-            Routed::Off | Routed::Unclaimed { .. } => return None,
-            Routed::Failed(failure) => {
-                // Once per session: the broken set answers the next edit without a spawn, and
-                // repeating the sentence is noise the model cannot act on.
-                if failure.is_first() {
-                    self.store.note(
-                        path,
-                        format!("lsp: {} (no verdict for this edit)", failure.why()),
-                    );
-                }
-                return None;
-            }
-            Routed::Ready(client) => client,
-        };
 
         // `deferred` never waits, so there is no receiver to hand the note to.
         let (tx, rx) = match self.cfg.wait_mode {
@@ -142,12 +119,17 @@ impl Hook {
         let task = Check {
             cfg: self.cfg.clone(),
             store: Arc::clone(&self.store),
-            client,
+            workspace: self.workspace.clone(),
+            client: None,
             path: path.to_path_buf(),
-            before: before.map(str::to_string),
+            before,
             after: after.to_string(),
             tx,
         };
+        // `#1654`: the registry is consulted *inside* the spawned task. Asking it here awaited a
+        // cold server's spawn and `initialize` on the write path — outside `wait_timeout`, and while
+        // holding `Registry::gate`, so every write queued behind this one waited on a handshake. The
+        // rule in this module is that a write never waits on a server.
         tokio::spawn(task.run());
 
         // `deferred` has no receiver: the note is queued and nobody waits for it.
@@ -196,58 +178,112 @@ impl Slot {
     }
 }
 
-/// The text a path holds, if it is small enough to be a baseline. `None` for a missing file and for
-/// one past [`BASELINE_MAX_BYTES`] — the check still runs, it just has nothing to diff against.
-pub async fn snapshot(path: &Path) -> Option<String> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    if !meta.is_file() || meta.len() as usize > BASELINE_MAX_BYTES {
-        return None;
+/// What the text a write replaced was, as far as the check can know it (`#1657`).
+///
+/// `snapshot` answers with all that a check needs: a missing file (every error in it is this edit's),
+/// the text that was replaced, or a file that exists and could not be read — one past the baseline
+/// cap, or unreadable. The last one used to be folded into "missing", which blamed the edit for a
+/// file's whole history.
+#[derive(Debug, Clone)]
+pub enum Before {
+    Missing,
+    Text(String),
+    Unreadable,
+}
+
+impl Before {
+    /// The text, when there is one to diff against.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Missing | Self::Unreadable => None,
+        }
     }
-    tokio::fs::read_to_string(path).await.ok()
+}
+
+/// The text a path holds, if it is small enough to be a baseline.
+pub async fn snapshot(path: &Path) -> Before {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return Before::Missing;
+    };
+    if !meta.is_file() || meta.len() as usize > BASELINE_MAX_BYTES {
+        return Before::Unreadable;
+    }
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => Before::Text(text),
+        Err(_) => Before::Unreadable,
+    }
 }
 
 /// One check, as its own task.
 struct Check {
     cfg: LspConfig,
     store: Arc<Store>,
-    client: Arc<Client>,
+    workspace: PathBuf,
+    client: Option<Arc<Client>>,
     path: PathBuf,
-    before: Option<String>,
+    before: Before,
     after: String,
     /// `None` = nobody is waiting (`wait_mode = "deferred"`).
     tx: Option<tokio::sync::oneshot::Sender<Option<String>>>,
 }
 
 impl Check {
-    async fn run(self) {
+    async fn run(mut self) {
+        // `#1654`: the registry is asked here, in the task the write already returned from. A cold
+        // server's handshake is this check's cost, not the write's.
+        let client = match registry::global()
+            .client_for_edit(&self.cfg, &self.path, &self.workspace)
+            .await
+        {
+            Routed::Off | Routed::Unclaimed { .. } => return,
+            Routed::Failed(failure) => {
+                // Once per session: the broken set answers the next edit without a spawn, and
+                // repeating the sentence is noise the model cannot act on.
+                if failure.is_first() {
+                    self.store.note(
+                        &self.path,
+                        format!("lsp: {} (no verdict for this edit)", failure.why()),
+                    );
+                }
+                return;
+            }
+            Routed::Ready(client) => client,
+        };
+        self.client = Some(client);
+
         // One check per document at a time: two `didChange`s of one file in flight would each
         // satisfy the other's wait, and the diff would be computed against the wrong baseline.
         let _path_lock = registry::global().lock_path(&self.path).await;
+        let client = self
+            .client
+            .as_ref()
+            .expect("set from the routing above")
+            .clone();
 
         let baseline = match self.store.baseline(&self.path) {
             Some(verdict) => verdict,
-            None => match self.before.as_deref() {
+            None => match &self.before {
                 // First edit of this file in this session: the server's opinion of the text that
                 // is being replaced has to be asked for. This is the deferred half — nothing is
                 // waiting on it — so the round trip costs the write nothing.
-                Some(text) => match self.verdict_of(text).await {
+                Before::Text(text) => match self.verdict_of(text).await {
                     Some(verdict) => verdict,
                     // The server did not answer for the old text either: there is no honest diff,
                     // so say nothing rather than blame the edit for the file's whole history.
                     None => return,
                 },
                 // A file that did not exist: every error in it is this edit's.
-                None => Vec::new(),
+                Before::Missing => Vec::new(),
+                // `#1657`: a file that exists and could not be read has a history this check cannot
+                // see. Diffing against nothing would blame the edit for all of it.
+                Before::Unreadable => return,
             },
         };
 
-        let seq = self.client.seq(&self.path).await;
-        self.client.sync(&self.path, &self.after).await;
-        let Some(publish) = self
-            .client
-            .publish_after(&self.path, seq, DEFERRED_BUDGET)
-            .await
-        else {
+        let seq = client.seq(&self.path).await;
+        client.sync(&self.path, &self.after).await;
+        let Some(publish) = client.publish_after(&self.path, seq, DEFERRED_BUDGET).await else {
             // Nothing published: a clean file on a push-only server, or a server that is still
             // thinking. Neither is a failure, and neither is worth a sentence — an edit that says
             // nothing is the answer for both.
@@ -280,10 +316,10 @@ impl Check {
 
     /// What the server already thinks of `text`, asked without a write to hang on.
     async fn verdict_of(&self, text: &str) -> Option<Vec<crate::lsp::Diagnostic>> {
-        let seq = self.client.seq(&self.path).await;
-        self.client.sync(&self.path, text).await;
-        let publish = self
-            .client
+        let client = self.client.as_ref()?;
+        let seq = client.seq(&self.path).await;
+        client.sync(&self.path, text).await;
+        let publish = client
             .publish_after(&self.path, seq, self.cfg.budget().max(DEFERRED_BUDGET))
             .await?;
         Some(
@@ -297,15 +333,25 @@ impl Check {
 
     /// Hand the note to whoever is waiting, or queue it — never neither.
     async fn deliver(self, note: Option<String>) {
+        // `#1658`: a note about a file that is gone is not news — "lsp: 1 new error in x.rs" for a
+        // path the model cannot open reads as a regression in a file that no longer exists.
+        let exists = tokio::fs::metadata(&self.path).await.is_ok();
         match self.tx {
             Some(tx) => {
+                // `#1655`: a note handed to a waiting write *is* delivered, so the supersede window
+                // it opened is over. Without this the path kept its `pending_baseline`, and the next
+                // edit diffed against the pre-edit text and reported the same error a second time.
+                if tx.send(note.clone()).is_ok() {
+                    self.store.clear_note(&self.path);
+                    return;
+                }
                 // A closed receiver means the write already returned: the note is still owed.
-                if let Err(Some(note)) = tx.send(note.clone()) {
+                if let (Some(note), true) = (note, exists) {
                     self.store.note(&self.path, note);
                 }
             }
             None => {
-                if let Some(note) = note {
+                if let (Some(note), true) = (note, exists) {
                     self.store.note(&self.path, note);
                 }
             }
@@ -408,6 +454,78 @@ mod tests {
         tool.call(json!({"path": name, "content": text, "force": true}))
             .await
             .expect("the write lands")
+    }
+
+    /// `#1654`: the write never waits on the server. A `deferred` check on a cold server whose
+    /// `initialize` is never answered used to await the handshake on the write path — and hold
+    /// `Registry::gate` while doing it, so every write behind it waited too.
+    #[tokio::test]
+    async fn a_deferred_write_does_not_wait_for_a_cold_server() {
+        let _serial = serial().await;
+        let Some(_) = python() else {
+            skipped("a_deferred_write_does_not_wait_for_a_cold_server");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let trace = tmp.path().join("trace.jsonl");
+        let root = project(&trace);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let hook = hook(&root, "silent-init", &trace, |cfg| {
+            cfg.wait_mode = WaitMode::Deferred;
+        });
+        let started = Instant::now();
+        let out = write(&root, hook, "a.rs", "fn a() { let x = 1; }\n").await;
+        let elapsed = started.elapsed();
+        assert!(out.contains("wrote"), "{out}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the write waited {elapsed:?} on a server that never answered its initialize"
+        );
+        registry::global().shutdown_all().await;
+    }
+
+    /// `#1655`: a note handed to a waiting write is delivered, so the supersede window it opened is
+    /// over. Leaving `pending_baseline` set made the next edit of the file diff against the pre-edit
+    /// text and report the same, already delivered error a second time.
+    #[tokio::test]
+    async fn an_inline_verdict_clears_the_baseline_it_superseded() {
+        use crate::lsp::Diagnostic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}\n").unwrap();
+        let store = Arc::new(Store::new(8));
+        let after = vec![Diagnostic {
+            message: "boom".into(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            severity: Some(1),
+            code: None,
+            source: None,
+        }];
+        store.record(&path, after.clone(), Some(Vec::new()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let check = Check {
+            cfg: LspConfig::default(),
+            store: Arc::clone(&store),
+            workspace: dir.path().to_path_buf(),
+            client: None,
+            path: path.clone(),
+            before: Before::Missing,
+            after: String::new(),
+            tx: Some(tx),
+        };
+        check.deliver(Some("lsp: 1 new error in a.rs".into())).await;
+        assert_eq!(
+            rx.await.unwrap().as_deref(),
+            Some("lsp: 1 new error in a.rs")
+        );
+        assert_eq!(
+            store.baseline(&path),
+            Some(after),
+            "the next edit must diff against this verdict, not against the text it replaced"
+        );
     }
 
     #[tokio::test]
@@ -635,11 +753,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let hook = hook(root, "answer", &tmp.path().join("trace.jsonl"), |_| {});
-        // Two paths, two notes: a verdict that missed its budget is owed, not lost.
-        hook.store()
-            .note(Path::new("/w/a.rs"), "lsp: 1 new error in a.rs".into());
-        hook.store()
-            .note(Path::new("/w/b.rs"), "lsp: 2 new errors in b.rs".into());
+        // Two paths, two notes: a verdict that missed its budget is owed, not lost. The files are on
+        // disk, because a note about a path that is gone is dropped (`#1658`).
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        hook.store().note(&a, "lsp: 1 new error in a.rs".into());
+        hook.store().note(&b, "lsp: 2 new errors in b.rs".into());
 
         let registry = crate::tools::ToolRegistry::new(8 * 1024).with_lsp(hook.clone());
         let attached = registry.lsp_attach("wrote 10 bytes to c.rs".into());
@@ -651,8 +772,7 @@ mod tests {
         assert!(registry.lsp_notes().is_none());
 
         // And what is still owed when no tool runs again comes back from `lsp_notes`, once.
-        hook.store()
-            .note(Path::new("/w/a.rs"), "lsp: 1 new error in a.rs".into());
+        hook.store().note(&a, "lsp: 1 new error in a.rs".into());
         assert!(registry.lsp_notes().expect("a note").contains("a.rs"));
         assert!(registry.lsp_notes().is_none());
     }

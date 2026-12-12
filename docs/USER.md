@@ -3513,7 +3513,10 @@ note: this session only — `--global high` writes config.toml and starts the ne
   byte-for-byte what every surface drew before the key existed — the call row with its phrase and
   its preview — because the tool-call display is wanted; the key exists so it can be *quieted*, not
   replaced. `full` adds the arguments (the JSON the model actually wrote, under the row, or in the
-  card, or in the block's `<pre>`), and `hidden` draws no call at all. Hiding a call is a display
+  card, or in the block's `<pre>`), and `hidden` draws no call at all. In a group chat `full` stops
+  at the row: a bot's DM is the only chat that gets the arguments, because those are a `write_file`
+  call's file and every path the model touched, and a group has readers who are not the person whose
+  workspace they came from. Hiding a call is a display
   choice, never a deletion: every call is still in the session, `eclipse sessions show` prints it,
   and a lane that hides the call keeps the model's commentary and the answer — and drops the
   verdict with the call, because a `✔ 12 lines` under nothing is a sentence about something you
@@ -4458,8 +4461,9 @@ secret. If `token_env` is omitted or its variable is unset, the gateway skips th
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
 
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses the conversation this
-chat is pointed at — its own `origin = "bot:<name>"` row until `/resume` moves it — the same
-transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
+chat is pointed at — its own `origin = "bot:<name>"` row, adopted from the conversation the bot
+already had the first time this chat speaks and minted fresh after that, moved only by `/resume` —
+the same transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
 `eclipse sessions list`, badged `[bot · <name>]`. The badge is provenance, not ownership: open one
 of those rows in the dashboard and the dashboard's agent answers it.
 
@@ -4493,8 +4497,8 @@ leaves a reason behind.
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
 `/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive`, `/resume` —
-and acted on the conversation this chat is pointed at (the bot's own `bot:<name>` one until
-something moves it). The line never reaches the model, so nothing
+and acted on the conversation this chat is pointed at (a `bot:<name>` row of this chat's own until
+`/resume` moves it). The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
 and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
 that names the conversation it would file and offers `✅ Start a new session` / `⛔ Cancel` on one
@@ -4514,7 +4518,10 @@ message continues that transcript instead of the bot's own. `<n>` counts the lis
 *shown* — a transcript written in between cannot renumber the choice you already made — and
 `/resume` with no argument draws that list again if it is not to hand. The pointer is written down (it
 survives a restart) and it is per conversation, which is the key the standing grants already use:
-a DM and a group with the same bot keep their own, so moving one never moves the other. A
+a DM and a group with the same bot keep their own conversation and their own grants, so moving one
+never moves the other and neither can read the other's history. A chat that has never spoken is on
+nothing yet: its first message takes the bot's existing conversation if no other chat is on it —
+so an install with one chat keeps the transcript it was reading — and opens a new row otherwise. A
 conversation you filed with `/new` is reachable by id, and resuming it puts it back in the list.
 `/id` answers the session this chat is on. `/new` pointed at somebody else's conversation is
 honest about it: the pointer is dropped, the transcript is left exactly as it was, and nothing is
@@ -6741,12 +6748,15 @@ add form ready and its preset picker focused). Everything in the view is backed 
   | `error` | `{message}` |
   | `done` | `{}`: last event |
 
-- **Approvals.** For an `ask` tool the page shows an approve/deny prompt (the
-  `approval_request` event). Answering sends `POST /api/approvals/<id>` with
-  `{"approved": true|false}`. If nobody answers within **120 seconds** the tool is
-  declined (`timeout`). Anything other than an explicit approve declines. If you close
-  or reload the page while a prompt is pending, the pending approval is cancelled and
-  the tool is declined.
+- **Approvals.** For an `ask` tool the page shows a card with three answers — **Allow once**,
+  **Allow `<tool>` for this run**, and **Deny** (the `approval_request` event). Answering sends
+  `POST /api/approvals/<id>` with `{"approved": true|false, "allow_for_run": true|false}`: the
+  middle answer is `approved: true, allow_for_run: true` and stands for that tool for the rest of
+  the run, so twelve edits to one file are one decision. If nobody answers within **120 seconds**
+  the tool is declined (`timeout`). Anything other than an explicit approve declines. Closing or
+  reloading the page does **not** cancel a pending approval: the run stays live and the card is
+  drawn again when the page reattaches, so it waits until somebody answers it, the timeout runs
+  out, or the run is stopped.
 - **Send is Stop.** One control beside the composer, not two: while nothing is running it says
   **Send**; from the moment a turn starts it says **Starting…** until the run's id arrives in the
   first stream event, then **Stop** — a press in that gap says so rather than doing nothing. Stop
@@ -6931,6 +6941,6 @@ beyond Telegram, non-OpenAI provider protocols, any plugin runtime other than "r
 WASM, no in-process scripting), a security boundary around `shell` (`shell_isolate` bounds what a
 call can touch; it is namespaces and cgroups, not seccomp), TLS and multi-user auth on the
 dashboard, and a browser. All four crates are on crates.io, and release binaries exist for every
-tag through `v0.30.0`. The authoritative list is [what it does not
-do](../README.md#what-it-does-not-do); this guide describes the code as it is and should be
-updated together with it.
+tag, up to and including the newest — `git tag --sort=-v:refname | head -1` names it. The
+authoritative list is [what it does not do](../README.md#what-it-does-not-do); this guide describes
+the code as it is and should be updated together with it.

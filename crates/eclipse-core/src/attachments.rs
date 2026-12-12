@@ -279,11 +279,37 @@ impl Store {
                     // this file in it": the temporary copy is in the store directory, so
                     // `total_bytes()` has counted it since it was written.
                     let keep = [original.as_path(), tmp.as_path()];
-                    if self.total_bytes() > self.max_total_bytes {
+                    let held = self.total_bytes();
+                    if held > self.max_total_bytes {
                         // `keep` is the attach in progress: the original is the file the
                         // transcript names and `tmp` is the copy being paid for, so the budget is
                         // found by dropping other sessions' oldest files — never these two.
-                        let over = self.total_bytes() - self.max_total_bytes;
+                        let over = held - self.max_total_bytes;
+                        // `#1699`: what pruning *could* free, before a byte of it is deleted. The
+                        // order used to be "delete, then see whether it was enough", so a copy that
+                        // could never fit was paid for with other sessions' files and refused
+                        // anyway. Where deleting everything left would still not be enough,
+                        // nothing is deleted and the person is told which budget ran out.
+                        let prunable: u64 = self
+                            .by_age()
+                            .into_iter()
+                            .filter(|(path, _, _)| !keep.contains(&path.as_path()))
+                            .map(|(_, len, _)| len)
+                            .sum();
+                        if prunable < over {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!(
+                                "the attachments on disk already hold {} MB of the {} MB \
+                                 budget, and the {} KB copy for this picture does not fit even if \
+                                 every other session's files were deleted — nothing was deleted, \
+                                 and the original is kept at {}. Raise `[attachments] \
+                                 max_total_bytes`, or delete a session you no longer need",
+                                held / (1024 * 1024),
+                                self.max_total_bytes / (1024 * 1024),
+                                copy_len / 1024,
+                                original.display()
+                            ));
+                        }
                         if let Err(e) = self.prune_keeping(over, &keep) {
                             let _ = std::fs::remove_file(&tmp);
                             return Err(e);
@@ -1727,6 +1753,41 @@ mod tests {
             store.total_bytes()
         );
         assert!(kept.original.exists() && kept.working.exists());
+    }
+
+    /// `#1699`: `keep` pruned other sessions' files to find room for the working copy and only then
+    /// asked whether the copy could fit at all. When it never could, the attach failed *and* the
+    /// store had already lost what it held.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_that_cannot_fit_deletes_nothing_to_make_room() {
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        // An older session's file: small enough that the original's own room is not found by
+        // pruning it, and far too small to pay for the copy on its own.
+        let old = Store::new(root.clone(), u64::MAX)
+            .keep_file("old", "note.txt", "text/plain", &[b'x'; 16])
+            .unwrap();
+        let old_len = std::fs::metadata(&old.path).unwrap().len();
+        // Room for the original, the older file, and half of the copy — the copy can never fit,
+        // however much of the store is deleted.
+        let budget = big.len() as u64 + old_len + copy.len() as u64 / 2;
+        let store = Store::new(root.clone(), budget)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let why = store
+            .keep("s1", "photo.png", "image/png", &big)
+            .expect_err("the copy cannot fit");
+        assert!(why.contains("original is kept at"), "{why}");
+        assert!(
+            old.path.exists(),
+            "another session's file was spent on an attach that could not succeed"
+        );
+        assert!(
+            store.total_bytes() <= budget,
+            "the store is {} bytes against a {budget} byte budget",
+            store.total_bytes()
+        );
     }
 
     /// `#1397`: when the budget cannot hold the copy even after everything else is pruned, the

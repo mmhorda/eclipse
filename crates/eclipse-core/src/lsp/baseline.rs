@@ -290,7 +290,14 @@ impl Store {
                 }
             }
         }
-        taken.into_iter().map(|(_, text)| text).collect()
+        // `#1658`: a note queued for a file that has since been deleted is dropped here as well as
+        // at the queue: "lsp: 1 new error in x.rs" about a path that is gone reads as a regression
+        // in a file the model cannot open.
+        taken
+            .into_iter()
+            .filter(|(path, _)| path.exists())
+            .map(|(_, text)| text)
+            .collect()
     }
 
     /// How many paths have a baseline — for the tests, and for `doctor`-shaped reporting.
@@ -393,10 +400,12 @@ mod tests {
 
     #[test]
     fn a_path_holds_one_note_and_the_newer_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}\n").unwrap();
         let store = Store::new(4);
-        let path = Path::new("/w/a.rs");
-        store.note(path, "first".into());
-        store.note(path, "second".into());
+        store.note(&path, "first".into());
+        store.note(&path, "second".into());
         assert_eq!(store.take_notes(), vec!["second".to_string()]);
         assert!(!store.has_notes());
     }

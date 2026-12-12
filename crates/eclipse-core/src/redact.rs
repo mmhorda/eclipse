@@ -266,6 +266,12 @@ fn at(b: &[u8], i: usize, prefix: &[u8]) -> bool {
     b.get(i..).is_some_and(|t| t.starts_with(prefix))
 }
 
+/// [`at`], ignoring case: a scheme word is spelled `Bearer`, `bearer` and `BEARER` in the same log.
+fn at_ci(b: &[u8], i: usize, prefix: &[u8]) -> bool {
+    b.get(i..i + prefix.len())
+        .is_some_and(|t| t.eq_ignore_ascii_case(prefix))
+}
+
 fn prefixed_token(b: &[u8], i: usize) -> Option<Hit> {
     // `sk-…`: OpenAI, Anthropic (`sk-ant-`), project keys (`sk-proj-`).
     if at(b, i, b"sk-") {
@@ -318,13 +324,24 @@ fn jwt(b: &[u8], i: usize) -> Option<Hit> {
 }
 
 fn bearer(b: &[u8], i: usize) -> Option<Hit> {
-    let word = b.get(i..i + 6)?;
-    if !word.eq_ignore_ascii_case(b"bearer") {
+    // `#1697`: `Basic` carries a credential in the same `Scheme <token>` shape, and it was not read
+    // at all, so every `Authorization: Basic …` line went out in the clear.
+    let (len, label) = if at_ci(b, i, b"bearer") {
+        (6, "bearer-token")
+    } else if at_ci(b, i, b"basic") {
+        (5, "basic-credential")
+    } else {
         return None;
-    }
-    let gap = run(b, i + 6, |c| c == b' ' || c == b'\t');
-    if gap == i + 6 {
-        return None;
+    };
+    let after = i + len;
+    let mut gap = run(b, after, |c| c == b' ' || c == b'\t');
+    // `#1697`: a header line that survived a URL encode says `Bearer%20tok`. The `%20` is the space.
+    if gap == after {
+        if at(b, gap, b"%20") {
+            gap += 3;
+        } else {
+            return None;
+        }
     }
     let mut end = run(b, gap, |c| {
         is_b64url(c) || matches!(c, b'.' | b'~' | b'+' | b'/' | b'=')
@@ -336,8 +353,43 @@ fn bearer(b: &[u8], i: usize) -> Option<Hit> {
     let token = &b[gap..end];
     let varied = token.iter().any(u8::is_ascii_digit)
         || (token.iter().any(u8::is_ascii_uppercase) && token.iter().any(u8::is_ascii_lowercase));
-    // Sixteen and a digit or mixed case: "Bearer authentication" is a phrase, not a token.
-    (token.len() >= 16 && varied).then(|| hit(gap, end, "bearer-token"))
+    // Sixteen and a digit or mixed case: "Bearer authentication" is a phrase, not a token. In front
+    // of an `Authorization` header that test is the wrong way round (`#1697`) — a lowercase key is
+    // the ordinary shape of one — so there the floor is what a token cannot be shorter than and
+    // `varied` is not asked.
+    let header = after_authorization(b, i);
+    let floor = if header { 8 } else { 16 };
+    (token.len() >= floor && (varied || header)).then(|| hit(gap, end, label))
+}
+
+/// Whether `i` is where the credential of an `Authorization:` header begins (`#1697`).
+///
+/// The scheme word alone is ambiguous — `Bearer authentication` is a sentence and `bearer of this
+/// letter` an idiom — while the header it arrives in is not. Walking back over the whitespace,
+/// quotes and escapes that can stand between them (`\"Authorization\": \"Bearer …` inside a JSON
+/// string is the same header) and then over the name is what tells the two apart.
+fn after_authorization(b: &[u8], i: usize) -> bool {
+    // The gap the scheme word followed, plus one quote and one escape on either side of the colon.
+    const BETWEEN: &[u8] = b" \t\"'\\";
+    let mut k = i;
+    while k > 0 && BETWEEN.contains(&b[k - 1]) {
+        k -= 1;
+    }
+    if !(k > 0 && matches!(b[k - 1], b':' | b'=')) {
+        return false;
+    }
+    let mut k = k - 1;
+    while k > 0 && BETWEEN.contains(&b[k - 1]) {
+        k -= 1;
+    }
+    const NAME: &[u8] = b"authorization";
+    if k < NAME.len() {
+        return false;
+    }
+    let start = k - NAME.len();
+    // A whole word, so `x-authorization` counts and `mauthorization` does not.
+    let boundary = start == 0 || !b[start - 1].is_ascii_alphanumeric();
+    boundary && b[start..k].eq_ignore_ascii_case(NAME)
 }
 
 /// `scheme://user:password@host`: the password goes, the user stays.
@@ -493,10 +545,14 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         // `#1533`: a `%XX` inside a value is the byte it stands for. `%26` is the `&` that ends
         // the query parameter, so the value stops there; `%2F` is a `/` that belongs to it, so
         // the scan steps over three bytes instead of stopping on the `%` and redacting nothing.
+        // `#1698`: a value that runs through a `.` or a `:` is a path through code far more often
+        // than it is a key — but the run used to stop at the first one, so `?token=v1.abcdef0123`
+        // was read as the two characters `v1` and left in the clear. The run goes on; what keeps a
+        // reference out is the digit rule below.
         let mut end = j;
         while end < b.len() {
             let c = b[end];
-            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=') {
+            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=' | b'.' | b':') {
                 end += 1;
                 continue;
             }
@@ -513,6 +569,21 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
     // the pass is no longer a fixed point.
     if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(')) {
+        return None;
+    }
+    // `#1698`: `token: process.env.API_KEY` and `api_key: config.keys.signing` are the shapes a
+    // dotted value takes when it is a reference rather than a secret. A credential of this shape
+    // carries a digit; a path through code does not. A password is exempt: `hunter2.scout` is a
+    // password and the `.` was never what made it one.
+    if !password
+        && b[j..end].iter().any(|c| matches!(c, b'.' | b':'))
+        && !b[j..end].iter().any(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    // `#1698`: the value run reaches through the dots a JWT is made of, so `id_token=eyJ…` would
+    // now be taken here and reported as a `token`. The shape has its own label; leave it to that.
+    if !password && jwt(b, j).is_some() {
         return None;
     }
     let len = end - j;
@@ -537,7 +608,8 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         // A percent-escape closes the value the way the byte it stands for would — `?token=…%26x=1`
         // ends where `?token=…&x=1` does (`#1533`).
         Some(&b'%') => pct_byte(b, end).is_some_and(closes_value),
-        // A full stop that ends a sentence, not one inside a dotted name.
+        // `#1698`: a `.` is part of the value now, so this arm is only reached by the password
+        // branch, where a trailing full stop is still the sentence's.
         Some(b'.') => !b.get(end + 1).is_some_and(|c| !c.is_ascii_whitespace()),
         Some(_) => false,
     };
@@ -805,6 +877,54 @@ mod tests {
         passes("Bearer abcdefghijklmnopqrstuvwxyz"); // no digit, no mixed case
     }
 
+    /// `#1697`: the header that carries a token is the one piece of context that says a run of
+    /// characters is a credential, and it was not read. So an all-lowercase key, a short one, and
+    /// every `Basic` line went through untouched — while `Bearer authentication` kept its guard.
+    #[test]
+    fn an_authorization_header_carries_a_credential_of_any_shape() {
+        // No digit and no mixed case: a real key of this shape was dropped by `varied`.
+        fires(
+            concat!("Authorization: Bearer ", "abcdef", "ghijkl"),
+            concat!("Authorization: Bearer ", "[redacted:", "bearer-token]"),
+        );
+        // Short: under the sixteen-character floor.
+        fires(
+            concat!("Authorization: Bearer ", "abc", "12345"),
+            concat!("Authorization: Bearer ", "[redacted:", "bearer-token]"),
+        );
+        // The other scheme that carries a credential in the same shape.
+        fires(
+            concat!("Authorization: Basic ", "dXNlcj", "pwYXNz"),
+            concat!("Authorization: Basic ", "[redacted:", "basic-credential]"),
+        );
+        // A header line that survived a URL encode: `%20` is the space after the scheme.
+        fires(
+            concat!("curl -H 'Authorization: Bearer%20", "abcdef", "0123456789'"),
+            concat!(
+                "curl -H 'Authorization: Bearer%20",
+                "[redacted:",
+                "bearer-token]'"
+            ),
+        );
+        // Escaped inside a JSON string, where the backslash is part of the text (`#415`).
+        fires(
+            concat!(
+                r#"{\"headers\": {\"Authorization\": \"Basic "#,
+                "dXNlcj",
+                "pwYXNz",
+                r#"\"}}"#
+            ),
+            concat!(
+                r#"{\"headers\": {\"Authorization\": \"Basic "#,
+                "[redacted:",
+                "basic-credential]",
+                r#"\"}}"#
+            ),
+        );
+        // Without a header in front the old guard stands: `Basic` opens a sentence too.
+        passes("Basic authentication is not the same as bearer");
+    }
+
     // JWT -------------------------------------------------------------------------------------
 
     #[test]
@@ -936,6 +1056,24 @@ mod tests {
             r#"{"json": "{\"password\": \"hunter2\"}"}"#,
             r#"{"json": "{\"password\": \"[redacted:password]\"}"}"#,
         );
+    }
+
+    /// `#1698`: the value of a key name stopped at the first `.` or `:`, so a key of the shape
+    /// `v1.abcdef…0123` was read as its first two characters — under the twelve-character floor,
+    /// and left in the clear.
+    #[test]
+    fn a_key_that_runs_through_a_dot_or_a_colon_is_still_taken() {
+        fires(
+            concat!("GET /x?token=v1.", "abcdef", "0123456789&y=2"),
+            concat!("GET /x?token=", "[redacted:", "token]&y=2"),
+        );
+        fires(
+            concat!(r#"{"api_key": "pk:"#, "abcdef", r#"0123456789"}"#),
+            concat!(r#"{"api_key": ""#, "[redacted:", r#"api_key]"}"#),
+        );
+        // A dotted value with no digit in it is a reference to something, not a key.
+        passes("token: process.env.API_KEY");
+        passes("api_key: config.keys.signing");
     }
 
     /// `#1533`: a query value ends where the query ends. `%26` is an `&` and `#` starts a

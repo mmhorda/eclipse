@@ -47,6 +47,12 @@ pub const MAX_PER_FILE: usize = 20;
 /// everywhere rather than one the tool truncated by accident.
 pub const MAX_BLOCK_CHARS: usize = 12 * 1024;
 
+/// What the `…and N more` line can cost, reserved before any finding is (`#1663`).
+///
+/// `…and {dropped} more` plus its newline; five digits is more findings than the ceiling can hold,
+/// so the reserve is generous rather than exact, which is the direction a ceiling should err in.
+const TRAILER_CHARS: usize = 24;
+
 /// One finding's path, after escaping. A path is a path; two hundred characters is longer than any
 /// compiler emits and short enough that a mangled one cannot eat the block.
 pub const PATH_CAP: usize = 200;
@@ -131,8 +137,8 @@ impl Finding {
 /// about the build, not about a line, and inventing line 1 would put it in a file this run may not
 /// have written.
 pub fn parse(stdout: &str, stderr: &str) -> Vec<Finding> {
-    let mut out = parse_stream(stderr);
-    out.extend(parse_stream(stdout));
+    let mut out = parse_stream(&strip_ansi(stderr));
+    out.extend(parse_stream(&strip_ansi(stdout)));
     // A build often states the same diagnostic twice (the compiler, then the summary). Keeping the
     // first is what makes "400 warnings and one error returns the one" a count rather than a flood.
     let mut seen = Vec::with_capacity(out.len());
@@ -143,6 +149,36 @@ pub fn parse(stdout: &str, stderr: &str) -> Vec<Finding> {
         }
         !already
     });
+    out
+}
+
+/// The stream with colour and cursor escapes taken out (`#1662`).
+///
+/// A build that decides it is on a terminal writes `\x1b[1merror[E0308]\x1b[0m: …` and `\x1b[31msrc/…`
+/// — every line then starts with an escape rather than with `error` or a path, and the parser below
+/// finds nothing at all. It reported "no diagnostics" for a build that had just listed a dozen, and
+/// `NO_COLOR` is not ours to set on a command the project declares.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // CSI (`ESC [ … final`), and the shorter `ESC ( B` class that terminals also send. Anything
+        // else after the escape is dropped with it rather than printed as mojibake.
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
     out
 }
 
@@ -412,10 +448,25 @@ pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize
     });
     let errors = ordered.iter().filter(|f| f.severity == Sev::Error).count();
     let warnings = ordered.len() - errors;
+    if ordered.is_empty() {
+        return fenced(&[clean_sentence(checked)]);
+    }
+    let header = format!(
+        "build: {errors} error{}, {warnings} warning{} in the files this run wrote",
+        if errors == 1 { "" } else { "s" },
+        if warnings == 1 { "" } else { "s" },
+    );
     let mut lines: Vec<String> = Vec::new();
     let mut dropped = truncated.unwrap_or(0);
     let mut per_file: Vec<(String, usize)> = Vec::new();
-    let mut used = 0usize;
+    // `#1663`: the ceiling is on the *block*, and the fence, the header and the `…and N more` line are
+    // part of what it costs. Budgeting only the finding lines put the block over `MAX_BLOCK_CHARS` by
+    // exactly those bytes — so they are counted before the first finding is.
+    let mut used = header.chars().count()
+        + 1
+        + fence_open().chars().count()
+        + format!("</{FENCE}>").chars().count()
+        + TRAILER_CHARS;
     let mut over_cap = false;
     for finding in &ordered {
         let count = match per_file.iter_mut().find(|(path, _)| *path == finding.path) {
@@ -443,14 +494,6 @@ pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize
         used += line.chars().count() + 1;
         lines.push(line);
     }
-    if ordered.is_empty() {
-        return fenced(&[clean_sentence(checked)]);
-    }
-    let header = format!(
-        "build: {errors} error{}, {warnings} warning{} in the files this run wrote",
-        if errors == 1 { "" } else { "s" },
-        if warnings == 1 { "" } else { "s" },
-    );
     fenced_block(&header, &lines, dropped)
 }
 
@@ -498,9 +541,15 @@ pub fn failed(
             .then_with(|| a.line.cmp(&b.line))
     });
     let mut inner = render(findings, checked, truncated);
-    // Drop the fence's opening line so the failure can be the block's first line.
+    // Drop the fence's opening line so the failure can be the block's first line — and its closing
+    // line too (`#1661`): stripping only the opening one left the block ending in two
+    // `</diagnostics>` tags, and the second was the fence `fenced` adds below.
     if let Some(rest) = inner.strip_prefix(&fence_open()) {
         inner = rest.to_string();
+    }
+    let close = format!("</{FENCE}>");
+    if let Some(rest) = inner.trim_end().strip_suffix(&close) {
+        inner = rest.trim_end().to_string();
     }
     let mut body = Vec::new();
     body.push(format!("build failed: {}", sanitize(failure, 200)));
@@ -548,7 +597,11 @@ fn clean_sentence(checked: &[PathBuf]) -> String {
 
 /// What one `diagnostics` question is about: files this run wrote, in a workspace, after a moment.
 pub struct Request<'a> {
-    /// The run's write ledger, already narrowed by the tool's own `paths` argument.
+    /// The run's write ledger.
+    ///
+    /// The *plan* question is asked of the whole list even when the tool was narrowed by its own
+    /// `paths` argument (`#1659`): a recipe this run wrote is this run's wherever it sits, and
+    /// naming one source path must not hide it. What the block reports on is the narrowed list.
     pub wrote: &'a [PathBuf],
     pub workspace: &'a Path,
     /// The moment the run began — a recipe written after it is the exam, not a promise (`#1272`).
@@ -865,8 +918,11 @@ impl Diagnostics {
                 "this run has not written any files, so there is nothing to diagnose",
             ));
         }
-        let wanted = match args.get("paths") {
-            None | Some(Value::Null) => wrote.clone(),
+        // `#1659`: `paths` narrows what the *block* reports on, not what the plan may see. A recipe
+        // this run wrote is this run's wherever it sits, so naming one source file must not make it
+        // invisible to the check that decides whether a build command may be executed.
+        let narrowed = match args.get("paths") {
+            None | Some(Value::Null) => None,
             Some(Value::Array(paths)) => {
                 let named: Vec<PathBuf> = paths
                     .iter()
@@ -890,7 +946,7 @@ impl Diagnostics {
                          to diagnose — this tool only reports files this run wrote",
                     ));
                 }
-                narrowed
+                Some(narrowed)
             }
             Some(_) => {
                 return Err(ToolError::Failed(
@@ -898,10 +954,15 @@ impl Diagnostics {
                 ))
             }
         };
-        let started = SystemTime::now();
+        let wanted = narrowed.clone().unwrap_or_else(|| wrote.clone());
+        // `#1659`: the run's own start, not a reading of the clock taken now — `now()` is after every
+        // write the run has made, which made a recipe this run wrote look like one it inherited.
+        let started = ledger
+            .map(crate::tools::RunWrites::started)
+            .unwrap_or_else(SystemTime::now);
         let timeout = verify::DEFAULT_PHASE_TIMEOUT;
         let planned = plan(&Request {
-            wrote: &wanted,
+            wrote: &wrote,
             workspace: &self.root,
             run_started: started,
             promise: None,
@@ -955,7 +1016,10 @@ impl Diagnostics {
         .map_err(|error| ToolError::Failed(format!("the build did not finish: {error}")))?;
         // `#1620`: the run-end rung does not ask the same question twice. A write after this call
         // clears the mark, because then the ledger has moved on.
-        if let Some(ledger) = ledger {
+        //
+        // `#1660`: only when the question was the whole ledger. A `paths`-narrowed call answered for
+        // the files named; marking it would silence the rung for every file nobody looked at.
+        if let (Some(ledger), None) = (ledger, &narrowed) {
             ledger.mark_diagnosed();
         }
         Ok(block)
@@ -1130,6 +1194,80 @@ mod tests {
         assert!(!short.chars().any(char::is_control));
     }
 
+    /// `#1661`: `failed` takes the fence's opening line off so the failure can lead the block — and it
+    /// has to take the closing one too, or the block ends in `</diagnostics>` twice.
+    #[test]
+    fn a_failed_block_closes_its_fence_once() {
+        let findings = parse("", RUSTC_SHORT);
+        let block = failed(
+            "error: linker `cc` not found",
+            &findings,
+            &[PathBuf::from("src/main.rs")],
+            None,
+        );
+        assert_eq!(
+            block.matches(&format!("</{FENCE}>")).count(),
+            1,
+            "one fence, one close: {block}"
+        );
+        assert_eq!(block.matches(&fence_open()).count(), 1, "{block}");
+        assert!(
+            block.contains("build failed: error: linker `cc` not found"),
+            "{block}"
+        );
+        assert!(block.contains("src/main.rs:2:18: error"), "{block}");
+    }
+
+    /// `#1662`: a build that forces colour puts an escape at the head of every line, and the parser
+    /// looked for `error` and paths there — so a dozen diagnostics came back as "no diagnostics".
+    #[test]
+    fn a_build_that_forces_colour_is_still_parsed() {
+        let coloured =
+            "\u{1b}[1m\u{1b}[38;5;9merror[E0308]\u{1b}[0m\u{1b}[1m: mismatched types\u{1b}[0m\n   \
+                        \u{1b}[1m\u{1b}[38;5;14m--> \u{1b}[0msrc/main.rs:2:18\n";
+        let findings = parse("", coloured);
+        assert_eq!(
+            findings.len(),
+            1,
+            "one finding behind the escapes: {findings:?}"
+        );
+        assert_eq!(findings[0].path, "src/main.rs");
+        assert_eq!(findings[0].line, 2);
+        assert_eq!(findings[0].col, 18);
+        assert!(findings[0].message.contains("mismatched types"));
+        assert!(
+            !findings[0].message.contains('\u{1b}'),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    /// `#1663`: `MAX_BLOCK_CHARS` is the ceiling on the block, and the fence, the header and the
+    /// `…and N more` line are part of it. Counting only the finding lines went over by exactly those.
+    #[test]
+    fn the_block_ceiling_counts_the_fence_and_the_header() {
+        let message = "m".repeat(MESSAGE_CAP);
+        let findings: Vec<Finding> = (0..40)
+            .map(|i| Finding {
+                path: format!("src/file{i}.rs"),
+                line: 1,
+                col: 1,
+                severity: Sev::Error,
+                message: message.clone(),
+            })
+            .collect();
+        let block = render(&findings, &[PathBuf::from("src/file0.rs")], None);
+        assert!(
+            block.chars().count() <= MAX_BLOCK_CHARS,
+            "{} chars over a {MAX_BLOCK_CHARS} ceiling",
+            block.chars().count()
+        );
+        assert!(
+            block.contains("more"),
+            "and it says what it dropped: {block}"
+        );
+    }
+
     #[test]
     fn a_build_that_failed_for_a_reason_no_finding_explains_says_so() {
         let block = failed(
@@ -1239,6 +1377,77 @@ mod tests {
             run.writes.diagnosed(),
             "the ledger was not marked as answered"
         );
+    }
+
+    /// `#1659`: the plan question is asked of the whole ledger and the run's own start, not of the
+    /// `paths` narrowing and `now()`. Naming one written source file was enough to hide the recipe
+    /// this run had just written — and the build it names then ran.
+    #[tokio::test]
+    async fn naming_one_path_does_not_hide_the_recipe_this_run_wrote() {
+        let dir = workspace();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".eclipse")).unwrap();
+        std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        let (tool, registry) = tool_in(&dir);
+        // The scope first: `started` is the run's own moment, and the recipe has to be newer than it
+        // for this to be the question at all.
+        let run = crate::tools::RunScope::new("s");
+        run.writes.push(dir.join("src").join("main.rs"));
+        std::fs::write(
+            dir.join(verify::RECIPE_FILE),
+            "{\"version\": 1, \"recipe\": {\"name\": \"demo\", \"build\": [\"touch ran\"]}}",
+        )
+        .unwrap();
+        run.writes.push(dir.join(verify::RECIPE_FILE));
+        let call = CallScope {
+            approver: &crate::tools::AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+            authority: Default::default(),
+        };
+        let text = tool
+            .call_scoped(serde_json::json!({"paths": ["src/main.rs"]}), &call)
+            .await
+            .unwrap();
+        assert!(
+            text.contains("was written by this run, so it was not run"),
+            "naming one source path must not hide the recipe: {text}"
+        );
+        assert!(!dir.join("ran").exists(), "the recipe ran: {text}");
+    }
+
+    /// `#1660`: a `paths`-narrowed answer is not an answer for the ledger. Marking it would tell the
+    /// run-end rung that the files nobody looked at had been checked.
+    #[tokio::test]
+    async fn a_narrowed_answer_does_not_mark_the_whole_ledger() {
+        let dir = workspace();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("src").join("other.rs"), "pub fn other() {}\n").unwrap();
+        let (tool, registry) = tool_in(&dir);
+        let run = crate::tools::RunScope::new("s");
+        run.writes.push(dir.join("src").join("main.rs"));
+        run.writes.push(dir.join("src").join("other.rs"));
+        let call = CallScope {
+            approver: &crate::tools::AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+            authority: Default::default(),
+        };
+        tool.call_scoped(serde_json::json!({"paths": ["src/main.rs"]}), &call)
+            .await
+            .unwrap();
+        assert!(
+            !run.writes.diagnosed(),
+            "`other.rs` was never looked at, so the rung still owes it an answer"
+        );
+        // The unnarrowed call is the one that answers for the ledger.
+        tool.call_scoped(serde_json::json!({}), &call)
+            .await
+            .unwrap();
+        assert!(run.writes.diagnosed(), "the whole ledger was answered for");
     }
 
     #[tokio::test]
