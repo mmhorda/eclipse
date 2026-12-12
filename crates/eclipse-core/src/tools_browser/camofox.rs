@@ -145,7 +145,18 @@ impl Camofox {
 
     /// One `POST` that must answer `ok`, with the container's own error kept when it does not.
     async fn post(&self, verb: &str, body: Value) -> Result<Value, String> {
-        self.endpoint.post_json(&self.at(verb).await, &body).await
+        let answer = self.endpoint.post_json(&self.at(verb).await, &body).await?;
+        // `#1759`: camoufox states a refusal as an HTTP **200** with `{"ok": false, "error": …}`, so
+        // the status line is not the answer — this field is. Handing it back unchecked made a
+        // refused `click` read as a press and a refused `type` as a filled field.
+        if answer.get("ok").and_then(Value::as_bool) == Some(false) {
+            let said = answer
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the container refused it");
+            return Err(format!("the container refused `{verb}`: {said}"));
+        }
+        Ok(answer)
     }
 
     /// One expression, by value, through `/evaluate` — which is a DOM evaluate in a real Firefox,
@@ -194,15 +205,8 @@ impl Camofox {
         let answer = self
             .post("navigate", json!({"userId": USER, "url": url}))
             .await?;
-        if answer.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(format!(
-                "{url} did not load: {}",
-                answer
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the container refused it")
-            ));
-        }
+        // `#1759`: `post` now answers a refused verb itself, so the only failure left here is a
+        // navigation the container made and the page then refused to load.
         if answer.get("navigationOk").and_then(Value::as_bool) == Some(false) {
             return Err(format!(
                 "{url} did not load: HTTP {}",
@@ -716,6 +720,53 @@ mod tests {
         .unwrap();
         assert!(said.contains("camoufox"), "{said}");
         assert!(said.contains(&server.base), "{said}");
+    }
+
+    /// `#1759`: camoufox states a refusal as HTTP **200** with `{"ok": false, "error": …}`, so the
+    /// status line says nothing and `post` — the sentence in its own doc comment says the container's
+    /// error is kept — handed the refusal back as if it were done. `navigate` and `evaluate` check
+    /// `ok` themselves, which is why only the two verbs that do not reported a press nobody made.
+    #[tokio::test]
+    async fn a_refused_click_is_not_reported_as_a_click() {
+        let server = Server::start(container(Arc::new(|method, path| {
+            let refused = || json(200, json!({"ok": false, "error": "element not clickable"}));
+            match (method, path) {
+                // The probe that runs before the press is a page script, not the verb: it answers.
+                ("POST", "/tabs/T1/evaluate") => json(
+                    200,
+                    json!({"ok": true, "result": json!({"ok": true, "tag": "button", "label": "Sign in"})}),
+                ),
+                ("POST", "/tabs/T1/click") => refused(),
+                ("POST", "/tabs/T1/type") => refused(),
+                _ => json(404, json!({"error": "no such route"})),
+            }
+        })))
+        .await;
+
+        let refused = tool(&server.base, Verb::Click)
+            .call(json!({"selector": "#go"}))
+            .await
+            .expect_err("a click the container refused is not a click");
+        let said = format!("{refused:?}");
+        assert!(
+            said.contains("element not clickable"),
+            "the container's own sentence is what a caller needs: {said}"
+        );
+        assert!(
+            !said.contains("clicked"),
+            "a refusal was reported as a press: {said}"
+        );
+
+        let refused = tool(&server.base, Verb::Type)
+            .call(json!({"selector": "#q", "text": "hello"}))
+            .await
+            .expect_err("a typing the container refused is not typing");
+        let said = format!("{refused:?}");
+        assert!(said.contains("element not clickable"), "{said}");
+        assert!(
+            !said.contains("typed"),
+            "a refusal was reported as typing: {said}"
+        );
     }
 
     /// The one test here that is not a fake: a real container, named by `ECLIPSE_LIVE_BROWSER`.
