@@ -4243,6 +4243,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_PLUGIN_DIR", "The plugin directory, given to a child process; set by this tool"),
     ("ECLIPSE_SCRIPTS_DIR", "The scripts directory, given to a child process; set by this tool"),
     ("ECLIPSE_SEARCH_URL", "The SearXNG the ignored live `web_search` test asks; the tool itself reads `[search] url` from the config"),
+    ("ECLIPSE_LIVE_BROWSER", "The camoufox container the ignored live `browser_*` test drives; the tools themselves read `[browser] url` from the config"),
 ];
 
 /// What one variable is for, or `""` — the same lookup shape as [`settings::about`].
@@ -4270,6 +4271,7 @@ pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_PLUGIN_DIR",
     "ECLIPSE_SCRIPTS_DIR",
     "ECLIPSE_SEARCH_URL",
+    "ECLIPSE_LIVE_BROWSER",
     // `#1612`, `#1613`: what a detached maintenance unit carries to the binary it runs, so the
     // gateway that comes up knows who asked. Set by `maintenance::queue`, read by
     // `maintenance::note_before_restart`, never by a person.

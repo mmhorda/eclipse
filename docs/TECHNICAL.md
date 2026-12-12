@@ -85,7 +85,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
-| `tools_browser` | `#1725`: the five `browser_*` tools over Chrome's DevTools protocol — `navigate`, `click`, `type`, `read`, `screenshot` — against the container in `[browser]`. Registered only when `[browser] url` is non-empty, all five under one `[tools] browser` policy. One websocket per call, the configured host wins over the one the browser prints, and a screenshot is kept through `attachments::Store` like every other picture. `probe` is the `GET /json/version` `config check` dials; `doctor` only names the address. See *The browser*. |
+| `tools_browser` | `#1725`, `#1749`: the five `browser_*` tools — `navigate`, `click`, `type`, `read`, `screenshot` — against the container in `[browser]`, over Chrome's DevTools protocol **or** a camoufox container's HTTP API, discovered by probing `/json/version` then `/health`. Registered only when `[browser] url` is non-empty, all five under one `[tools] browser` policy. One connection per call, the configured host wins over the one the browser prints, and a screenshot is kept through `attachments::Store` like every other picture. `probe` is the dial `config check` makes, and it names the backend; `doctor` only names the address. See *The browser*. |
 | `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
@@ -3529,10 +3529,38 @@ an empty `[browser] url` registers no tool at all — the model is never told a 
   refused rather than shrunk, the rule `#1288` set for `view_image`.
 - **`Page.enable` is best-effort.** It is what makes the load event arrive; a backend that refuses
   it still gets working verbs, with the wait falling back to "the page said it was still loading".
-- **The probe is one `GET /json/version`.** `probe` is what `eclipse config check` calls and what
-  `doctor` deliberately does not: doctor names the address and stays instant, because a row that
-  dialled a container would make an instant report wait on a machine that is down. The distinction
-  is written where the code is (`doctor::check_browser`), not only here.
+- **A second transport, because Firefox is not Chrome (`#1749`).** camoufox runs `-juggler-pipe` and
+  publishes no DevTools port at all, so `[browser] url` pointed at it answered `404 Cannot GET
+  /json/version` — the gap that issue was filed about. Its own HTTP API has one endpoint per verb
+  (`POST /tabs/{tab}/navigate`, `/click`, `/type`, `/evaluate`, `GET /screenshot`), which is a
+  *different* protocol rather than a CDP variant, so it lives in `camofox.rs` beside the websocket
+  client instead of behind a translation layer.
+- **Which backend is discovered, not configured.** `Driver::open` asks `/json/version` first (a
+  debugging socket means CDP) and `/health` second (`engine: camoufox`). There is no `backend` key:
+  the address already names one browser, and a second way to say it is a way to be wrong — whoever
+  moved a container would have to remember to move the key too. An endpoint that is neither gets one
+  sentence naming both protocols (`not_a_browser`), each probe reduced to its first clause so the
+  answer is a diagnosis rather than two dumps.
+- **`read` and `describe` run the same scripts on both transports.** camoufox's accessibility
+  snapshot carries stable element refs, which CSS selectors do not, and a model that learned
+  `selector` on one backend and `ref` on the other would be learning two dialects of one tool. So
+  reads go through `/evaluate`, and `read_script`, `render_read` and `describe_text` are shared
+  functions — the difference that remains is where the bytes come from. `click` and `type` do use
+  camoufox's own endpoints, because those are trusted Playwright input events, which is the point of
+  the container; `type` sends `clear: true`, so a fill replaces a value instead of appending to it.
+- **A stopped browser is started by the call that wanted it.** camoufox answers `/health` with
+  `browserRunning: false` until something `POST`s `/start`. A tool whose first answer is "run `curl
+  -X POST /start`" sends a model hunting for a shell it does not have, so `Camofox::open` starts it
+  and waits, bounded by `START_BUDGET` — while `probe`, the dial `config check` makes, reports the
+  state and changes nothing.
+- **Its tabs are keyed by a fixed identity.** `userId` and `sessionKey` are `eclipse`, so a navigate
+  and a read are about the same tab: `open` takes the tab whose `listItemId` is ours, or the first
+  the container lists, or creates one. Nothing is held between calls, the rule the CDP path already
+  follows.
+- **The probe is two `GET`s, and it names the backend.** `probe` is what `eclipse config check`
+  calls and what `doctor` deliberately does not: doctor names the address and stays instant, because
+  a row that dialled a container would make an instant report wait on a machine that is down. The
+  distinction is written where the code is (`doctor::check_browser`), not only here.
 - **One `[tools] browser` key for five tools.** Decided, not assumed: the question a person answers
   is whether an agent may drive their logged-in browser, and five keys would be five ways to
   half-enable one capability (`type` without `click` is a browser that cannot log in).
