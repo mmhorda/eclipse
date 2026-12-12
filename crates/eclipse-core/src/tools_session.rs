@@ -6,11 +6,13 @@
 //! and the agent had no way to look anything up. So the handoff promised something the agent
 //! could not do — the one thing worse than losing the middle of a conversation.
 //!
-//! Three shapes, matching the three ways a ref is used:
+//! Four shapes, matching the four ways a ref is used:
 //!
 //! - `around_message_id` — the window a `[#N]` names, with a few rows either side.
 //! - `query` — full-text search, in this session or across all of them, returning row refs so a
 //!   match can be read in context with the first shape.
+//! - `before_message_id` — the page behind a row, so history can be walked backwards without a
+//!   query (`#1728`).
 //! - neither — the newest rows, which is what "what were we doing" means.
 //!
 //! The store is the agent's own archive, so this is `allow`: reading a session it is already in
@@ -239,9 +241,9 @@ impl Tool for SessionSearchTool {
 
     fn description(&self) -> &str {
         "Read the session archive: a keyword search across *every* session (or inside one, by \
-naming it), the rows a compaction cites as [#N], or the newest rows. Search first when the \
-user refers to something from earlier — in this session or a previous one — and read the hit \
-with `around_message_id`."
+naming it), the rows a compaction cites as [#N], the page of rows before a [#N] (paging \
+backwards), or the newest rows. Search first when the user refers to something from earlier — \
+in this session or a previous one — and read the hit with `around_message_id`."
     }
 
     fn parameters(&self) -> Value {
@@ -251,6 +253,10 @@ with `around_message_id`."
                 "around_message_id": {
                     "type": "integer",
                     "description": "Read the window a [#N] ref names (the N)."
+                },
+                "before_message_id": {
+                    "type": "integer",
+                    "description": "Read the page of rows just *before* this row (the N from a [#N] ref): how to walk backwards through a session without a query. A read names the next page's N."
                 },
                 "query": {
                     "type": "string",
@@ -290,6 +296,12 @@ with `around_message_id`."
                 None => " across sessions".to_string(),
             };
             return format!("search \"{}\"{where_}", crate::compact::clean(query, 80));
+        }
+        if let Some(id) = args["before_message_id"].as_i64() {
+            return format!(
+                "read the {} rows before #{id}",
+                args["limit"].as_i64().unwrap_or(6)
+            );
         }
         "read the newest rows".to_string()
     }
@@ -395,12 +407,71 @@ with `around_message_id`."
             ));
         }
 
+        // `#1728`: the archive could be read around a ref and backwards from the newest rows, and
+        // nothing in between, so "what came *before* that" was a scroll the model could not make
+        // without already knowing a query. This is the page behind a row, and every read names
+        // the next one, so history is walkable one page at a time.
+        if let Some(seq) = int_field(&args, "before_message_id")? {
+            if seq < 0 {
+                return Err(ToolError::Failed(
+                    "before_message_id is a row number from a [#N] ref, so it cannot be negative"
+                        .into(),
+                ));
+            }
+            let all = self.store.load(&session).map_err(store_error)?;
+            let total = all.len();
+            let end = all
+                .iter()
+                .position(|m| m.seq == Some(seq as u64))
+                .ok_or_else(|| {
+                    ToolError::Failed(format!(
+                        "#{seq} is not a row of {session:?}; it has {} rows",
+                        total
+                    ))
+                })?;
+            let start = end.saturating_sub(limit);
+            if start == end {
+                // The oldest row has nothing older. That is an answer about the transcript, not a
+                // failed read, and saying so stops a pager walking off the end.
+                return Ok(format!(
+                    "session {session}: nothing older than #{seq}; it is the first of {total} rows."
+                ));
+            }
+            let older = if start == 0 {
+                String::new()
+            } else {
+                match all[start].seq {
+                    Some(first) => format!(
+                        "; older still: session_search(session=\"{session}\", before_message_id={first})"
+                    ),
+                    None => String::new(),
+                }
+            };
+            return Ok(self.render(
+                &all[start..end],
+                &format!(
+                    "session {session}: rows {start}–{} of {total} (the {} rows before #{seq}){older}",
+                    end - 1,
+                    end - start
+                ),
+                8_000,
+            ));
+        }
+
         let all = self.store.load(&session).map_err(store_error)?;
         let start = all.len().saturating_sub(limit);
+        // The newest rows are where a session is left, so they are where walking back starts: the
+        // page behind them is named rather than described.
+        let older = match all.get(start).and_then(|m| m.seq) {
+            Some(first) if start > 0 => format!(
+                "; older rows: session_search(session=\"{session}\", before_message_id={first})"
+            ),
+            _ => String::new(),
+        };
         Ok(self.render(
             &all[start..],
             &format!(
-                "session {session}: the newest {} of {} rows",
+                "session {session}: the newest {} of {} rows{older}",
                 all.len() - start,
                 all.len()
             ),
@@ -683,6 +754,49 @@ mod tests {
         assert!(
             !text.contains("read the config"),
             "the oldest row is not the newest: {text}"
+        );
+    }
+
+    /// `#1728`: the archive could be read around a ref and backwards from the newest rows, and
+    /// nothing in between — so "what came before that" was a scroll the model could not make
+    /// without knowing a query in advance. Every read now names the page behind it.
+    #[tokio::test]
+    async fn paging_backwards_from_a_row_reads_the_rows_just_before_it() {
+        let store = fixture();
+        let text = call(store.clone(), json!({"limit": 2, "before_message_id": 3}))
+            .await
+            .unwrap();
+        assert!(text.contains("[#2] user: careful"), "{text}");
+        assert!(
+            text.contains("[#1] assistant: The port is 8080"),
+            "the rows are the ones before the row named: {text}"
+        );
+        assert!(
+            !text.contains("[#3]"),
+            "the row the page was asked from is not re-read: {text}"
+        );
+        assert!(
+            text.contains("before_message_id=1"),
+            "the next page is named, so history can be walked: {text}"
+        );
+
+        // The oldest row has nothing older: an answer about the transcript, not a failed read.
+        let text = call(store.clone(), json!({"limit": 2, "before_message_id": 0}))
+            .await
+            .unwrap();
+        assert!(text.contains("nothing older than #0"), "{text}");
+
+        // And a page that reaches the top does not offer a page above it.
+        let text = call(store.clone(), json!({"limit": 4, "before_message_id": 3}))
+            .await
+            .unwrap();
+        assert!(!text.contains("older still"), "{text}");
+
+        // The newest rows are where walking back starts, and they name the page behind them.
+        let text = call(store, json!({"limit": 2})).await.unwrap();
+        assert!(
+            text.contains("before_message_id=2"),
+            "the way back is named on the newest rows too: {text}"
         );
     }
 

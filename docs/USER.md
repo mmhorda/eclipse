@@ -4895,13 +4895,19 @@ warns once: continuing will answer that call with the placeholder
 `interrupted before the tool finished`, which the model will then see in its own history. The
 alternative — silence — leaves the model reading a stranger's answer as its own.
 
-**Searching the archive from inside a run.** The agent has a `session_search` tool with three
+**Searching the archive from inside a run.** The agent has a `session_search` tool with four
 shapes: `query` alone searches *every* session in the profile and names the ones that matched
-(with ids, ages and the row each hit is on), `query` with `session` narrows it to one, and
-`around_message_id` reads the window around a `[#N]` ref that a compiled handoff cites. So a
+(with ids, ages and the row each hit is on), `query` with `session` narrows it to one,
+`around_message_id` reads the window around a `[#N]` ref that a compiled handoff cites, and
+`before_message_id` reads the page of rows *before* a row. So a
 conversation can answer "what did we decide about the deploy key" from an archive it never had in
 context — and the [recall hook](#memory-across-sessions-recall-sessions) usually puts the answer
 in front of it before it needs to ask.
+
+**Walking backwards through a session.** The newest rows are where a conversation is left, and each
+page names the page behind it (`older rows: before_message_id=N`), so history reads one screen at a
+time without a query — the shape a person uses a scroll wheel for. A page that reaches the first row
+says so rather than offering a page above it.
 
 **Every session has a name.** Two stages, and the order is the point.
 

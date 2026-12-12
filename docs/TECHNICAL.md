@@ -3701,6 +3701,13 @@ a `session_search` call, and the `tool` row whose `tool_call_id` names it), skip
 against the limit, and a page that held nothing but them widens the read rather than answering "no
 match" about a transcript that matches.
 
+A read is paged, not one answer: `before_message_id` reads the `limit` rows immediately before a
+row, exclusive, and the heading of every page names the row the next page starts from
+(`before_message_id=<seq of the first row shown>`). `seq` is dense within a session, so a row number
+is a position and the store needs no cursor column. The newest-rows shape names the page behind it
+for the same reason — the place a conversation is left is where walking back begins — and a page
+that lands on the first row answers `nothing older than #N` rather than an empty window.
+
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
 `- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question
