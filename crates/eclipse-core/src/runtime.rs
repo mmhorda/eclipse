@@ -862,6 +862,16 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `#1725`: the same rule for the browser — an empty `[browser] url` is a build with no browser.
+    // The five tools share one policy key (`[tools] browser`) because driving a browser is one
+    // capability; a screenshot is kept in the attachments store every other picture goes through.
+    crate::tools_browser::Browser::register(
+        &mut registry,
+        cfg,
+        cfg.attachments_dir(env)
+            .map(|dir| (dir, cfg.attachments.max_total_bytes)),
+        problems,
+    );
     // `#1190`: a picture the run produced or fetched is something the agent can look at. It reads
     // a file, confined like `read_file`, and asks wherever reading asks.
     crate::tools_image::register(&mut registry, read_roots.clone(), cfg.tools.read_file);
@@ -935,6 +945,18 @@ fn base_registry(
             crate::config::Policy::Allow,
         );
     }
+
+    // `#1729`: the program's own documentation and source, answered with a citation that `check`
+    // then verifies. It reads two fixed places — `<config>/docs` and the checkout `install.json`
+    // records — so there is nothing to gate and no `Policy` key: `allow`, on the same argument
+    // `session_search` and `skill_view` are `allow` (decision 22 in `docs/TODO.md`).
+    registry.register(
+        Arc::new(crate::tools_docs::Docs::for_install(
+            env,
+            cfg.tools.max_output_bytes,
+        )),
+        crate::config::Policy::Allow,
+    );
 
     // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
     // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
@@ -1019,6 +1041,12 @@ const OWN_TOOLS: &[&str] = &[
     "memory",
     "session_search",
     "plan",
+    "docs",
+    crate::tools_browser::NAVIGATE,
+    crate::tools_browser::CLICK,
+    crate::tools_browser::TYPE,
+    crate::tools_browser::READ,
+    crate::tools_browser::SCREENSHOT,
     "cronjob_manage",
     "skill_view",
     "skill_manage",

@@ -720,6 +720,10 @@ pub fn about(path: &str) -> &'static str {
         ("search.safesearch", "Safesearch: 0 off, 1 moderate, 2 strict"),
         ("search.time_range", "Restrict results to `day`, `week`, `month` or `year`; empty = any time"),
         ("search.timeout_secs", "Timeout in seconds for one `web_search` request; error names `[search] url` when it fires"),
+        // [browser]
+        ("browser.url", "DevTools endpoint of the browser the five `browser_*` tools drive, e.g. `http://localhost:9222`; empty means there are none"),
+        ("browser.token", "Bearer token sent to that endpoint (prefer `ECLIPSE_BROWSER_TOKEN` in `.env`); empty sends no `Authorization` header"),
+        ("browser.timeout_secs", "Seconds one browser command, handshake or page load may take before it gives up and names the address"),
         // [sessions]
         ("sessions.auto_prune", "Apply retention limits on CLI startup (skips if >10 sessions would go; web never prunes)"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
@@ -764,6 +768,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.rewrite_guard_bytes", "Size in bytes above which `write_file` needs `force` to overwrite an existing file; 0 = off"),
         ("tools.script", "Policy (`allow`/`ask`/`deny`) to run scripts from the scripts dir (`list` skips `ask`); `ask` prompts in CLI/web, refuses unattended"),
         ("tools.search", "Policy (`allow`/`ask`/`deny`) to query SearXNG (`web_search`); `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.browser", "Policy (`allow`/`ask`/`deny`) for all five browser tools; one key because driving a browser is one capability"),
         ("tools.search_files", "Policy (`allow`/`ask`/`deny`) to walk and search workspace files; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.shell", "Policy (`allow`/`ask`/`deny`) to run host commands; `ask` prompts in CLI/web per `shell_ask` and refuses unattended"),
         ("tools.shell_allowlist", "Program names `shell` may exec directly (no shell/pipes; unlisted refused); `[]` = disabled"),
@@ -846,6 +851,10 @@ pub fn section_about(section: &str) -> Option<&'static str> {
         "search" => Some(
             "Optional SearXNG instance backing `web_search`; leave `url` empty to omit the \
              search tool entirely.",
+        ),
+        "browser" => Some(
+            "The browsing container the five `browser_*` tools drive over its DevTools port: \
+             nothing is bundled or installed, and an empty `url` omits every one of them.",
         ),
         "flares" => Some(
             "Parallel fan-out budgets and route limits for `flares` runs; set up your provider \

@@ -2685,6 +2685,101 @@ fn setup_writes_ollama_cloud_even_when_the_probe_cannot_answer() {
     assert!(text.contains("profile = \"ollama-cloud\""), "{text}");
 }
 
+/// `#1726`: the answers the wizard's probes got are written down, so `config check` can say later
+/// that the file and the machine have drifted apart — which nothing could say while they lived only
+/// in one run's scrollback.
+#[test]
+fn setup_records_what_each_probe_answered_and_config_check_names_the_drift() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "hello", 1);
+
+    // provider preset, url, key (none), model 1, profile 1, tools 1, search (none), audio (none),
+    // dashboard n; the second endpoint is EOF.
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\nn\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let record = home.path().join(".eclipse/state/setup.json");
+    let text = std::fs::read_to_string(&record).expect("setup writes the record");
+    assert!(
+        text.contains("\"connection\":\"provider\""),
+        "the provider is one of the recorded connections: {text}"
+    );
+    assert!(
+        text.contains(&format!("\"url\":\"{base}\"")),
+        "the address that was probed, not the file's later spelling: {text}"
+    );
+    assert!(text.contains("\"answered\":true"), "{text}");
+
+    // The file moves on — a hand edit, or a later `config set` — and the record is now stale.
+    let cfg = home.path().join(".eclipse/config.toml");
+    let edited = std::fs::read_to_string(&cfg).unwrap().replace(
+        &format!("base_url = \"{base}\""),
+        "base_url = \"http://127.0.0.1:1/v1\"",
+    );
+    std::fs::write(&cfg, edited).unwrap();
+
+    let check = run(home.path(), &["config", "check"]);
+    let said = stdout(&check);
+    assert!(
+        check.status.success(),
+        "a moved address is not a failure: {said}"
+    );
+    assert!(
+        said.contains(&format!("setup recorded {base} on ")),
+        "the record is quoted with its day: {said}"
+    );
+    assert!(
+        said.contains("the config now says http://127.0.0.1:1/v1"),
+        "and against what the file says now: {said}"
+    );
+}
+
+/// `#1726`: a provider that did not answer is recorded with the reason, and `config check` warns
+/// about it rather than leaving the install to find out mid-turn — the wizard writes the address
+/// anyway, so this is the one failing probe a person has to be able to see again.
+#[test]
+fn setup_records_a_provider_that_did_not_answer_and_config_check_warns_about_it() {
+    let home = tempfile::tempdir().unwrap();
+    // Nothing listens on port 9: the probe is refused at once rather than timing out.
+    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\nn\n";
+    let out = run_with_env_stdin(
+        home.path(),
+        &[("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")],
+        &["setup"],
+        answers,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("could not list models"),
+        "said out loud at setup time: {out:?}"
+    );
+
+    let record = std::fs::read_to_string(home.path().join(".eclipse/state/setup.json")).unwrap();
+    assert!(record.contains("\"answered\":false"), "{record}");
+    assert!(
+        record.contains("\"detail\":\""),
+        "the reason is kept, not just the verdict: {record}"
+    );
+
+    let check = run(home.path(), &["config", "check"]);
+    let said = stdout(&check);
+    assert!(
+        said.contains("warn:"),
+        "the provider is the loud one: {said}"
+    );
+    assert!(
+        said.contains("setup recorded http://127.0.0.1:9/v1 on ")
+            && said.contains("as not answering"),
+        "{said}"
+    );
+    assert!(
+        said.contains("eclipse setup` again"),
+        "and it names what re-records it: {said}"
+    );
+}
+
 /// `#641`: a config that still says `profile = "llamacpp"` loads, and `config check` names the new
 /// word without failing — a rename that breaks every existing config is a rename nobody installs
 /// twice.
@@ -3732,6 +3827,9 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
         // `#657`: the one built-in with no policy key in the file — it writes one row in the
         // session store and nothing else, so it is registered `allow` and always offered.
         "plan allow builtin yes",
+        // `#1729`: the second, for the same reason — it reads the manual that ships beside the
+        // config and the checkout the install marker records, and writes nothing at all.
+        "docs allow builtin yes",
     ] {
         assert!(flat(&listed).contains(row), "{row} missing from:\n{listed}");
     }
@@ -3743,10 +3841,10 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
     // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question`, `#1190` added `view_image` and `#1620` added `diagnostics`, so every count here
-    // moved by one each time.
+    // `question`, `#1190` added `view_image`, `#1620` added `diagnostics` and `#1729` added `docs`,
+    // so every count here moved by one each time.
     // `shell` is disabled in this config and so is not in the offered set.
-    assert!(listed.contains("20 offered to the model"), "{listed}");
+    assert!(listed.contains("21 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -3804,9 +3902,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Twenty built-ins, of which one is deferred, plus the three that reach it.
+    // Twenty-one built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("23 tools, 22 offered to the model"),
+        listed.contains("24 tools, 23 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -3822,9 +3920,10 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
     // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question`, `#1190` added `view_image` and `#1620` added `diagnostics`; every count here moved
-    // by one each time, and with nothing deferred there is no bridge to add three more.
-    assert!(listed.contains("20 offered to the model"), "{listed}");
+    // `question`, `#1190` added `view_image`, `#1620` added `diagnostics` and `#1729` added `docs`;
+    // every count here moved by one each time, and with nothing deferred there is no bridge to add
+    // three more.
+    assert!(listed.contains("21 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.
@@ -8594,12 +8693,24 @@ fn config_docs_writes_a_self_contained_page_beside_the_config() {
         assert!(html.contains(key), "the manual names `{key}`");
     }
     // Self-contained: a page that fetches a font or a script is a page that breaks offline, and
-    // this is the documentation for a tool that runs offline.
+    // this is the documentation for a tool that runs offline. What has to be absent is a
+    // *reference* — `src=`, `href=`, an `@import` — not the four letters `http`: a key's
+    // description may name an example address (`[browser] url` does, because "the DevTools port"
+    // is not a thing anybody can type), and the page prints that as text, which fetches nothing.
     assert!(!html.contains("<script"), "no scripts: {html:.2000}");
-    assert!(
-        !html.contains("http://") && !html.contains("https://"),
-        "no remote assets"
-    );
+    for reference in [
+        "src=\"http",
+        "src='http",
+        "href=\"http",
+        "href='http",
+        "@import",
+        "url(http",
+    ] {
+        assert!(
+            !html.contains(reference),
+            "the page pulls in a remote asset: {reference}"
+        );
+    }
     assert!(html.starts_with("<!doctype html>"), "{html:.200}");
     // The text twin, for the reader that is not a person. Same rows, no markup: an agent that has
     // to answer "what does this key accept" should not be stripping tags to find out.

@@ -362,6 +362,12 @@ says so if the server does not answer right now (it saves the config anyway: a s
 not started yet is not a reason to refuse). It never starts a server and never prints a secret
 back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug report.
 
+**It also writes down what each probe answered.** Which address was asked, the day it was asked,
+whether it answered and — when nothing did — why: `state/setup.json`, one entry per connection. That
+record is what lets `eclipse config check` say later that the file and the machines have drifted
+apart, in its own words and with the day it is from, so a SearXNG that was down the afternoon you
+set up is a line you can read rather than a failure you rediscover mid-task.
+
 If you answer nothing at all (Ctrl-D, or a script that runs out of input), it writes nothing —
 a half-written config would be worse than none.
 
@@ -956,10 +962,16 @@ as argv with a literal `$FILE`:
 
 With no `format` key, a small table decides by extension — `rustfmt` for `.rs`, `prettier` then
 `biome` for JS/TS/JSON/CSS/Markdown/YAML/HTML, `clang-format` for C and C++, `ruff` for Python,
-`gofmt` for Go — and **only when your project shows it wants one**: a `Cargo.toml` above the file, a
-`prettier` dependency or config file, a `biome.json`, a `.clang-format`, a Ruff config or
-`[tool.ruff]`, a `go.mod`. A project that never opted into a formatter never has to opt out: you get
-`no formatter for .md`, which is the whole answer, and nothing is ever installed for you.
+`gofmt` for Go, `rubocop` for Ruby, `php-cs-fixer` for PHP, `ktlint` for Kotlin — and **only when
+your project shows it wants one**: a `Cargo.toml` above the file, a `prettier` dependency or config
+file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`, `rubocop` in the
+`Gemfile` or a `.rubocop.yml`, `friendsofphp/php-cs-fixer` in `composer.json` or a
+`.php-cs-fixer(.dist).php`, a `build.gradle`/`build.gradle.kts` that applies the ktlint plugin. A
+manifest that merely exists is not a declaration: most Ruby and PHP projects have a `Gemfile` or a
+`composer.json` and no opinion about formatting, so the file has to *name* the formatter — or be
+the formatter's own config, which says it by existing. A project that never opted into a formatter
+never has to opt out: you get `no formatter for .md`, which is the whole answer, and nothing is ever
+installed for you.
 
 `"format": []` in a recipe says *not this project*, and beats the table. `[tools] format = "off"` is
 the blunt switch: nothing formats, anywhere. `[tools] shell = "deny"` also stops it, because a
@@ -1002,6 +1014,23 @@ Two things it cannot see, both worth knowing before you trust it: a key set to n
 (`stop = []`) is invisible to the comparison and is reported, so remove the line rather than empty
 it; and inside `[hooks.<name>]` the keys belong to the hook, so `hooks` validates those itself and
 this check says nothing about them.
+
+**The other thing it compares is time.** `eclipse setup` writes down what each of its probes was
+told — the model server, SearXNG, the transcription endpoint, a second named machine — into
+`state/setup.json`, and `config check` reads that record against the file:
+
+```
+$ eclipse config check
+note: setup recorded http://127.0.0.1:8080/v1 on 2026-12-12; the config now says http://127.0.0.1:9000/v1
+  fix: run `eclipse setup` again to record what it now points at — or leave it, if moving it was the point
+```
+
+A moved address is a note: the record is stale, and the file is the thing that runs. A provider the
+wizard recorded as **not answering** while the file still points at it is the one warning, because
+every turn needs it — the line quotes the reason it gave and the day it was asked, and says that
+nothing has re-checked since. `eclipse doctor` shows the same rows. Nothing here probes: this is
+the record against the file, and the run itself is the authority on whether a machine answers now.
+An install set up with `config init` has no record and sees none of this.
 
 ### Terminal and dashboard settings
 
@@ -3784,12 +3813,13 @@ The model can call:
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
 | `plan` | always | The steps of the job in hand: what is left, in what order, and which one is being done. Omit `items` to read the list back. It writes one row in the session's own store — no file, no network, no process — so it has no key in `[tools]` and never asks (see [A plan the session keeps](#a-plan-the-session-keeps)). |
+| `docs` | always | Answer "how does X work here" from Eclipse's own documentation and source, with a `path:line` citation, and check a citation before the answer is stated (see [The program's own docs](#the-programs-own-docs-docs)). Same two facts as `plan` — it reads, it writes nothing — so no key, no approval. |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking. `plan` is the one
-built-in with no key at all: it writes a row in the store the session already owns, so a gate
-would have nothing to refuse — and a preset that forgot to allow it would silently break the
-list the model keeps.
+only if the front-end approver says yes; `allow` runs it without asking. `plan` and `docs` are the
+built-ins with no key at all: `plan` writes a row in the store the session already owns and `docs`
+reads the manual that ships beside the config, so a gate would have nothing to refuse — and a
+preset that forgot to allow either would silently break a list or a citation the model relies on.
 
 ### A plan the session keeps
 
@@ -3909,6 +3939,47 @@ crates/eclipse-cli/Cargo.toml
   does not follow symlinks. Files over 2 MiB and files that look binary are skipped, and the
   answer says how many were, so "no match" never means "no match in what I happened to read".
 
+### The program's own docs: `docs`
+
+Questions about Eclipse itself — how compaction divides the budget, where the formatter table lives,
+what `install.json` records — used to be answered from the model's memory of a document it may have
+read in another session, or invented. `docs` answers them from the tree, and hands back the citation
+so the answer can be checked:
+
+```
+docs {"query": "handoff budget 40%"}
+
+docs search "handoff budget 40%": 3 line(s) of 5 file(s) answer it
+
+docs/TECHNICAL.md:1204 · ## What a compaction writes
+  the log keeps 40% of the budget, and the prose the rest
+docs/USER.md:3312 · ### Compaction
+  the log gets 40% of the handoff, decided 2026-11-29
+```
+
+- **Three actions.** `search` (the default) finds the lines that carry the question's words and
+  prints each as `path:line` with the heading it sits under. `check` takes the citations an answer
+  will rest on and reads them. `index` says what this install can answer from at all.
+- **An answer the tree contradicts is flagged, not served.** `check` is given `{path, line, quote}`
+  rows — the words the answer relies on, copied from the tree — and answers `ok: 3 citation(s) hold
+  against the tree`, or `flagged: 1 of 3 citation(s) do not hold … do not state the part they
+  carry`. A quote that has moved is reported at the line that holds it (`those words are at line
+  141`), so a citation off by a rewrite is a correction rather than a dead end. `end_line` covers a
+  quote that spans a wrapped sentence. A citation given with no `quote` is read back (the line is
+  printed) and counted as `unchecked`, never as a pass.
+- **What it does not check.** The citation, not the conclusion. A quote that holds at its line is a
+  sentence the tree does not contradict; whether the mechanism you were told about follows from it
+  is still the reader's judgement. Nothing here is a second opinion about the code.
+- **Two halves, from two places.** The prose is what this install ships: `~/.eclipse/docs/` — the
+  settings manual `config docs` writes, and the markdown when it is there — plus the checkout's
+  `docs/`. The source is `crates/**/*.rs` under the checkout `install.json` records. A release
+  install has no checkout, so the source half is empty and `index` says so in one sentence rather
+  than answering from a tree it does not have. `eclipse doctor` prints the same two halves in one
+  row, and warns when a recorded checkout has moved away.
+- **No key.** It reads two fixed places, one of them named by a file the installer writes, so there
+  is no `[tools] docs` to set: a gate with no answer worth asking for is the same argument `plan`
+  rests on.
+
 ### Searching the web
 
 `fetch` needs a URL you already have. `web_search` finds one, by asking a SearXNG instance — one
@@ -3950,6 +4021,79 @@ overriding the section for that call.
 - **`[tools] search` is the policy**, default `ask` like `fetch` — it is a request the model
   decided to make. With `url` empty the tool is not registered at all: not offered, not
   described, and a call naming it is refused.
+
+### Driving a browser: the five `browser_*` tools
+
+`fetch` reads HTML as text, which is enough for a page that is served as a document and useless for
+one a script builds, or one behind a login. The browser tools drive a browser **you already run** —
+a `browserless` container, a headless Chrome started with `--remote-debugging-port`, anything that
+speaks Chrome's DevTools protocol:
+
+```toml
+[browser]
+url = "http://192.168.1.120:9222"        # empty = there is no browser tool at all
+token = "${ECLIPSE_BROWSER_TOKEN:-}"    # empty = no Authorization header
+timeout_secs = 30                       # one command, one handshake, one page load
+```
+
+Nothing is bundled and nothing is installed: this is a client for an endpoint, the same shape
+`[search]` and the `[audio]` routes have. An empty `url` is a build whose model is never told a
+browser exists — not five tools whose every call fails.
+
+```
+browser_navigate {"url": "https://news.example.com"}
+  https://news.example.com/today
+  The Daily Thing
+
+browser_read {"selector": "article"}
+  …
+
+browser_click {"selector": "button[type=submit]"}
+  clicked <button> "Sign in"
+    now at https://news.example.com/feed
+
+browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
+  typed 15 character(s) into <input> "#email" and submitted with the form
+    now at https://news.example.com/feed
+```
+
+- **`browser_navigate`** goes somewhere, waits for the load, and reports the address and title it
+  landed on. A page that has not settled in `timeout_secs` says so instead of waiting forever, and
+  `browser_read` then shows what has arrived.
+- **`browser_click`** presses the element a CSS selector names, after scrolling it into view, and
+  tells you what it pressed — the tag and the element's own text — and where the page is afterwards.
+  A selector that matches nothing is an error naming the selector *and* what the page is showing, so
+  "the button is called something else" is a one-call discovery rather than a silent no-op.
+- **`browser_type`** fills a field the way a person does: focus, set the value through the element's
+  own setter, then fire `input` and `change`. That last part is why it works on a page built with a
+  framework — the handlers that make the form submittable actually run. `submit: true` presses the
+  form's own submit button, or sends Enter when there is no form.
+- **`browser_read`** gives the text the page renders, with the address and title above it —
+  `selector` narrows it to one element, `format: "html"` gives that element's markup instead. This
+  is what `fetch` cannot do: read a page that exists only after JavaScript has run.
+- **`browser_screenshot`** takes a PNG, of the viewport or (with `full_page`) the whole scrollable
+  page. It rides the same path as every other picture: kept in the attachments store under the
+  session, attached to the result, under the same 2 MiB ceiling `view_image` enforces. A later turn
+  can look at it again by the path the answer names.
+
+- **`[tools] browser` is the policy** — one key for all five, default `ask` like `fetch` and
+  `search`. A browser is one capability; a person choosing here is deciding whether an agent may
+  drive the browser they are logged into, and `type` allowed with `click` denied would be a browser
+  that cannot log in. `deny` removes all five.
+- **`eclipse config check` asks it whether it answers.** Every other line in that report compares
+  the file against what the build knows; whether a container answers is not in any file, so this one
+  is dialled, with the same `timeout_secs`, and a `warn` naming the address when it does not. Under
+  `--strict` that is a non-zero exit. `eclipse doctor` names the address and stays instant — it
+  never opens a socket.
+- **The address you configure is the one used.** A container prints its debugging socket as
+  `ws://localhost:9222/…` or `ws://<container-name>:9222/…`, which is right about the container and
+  wrong about the LAN. So the *path* comes from the browser and the *host* from `[browser] url`.
+  `http` and `https` both work; `https://` upgrades the socket to `wss://`, so a container behind
+  your own reverse proxy with a real certificate is fine.
+- **Every call opens its own connection.** Nothing is held between calls: a navigate and a read are
+  two handshakes, which on a LAN is milliseconds, and in exchange there is no socket to leak and no
+  lock between two runs that touch the same container. The *page* persists, because the browser keeps
+  its tab — a call attaches to whichever page is open, and opens one if the browser has none.
 
 ### Audio: transcribing and speaking
 
@@ -4412,11 +4556,17 @@ an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Dec
 **bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
 section renders no button and no pane, so nothing changes for someone who has none.
 
-**Reading one** reuses its conversation: `POST /api/bots/<name>/open` returns the id of the
-conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
+**Reading one** reuses a conversation it already has: `POST /api/bots/<name>/open` returns the id of
+a conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
 create one (`#1494`) — a bot that has not spoken yet answers "no conversation yet", because the row
 would be empty and nobody would ever talk in it. A conversation starts on the bot's own lane, at its
 first message there.
+
+**Which conversation** the tab opens is the bot's most recent one (`#1672`): a chat keeps a
+conversation of its own, so a bot addressed from two Telegram chats has two rows, and `open` answers
+the live `bot:<name>` row written to last — whichever chat that was. The tab is a view onto the newest
+conversation, not a place a bot keeps one; `/new` files the conversation *that chat* is on, which is
+the row the tab shows when that chat is the latest to speak.
 
 Whichever front you read it in, **the front answers**: the dashboard's turn in that transcript runs
 on the dashboard's agent with the dashboard's instructions, memory and skills, and the row's
@@ -4883,13 +5033,39 @@ warns once: continuing will answer that call with the placeholder
 `interrupted before the tool finished`, which the model will then see in its own history. The
 alternative — silence — leaves the model reading a stranger's answer as its own.
 
-**Searching the archive from inside a run.** The agent has a `session_search` tool with three
+**Searching the archive from inside a run.** The agent has a `session_search` tool with four
 shapes: `query` alone searches *every* session in the profile and names the ones that matched
-(with ids, ages and the row each hit is on), `query` with `session` narrows it to one, and
-`around_message_id` reads the window around a `[#N]` ref that a compiled handoff cites. So a
+(with ids, ages and the row each hit is on), `query` with `session` narrows it to one,
+`around_message_id` reads the window around a `[#N]` ref that a compiled handoff cites, and
+`before_message_id` reads the page of rows *before* a row. So a
 conversation can answer "what did we decide about the deploy key" from an archive it never had in
 context — and the [recall hook](#memory-across-sessions-recall-sessions) usually puts the answer
 in front of it before it needs to ask.
+
+**Walking backwards through a session.** The newest rows are where a conversation is left, and each
+page names the page behind it (`older rows: before_message_id=N`), so history reads one screen at a
+time without a query — the shape a person uses a scroll wheel for. A page that reaches the first row
+says so rather than offering a page above it.
+
+**A read is as long as the transcript makes it worth.** Reading around a `[#N]` ref used to mean
+eight rows either way whatever they held — nine lines of `ok` in a quiet stretch, and a busy stretch
+cut in half for the same eight kilobytes. The window starts at four rows either side and grows while
+the read's budget has room, so the quiet half of a session comes back whole. A `window` you name
+yourself is read exactly: an explicit number, not a hint.
+
+**Your own conversations rank above the machinery.** A bot's lane, a flare worker and the child a
+`delegate` call ran write into the same archive, and a search covers them when `children` asks for
+them. They are never hidden — a hit in one is still findable by naming its session — but they cannot
+fill the list: rows from your own conversations come first and the automation's follow, newest
+first inside each group. A bot that says a word forty times costs one row, not the page, and the
+header says how many matches were read rather than how many fitted.
+
+**One conversation, one budget of three rows.** The three rows are the *conversation's*, not the
+session's: the child a `delegate` call ran is the parent's work and the workers of one flare run are
+one job, so a parent and the children it started cannot each spend three rows describing the same
+exchange. The parent's own rows are the ones the budget is spent on, and a child is still readable in
+full by naming it. Nothing is merged or hidden on disk — only the archive listing ranks this way, and
+`sessions search` on the command line still answers per row.
 
 **Every session has a name.** Two stages, and the order is the point.
 

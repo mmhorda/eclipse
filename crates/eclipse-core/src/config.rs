@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 26;
+pub const CONFIG_VERSION: u32 = 27;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1057,6 +1057,16 @@ pub struct ToolsConfig {
     /// The `web_search` tool: ask a SearXNG instance. `ask` by default, like `fetch` — it is a
     /// request to the network that the model, not the person, decided to make.
     pub search: Policy,
+    /// The five browser tools (`#1725`): one key, not five.
+    ///
+    /// A browser is one capability, and the question a person is answering when they choose here
+    /// is whether an agent may drive the browser they are logged into — not whether "click" is
+    /// safer than "type". Five keys would be five ways to half-enable it: `type` allowed with
+    /// `click` denied is a browser that cannot log in, and one config line is one decision somebody
+    /// can actually make. `ask` by default for the reason `fetch` and `search` ask: a page the
+    /// model chose to open is a request the person did not type this turn. `deny` (or an empty
+    /// `[browser] url`) removes all five.
+    pub browser: Policy,
     /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
     /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
     /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
@@ -1238,6 +1248,9 @@ impl Default for ToolsConfig {
             // the same reason. An instance the user configured is still a request the user did
             // not type this turn.
             search: Policy::Ask,
+            // `#1725`: a browser is a request to the network on the model's initiative, like
+            // `fetch` and `search`. One key for the five tools: the capability is one thing.
+            browser: Policy::Ask,
             script: Policy::Ask,
             execute_code: Policy::Ask,
             // `#1639`: config-declared, because widening it is a config edit rather than a
@@ -1766,6 +1779,44 @@ impl Default for SearchConfig {
     }
 }
 
+/// `[browser]`: the browsing container five tools drive (`#1725`).
+///
+/// The shape is decision 23 in `docs/TODO.md`, and it is the same decision `[search]` and `[audio]`
+/// already carry: a client for something the operator runs, never a bundled engine. Nothing is
+/// installed, nothing is downloaded, and an empty `url` is a build whose model is never told a
+/// browser exists — not a tool whose every call fails.
+///
+/// The address is a **DevTools** endpoint (`http://host:9222`), the one a `browserless` container
+/// publishes and a headless Chrome is started with (`--remote-debugging-port`). It is read as
+/// `http(s)`, and the socket is derived from it: the browser's own `/json/version` names a
+/// `webSocketDebuggerUrl`, but a container prints that with *its* idea of its hostname (`localhost`,
+/// a container name), which is right about the container and wrong about the LAN. So the path comes
+/// from the browser and the host from this key — the address the operator proved works.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    /// `http://host:port` of the browser's DevTools endpoint. Empty = no browser tools at all.
+    pub url: String,
+    /// A bearer token, when the container wants one; sent on the probe and on the socket
+    /// handshake. Ships as `${ECLIPSE_BROWSER_TOKEN:-}`, so the value lives in `.env`. Empty = no
+    /// `Authorization` header, which is what a container on a trusted LAN needs.
+    pub token: String,
+    /// Ceiling on one command's answer, on the socket handshake, and on the wait for a page to
+    /// load. A LAN container answers in milliseconds; this is for the one that does not, and every
+    /// timeout names the number and the address it gave up on.
+    pub timeout_secs: u64,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
 /// `[attachments]`: where the pictures someone attaches are kept (`#499`).
 ///
 /// A picture has two facts that used to conflict — the original file, and a small payload the wire
@@ -1874,6 +1925,10 @@ pub struct Config {
     /// `[search]`: the SearXNG instance `web_search` asks. Empty `url` means there is no search
     /// tool at all — not a tool that fails, a tool the model is never told about.
     pub search: SearchConfig,
+    /// `[browser]`: the DevTools endpoint five browser tools drive (`#1725`). Same rule as
+    /// `[search]`: an empty `url` is a build with no browser at all.
+    #[serde(default)]
+    pub browser: BrowserConfig,
     pub sessions: SessionsConfig,
     pub attachments: AttachmentsConfig,
     /// `[checkpoints]`: the shadow-git snapshots taken before the agent edits a file.
@@ -3975,6 +4030,9 @@ const SHIPPED_SPELLING: &[(&str, &str, &str)] = &[
     ("agent", "output_schema", ""),
     ("web", "auth_token", "${ECLIPSE_WEB_AUTH_TOKEN:-}"),
     ("web", "default_profile", ""),
+    // `#1725`: a container that wants a token gets it from `.env`, like every other secret, so the
+    // shipped line names the variable and holds no value.
+    ("browser", "token", "${ECLIPSE_BROWSER_TOKEN:-}"),
     ("update", "remote", ""),
     ("update", "releases", ""),
     // Not a placeholder: the struct default is `allow`, and the shipped file has asked since the
@@ -3998,6 +4056,7 @@ const SECTION_ORDER: &[&str] = &[
     "lsp",
     "checkpoints",
     "search",
+    "browser",
     "flares",
     "sessions",
     "attachments",
@@ -4141,6 +4200,7 @@ pub const ENV_TEMPLATE: &[&str] = &[
     "ECLIPSE_ROUTE",
     "OPENAI_API_KEY",
     "ECLIPSE_WEB_AUTH_TOKEN",
+    "ECLIPSE_BROWSER_TOKEN",
     "ECLIPSE_WEB_USER",
     "ECLIPSE_WEB_PASSWORD_HASH",
 ];
@@ -4158,6 +4218,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_ROUTE", "Pin one named route and never fall back from it, the same as `--route`"),
     ("OPENAI_API_KEY", "The variable the shipped `provider.api_key` line refers to; any name works, this one is the convention"),
     ("ECLIPSE_WEB_AUTH_TOKEN", "The dashboard's bearer token, generated by `config init`; the dashboard refuses to start without it"),
+    ("ECLIPSE_BROWSER_TOKEN", "The token a browser container wants, resolved by `[browser] token`; empty means the endpoint is asked without an `Authorization` header"),
     ("ECLIPSE_MAINTENANCE_VERB", "Set by a detached `/restart` or `/upgrade` unit: which verb it is running, so the gateway that comes up can say it is back (`#1612`, `#1613`)"),
     ("ECLIPSE_MAINTENANCE_FRONT", "Set by a detached maintenance unit: the interface that asked (tui, repl, web, telegram), so the line goes back to the right place"),
     ("ECLIPSE_MAINTENANCE_CHAT", "Set by a detached maintenance unit: the chat to answer, when a chat asked"),

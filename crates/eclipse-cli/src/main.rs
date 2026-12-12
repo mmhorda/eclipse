@@ -3590,7 +3590,13 @@ fn config_text_or_empty(path: &std::path::Path) -> Result<String> {
 /// silence is how a typo lives for a year, so it gets said, once, on request. `--strict` is for a
 /// script that wants the exit code. Nothing here is a parse error: a config that does not load is
 /// already reported by the load itself, with the file and the key.
-fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool) -> Result<i32> {
+async fn check_config(
+    cfg: &Config,
+    cli: &Cli,
+    style: &Style,
+    strict: bool,
+    json: bool,
+) -> Result<i32> {
     // Which profile is in force, first: the key walk below says whether the file is read, and this
     // says what it will do.
     let report = provider_report::report(cfg);
@@ -3717,6 +3723,18 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // the list stands and the file is never bricked over one line — but a person who wrote
     // `skill_manage` there believes a script may call it, so the sentence says why it may not.
     let compose_dropped = eclipse_core::tools_compose::Compose::resolve(&cfg.tools.compose).1;
+    // `#1726`: what `setup` recorded against what the file says now. Local and instant — this is a
+    // comparison, not a second probe, and an install that used `config init` has no record at all.
+    let setup_drift = eclipse_core::setup_record::drift_for(cfg, &process_env);
+    // `#1725`: the one connection here that is **asked** rather than compared. Everything else in
+    // this report reads the file against what the build knows; whether a browser container answers
+    // is not in any file, and a `[browser] url` that moved is discovered here rather than in the
+    // middle of a task. `doctor` stays instant and names the address; this is where it is dialled.
+    let browser = if cfg.browser.url.trim().is_empty() {
+        None
+    } else {
+        Some(eclipse_core::tools_browser::probe(&cfg.browser).await)
+    };
     let nothing_to_report = found.is_empty() && compose_dropped.is_empty();
     if json {
         let mut rows: Vec<serde_json::Value> = found
@@ -3756,6 +3774,31 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 "key": "aux",
                 "value": aux,
                 "hint": "approver, title and judge all name a route, so nothing falls back to aux",
+            }));
+        }
+        for drift in &setup_drift {
+            rows.push(serde_json::json!({
+                "kind": "setup-drift",
+                "connection": drift.connection,
+                "level": match drift.severity {
+                    eclipse_core::setup_record::Severity::Warn => "warn",
+                    eclipse_core::setup_record::Severity::Note => "note",
+                },
+                "detail": drift.detail,
+                "fix": drift.fix,
+            }));
+        }
+        if let Some(result) = &browser {
+            let (reachable, detail) = match result {
+                Ok(said) => (true, said.clone()),
+                Err(why) => (false, why.clone()),
+            };
+            rows.push(serde_json::json!({
+                "kind": "browser-endpoint",
+                "table": "browser",
+                "key": "url",
+                "reachable": reachable,
+                "detail": detail,
             }));
         }
         println!("{}", serde_json::Value::Array(rows));
@@ -3823,12 +3866,46 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 style.dim("note:")
             );
         }
+        // `#1726`: the record `setup` wrote against the file as it is now. Said here, before the
+        // first turn rather than as a failure in the middle of one.
+        for drift in &setup_drift {
+            let label = match drift.severity {
+                eclipse_core::setup_record::Severity::Warn => style.yellow("warn:"),
+                eclipse_core::setup_record::Severity::Note => style.dim("note:"),
+            };
+            println!("{label} {}", drift.detail);
+            if let Some(fix) = &drift.fix {
+                println!("  {} {fix}", style.dim("fix:"));
+            }
+        }
+        // `#1725`: the browser, answered rather than described. A container that is down is a
+        // `warn`, not a failure — the rest of the config stands — but `--strict` counts it, because
+        // a script that asked for a strict check asked about this too.
+        if let Some(result) = &browser {
+            match result {
+                Ok(said) => println!("{} browser: {said} answers", style.dim("ok:")),
+                Err(why) => {
+                    println!("{} browser: {why}", style.yellow("warn:"));
+                    println!(
+                        "  {} point `[browser] url` at a reachable DevTools port, or empty it to \
+                         remove the five browser tools",
+                        style.dim("fix:")
+                    );
+                }
+            }
+        }
     }
 
     Ok(
-        // `config check --strict` fails on any of the three: a key nothing reads, a cloud route
-        // with no token (`#642`), or an audio route that cannot work (`#648`).
-        if strict && !(found.is_empty() && key_warnings.is_empty() && audio_warnings.is_empty()) {
+        // `config check --strict` fails on any of these: a key nothing reads, a cloud route
+        // with no token (`#642`), an audio route that cannot work (`#648`), or a browser endpoint
+        // that does not answer (`#1725`).
+        if strict
+            && !(found.is_empty()
+                && key_warnings.is_empty()
+                && audio_warnings.is_empty()
+                && !matches!(browser, Some(Err(_))))
+        {
             1
         } else {
             0
@@ -4700,7 +4777,7 @@ async fn real_main() -> Result<()> {
             }
             ConfigCmd::Check { strict, json } => {
                 let cfg = load_config(&cli)?;
-                let code = check_config(&cfg, &cli, &style, *strict, *json)?;
+                let code = check_config(&cfg, &cli, &style, *strict, *json).await?;
                 if code != 0 {
                     std::process::exit(code);
                 }

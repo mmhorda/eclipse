@@ -171,6 +171,12 @@ enum Needs {
     Ruff,
     /// A `go.mod` walking up.
     GoMod,
+    /// A `.rubocop.yml`/`.rubocop_todo.yml`, or a `Gemfile` naming the gem.
+    Rubocop,
+    /// A `php-cs-fixer` config file, or a `composer.json` naming the package.
+    PhpCsFixer,
+    /// A `build.gradle`/`build.gradle.kts` naming ktlint — the plugin is the evidence.
+    Ktlint,
 }
 
 /// The built-in table: the file extensions an entry claims, its argv, and what has to be true
@@ -210,6 +216,24 @@ const BUILTINS: &[(&[&str], &[&str], &str, Needs)] = &[
     ),
     (&[".py"], &["ruff", "format", "$FILE"], "ruff", Needs::Ruff),
     (&[".go"], &["gofmt", "-w", "$FILE"], "gofmt", Needs::GoMod),
+    (
+        &[".rb", ".rake"],
+        &["rubocop", "-a", FILE],
+        "rubocop",
+        Needs::Rubocop,
+    ),
+    (
+        &[".php"],
+        &["php-cs-fixer", "fix", FILE],
+        "php-cs-fixer",
+        Needs::PhpCsFixer,
+    ),
+    (
+        &[".kt", ".kts"],
+        &["ktlint", "-F", FILE],
+        "ktlint",
+        Needs::Ktlint,
+    ),
 ];
 
 /// The literal argument a file path replaces. An argv without it is a config error, not a command
@@ -388,8 +412,50 @@ fn met(needs: Needs, root: &Path, path: &Path) -> bool {
                     })
                     .unwrap_or(false)
         }),
+        // `#1727`: the same standard as `prettier`. A manifest that merely exists is not evidence —
+        // most Ruby and PHP projects have a `Gemfile` or a `composer.json` and no opinion about
+        // formatting — so the manifest has to *name* the formatter, and a config file the formatter
+        // owns is a declaration on its own.
+        Needs::Rubocop => dirs.iter().any(|dir| {
+            RUBOCOP_CONFIGS.iter().any(|name| dir.join(name).is_file())
+                || mentions(dir, "Gemfile", &["rubocop"])
+        }),
+        Needs::PhpCsFixer => dirs.iter().any(|dir| {
+            PHP_CS_FIXER_CONFIGS
+                .iter()
+                .any(|name| dir.join(name).is_file())
+                || mentions(dir, "composer.json", &["friendsofphp/php-cs-fixer"])
+        }),
+        // ktlint has no config file of its own: it is a Gradle plugin, and the build script that
+        // applies it is the only place a Kotlin project says so.
+        Needs::Ktlint => dirs.iter().any(|dir| {
+            mentions(dir, "build.gradle", &["ktlint"])
+                || mentions(dir, "build.gradle.kts", &["ktlint"])
+        }),
     }
 }
+
+/// Whether `dir/name` is a file that mentions any of `needles`.
+///
+/// Text, not a parser: two of the three manifests this reads (`composer.json`, `build.gradle.kts`)
+/// are not one format, and the question is only "does this project name the formatter". A file that
+/// is missing, unreadable or not UTF-8 answers no rather than failing the edit.
+fn mentions(dir: &Path, name: &str, needles: &[&str]) -> bool {
+    std::fs::read_to_string(dir.join(name))
+        .map(|text| needles.iter().any(|needle| text.contains(needle)))
+        .unwrap_or(false)
+}
+
+/// The files that are themselves a project saying "rubocop formats this tree".
+const RUBOCOP_CONFIGS: &[&str] = &[".rubocop.yml", ".rubocop_todo.yml"];
+
+/// The same for `php-cs-fixer`, whose config names itself — its manifest entry is the fallback.
+const PHP_CS_FIXER_CONFIGS: &[&str] = &[
+    ".php-cs-fixer.php",
+    ".php-cs-fixer.dist.php",
+    ".php_cs",
+    ".php_cs.dist",
+];
 
 /// The files that are themselves a project saying "prettier formats this tree".
 const PRETTIER_CONFIGS: &[&str] = &[
@@ -955,6 +1021,174 @@ mod tests {
             resolve(dir.path(), &recipe, &file).unwrap().get_program(),
             "gofmt"
         );
+    }
+
+    /// `#1727`: the same evidence standard as `prettier` — a manifest that merely exists is not a
+    /// declaration, so the `Gemfile` has to name the gem.
+    #[test]
+    fn rubocop_needs_a_rubocop_config_or_a_gemfile_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib/x.rb");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "def x(a)\nend\n").unwrap();
+        let recipe = recipe(None);
+
+        // A Gemfile with no opinion about formatting is not evidence.
+        fs::write(
+            dir.path().join("Gemfile"),
+            "source \"https://rubygems.org\"\ngem \"rails\"\n",
+        )
+        .unwrap();
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+
+        fs::write(
+            dir.path().join("Gemfile"),
+            "source \"https://rubygems.org\"\ngem \"rubocop\", require: false\n",
+        )
+        .unwrap();
+        let found = candidates(dir.path(), &recipe, &file);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "rubocop");
+        assert_eq!(found[0].argv[1], "-a", "safe autocorrect: {found:?}");
+
+        // And a config file of its own, with no Gemfile at all.
+        let bare = tempfile::tempdir().unwrap();
+        let file = bare.path().join("x.rb");
+        fs::write(&file, "def x(a)\nend\n").unwrap();
+        assert!(resolve(bare.path(), &recipe, &file).is_none());
+        fs::write(bare.path().join(".rubocop.yml"), "AllCops:\n").unwrap();
+        assert_eq!(
+            resolve(bare.path(), &recipe, &file).unwrap().get_program(),
+            "rubocop"
+        );
+    }
+
+    /// `#1727`: a `composer.json` names the package, or a config file names itself.
+    #[test]
+    fn php_cs_fixer_needs_its_config_file_or_a_composer_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/x.php");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "<?php\n$x=1;\n").unwrap();
+        let recipe = recipe(None);
+
+        fs::write(
+            dir.path().join("composer.json"),
+            "{\"require\": {\"php\": \">=8.1\"}}\n",
+        )
+        .unwrap();
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+
+        fs::write(
+            dir.path().join("composer.json"),
+            "{\"require-dev\": {\"friendsofphp/php-cs-fixer\": \"^3.0\"}}\n",
+        )
+        .unwrap();
+        let found = candidates(dir.path(), &recipe, &file);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "php-cs-fixer");
+        assert_eq!(found[0].argv[1], "fix", "{found:?}");
+
+        // A config file alone: it is the tool's own, so nothing else has to say so.
+        let bare = tempfile::tempdir().unwrap();
+        let file = bare.path().join("x.php");
+        fs::write(&file, "<?php\n$x=1;\n").unwrap();
+        assert!(resolve(bare.path(), &recipe, &file).is_none());
+        fs::write(bare.path().join(".php-cs-fixer.dist.php"), "<?php\n").unwrap();
+        assert_eq!(
+            resolve(bare.path(), &recipe, &file).unwrap().get_program(),
+            "php-cs-fixer"
+        );
+    }
+
+    /// `#1727`: ktlint is a Gradle plugin with no config file of its own, so the build script is
+    /// the only place a Kotlin project can say it wants it — and `.kts` is Kotlin like `.kt`.
+    #[test]
+    fn ktlint_needs_a_gradle_build_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src/main/kotlin/X.kt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fun main() {}\n").unwrap();
+        let recipe = recipe(None);
+
+        fs::write(
+            dir.path().join("build.gradle.kts"),
+            "plugins {\n    kotlin(\"jvm\") version \"2.0.0\"\n}\n",
+        )
+        .unwrap();
+        assert!(resolve(dir.path(), &recipe, &file).is_none());
+
+        fs::write(
+            dir.path().join("build.gradle.kts"),
+            "plugins {\n    id(\"org.jlleitschuh.gradle.ktlint\") version \"12.1.0\"\n}\n",
+        )
+        .unwrap();
+        let found = candidates(dir.path(), &recipe, &file);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "ktlint");
+        assert_eq!(found[0].argv[1], "-F", "{found:?}");
+
+        // A `.kts` build script is a Kotlin file the same entry claims.
+        let script = dir.path().join("settings.gradle.kts");
+        fs::write(&script, "rootProject.name = \"x\"\n").unwrap();
+        assert_eq!(
+            candidates(dir.path(), &recipe, &script).len(),
+            1,
+            "`.kts` is Kotlin"
+        );
+    }
+
+    /// The issue's other half: this is a comfort, never a new failure mode. Evidence present and
+    /// the binary absent is the sentence that already exists — `(rubocop could not be run; file left
+    /// as written)` — and the file keeps the bytes the model wrote.
+    ///
+    /// The program is swapped for a path that cannot exist because the test must not depend on
+    /// whether the box running it happens to have `rubocop` installed; the *name* is the real one,
+    /// so the sentence under test is the one a person would read.
+    #[tokio::test]
+    async fn a_project_that_opts_in_and_has_no_binary_installed_gets_a_sentence_not_an_error() {
+        for (name, evidence, body) in [
+            ("rubocop", ".rubocop.yml", "AllCops:\n"),
+            ("php-cs-fixer", ".php-cs-fixer.php", "<?php\n"),
+            (
+                "ktlint",
+                "build.gradle.kts",
+                "plugins {\n    id(\"ktlint\")\n}\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ext = match name {
+                "rubocop" => "rb",
+                "php-cs-fixer" => "php",
+                _ => "kt",
+            };
+            let file = dir.path().join(format!("x.{ext}"));
+            fs::write(dir.path().join(evidence), body).unwrap();
+            fs::write(&file, "the model's bytes\n").unwrap();
+
+            let found = candidates(dir.path(), &recipe(None), &file);
+            assert_eq!(found.len(), 1, "{name} opted in: {found:?}");
+            assert_eq!(found[0].name, name);
+
+            let mut missing = found[0].clone();
+            missing.argv[0] = "/nonexistent/never-installed".to_string();
+            let outcome = run(
+                dir.path(),
+                &recipe(None),
+                &file,
+                std::slice::from_ref(&missing),
+            )
+            .await;
+            assert!(
+                matches!(outcome, Outcome::Failed { code: None, .. }),
+                "{name} is not installed, which is not an error: {outcome:?}"
+            );
+            assert_eq!(
+                outcome.note().unwrap(),
+                format!("({name} could not be run; file left as written)")
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "the model's bytes\n");
+        }
     }
 
     /// The rule the issue states as a requirement: a project that never opted into a formatter

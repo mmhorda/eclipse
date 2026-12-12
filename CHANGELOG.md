@@ -6,6 +6,86 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.0] — 2026-12-12
+
+The last five asks on the roadmap, and the one auxiliary that was still missing. Two of them were
+`docs/TODO.md` items and three were the open list; the browser was the last thing on it. Nothing here
+is a repair of something shipped.
+
+This release **moves the config shape**, and it is the only mover: `[browser]` (three keys) and
+`[tools] browser` — the config shape goes to **27**. A browser is a connection a person configures
+and a capability they gate, so it is a section and a policy rather than a build-time feature; the
+block ships empty, which is why an install that does not want one sees no new tool and needs no
+migration beyond the stamp. Everything else in this release keeps 0.34.0's keys.
+
+### The formatter table, three languages short (`#1727`), and what the Bots tab opens (`#1733`)
+
+`rubocop -a`, `php-cs-fixer fix` and `ktlint -F` join the built-in formatter table, so a `write_file`
+in a Ruby, PHP or Kotlin project is formatted by the project's own tool instead of not at all. The
+evidence rule is the one `prettier` already passed and is now written down: the manifest has to name
+the formatter — `Gemfile` and `composer.json` are read for `rubocop` and `friendsofphp/php-cs-fixer`,
+`build.gradle(.kts)` for `ktlint` — because nearly every Ruby and PHP project carries one of those
+files and no opinion about formatting. A config the formatter owns (`.rubocop.yml`,
+`.php-cs-fixer.php`) is evidence by existing. The table lives in two places (`format::BUILTINS` and
+`doctor`'s `FORMATTERS`) and both moved: a formatter `doctor` does not know is one it tells you the
+project has no formatter for.
+
+`#1733` is a sentence, not code. `docs/USER.md` described the Bots tab as if a bot had one
+conversation, which stopped being true when a bot gained several; the paragraph that describes
+`POST /api/bots/<name>/open` now says which one the tab shows — the most recent.
+
+### The rest of `session_search`: paging, adaptive reads, ranking, lineage (`#1728`)
+
+Four pieces over one session store. **Paging** — no query, page backwards, which is what `around_message_id`
+and an empty query already nearly were. **Adaptive hydration** — the window used to be a fixed four
+messages and the render budget split per message; it now fetches what the budget allows. **Ranking** —
+an automation source (`bot:`, `subagent:`, `flare:`) no longer fills the page: a hit of a person's own
+session is ranked above it, and the read widens four times over while the page holds nothing but
+automation rows, up to 200 — because a ranking done inside the store's page can only reorder what was
+already read, and the person's row was never in it. **Lineage** — checked rather than assumed: a
+compaction describes a trimmed middle into the session's own `memory` row and never forks, so a
+session compressed twice is one row and the duplicate this was meant to catch cannot exist. The
+lineage the store does hold is the `origin` prefix, and hits are grouped by it (decision 20 in
+`docs/TODO.md`).
+
+### The setup wizard that probes and remembers (`#1726`)
+
+`setup` has always probed its connections; the answers lived only in one run's scrollback. Every
+probe now writes what was asked, when, and what answered into `<state>/setup.json` — one entry per
+connection, merged on the name — and its own state file rather than a config key, because it is
+bookkeeping nobody would set by hand. `config check` and `doctor` compare that record with the live
+config and report three drifts, each naming the day the record is from: an address that moved, an
+endpoint recorded as not answering and still configured, and a connection the file no longer has.
+**Nothing re-probes** — `config check` stays local and instant, and its sentences say "nothing has
+re-checked since" rather than claiming a present state. `[vision]` is deliberately not recorded: it
+has no URL of its own, so "probing" it would mean sending a picture somewhere.
+
+### The program's own manual, answered with a citation (`#1729`)
+
+A `docs` tool, not a skill index: the issue asked for an answer *checked against the tree*, and an
+index is prose nothing can check. `search` finds the lines that carry the question's words — every
+term in reach, on the line or in the heading over it, or it is not a hit — and prints them as
+`path:line`. `check` takes the `{path, line, quote}` rows an answer rests on and reads them: a quote
+the line does not hold is **flagged, not served**, and a quote that has moved is reported at the line
+that does hold it. `index` says which halves the install has, from the same function `doctor` reads.
+It reads `<config>/docs` and the checkout `install.json` records — no config key, because those are
+two fixed places — and it checks the citation, not the inference: a quote that holds is a sentence
+the tree does not contradict.
+
+### The browser, as a client for a container (`#1725`)
+
+Five tools over Chrome's DevTools protocol — `browser_navigate`, `browser_click`, `browser_type`,
+`browser_read`, `browser_screenshot` — driving a container you already run, with nothing bundled and
+nothing installed. `[browser] url` empty means no browser tool exists at all. `type` fills a field
+through the element's own value setter and fires `input`/`change`, so a framework's form is really
+filled in; a click reports what it pressed and where the page went; a selector that matches nothing
+is an error naming it and what the page *is* showing. A screenshot is a picture on the same path as
+every other: kept in the attachments store under the session, attached to the result, refused rather
+than shrunk past 2 MiB. The socket takes its host from `[browser] url` and only its path from the
+browser, because a container that prints `ws://localhost:…` is right about itself and wrong about the
+LAN. One `[tools] browser` key gates all five (decision 23 in `docs/TODO.md`), and `config check`
+dials it — the one line in that report that asks a machine rather than comparing the file.
+
 ## [0.34.0] — 2026-12-12
 
 The audit of `0.30.0..0.33.0` filed 66 findings and this release is all of them: nine batches against

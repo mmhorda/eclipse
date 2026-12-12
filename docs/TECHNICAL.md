@@ -71,6 +71,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `lsp` | `#1621`: a language server's opinion of an edit, off by default. `framing` (`Content-Length` over any byte stream: a byte count, a read is not a frame, a header with no length skipped never guessed), `client` (one child: handshake, full-text document sync, `publishDiagnostics` routed per URI, server→client requests answered, bounded stderr tail, `kill_on_drop`), `registry` (`(server, root)` → one client, multi-root attach through `didChangeWorkspaceFolders`, the broken set with its one timeout, idle reap floored at 30 s, `lock_path` for per-document serialisation) and `LspConfig` (the `[lsp]` table, shape v23). |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
+| `setup_record` | `#1726`: what the wizard's probes were told, kept where `config check` and `doctor` can read it. `Probe` (`connection`, `url`, `model`, `answered`, `detail`, `at_ms`) and `SetupRecord` (`read` / `merge` / `write` over `<state>/setup.json`, one entry per connection), `drift` / `drift_for` (the three disagreements, and the one case that is a `warn`), `Severity`, `Drift`. Records setup time and never re-probes. See *The setup record*. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `palette` | The brand and semantic colours as `(u8, u8, u8)` triples, and the two functions that measure them: WCAG relative luminance and contrast. The single definition both surfaces read — the interface converts a triple to a terminal `Color`, the dashboard is handed them as CSS custom properties. Also the page's surfaces and its own two greys, because a grey chosen against *our* background is a different problem from a grey chosen against the user's terminal. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
@@ -84,6 +85,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
+| `tools_browser` | `#1725`: the five `browser_*` tools over Chrome's DevTools protocol — `navigate`, `click`, `type`, `read`, `screenshot` — against the container in `[browser]`. Registered only when `[browser] url` is non-empty, all five under one `[tools] browser` policy. One websocket per call, the configured host wins over the one the browser prints, and a screenshot is kept through `attachments::Store` like every other picture. `probe` is the `GET /json/version` `config check` dials; `doctor` only names the address. See *The browser*. |
 | `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
@@ -123,7 +125,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | Module | Purpose |
 |--------|---------|
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
-| `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
+| `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset, SearXNG, transcription endpoint and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Probes what it can reach and — since `#1726` — writes what each probe answered into `<state>/setup.json` (`setup_record`) once the config has loaded. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
@@ -1613,11 +1615,17 @@ about its own edit.
 with a literal `$FILE` element replaced in place — never a shell string, so there is no
 interpolation surface. A recipe's `"format": ["rustfmt", "--edition", "2021", "$FILE"]` is tried
 first; absent, the built-in table decides by extension (`rustfmt`, `prettier` then `biome`,
-`clang-format`, `ruff`, `gofmt`). An argv with no `$FILE` is reported and not run.
+`clang-format`, `ruff`, `gofmt`, `rubocop`, `php-cs-fixer`, `ktlint`). An argv with no `$FILE` is
+reported and not run.
 
 **A requirement is not "the command exists".** A built-in entry runs only when the project shows it
 opted in: a `Cargo.toml` walking up from the file, `prettier` in a `package.json`'s dependencies or a
-prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`.
+prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`,
+`rubocop` named in the `Gemfile` or a `.rubocop.yml`, `friendsofphp/php-cs-fixer` named in
+`composer.json` or a `.php-cs-fixer.php`, a `build.gradle`/`build.gradle.kts` naming ktlint. That is
+the same standard applied to a manifest as to a binary: a `Gemfile` or a `composer.json` sits in
+nearly every Ruby and PHP project, so those two are read for the formatter's own name and the Gradle
+script for ktlint's plugin id, while a config file the formatter owns says so by existing.
 The walk is bounded at the workspace root, so a `Cargo.toml` in `/tmp` cannot claim a `TempDir`. A
 project that never opted in must not have to opt out: an unmet requirement is silence in resolution
 and `(no formatter for .md)` in the sentence, never a failure. Nothing is ever installed to satisfy
@@ -3367,6 +3375,135 @@ Two rules hold the writer:
 credentials — `_key`, `_token`, `_secret`, `_password` and friends — and *not* a count that happens to
 contain the word: `context.window_tokens` is a number, and hiding it taught nobody anything.
 
+## The setup record: what the wizard asked, and what answered (`#1726`)
+
+`eclipse setup` has always probed its connections — the provider's `GET /models`, SearXNG's test
+query, the transcription endpoint with a one-second silent clip, a second named machine — and said
+the failures out loud. What it did not do was remember them: the answers lived in the scrollback of
+one run, so nothing afterwards could tell a person that the file and the machines had drifted apart.
+
+`eclipse_core::setup_record` is that memory. One JSON file, `<state>/setup.json` (`state_dir_for`,
+so a profile's record lives under `profiles/<name>/state/` and a `--config` elsewhere still writes
+to the home's state directory):
+
+```json
+{"version":1,"at_ms":1797097062803,"probes":[
+  {"connection":"provider","url":"http://127.0.0.1:8080/v1","model":null,
+   "answered":false,"detail":"… Connection refused (os error 111) …","at_ms":1797097062803}]}
+```
+
+- **`connection` is the merge key**: `provider`, `search`, `audio`, or `route:<name>`. A second run
+  replaces the entry it probed and leaves the rest — a run that only changed the search URL must not
+  erase what the provider said last week. `answered: false` is a real answer and is kept, with the
+  reason the probe gave.
+- **A state file, not a config key** (the decision in `TODO.md`). This is bookkeeping nobody would
+  set by hand, so it must not move `CONFIG_VERSION` and must not need a migration. It is also not a
+  cache of a fact about a live machine: it records what was true at setup time, and every sentence
+  built from it names the day.
+- **The file is written after the config loads**, from the probes the run actually made, so a
+  cancelled run (nothing written) and a config that failed its read-back (rolled back) leave no
+  record claiming either. A failure writing it is one printed line and never fails an install that
+  already wrote its config.
+- **What drift means.** Three comparisons, and no fourth: `Some(url)` equal and answered (silence);
+  equal and recorded as not answering (the provider is a `warn`, since every turn needs it, a tool is
+  a `note`); a different address (a `note`: the record is stale, the file is what runs); or no
+  address for that connection any more (a `note`). `config check` prints them as notes/warns and as
+  `{"kind":"setup-drift"}` rows under `--json`; `doctor` gets one row per drift in the `setup` area.
+  **It never probes**: `config check` is a local, instant report, and the run is the authority on
+  whether an endpoint answers now. That is why the recorded failure reads "nothing has re-checked
+  since" rather than claiming a present state.
+- **`[vision]` is not a recorded connection.** It is `mode`, `route` and `allow_cloud` — no URL of
+  its own — so "probing vision" would mean sending a picture somewhere. `doctor`'s `check_vision`
+  owns that row, and `setup` records the route it points at as a route like any other.
+
+## The program's own documentation, as a tool (`#1729`)
+
+`crates/eclipse-core/src/tools_docs.rs`, registered unconditionally with no `Policy` key. The shape
+decision is D1 in `docs/TODO.md`: a **tool**, because an index is prose about prose and nothing can
+check it, while a tool can resolve a citation and refuse a claim the line does not support.
+
+- **`search`** scans the prose halves for the query's terms (lowercased, stop-words dropped, at
+  least half the terms required, a heading that carries a term scoring double) and prints
+  `path:line · heading` with the line under it. Ranking happens **before** the page is cut, for the
+  reason `#1728` records about a ranking done inside a page: a page chosen by file order means the
+  answer is whatever `USER.md` happens to say.
+- **`check`** is the half that makes this a tool. Each citation is `{path, line, quote}`, and the
+  quote is compared against the cited lines with whitespace squeezed per line — so a quote copied
+  out of a wrapped paragraph still matches — after which: `holds`; or the words are somewhere else,
+  reported as `those words are at line N`; or the file does not have them at all, or has no such
+  line, or the path is not in the tree. Any of the last four is a **flag**, and the answer's first
+  line says how many citations do not hold. `end_line` covers a quote that spans a sentence. A
+  citation with no `quote` is read aloud and counted as unchecked, never as a pass.
+- **`index`** names the two halves the way `doctor` does, from one function: `sources(env)`.
+- **What `check` is not.** It checks the citation, not the inference. A quote that holds is a
+  sentence the tree does not contradict; whether the mechanism the answer asserts follows from it
+  is the reader's judgement. Describing this as a fact-checker would be the mistake `#1710` names.
+- **The prose is not compiled in.** An `include_str!` of `../../../docs/USER.md` would be a second
+  and un-editable copy of 1.1 MB of prose, and it would fail `cargo package` rather than the gate:
+  cargo refuses a file above the package root, so `eclipse-core` would not publish. The two halves
+  are therefore read from disk — `<config>/docs/` (written by `config docs`, plus the markdown when
+  an install or a person puts it there) and the checkout `install.json` records — and a release
+  install, which has no checkout, answers from the manual alone and says so.
+- **Confinement.** This is the one reader rooted outside the workspace's read roots, so the only
+  thing keeping it to the tree is `resolve`: a citation with `..`, an absolute path or a drive
+  prefix is refused before a path is joined, and a path is only served when it resolves inside one
+  of the roots. A `docs/NAME` citation resolves against the install's docs first and the checkout's
+  second, and a later root's identically-named file is skipped — otherwise a search could print a
+  citation that `check` then resolves against another file.
+
+## The browser, as a client for someone else's engine (`#1725`)
+
+`crates/eclipse-core/src/tools_browser.rs`: five tools (`browser_navigate`, `browser_click`,
+`browser_type`, `browser_read`, `browser_screenshot`), one endpoint, one policy key
+(`[tools] browser`). The shape decision is 23 in `docs/TODO.md`, and it is the same one `[search]`
+carries: a client for a container the operator runs. Nothing is bundled, nothing is installed, and
+an empty `[browser] url` registers no tool at all — the model is never told a browser exists.
+
+- **The transport is CDP over a websocket.** `/json/version` gives the browser-level socket,
+  `Target.getTargets` finds a page, `Target.attachToTarget {flatten: true}` gives a `sessionId`, and
+  every page command carries it — so one socket drives one page in a browser that may have several.
+  A browser with no page target (its last tab was closed) gets `Target.createTarget {about:blank}`
+  rather than a sentence telling the person to open one.
+- **One connection per call.** `Session::open` from each verb, dropped at the end. Nothing is held
+  between calls: no lock, no reconnect state, no socket to leak when a run is cancelled. What
+  persists is the *page*, because the browser keeps it.
+- **The configured host wins.** `/json/version` builds `webSocketDebuggerUrl` from the `Host` header
+  it was asked with, so a container answers `ws://localhost:9222/…` or `ws://<container-name>:…` —
+  true of the container, false from anywhere else. `Endpoint::socket` keeps the printed *path* and
+  the configured *scheme and host*, and `https` upgrades to `wss`. That is one rule with one test
+  (`the_socket_takes_its_host_from_the_config_and_its_path_from_the_browser`), and it is why a
+  Traefik-fronted endpoint works with nothing extra.
+- **Reading is a `Runtime.evaluate`, and every string is escaped into it.** Selectors and typed text
+  go through `serde_json::to_string` before they are pasted into a script literal, so a selector
+  cannot leave the expression it was quoted into. That is the whole of the injection surface: CDP's
+  `Runtime.evaluate` is the protocol, not a shortcut.
+- **`input` and `change`, through the element's own setter.** Setting `.value` directly leaves a
+  framework's state untouched and the form unsubmittable; going through
+  `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set` and then dispatching
+  both events is what makes a React/Vue form really filled in. `submit` calls `form.requestSubmit()`
+  and falls back to Enter key events.
+- **A navigation is detected by the *failure* of an evaluate, not by a promise.** A click that
+  navigates destroys the execution context that would have answered `document.readyState`, so
+  `after_action` treats a refused evaluate and a `readyState !== "complete"` as the same signal: wait
+  for `Page.loadEventFired` (bounded by `timeout_secs`), then describe the page. `describe` retries
+  three times 120 ms apart, because a freshly created context refuses the first evaluate often
+  enough to matter.
+- **A screenshot is a picture on the same path as every other picture.** `Page.captureScreenshot` →
+  base64 → `attachments::kind` for the type → `attachments::Store::keep` under the run's session
+  (so it is pruned by the attachment ceiling like everything else) → `ImagePart::from_bytes` on the
+  result. The text carries `Stored::note`, the same sentence a user-message attachment prints, so
+  two mechanisms cannot describe one file differently. Past `message::MAX_PICTURE_BYTES` it is
+  refused rather than shrunk, the rule `#1288` set for `view_image`.
+- **`Page.enable` is best-effort.** It is what makes the load event arrive; a backend that refuses
+  it still gets working verbs, with the wait falling back to "the page said it was still loading".
+- **The probe is one `GET /json/version`.** `probe` is what `eclipse config check` calls and what
+  `doctor` deliberately does not: doctor names the address and stays instant, because a row that
+  dialled a container would make an instant report wait on a machine that is down. The distinction
+  is written where the code is (`doctor::check_browser`), not only here.
+- **One `[tools] browser` key for five tools.** Decided, not assumed: the question a person answers
+  is whether an agent may drive their logged-in browser, and five keys would be five ways to
+  half-enable one capability (`type` without `click` is a browser that cannot log in).
+
 ## `doctor`: probes, findings, and the repairs that are safe
 
 `eclipse_core::doctor::check` returns `Vec<Finding>`, each with a level (`ok`, `note`, `warn`,
@@ -3694,6 +3831,37 @@ ran (`#498`). `SessionStore::search` drops both shapes (`is_own_tail`: the `assi
 a `session_search` call, and the `tool` row whose `tool_call_id` names it), skips do not count
 against the limit, and a page that held nothing but them widens the read rather than answering "no
 match" about a transcript that matches.
+
+A read is paged, not one answer: `before_message_id` reads the `limit` rows immediately before a
+row, exclusive, and the heading of every page names the row the next page starts from
+(`before_message_id=<seq of the first row shown>`). `seq` is dense within a session, so a row number
+is a position and the store needs no cursor column. The newest-rows shape names the page behind it
+for the same reason — the place a conversation is left is where walking back begins — and a page
+that lands on the first row answers `nothing older than #N` rather than an empty window.
+
+`window_for_budget` sizes a read-around to the budget instead (`#1728`): it starts at
+`default_window` rows either side, then grows older-first while the rows still fit, measuring each
+candidate with `row_len` — which counts a message bigger than the read as the whole read, so the
+window never promises a row the render then refuses to show.
+An explicit `window` bypasses it and is read exactly. `render` shows rows **whole** now, where it
+used to cut every row at half the budget: with the window sized to the budget, a fixed half only
+ever truncated rows that had room, and a tail row cut at what happened to be left read like the end
+of the row rather than the end of the page. The one exception is the first row of a read, which is
+cut to fit — a single message bigger than the whole budget still has to be readable.
+
+For the archive shape, `search()` ranks before it caps (`#1728`). Rank is `sessions.origin` —
+`bot:`, `flare:` and `subagent:` are automation, everything else is a conversation — so the ranking
+needs no column and no flag. The page it ranks has to be wider than the page it shows: when the first
+answer held nothing but automation rows and the page was full, the read widens ×4 up to
+`DEMOTION_PAGE_CAP` (200), the shape `#498` gives the tool's own tail. The listing behind the ranking
+is `list_all_with_archived`, not `list_with_archived`, so a bot's conversation gets its name and its
+rank rather than a bare id.
+
+The three-row cap is keyed by `lineage_root` (`#1728`), which walks `origin`: a `subagent:<parent>`
+child's root is its parent (up to eight levels, for a delegate that delegates), and a
+`flare:<run>:<n>` worker's root is the run. So a parent and the children it started share one budget
+and the parent's own rows are the ones it is spent on. The cap is a listing rule only — the store,
+`sessions search` and a named search are per row.
 
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
@@ -6181,6 +6349,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 |------|-------|---------|
 | Config | `eclipse-core/src/config.rs` (35) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute); and the context starters: all three seeded where absent, re-seeding a directory that has them creating nothing and rewriting none of the three byte for byte, a profile that has never been used seeded exactly as a base install is, and an existing profile's files never rewritten (#295); and the shipped file itself: every catalogue key present, no prose beyond the three header lines, the hooks block the build defaults to, nothing `config check` calls unread, `config_version` stamped, the `.env` template naming every variable and setting none, an empty `.env` assignment reading as absent, a later empty line unsets an earlier one, an empty `Option<String>` loading as `None` through both `""` and `${VAR:-}`, and a source scan that fails when a new `ECLIPSE_*` literal is in none of the three classification lists; and the migration (`config/migrate.rs`): a shipped file is already current, a missing key is added, a default that moved is applied only where the file still held it while a chosen value survives, an unset key is added as a comment and not a value, a rename carries the value and comments out the old line, an unknown key is left where it is, a missing baseline degrades to additions, the stamp goes above the first table, and a file that does not parse is refused |
 | Update | `eclipse-core/src/update.rs` (22), `eclipse-cli/src/upgrade.rs` (23), `eclipse-cli/tests/upgrade.rs` (21) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a checkout on a branch the track does not name refused (with an upstream of its own, so `@{u}` would have followed it), a release install asked for the develop track refused, a remote with no `origin/develop` refused by name, the develop track reporting and fast-forwarding to develop and never to main (`--check` and a full upgrade, unit and through the binary), the track's URL chosen over main's unless `[update] remote` is set, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker, and a real `install.sh --upgrade` leaving the three context files byte for byte beside a config it does not touch (#295); config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
+| The setup record | `eclipse-core/src/setup_record.rs` (6), `crates/eclipse-cli/tests/cli.rs` (2, `setup_records_…`) | a failed probe stored with the reason it gave and read back through the file; a second run replacing its entry instead of appending a second opinion beside it; the three disagreements named with the day they are from (a moved address, a recorded failure the file still points at — `warn` for the provider only — and a connection the file no longer names); no record means no row; and end to end, `eclipse setup` writing `state/setup.json` and `config check` naming both kinds of drift |
 | Update badge on screen | `eclipse-cli/src/tui/view.rs`, `eclipse-web/src/app.rs`, `crates/eclipse-gateway/src/schedule.rs` (1) | the row at 80 columns right-aligned on the first line of the live region with the readout still on the last one, and no row at all when the install is current (`TestBackend` frame); `GET /api/update` reporting the cache the CLI reads, refusing a `POST`, and hiding the badge under `check = "off"`; the gateway's journal line naming both numbers and saying nothing when nothing was asked |
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
 | Cron | `cron.rs` (29) | a view carrying the next fire and what last ran, a schedule shown in the form an editor submits back (and `hourly` = `every 1h`), a draft refusing an empty prompt, a bad schedule (in the parser's words), a bad name and a `workdir` that is not a directory, a draft that says nothing about `enabled` still being enabled, a run reading back with its answer, its capped text and the count of what was cut, and a job switched off keeping its prompt and schedule while leaving `due` empty |

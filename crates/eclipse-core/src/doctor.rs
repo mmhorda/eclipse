@@ -190,11 +190,124 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
+    check_setup_record(cfg, env, &mut found);
+    check_docs(env, &mut found);
+    check_browser(cfg, &mut found);
     check_context_rail(cfg, &mut found);
     check_judge(cfg, env, &mut found);
     check_formatters(cfg, &mut found);
     check_lsp(cfg, &mut found);
     found
+}
+
+/// What `setup` recorded against what the config says now (`#1726`).
+///
+/// The wizard has always probed its connections; until this row the answers lived only in the
+/// scrollback of one run, so a config that moved on — or an endpoint that was dead when it was
+/// asked and is named anyway — was invisible afterwards. The comparison is local and instant on
+/// purpose: it is the record against the file, not a second verdict about a machine, and every
+/// sentence names the day the record is from. An install that never ran the wizard has no record
+/// and gets no row.
+fn check_setup_record(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    for drift in crate::setup_record::drift_for(cfg, env) {
+        let level = match drift.severity {
+            crate::setup_record::Severity::Warn => Level::Warn,
+            crate::setup_record::Severity::Note => Level::Note,
+        };
+        let mut finding = Finding::new(level, "setup", drift.detail);
+        if let Some(fix) = drift.fix {
+            finding = finding.fix(fix);
+        }
+        found.push(finding);
+    }
+}
+
+/// What the `docs` tool can answer from (`#1729`).
+///
+/// The tool has two halves and an install has one or both: the prose that ships beside the config
+/// is always there (`configuration.txt` at the least), while the source is `crates/` under the
+/// checkout `install.json` records. A checkout that was recorded and has since moved is the row
+/// worth printing — the tool keeps working and quietly stops answering half the questions it
+/// answered before, which is the kind of drift nobody sees from the outside.
+fn check_docs(env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let sources = crate::tools_docs::sources(env);
+    let prose = match &sources.install_docs {
+        Some(dir) => format!("{}", dir.display()),
+        None => "no `docs` directory".to_string(),
+    };
+    match (sources.checkout_dir(), &sources.checkout) {
+        (Some(dir), _) => found.push(Finding::new(
+            Level::Note,
+            "docs",
+            format!(
+                "docs: prose from {prose}, source from {} (`crates/`, recorded by `install.json`)",
+                dir.display()
+            ),
+        )),
+        (None, Some(recorded)) => found.push(
+            Finding::new(
+                Level::Warn,
+                "docs",
+                format!(
+                    "docs: `install.json` records the checkout {} and it is not there, so the \
+                     `docs` tool answers from {prose} only and cannot search the source",
+                    recorded.display()
+                ),
+            )
+            .fix(
+                "re-run `install.sh` from the checkout that should serve, or drop `workspace` \
+                 from `<state>/install.json`",
+            ),
+        ),
+        (None, None) => found.push(Finding::new(
+            Level::Note,
+            "docs",
+            format!(
+                "docs: prose from {prose}; no checkout is recorded, which is what a release \
+                 install looks like, so the `docs` tool cannot search the source"
+            ),
+        )),
+    }
+}
+
+/// The browser this install drives, and whether it is one this build can reach (`#1725`).
+///
+/// Two rows, not five: the endpoint is one connection, and five tools that share it fail together.
+/// This deliberately does **not** probe — `eclipse doctor` is instant and local, and a row that
+/// opened a socket would make it wait on a container that is down. What the tool would find when it
+/// is called is the question `eclipse config check` answers, by asking.
+fn check_browser(cfg: &Config, found: &mut Vec<Finding>) {
+    if cfg.browser.url.trim().is_empty() {
+        found.push(Finding::new(
+            Level::Note,
+            "browser",
+            "browser: off (`[browser] url` is empty), so none of the five `browser_*` tools is \
+             offered and the model is never told a browser exists",
+        ));
+        return;
+    }
+    match crate::tools_browser::endpoint(&cfg.browser) {
+        Ok(base) => found.push(Finding::new(
+            Level::Note,
+            "browser",
+            format!(
+                "browser: {base} — five tools (`browser_navigate`, `browser_click`, \
+                 `browser_type`, `browser_read`, `browser_screenshot`) under `[tools] \
+                 browser`; `eclipse config check` asks it whether it answers"
+            ),
+        )),
+        Err(why) => found.push(
+            Finding::new(
+                Level::Warn,
+                "browser",
+                format!("browser: {why}, so no browser tool is offered"),
+            )
+            .fix(
+                "point `[browser] url` at the DevTools port (`http://host:9222`, the one a \
+                 `browserless` container publishes), or empty it to remove the tools",
+            ),
+        ),
+    }
 }
 
 /// The language servers a run could reach (`#1621`).
@@ -280,6 +393,9 @@ const FORMATTERS: &[&str] = &[
     "clang-format",
     "ruff",
     "gofmt",
+    "rubocop",
+    "php-cs-fixer",
+    "ktlint",
 ];
 
 fn check_formatters(cfg: &Config, found: &mut Vec<Finding>) {
@@ -2422,6 +2538,58 @@ mod tests {
             unbound.fix.as_deref(),
             Some("run `eclipse mcp auth unbound`")
         );
+    }
+
+    /// `#1726`: the record `setup` wrote reaches `doctor` as one row per disagreement, naming the
+    /// day it was recorded — a provider that did not answer when it was asked, and that the config
+    /// still points at, is the warning; everything else is a note.
+    #[test]
+    fn doctor_warns_when_setup_recorded_a_provider_that_did_not_answer() {
+        let (dir, env) = temp();
+        let mut record = crate::setup_record::SetupRecord::default();
+        record.merge(vec![
+            crate::setup_record::Probe::provider(
+                "http://127.0.0.1:9/v1",
+                false,
+                Some("connection refused".into()),
+                1_765_000_000_000,
+            ),
+            crate::setup_record::Probe::search(
+                "http://searx.lan",
+                false,
+                Some("HTTP 502".into()),
+                1_765_000_000_000,
+            ),
+        ]);
+        record
+            .write(&dir.path().join(".eclipse").join("state"))
+            .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [search]\nurl = \"http://searx.lan\"\n",
+        )
+        .unwrap();
+
+        let findings = check(&cfg, &env);
+        let rows = areas(&findings, "setup");
+        assert_eq!(rows.len(), 2, "{findings:?}");
+        let provider = rows
+            .iter()
+            .find(|f| f.detail.contains("127.0.0.1:9"))
+            .expect("the provider's row");
+        assert_eq!(provider.level, Level::Warn, "{}", provider.detail);
+        assert!(
+            provider.detail.contains("on 2025-12-06 as not answering")
+                && provider.detail.contains("connection refused"),
+            "the row carries the day and the reason: {}",
+            provider.detail
+        );
+        assert!(provider.fix.is_some(), "every row names what to do next");
+        let search = rows
+            .iter()
+            .find(|f| f.detail.contains("searx.lan"))
+            .expect("the search row");
+        assert_eq!(search.level, Level::Note, "{}", search.detail);
     }
 
     /// `#803`: a live, refreshable credential is an ok row — and the row prints the path, never

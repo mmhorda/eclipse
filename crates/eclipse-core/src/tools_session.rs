@@ -6,11 +6,13 @@
 //! and the agent had no way to look anything up. So the handoff promised something the agent
 //! could not do — the one thing worse than losing the middle of a conversation.
 //!
-//! Three shapes, matching the three ways a ref is used:
+//! Four shapes, matching the four ways a ref is used:
 //!
 //! - `around_message_id` — the window a `[#N]` names, with a few rows either side.
 //! - `query` — full-text search, in this session or across all of them, returning row refs so a
 //!   match can be read in context with the first shape.
+//! - `before_message_id` — the page behind a row, so history can be walked backwards without a
+//!   query (`#1728`).
 //! - neither — the newest rows, which is what "what were we doing" means.
 //!
 //! The store is the agent's own archive, so this is `allow`: reading a session it is already in
@@ -23,9 +25,18 @@ use serde_json::{json, Value};
 
 pub struct SessionSearchTool {
     store: SessionStore,
-    /// Rows either side of `around_message_id` when the caller does not say.
+    /// Rows either side of `around_message_id` to start from when the caller does not say. It is
+    /// a floor, not the size of the read: the budget decides the rest (`#1728`).
     default_window: usize,
 }
+
+/// What one read may spend on rows. The read shapes share it, so a page is one size whatever
+/// asked for it.
+const READ_BUDGET: usize = 8_000;
+
+/// The room a heading is given when a window is sized to the budget: reserved before the rows are
+/// counted, so a long heading cannot push the last row into the truncation notice.
+const HEADING_ALLOWANCE: usize = 256;
 
 impl SessionSearchTool {
     pub fn new(store: SessionStore) -> Self {
@@ -44,7 +55,18 @@ impl SessionSearchTool {
                 Some(seq) => format!("[#{seq}]"),
                 None => "[#?]".to_string(),
             };
-            let body = render_body(message, budget / 2);
+            // A row is rendered **whole** unless it alone is bigger than the read (`#1728`): a
+            // window sized to the budget has already decided how many rows fit, so cutting the
+            // tail row at whatever happens to be left elides a row that fits, and the elision then
+            // looks like the end of the row rather than the end of the page. The first row is the
+            // exception — one message bigger than the whole budget still has to be readable, cut
+            // to fit, or a read could return a notice and nothing else.
+            let cap = if index == 0 {
+                budget.saturating_sub(16).max(1)
+            } else {
+                budget.max(1)
+            };
+            let body = render_body(message, cap);
             let line = format!("\n{reference} {}: {body}", role_name(message));
             if used + line.len() > budget {
                 // `#421`: this said `messages.len()`, the size of the whole window, so a reader
@@ -76,22 +98,44 @@ impl SessionSearchTool {
         limit: usize,
         children: bool,
     ) -> Result<String, ToolError> {
-        let hits = if named.is_empty() {
+        let asked = limit.clamp(1, 10);
+        // `#240`: the labels come from every session, archived ones included. A hit in an
+        // archived session is still a hit and still gets a name — the flag decides what the list
+        // shows, not what the archive answers. Bots are in the map too (`#1728`): with `children`
+        // a lane's conversation can be a hit, and it needs a name and a rank rather than a bare id.
+        let listed = self.store.list_all_with_archived().map_err(store_error)?;
+        let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
+            listed.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let mut hits = if named.is_empty() {
             self.store
-                .search_with(query, limit.clamp(1, 10), children)
+                .search_with(query, asked, children)
                 .map_err(store_error)?
         } else {
             self.store
-                .search_in_session(query, limit.clamp(1, 10), children, named)
+                .search_in_session(query, asked, children, named)
                 .map_err(store_error)?
         };
+        // `#1728`: rank, do not filter — a bot's lane, a flare worker and a delegate's child write
+        // into the same archive, and forty rows from one of them filled the ten the store answers
+        // with, so the person's own conversation on the same topic never appeared. Rank has to be
+        // decided over a page wider than the one shown, or it is a reordering of a page an
+        // automation source already filled. Widen until a person's own row appears, the archive
+        // runs out, or the page cap is reached — the shape `#498` gives the tool's own tail.
+        if named.is_empty() {
+            let mut page = asked;
+            while page < DEMOTION_PAGE_CAP
+                && hits.len() >= page
+                && !hits.iter().any(|h| source_rank(&by_id, &h.session_id) == 0)
+            {
+                page = (page * 4).min(DEMOTION_PAGE_CAP);
+                hits = self
+                    .store
+                    .search_with(query, page, children)
+                    .map_err(store_error)?;
+            }
+        }
         let clean = crate::compact::clean(query, 120);
-        // `#240`: the labels come from every session, archived ones included. A hit in an
-        // archived session is still a hit and still gets a name — the flag decides what the list
-        // shows, not what the archive answers.
-        let listed = self.store.list_with_archived().map_err(store_error)?;
-        let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
-            listed.iter().map(|s| (s.id.as_str(), s)).collect();
 
         let label = |id: &str| -> String {
             if !current.is_empty() && id == current {
@@ -107,20 +151,34 @@ impl SessionSearchTool {
             out
         };
 
-        let mine: Vec<&crate::session::SearchHit> = if named.is_empty() {
-            // At most three rows from one session, so one chatty conversation cannot fill a
-            // list that is meant to be a map of where a topic lives.
-            let mut per_session: std::collections::HashMap<&str, usize> = Default::default();
-            hits.iter()
-                .filter(|h| {
-                    let seen = per_session.entry(h.session_id.as_str()).or_insert(0);
-                    *seen += 1;
-                    *seen <= 3
-                })
-                .collect()
+        // The store answers newest first, and a stable sort keeps that order inside each rank, so
+        // the list is still "most recent first" per source rather than a reshuffle.
+        let mut ordered: Vec<&crate::session::SearchHit> = if named.is_empty() {
+            hits.iter().collect()
         } else {
             hits.iter().filter(|h| h.session_id == named).collect()
         };
+        ordered.sort_by_key(|h| source_rank(&by_id, &h.session_id));
+
+        // At most three rows from one conversation, so one chatty exchange cannot fill a list that
+        // is meant to be a map of where a topic lives. The budget is the *lineage's*, not the
+        // session's (`#1728`): a delegate child's rows are the parent's work and a flare run's
+        // workers are one job, so a parent and the three children it started cannot each spend
+        // three rows describing one conversation. Applied after the rank, so the budget cannot be
+        // spent on an automation source's rows first.
+        let mut mine: Vec<&crate::session::SearchHit> = Vec::new();
+        {
+            let mut per_lineage: std::collections::HashMap<String, usize> = Default::default();
+            for hit in ordered {
+                let root = lineage_root(&by_id, &hit.session_id);
+                let seen = per_lineage.entry(root).or_insert(0);
+                *seen += 1;
+                if *seen <= 3 {
+                    mine.push(hit);
+                }
+            }
+        }
+        mine.truncate(asked);
 
         if mine.is_empty() {
             // The named search above only looked at the one session; the "who else had it"
@@ -161,12 +219,24 @@ impl SessionSearchTool {
 
         let sessions: std::collections::HashSet<&str> =
             mine.iter().map(|h| h.session_id.as_str()).collect();
+        // The count is what was *read*, not what this page kept: a ranking that drops rows for a
+        // reason has to say how many it read, or "3 match(es)" about a topic that matched a dozen
+        // times is a wrong answer that reads like a right one (`#1728`).
+        let read = hits.len();
         let mut out = if named.is_empty() {
-            format!(
-                "archive: {} match(es) for \"{clean}\" in {} session(s)",
-                mine.len(),
-                sessions.len()
-            )
+            if mine.len() < read {
+                format!(
+                    "archive: {} of {read} read match(es) for \"{clean}\" in {} session(s)",
+                    mine.len(),
+                    sessions.len()
+                )
+            } else {
+                format!(
+                    "archive: {} match(es) for \"{clean}\" in {} session(s)",
+                    mine.len(),
+                    sessions.len()
+                )
+            }
         } else {
             format!("session {named}: {} match(es) for \"{clean}\"", mine.len())
         };
@@ -185,6 +255,12 @@ impl SessionSearchTool {
                 crate::compact::clean(&hit.snippet, 240)
             ));
         }
+        if mine.len() < read {
+            out.push_str(
+                "\n… the rest is ranked below this page: your own conversations first, three rows \
+                 per conversation. Name a session to read one in full.",
+            );
+        }
         out.push_str(
             "\nRead around any row with session_search(session=\"<id>\", around_message_id=<n>).",
         );
@@ -196,6 +272,68 @@ impl SessionSearchTool {
 /// session and the row, which is what the reader needs to know.
 fn store_error(error: crate::error::Error) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+/// How far an archive search will widen its read to find one of the person's own rows before it
+/// answers with what an automation source wrote (`#1728`). Bounded because a bot can write without
+/// end and a search box is not the place to read a whole corpus.
+const DEMOTION_PAGE_CAP: usize = 200;
+
+/// Whether a session's rows were written by something other than the person at the keyboard
+/// (`#1728`): a bot's lane, a flare worker, or the child a `delegate` call ran.
+///
+/// These are already `sessions.origin`, so the ranking needs no column and no flag: `bot:<name>`,
+/// `flare:<run>:<n>` and `subagent:<parent>:<route>` are the three sources the store names, and
+/// everything else is a conversation. A session the listing does not hold ranks as a person's — a
+/// row deleted between the search and the listing is not evidence of automation.
+fn is_automation(info: &crate::session::SessionInfo) -> bool {
+    info.is_bot() || info.is_flare() || info.subagent().is_some()
+}
+
+/// A hit's rank in an archive listing: the person's own conversations first, then the automation's.
+fn source_rank(
+    by_id: &std::collections::HashMap<&str, &crate::session::SessionInfo>,
+    id: &str,
+) -> u8 {
+    by_id
+        .get(id)
+        .copied()
+        .map_or(0, |info| u8::from(is_automation(info)))
+}
+
+/// The conversation a session's rows belong to (`#1728`): itself for a conversation, the parent
+/// that started it for a delegate child, the run for a flare worker.
+///
+/// This is a walk up `origin`, not a column, because there is no parent column and nothing needs
+/// one. Compaction is why: a compressed middle is described into the session's own `memory` row and
+/// its messages are never forked, so "a session compressed twice" is one `sessions` row already and
+/// the duplicate the issue feared cannot exist. The only lineage the store holds is the `origin`
+/// prefix, and walking it is the whole fact.
+fn lineage_root(
+    by_id: &std::collections::HashMap<&str, &crate::session::SessionInfo>,
+    id: &str,
+) -> String {
+    let mut current = id.to_string();
+    // A child of a child is a real shape — a delegate that delegates — so the walk goes up rather
+    // than stopping at one level. The bound is a cycle guard: `begin_subagent` never writes one,
+    // and a hand-edited row that does must not hang a search.
+    for _ in 0..8 {
+        let Some(info) = by_id.get(current.as_str()).copied() else {
+            break;
+        };
+        if let Some(child) = info.subagent() {
+            if child.parent == current.as_str() {
+                break;
+            }
+            current = child.parent.to_string();
+            continue;
+        }
+        if let Some(flare) = info.flare() {
+            return format!("flare:{}", flare.run);
+        }
+        break;
+    }
+    current
 }
 
 fn role_name(message: &crate::message::Message) -> &'static str {
@@ -231,6 +369,63 @@ fn render_body(message: &crate::message::Message, cap: usize) -> String {
     parts.join(" ")
 }
 
+/// What one row costs a read: the ref, the role, and the body.
+///
+/// Measured generously — a message bigger than the read counts as the whole read — because a
+/// window that underestimated a row would promise a row the render then refuses to show.
+fn row_len(message: &crate::message::Message, cap: usize) -> usize {
+    let reference = match message.seq {
+        Some(seq) => format!("[#{seq}]").len(),
+        None => "[#?]".len(),
+    };
+    reference + role_name(message).len() + render_body(message, cap).len() + 3
+}
+
+/// The rows a read-around shows: at least `window` either side of `centre`, then as many more as
+/// `budget` can carry, older first.
+///
+/// `#1728`: the window was four rows either side whatever was in them, so a read around a row in a
+/// quiet session came back as nine lines of `ok` and a read in a busy one came back cut in half —
+/// the same eight kilobytes either way, spent on whatever the transcript happened to hold. The
+/// budget is what decides now. `window` is the floor, and a caller's own `window` argument is
+/// honoured exactly (see `call_scoped`), because a request for two rows either side is a request.
+fn window_for_budget(
+    all: &[crate::message::Message],
+    centre: usize,
+    window: usize,
+    budget: usize,
+) -> (usize, usize) {
+    let rows_budget = budget.saturating_sub(HEADING_ALLOWANCE).max(1);
+    let mut start = centre.saturating_sub(window);
+    let mut end = (centre + window + 1).min(all.len());
+    let mut used: usize = (start..end).map(|i| row_len(&all[i], rows_budget)).sum();
+    loop {
+        let mut grew = false;
+        // Older first, then newer, so a window that grows by one row grows where a reader is
+        // looking: back at what led to the row the ref named.
+        if start > 0 {
+            let add = row_len(&all[start - 1], rows_budget);
+            if used + add <= rows_budget {
+                start -= 1;
+                used += add;
+                grew = true;
+            }
+        }
+        if end < all.len() {
+            let add = row_len(&all[end], rows_budget);
+            if used + add <= rows_budget {
+                end += 1;
+                used += add;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (start, end)
+}
+
 #[async_trait]
 impl Tool for SessionSearchTool {
     fn name(&self) -> &str {
@@ -239,9 +434,9 @@ impl Tool for SessionSearchTool {
 
     fn description(&self) -> &str {
         "Read the session archive: a keyword search across *every* session (or inside one, by \
-naming it), the rows a compaction cites as [#N], or the newest rows. Search first when the \
-user refers to something from earlier — in this session or a previous one — and read the hit \
-with `around_message_id`."
+naming it), the rows a compaction cites as [#N], the page of rows before a [#N] (paging \
+backwards), or the newest rows. Search first when the user refers to something from earlier — \
+in this session or a previous one — and read the hit with `around_message_id`."
     }
 
     fn parameters(&self) -> Value {
@@ -251,6 +446,10 @@ with `around_message_id`."
                 "around_message_id": {
                     "type": "integer",
                     "description": "Read the window a [#N] ref names (the N)."
+                },
+                "before_message_id": {
+                    "type": "integer",
+                    "description": "Read the page of rows just *before* this row (the N from a [#N] ref): how to walk backwards through a session without a query. A read names the next page's N."
                 },
                 "query": {
                     "type": "string",
@@ -262,7 +461,7 @@ with `around_message_id`."
                 },
                 "window": {
                     "type": "integer",
-                    "description": "Rows either side of `around_message_id` (default 4)."
+                    "description": "Rows either side of `around_message_id`. Unset means at least 4, and the read grows to fill the budget; an explicit number is read exactly."
                 },
                 "limit": {
                     "type": "integer",
@@ -290,6 +489,12 @@ with `around_message_id`."
                 None => " across sessions".to_string(),
             };
             return format!("search \"{}\"{where_}", crate::compact::clean(query, 80));
+        }
+        if let Some(id) = args["before_message_id"].as_i64() {
+            return format!(
+                "read the {} rows before #{id}",
+                args["limit"].as_i64().unwrap_or(6)
+            );
         }
         "read the newest rows".to_string()
     }
@@ -366,10 +571,7 @@ with `around_message_id`."
                         .into(),
                 ));
             }
-            let window = match int_field(&args, "window")? {
-                Some(w) => (w.max(0) as usize).min(20),
-                None => self.default_window,
-            };
+            let asked = int_field(&args, "window")?;
             let all = self.store.load(&session).map_err(store_error)?;
             let total = all.len();
             let centre = all
@@ -381,8 +583,15 @@ with `around_message_id`."
                         total
                     ))
                 })?;
-            let start = centre.saturating_sub(window);
-            let end = (centre + window + 1).min(total);
+            let (start, end) = match asked {
+                // An explicit `window` is a request, not a floor: a caller that asked for two rows
+                // either side gets two, and the budget does not overrule it.
+                Some(w) => {
+                    let w = (w.max(0) as usize).min(20);
+                    (centre.saturating_sub(w), (centre + w + 1).min(total))
+                }
+                None => window_for_budget(&all, centre, self.default_window, READ_BUDGET),
+            };
             let slice = &all[start..end];
             return Ok(self.render(
                 slice,
@@ -391,20 +600,79 @@ with `around_message_id`."
                     end - 1,
                     total
                 ),
-                8_000,
+                READ_BUDGET,
+            ));
+        }
+
+        // `#1728`: the archive could be read around a ref and backwards from the newest rows, and
+        // nothing in between, so "what came *before* that" was a scroll the model could not make
+        // without already knowing a query. This is the page behind a row, and every read names
+        // the next one, so history is walkable one page at a time.
+        if let Some(seq) = int_field(&args, "before_message_id")? {
+            if seq < 0 {
+                return Err(ToolError::Failed(
+                    "before_message_id is a row number from a [#N] ref, so it cannot be negative"
+                        .into(),
+                ));
+            }
+            let all = self.store.load(&session).map_err(store_error)?;
+            let total = all.len();
+            let end = all
+                .iter()
+                .position(|m| m.seq == Some(seq as u64))
+                .ok_or_else(|| {
+                    ToolError::Failed(format!(
+                        "#{seq} is not a row of {session:?}; it has {} rows",
+                        total
+                    ))
+                })?;
+            let start = end.saturating_sub(limit);
+            if start == end {
+                // The oldest row has nothing older. That is an answer about the transcript, not a
+                // failed read, and saying so stops a pager walking off the end.
+                return Ok(format!(
+                    "session {session}: nothing older than #{seq}; it is the first of {total} rows."
+                ));
+            }
+            let older = if start == 0 {
+                String::new()
+            } else {
+                match all[start].seq {
+                    Some(first) => format!(
+                        "; older still: session_search(session=\"{session}\", before_message_id={first})"
+                    ),
+                    None => String::new(),
+                }
+            };
+            return Ok(self.render(
+                &all[start..end],
+                &format!(
+                    "session {session}: rows {start}–{} of {total} (the {} rows before #{seq}){older}",
+                    end - 1,
+                    end - start
+                ),
+                READ_BUDGET,
             ));
         }
 
         let all = self.store.load(&session).map_err(store_error)?;
         let start = all.len().saturating_sub(limit);
+        // The newest rows are where a session is left, so they are where walking back starts: the
+        // page behind them is named rather than described.
+        let older = match all.get(start).and_then(|m| m.seq) {
+            Some(first) if start > 0 => format!(
+                "; older rows: session_search(session=\"{session}\", before_message_id={first})"
+            ),
+            _ => String::new(),
+        };
         Ok(self.render(
             &all[start..],
             &format!(
-                "session {session}: the newest {} of {} rows",
+                "session {session}: the newest {} of {} rows{older}",
                 all.len() - start,
                 all.len()
             ),
-            8_000,
+            READ_BUDGET,
         ))
     }
 }
@@ -600,6 +868,48 @@ mod tests {
         );
     }
 
+    /// `#1728`: the window was four rows either side whatever was in them — a read around a row in
+    /// a quiet session was nine lines of `ok`, and the same eight kilobytes were spent on it. The
+    /// read now fills the budget, and an explicit `window` still means exactly what it says.
+    #[tokio::test]
+    async fn a_read_around_a_row_fetches_more_rows_when_the_rows_are_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let store = SessionStore::new(path.join("sessions"));
+        for i in 0..40 {
+            store
+                .append("quiet", &Message::user(format!("ok {i}")))
+                .unwrap();
+        }
+        let text = call(
+            store.clone(),
+            json!({"session": "quiet", "around_message_id": 20}),
+        )
+        .await
+        .unwrap();
+        let rows = text.matches("[#").count();
+        assert!(
+            rows > 9,
+            "the budget is what was left unspent, not the window: {rows} rows in {text}"
+        );
+        assert!(
+            text.contains("[#0]"),
+            "cheap rows reach the top of the session: {text}"
+        );
+
+        let text = call(
+            store,
+            json!({"session": "quiet", "around_message_id": 20, "window": 2}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text.matches("[#").count(),
+            5,
+            "an explicit window is a request, not a hint: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn a_row_that_does_not_exist_is_an_error_that_names_the_size() {
         let store = fixture();
@@ -674,6 +984,84 @@ mod tests {
         assert!(!there.contains("this session"), "{there}");
     }
 
+    /// `#1728`: a delegate's child writes into the same archive, and twelve fresh rows from it held
+    /// every slot the store answered with, so the person's own conversation on the same word never
+    /// appeared. Rank, do not filter: the automation hit stays findable, it just ranks below.
+    #[tokio::test]
+    async fn an_automation_source_cannot_fill_the_page_ahead_of_the_person_own_sessions() {
+        let store = fixture();
+        // The person's row is the older one, so recency alone would never reach it.
+        store
+            .append("other", &Message::user("the needle is in the human's room"))
+            .unwrap();
+        store.begin_subagent("child", "s1", "worker").unwrap();
+        for i in 0..12 {
+            store
+                .append(
+                    "child",
+                    &Message::user(format!("needle from the child {i}")),
+                )
+                .unwrap();
+        }
+
+        let text = call(store, json!({"query": "needle", "limit": 3}))
+            .await
+            .unwrap();
+        let first = text
+            .lines()
+            .find(|line| line.contains(" · #"))
+            .unwrap_or_else(|| panic!("no rows in {text}"));
+        assert!(
+            first.contains("session `other`"),
+            "the person's own hit ranks first whatever the clock says: {text}"
+        );
+        assert!(
+            text.contains("read match(es)"),
+            "the count says how much was read, not how much was kept: {text}"
+        );
+        assert!(
+            text.contains("the rest is ranked below this page"),
+            "a ranking the reader cannot see is a list that looks complete: {text}"
+        );
+    }
+
+    /// `#1728`: a delegate child's rows are the parent's work, so a parent and the children it
+    /// started cannot each spend three rows of a list describing one conversation. Compaction
+    /// cannot produce the duplicate the issue feared — it describes a middle into the session's own
+    /// `memory` row and never forks — so the lineage that needs deduping is `origin`.
+    #[tokio::test]
+    async fn a_parent_and_the_children_it_delegated_share_one_budget_in_the_archive_list() {
+        let store = fixture();
+        for i in 0..6 {
+            store
+                .append("s1", &Message::user(format!("wombat note {i}")))
+                .unwrap();
+        }
+        store.begin_subagent("kid", "s1", "worker").unwrap();
+        for i in 0..6 {
+            store
+                .append("kid", &Message::user(format!("wombat from the child {i}")))
+                .unwrap();
+        }
+
+        let text = call(store, json!({"query": "wombat", "limit": 10}))
+            .await
+            .unwrap();
+        assert_eq!(
+            text.matches(" · #").count(),
+            3,
+            "one conversation gets one budget of three rows: {text}"
+        );
+        assert!(
+            !text.contains("from the child"),
+            "the budget is the parent's own rows, which are the conversation: {text}"
+        );
+        assert!(
+            text.contains("read match(es)"),
+            "and the count says how many were read, not how many were kept: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn with_neither_a_ref_nor_a_query_it_reads_the_newest_rows() {
         let store = fixture();
@@ -683,6 +1071,49 @@ mod tests {
         assert!(
             !text.contains("read the config"),
             "the oldest row is not the newest: {text}"
+        );
+    }
+
+    /// `#1728`: the archive could be read around a ref and backwards from the newest rows, and
+    /// nothing in between — so "what came before that" was a scroll the model could not make
+    /// without knowing a query in advance. Every read now names the page behind it.
+    #[tokio::test]
+    async fn paging_backwards_from_a_row_reads_the_rows_just_before_it() {
+        let store = fixture();
+        let text = call(store.clone(), json!({"limit": 2, "before_message_id": 3}))
+            .await
+            .unwrap();
+        assert!(text.contains("[#2] user: careful"), "{text}");
+        assert!(
+            text.contains("[#1] assistant: The port is 8080"),
+            "the rows are the ones before the row named: {text}"
+        );
+        assert!(
+            !text.contains("[#3]"),
+            "the row the page was asked from is not re-read: {text}"
+        );
+        assert!(
+            text.contains("before_message_id=1"),
+            "the next page is named, so history can be walked: {text}"
+        );
+
+        // The oldest row has nothing older: an answer about the transcript, not a failed read.
+        let text = call(store.clone(), json!({"limit": 2, "before_message_id": 0}))
+            .await
+            .unwrap();
+        assert!(text.contains("nothing older than #0"), "{text}");
+
+        // And a page that reaches the top does not offer a page above it.
+        let text = call(store.clone(), json!({"limit": 4, "before_message_id": 3}))
+            .await
+            .unwrap();
+        assert!(!text.contains("older still"), "{text}");
+
+        // The newest rows are where walking back starts, and they name the page behind them.
+        let text = call(store, json!({"limit": 2})).await.unwrap();
+        assert!(
+            text.contains("before_message_id=2"),
+            "the way back is named on the newest rows too: {text}"
         );
     }
 

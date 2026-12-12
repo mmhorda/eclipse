@@ -17,11 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.33.0**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.0**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v26** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v27** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -37,7 +37,8 @@ tool calls, compaction — behind three front ends over one command table (REPL,
 loopback dashboard). Sessions in SQLite with search and cross-session recall; approvals in and out
 of process plus a third `smart` mode; providers as routes with fallback, an `aux` route and typed
 provider options; skills, plugins (command, and MCP over stdio and Streamable HTTP), profiles,
-scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares; shell
+scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares, and a `docs`
+tool that answers questions about Eclipse itself with `path:line` citations it then checks; shell
 isolation through bubblewrap; both write tools formatting what they wrote, and an `eclipse verify`
 gate that runs after a run writes files.
 
@@ -73,41 +74,27 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
-every one closed and named in the changelog. What is next is the five roadmap asks under
-[Later](#later--asked-for-not-scheduled) — the browser, the setup wizard, the formatter table, the
-rest of `session_search`, and Eclipse's own docs — and the open list on GitHub, which this file does
-not duplicate. The next release is cut once that list is empty, and the number it carries is Max's
-call.
+**0.35.0 is released**, and it is the whole open list: the formatter table (`#1727`) and the Bots-tab
+sentence (`#1733`), the rest of `session_search` (`#1728`), the setup record (`#1726`), the `docs`
+tool (`#1729`) and the browser (`#1725`). The audit of `0.30.0..0.33.0` closed before it, in 0.34.0.
+What is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
+[Later](#later--asked-for-not-scheduled) is now empty. The next release is cut once that list is
+empty, and the number it carries is Max's call.
 
-Nothing in the audit changed the config shape: it still ships **26**, the number `0.33.0` ended on,
-so an upgrade from 0.33.0 needs no migration step. The design record of everything before this is
-[HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
-[Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
+This release **moves the config shape to 27**, once, and the browser is the only mover: `[browser]`
+(`url`, `token`, `timeout_secs`) and the one `[tools] browser` policy that gates all five verbs
+(decision 23). Nothing else in the cycle touched it — the setup record is a state file and the `docs`
+tool has no config key (decisions 21 and 22). The design record of everything
+before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
+under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
 ### Later — asked for, not scheduled
 
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
-- **A bigger built-in formatter table.** Ruby, PHP, Kotlin — the three a project is most likely to
-  want and the built-in table does not name. `[tools] format` runs whatever the recipe declares, so
-  this is a comfort, not a gap: it decides whether a repo with no `.eclipse/environment.json` gets
-  its files formatted at all.
-- **The browser.** The one auxiliary still missing: `[vision]`, `[search]` and the `[audio]` routes
-  are in, and what is left means no clicking, no logging in and no reading a page that is not served
-  as text. The shape is a client for something a self-hoster
-  already runs (a browser container), so it is a tool plus a connection, not a new dependency.
-- **The setup wizard.** `config init` as a walk-through that offers the local option first, probes
-  each connection it is supposed to have, and records the result so `config check` can report drift
-  later — not a file with commented keys and a hope. A connection that cannot be reached is said out
-  loud at setup time, not discovered mid-task.
-- **The rest of `session_search`, Hermes-shaped.** Lineage dedup (a session compressed twice is one
-  conversation, not two), demotion so an automation source cannot starve the user's own sessions,
-  adaptive hydration, and a browse-recents shape. Each is a ranking refinement on a mechanism that
-  exists.
-- **Eclipse knows how to use and extend Eclipse.** A `docs` tool, or an index over the docs tree,
-  that answers "how does X work here" against the shipped tree — and checks the answer against the
-  tree rather than trusting prose. Needs a shape decision (tool vs skill index) first.
+The browser was the last entry here and is no longer: `#1725` landed on `develop` for 0.35.0 as five
+`browser_*` tools over a container's DevTools port (decision 23), so the roadmap list this file kept
+is empty and what is left is the open issues on GitHub.
 
 ### The tails
 
@@ -267,6 +254,57 @@ which is what the workflow's ancestor check exists to refuse.
     same pid serves the OpenAI-compatible API and the web UI — the shape Hermes proved. Cron keeps
     its own timer rather than moving inside, so a wedged tick cannot take the dashboard with it.
     Max, 2026-11-29.
+
+20. **A conversation's lineage is its `origin`, not a column.** Decided 2026-12-12 for `#1728`, after
+    the fact was checked rather than assumed. Compaction describes a trimmed middle into the
+    session's own `memory` row and never forks the transcript, so a session compressed twice is one
+    `sessions` row already and the duplicate "lineage dedup" was written to catch cannot exist. The
+    only lineage the store holds is the prefix on `origin`: `subagent:<parent>:<route>` for a
+    delegate's child, `flare:<run>:<n>` for a flare worker. The archive listing therefore groups hits
+    by that root — a child's rows spend the parent's three-row budget, a run's workers spend the
+    run's — and no `parent` column, fork or second conversation id is added.
+
+21. **The setup record is a state file, not a config key.** Decided for `#1726`: what each probe
+    answered at setup time lives in `<state>/setup.json` — one entry per connection, merged on the
+    connection name — because it is bookkeeping nobody would set by hand. A config key would have
+    made "we remembered what the probe said" a shape change with a `CONFIG_VERSION` bump, a starter
+    fixture and a migration step, for a value with no legitimate human author. The file records
+    *setup time* and says which day it is from; it never claims to know a machine's present state,
+    and neither `config check` nor `doctor` re-probes to find one.
+
+22. **`docs` is a tool with a citation check, and no config key.** Decided for `#1729`. A tool, not a
+    skill index, because the issue's own done-when asks for an answer *checked against the tree* and
+    an index is prose nothing can check; the mechanism is `check`, which resolves a `path:line` and
+    its quoted words and flags the citation the tree does not hold instead of serving it. No key,
+    because it reads two fixed places — `<config>/docs` and the checkout `install.json` records —
+    the same shape as `session_search` and `skill_view`: a `Policy` here would have an `ask` with no
+    useful answer, so the config shape stays **26** and this release's one shape move belongs to the
+    browser alone. What `check` does not do is judge the inference: a citation that holds is a
+    sentence the tree does not contradict, not a proof of the mechanism it was cited for.
+
+23. **The browser is a client for a container, and one `[tools] browser` key covers all five verbs.**
+    Decided for `#1725`. The transport is Chrome's DevTools protocol over a websocket, because that
+    is what a self-hoster's browser already speaks — nothing is bundled, nothing is installed, and an
+    empty `[browser] url` is a build whose model is never told a browser exists. Four things this
+    decision fixes that a later reader would otherwise re-open:
+
+    - **One policy key for five tools.** The question being answered is whether an agent may drive
+      the browser you are logged into, not whether "click" is safer than "type"; five keys would be
+      five ways to half-enable one capability, and `type` without `click` is a browser that cannot
+      log in. `ask` by default, like `fetch` and `search`.
+    - **The configured host wins over the printed one.** `/json/version` answers a
+      `webSocketDebuggerUrl` built from the `Host` header it was asked with, so a container names
+      itself `localhost` or a container name — right about itself, wrong from anywhere else. The
+      path comes from the browser, the scheme and host from `[browser] url`.
+    - **One connection per call, nothing held.** No shared socket, no lock, no reconnect state: a
+      navigate and a read are two handshakes, which a LAN makes cheap, and a cancelled run leaves
+      nothing behind. The page persists because the browser keeps it.
+    - **The probe is `config check`'s, not `doctor`'s.** `config check` dials `/json/version` and
+      says whether it answers (a `warn`, and a `--strict` failure, when it does not); `doctor` names
+      the address and stays instant. This is the one row in `config check` that asks a machine
+      rather than comparing the file — recorded here because it looks like a contradiction of
+      decision 21, and is not: the record is a fact about setup time that nothing re-checks, while a
+      `[browser] url` is a setting whose whole value is that something answers now.
 
 ## If this session is dead
 
