@@ -98,7 +98,6 @@ fn the_newest_release_names_each_issue_and_each_shape_once() {
         .filter_map(|(_, rest)| rest.split_once("**"))
         .filter_map(|(number, _)| number.trim().parse().ok())
         .collect();
-    assert!(!shapes.is_empty(), "no shape step in the newest release");
     let mut steps = shapes.clone();
     steps.sort();
     steps.dedup();
@@ -107,11 +106,25 @@ fn the_newest_release_names_each_issue_and_each_shape_once() {
         shapes.len(),
         "two steps claim the same shape: {shapes:?}"
     );
-    assert!(
-        shapes.contains(&eclipse_core::config::CONFIG_VERSION),
-        "the newest release never names the shape this build ships ({}), it names {shapes:?}",
-        eclipse_core::config::CONFIG_VERSION
-    );
+    let ships = eclipse_core::config::CONFIG_VERSION;
+    if shapes.is_empty() {
+        // A release that repairs and adds no key moves nothing, so it names no step. What it owes
+        // instead is the shape it kept: a release silent about the shape is one whose reader cannot
+        // tell a repair from a migration, and this assertion is the only place that is checked.
+        assert!(
+            newest.contains("the config shape does not move"),
+            "a release with no shape step has to say the shape did not move"
+        );
+        assert!(
+            newest.contains(&format!("**{ships}**")),
+            "a release that keeps the shape has to name the shape it ships ({ships})"
+        );
+    } else {
+        assert!(
+            shapes.contains(&ships),
+            "the newest release never names the shape this build ships ({ships}), it names {shapes:?}"
+        );
+    }
 }
 
 /// `#1707`: the approvals bullet describes the card the page actually draws.
