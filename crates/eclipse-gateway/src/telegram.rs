@@ -3906,6 +3906,32 @@ async fn lane_command(
             // with no messages is not a conversation yet either (the rule `/resume`'s list
             // applies), so a chat that has never spoken gets the promise instead of a card asking
             // it to confirm filing an empty row, which the ✅ then archived.
+            // `#1668`: the pointer is what has to be inspected, and the filter below cannot see it.
+            // `lane_row` answers `None` for a filed or deleted row and the filter drops an empty
+            // one, so a pointer at a conversation that is gone, filed, or another bot's with
+            // nothing in it fell through to the promise underneath — which promises a new session
+            // and leaves the pointer and the grants exactly where they were, so the next message
+            // went back into that conversation with the chat's standing approvals still armed.
+            if let Some(id) = state.store.lane_pointer(bot_name, chat).ok().flatten() {
+                if !state.store.owns_bot_row(bot_name, &id) {
+                    return Some(LaneAnswer::Text(unpoint(
+                        &state,
+                        bot_name,
+                        chat,
+                        &id,
+                        "which is not mine to file",
+                    )));
+                }
+                if lane_row(&state, bot_name, chat).is_none() {
+                    return Some(LaneAnswer::Text(unpoint(
+                        &state,
+                        bot_name,
+                        chat,
+                        &id,
+                        "which is filed or gone",
+                    )));
+                }
+            }
             let Some(row) = lane_row(&state, bot_name, chat).filter(|row| row.messages > 0) else {
                 // No conversation to file and no grant to drop: the answer is the promise it always
                 // was, and a card asking about nothing would be friction with no slip to prevent.
@@ -3922,7 +3948,13 @@ async fn lane_command(
             };
             let id = row.id;
             if !state.store.owns_bot_row(bot_name, &id) {
-                return Some(LaneAnswer::Text(unpoint(&state, bot_name, chat, &id)));
+                return Some(LaneAnswer::Text(unpoint(
+                    &state,
+                    bot_name,
+                    chat,
+                    &id,
+                    "which is not mine to file",
+                )));
             }
             let Some(token) = card_token() else {
                 return Some(LaneAnswer::Text(
@@ -4161,8 +4193,13 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
     ))
 }
 
-/// Drop the pointer `/new` was pointed at, and say what that did — and did not — do (`#1494`).
-fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str) -> String {
+/// Drop the pointer `/new` was pointed at, and say what that did — and did not — do (`#1494`,
+/// `#1668`).
+///
+/// `why` is what the pointer was: a conversation this lane does not own, or one that is filed or
+/// gone. Both are pointers that may not be followed, and a sentence naming the wrong reason sends
+/// the person looking for the wrong problem.
+fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str, why: &str) -> String {
     match state.store.drop_lane_pointer(bot, chat) {
         Ok(()) => {
             // `#1504`: the grants go only once the pointer really went. Taken first, a store error
@@ -4173,9 +4210,8 @@ fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str) -> String {
             // re-asking is the fail-closed side of that.
             forget_grants(bot, chat);
             format!(
-                "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
-                 pointer is dropped and that conversation is untouched; the next message starts one \
-                 of mine."
+                "🆕 new session — this chat was pointed at `{id}`, {why}. The pointer is dropped \
+                 and that conversation is untouched; the next message starts one of mine."
             )
         }
         Err(why) => format!("could not start a new session: {why}"),
@@ -8325,6 +8361,67 @@ mod tests {
         );
     }
 
+    /// `#1668`: `/new` drops a pointer it cannot follow. A chat pointed at a row that is filed, or
+    /// gone, or another bot's with nothing in it was answered "no conversation to file" with the
+    /// pointer and the grants left exactly where they were — so the next message went back into
+    /// that conversation, standing approvals included.
+    #[tokio::test]
+    async fn a_new_drops_a_pointer_it_cannot_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+
+        // Another bot's row, with nothing in it: not a conversation, and not this lane's to file.
+        let foreign = st.store.new_id();
+        st.store.begin_bot(&foreign, "lux").unwrap();
+        st.store.point_lane("nox", 987_654_311, &foreign).unwrap();
+        grant_for_chat("nox", 987_654_311, "shell");
+        let answer = lane_command(st.clone(), "nox", 987_654_311, "/new")
+            .await
+            .expect("`/new` is a command");
+        let LaneAnswer::Text(said) = answer else {
+            panic!("a card asking about a row nobody can file");
+        };
+        assert!(
+            said.contains(&foreign) && said.contains("not mine to file"),
+            "the answer did not say which pointer it dropped, and why: {said}"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 987_654_311).unwrap(),
+            None,
+            "the pointer at a foreign row survived `/new`, so the next message went back into it"
+        );
+        assert!(
+            !chat_granted("nox", 987_654_311, "shell"),
+            "the grants of a conversation this chat is leaving stayed armed"
+        );
+        forget_grants("nox", 987_654_311);
+
+        // The chat's own conversation, once it has been filed: `lane_row` does not follow the
+        // pointer, so the promise underneath it was answered with the pointer still in place.
+        let filed = st.store.new_id();
+        st.store.begin_bot(&filed, "nox").unwrap();
+        st.store
+            .append(&filed, &Message::user("what was filed"))
+            .unwrap();
+        st.store.set_archived(&filed, true).unwrap();
+        st.store.point_lane("nox", 987_654_312, &filed).unwrap();
+        let answer = lane_command(st.clone(), "nox", 987_654_312, "/new")
+            .await
+            .expect("`/new` is a command");
+        let LaneAnswer::Text(said) = answer else {
+            panic!("a card asking about a row that is already filed");
+        };
+        assert!(
+            said.contains(&filed) && said.contains("filed or gone"),
+            "the answer named the wrong reason: {said}"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 987_654_312).unwrap(),
+            None,
+            "the pointer at a filed row survived `/new`"
+        );
+    }
+
     /// `#1504`: the grants go only once the state change succeeded. A store that cannot write (a
     /// full, read-only or busy state dir) used to take the chat's standing approvals and leave the
     /// conversation they were given for still open and still answering — every later identical call
@@ -8339,7 +8436,7 @@ mod tests {
         let st = state_on(SessionStore::new(path));
 
         grant_for_chat("nox", 91, "shell");
-        let said = unpoint(&st, "nox", 91, "1796939987426-1-1");
+        let said = unpoint(&st, "nox", 91, "1796939987426-1-1", "which is not mine to file");
         assert!(
             said.starts_with("could not start a new session"),
             "a store that cannot write answered `{said}`"
