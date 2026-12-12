@@ -1101,7 +1101,7 @@ impl OpenAiProvider {
                     "this endpoint answers with a redirect to {}; redirects are not followed, \
                      because the request carries the prompt and the bearer token — point \
                      provider.base_url at the address the server names",
-                    to
+                    printable_url(to)
                 ),
                 None => "this endpoint answers with a redirect; redirects are not followed, \
                          because the request carries the prompt and the bearer token — point \
@@ -1768,6 +1768,27 @@ mod tests {
         assert!(
             said.contains("gw.internal"),
             "the host is what makes the sentence useful: {said}"
+        );
+    }
+
+    /// `#1701`: the `Location` of a 3xx is the server's text, and it can carry the token the request
+    /// just sent. The hint named it verbatim.
+    #[test]
+    fn a_redirect_hint_does_not_print_the_token_in_the_location_header() {
+        let p = OpenAiProvider::new(&cfg("http://127.0.0.1:9/v1")).unwrap();
+        let said = p
+            .explain(
+                307,
+                "",
+                &json!({}),
+                Some("https://alice:hunter2@elsewhere.internal/v1?token=sk-live-7"),
+            )
+            .expect("a redirect is explained rather than reported as a bare status");
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(!said.contains("sk-live-7"), "{said}");
+        assert!(
+            said.contains("elsewhere.internal"),
+            "the address the server named is the point of the hint: {said}"
         );
     }
 
