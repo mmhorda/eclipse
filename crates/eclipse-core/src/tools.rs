@@ -133,9 +133,22 @@ pub struct RunScope {
 /// It also remembers whether `diagnostics` has already answered for everything in it, which is how
 /// the run-end rung (`#1620`) avoids running the same build twice in one turn. A write clears the
 /// mark, because after a write the answer is stale by definition.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RunWrites {
     inner: std::sync::Mutex<Writes>,
+    /// The moment the run that owns this ledger began (`#1659`).
+    ///
+    /// The run loop keeps its own `run_started` for the gate, and the `diagnostics` tool used to
+    /// pass `SystemTime::now()` — which made every recipe look older than the question, so a run
+    /// whose own write had put the recipe there could have its `build` executed. One ledger, one
+    /// clock: this is the moment the scope was made, before any tool could have run.
+    started: std::time::SystemTime,
+}
+
+impl Default for RunWrites {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -147,7 +160,15 @@ struct Writes {
 
 impl RunWrites {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: std::sync::Mutex::new(Writes::default()),
+            started: std::time::SystemTime::now(),
+        }
+    }
+
+    /// When the run that owns this ledger began (`#1659`).
+    pub fn started(&self) -> std::time::SystemTime {
+        self.started
     }
 
     /// Record a write that has happened, at the path the tool resolved.
