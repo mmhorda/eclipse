@@ -64,6 +64,26 @@ impl AudioRoute {
     }
 }
 
+/// The endpoint as a failure sentence may print it (`#1702`).
+///
+/// A `[audio]` route's `base_url` can carry a userinfo (`https://user:pw@gw.internal/v1`) or a
+/// secret-named query parameter, and these sentences are read in a terminal, a dashboard pane or a
+/// bug report pasted from either. The redactor takes a string, so a sentence is redacted the same
+/// way a config printout is: the shape stays, the credential does not.
+fn shown_url(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
+/// reqwest's own message, with any credential in it taken out (`#1700`, `#1702`).
+///
+/// The endpoint is redacted by the caller, but a transport error carries the URL it failed on in
+/// its own sentence — `error sending request for url (…)` — so redacting only the placeholder left
+/// the secret one clause later, in the same line.
+fn redacted_error(e: &reqwest::Error) -> String {
+    let said = e.to_string();
+    crate::config::redact_url(&said).unwrap_or(said)
+}
+
 fn resolve_route(cfg: &Config, name: &str) -> Option<AudioRoute> {
     if name.is_empty() {
         return None;
@@ -491,7 +511,7 @@ pub async fn transcribe_bytes(
     if clean_text.trim().is_empty() {
         return Err(format!(
             "`[audio] transcribe` ({}) returned an empty transcript for `{}`",
-            route.transcriptions_url(),
+            shown_url(&route.transcriptions_url()),
             clean_filename(filename)
         ));
     }
@@ -517,10 +537,18 @@ pub async fn probe_transcribe(
         return Err("`[audio] transcribe` base_url is empty".into());
     }
     let parsed = reqwest::Url::parse(base)
-        .map_err(|e| format!("`[audio] transcribe` ({base}) is not a valid URL: {e}"))?;
+        // `#1702`: the probe prints the endpoint too, and a probe is what `setup` and `doctor` run
+        // — the one place a wrong `base_url` with a key in it gets pasted into a bug report.
+        .map_err(|e| {
+            format!(
+                "`[audio] transcribe` ({}) is not a valid URL: {e}",
+                shown_url(base)
+            )
+        })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "`[audio] transcribe` ({base}) must be http:// or https://"
+            "`[audio] transcribe` ({}) must be http:// or https://",
+            shown_url(base)
         ));
     }
     let route = AudioRoute {
@@ -543,11 +571,12 @@ async fn post_transcription(
     allow_empty: bool,
 ) -> Result<String, String> {
     let url = route.transcriptions_url();
+    let shown = shown_url(&url);
     let parsed = reqwest::Url::parse(&url)
-        .map_err(|e| format!("`[audio] transcribe` ({url}) is not a valid URL: {e}"))?;
+        .map_err(|e| format!("`[audio] transcribe` ({shown}) is not a valid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "`[audio] transcribe` ({url}) must use http:// or https://"
+            "`[audio] transcribe` ({shown}) must use http:// or https://"
         ));
     }
     let boundary = format!(
@@ -562,7 +591,7 @@ async fn post_transcription(
         .timeout(route.timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("`[audio] transcribe` ({url}) client error: {e}"))?;
+        .map_err(|e| format!("`[audio] transcribe` ({shown}) client error: {e}"))?;
 
     let mut req = client
         .post(parsed)
@@ -579,18 +608,19 @@ async fn post_transcription(
     let mut resp = req
         .send()
         .await
-        .map_err(|e| unreachable_error("transcribe", &url, route.timeout, &e))?;
+        .map_err(|e| unreachable_error("transcribe", &shown, route.timeout, &e))?;
     let status = resp.status();
     let mut raw_body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("`[audio] transcribe` ({url}) cut the response mid-transfer: {e}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        format!(
+            "`[audio] transcribe` ({shown}) cut the response mid-transfer: {}",
+            redacted_error(&e)
+        )
+    })? {
         raw_body.extend_from_slice(&chunk);
         if raw_body.len() > TRANSCRIPT_READ_CAP {
             return Err(format!(
-                "`[audio] transcribe` ({url}) returned more than {TRANSCRIPT_READ_CAP} bytes"
+                "`[audio] transcribe` ({shown}) returned more than {TRANSCRIPT_READ_CAP} bytes"
             ));
         }
     }
@@ -601,19 +631,20 @@ async fn post_transcription(
             .collect();
         let snippet = crate::redact::redact(snippet.trim(), &[]).text;
         return Err(if snippet.is_empty() {
-            format!("`[audio] transcribe` ({url}) answered {status}")
+            format!("`[audio] transcribe` ({shown}) answered {status}")
         } else {
-            format!("`[audio] transcribe` ({url}) answered {status}: {snippet}")
+            format!("`[audio] transcribe` ({shown}) answered {status}: {snippet}")
         });
     }
     let answer: TranscriptionAnswer = serde_json::from_slice(&raw_body).map_err(|e| {
         format!(
-            "`[audio] transcribe` ({url}) answered {status}, but not JSON with a `text` field: {e}"
+            "`[audio] transcribe` ({shown}) answered {status}, but not JSON with a `text` field: {e}"
         )
     })?;
     if !allow_empty && answer.text.trim().is_empty() {
         return Err(format!(
-            "`[audio] transcribe` ({url}) returned an empty transcript for `{}`",
+            "`[audio] transcribe` ({}) returned an empty transcript for `{}`",
+            shown_url(&route.transcriptions_url()),
             clean_filename(filename)
         ));
     }
@@ -728,11 +759,12 @@ pub async fn speak_bytes(
         ));
     }
     let url = route.speech_url();
+    let shown = shown_url(&url);
     let parsed = reqwest::Url::parse(&url)
-        .map_err(|e| format!("`[audio] speak` ({url}) is not a valid URL: {e}"))?;
+        .map_err(|e| format!("`[audio] speak` ({shown}) is not a valid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "`[audio] speak` ({url}) must use http:// or https://"
+            "`[audio] speak` ({shown}) must use http:// or https://"
         ));
     }
     let chosen_voice = voice
@@ -756,7 +788,7 @@ pub async fn speak_bytes(
         .timeout(route.timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("`[audio] speak` ({url}) client error: {e}"))?;
+        .map_err(|e| format!("`[audio] speak` ({shown}) client error: {e}"))?;
 
     let mut req = client.post(parsed).json(&payload);
     if let Some(key) = &route.api_key {
@@ -766,7 +798,7 @@ pub async fn speak_bytes(
     let mut resp = req
         .send()
         .await
-        .map_err(|e| unreachable_error("speak", &url, route.timeout, &e))?;
+        .map_err(|e| unreachable_error("speak", &shown, route.timeout, &e))?;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -778,12 +810,12 @@ pub async fn speak_bytes(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("`[audio] speak` ({url}) cut the audio stream: {e}"))?
+        .map_err(|e| format!("`[audio] speak` ({shown}) cut the audio stream: {e}"))?
     {
         audio.extend_from_slice(&chunk);
         if audio.len() > MAX_AUDIO_BYTES {
             return Err(format!(
-                "`[audio] speak` ({url}) returned more than {MAX_AUDIO_BYTES} bytes"
+                "`[audio] speak` ({shown}) returned more than {MAX_AUDIO_BYTES} bytes"
             ));
         }
     }
@@ -791,13 +823,15 @@ pub async fn speak_bytes(
         let snippet: String = String::from_utf8_lossy(&audio).chars().take(240).collect();
         let snippet = crate::redact::redact(snippet.trim(), &[]).text;
         return Err(if snippet.is_empty() {
-            format!("`[audio] speak` ({url}) answered {status}")
+            format!("`[audio] speak` ({shown}) answered {status}")
         } else {
-            format!("`[audio] speak` ({url}) answered {status}: {snippet}")
+            format!("`[audio] speak` ({shown}) answered {status}: {snippet}")
         });
     }
     if audio.is_empty() {
-        return Err(format!("`[audio] speak` ({url}) returned 0 bytes of audio"));
+        return Err(format!(
+            "`[audio] speak` ({shown}) returned 0 bytes of audio"
+        ));
     }
     // A 200 is the endpoint's claim, and a claim is not the file. Sniff the bytes before anything
     // is written and say what actually came back, so the failure names the route's real fault.
@@ -860,7 +894,7 @@ pub async fn speak_bytes(
                 format!("content-type {content_type}")
             };
             return Err(format!(
-                "`[audio] speak` ({url}) answered {status} with {} bytes of {what}, not audio: \
+                "`[audio] speak` ({shown}) answered {status} with {} bytes of {what}, not audio: \
                  {hint} ({content_type}, first bytes {head:?}); nothing was written",
                 audio.len()
             ));
@@ -1151,13 +1185,14 @@ fn unreachable_error(
     timeout: std::time::Duration,
     e: &reqwest::Error,
 ) -> String {
+    let why = redacted_error(e);
     if e.is_timeout() {
         format!(
-            "`[audio] {what}` ({url}) did not answer within {}s: {e}",
+            "`[audio] {what}` ({url}) did not answer within {}s: {why}",
             timeout.as_secs()
         )
     } else {
-        format!("`[audio] {what}` ({url}) could not be reached: {e}")
+        format!("`[audio] {what}` ({url}) could not be reached: {why}")
     }
 }
 
@@ -1610,6 +1645,39 @@ mod tests {
         let err = check_upload_caps("big.wav", &wav, 100, 600).unwrap_err();
         assert!(err.contains("big.wav"), "{err}");
         assert!(err.contains("100-byte"), "{err}");
+    }
+
+    /// `#1702`: every `[audio]` failure names the endpoint, and a route's `base_url` can carry the
+    /// key in its userinfo or its query. Both posting paths printed it raw, so a refused connection
+    /// put the operator's token on stderr.
+    #[tokio::test]
+    async fn an_audio_failure_does_not_print_the_route_credentials() {
+        let base = "http://alice:hunter2@127.0.0.1:9/v1?token=sk-live-9";
+        let route = local_route(base, "whisper-1");
+        let said = transcribe_bytes(
+            &route,
+            "memo.m4a",
+            &test_m4a_bytes(5),
+            None,
+            MAX_AUDIO_BYTES,
+            600,
+            4096,
+        )
+        .await
+        .expect_err("nothing listens on port 9");
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(!said.contains("sk-live-9"), "{said}");
+        assert!(
+            said.contains("127.0.0.1:9"),
+            "the endpoint is what the sentence is for: {said}"
+        );
+
+        let route = local_route(base, "tts-1");
+        let said = speak_bytes(&route, "hello", None, "mp3")
+            .await
+            .expect_err("nothing listens on port 9");
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(!said.contains("sk-live-9"), "{said}");
     }
 
     #[tokio::test]

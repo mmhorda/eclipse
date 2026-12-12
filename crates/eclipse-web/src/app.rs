@@ -8299,6 +8299,8 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
+    // `#1674`: the watchdog's own handle. The run task below takes `cancel` by value.
+    let unread_cancel = cancel.clone();
     // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
     // page is streaming can reach it. A turn with no keyboard never fills it.
     let steer = eclipse_core::steer::Steer::new();
@@ -8442,6 +8444,24 @@ async fn chat(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&writer_token);
     });
+    // `#1674`: the run's own watchdog. Same stop as the button presses, for the same reason the
+    // button exists — nothing is reading this turn and nobody is coming back for it.
+    {
+        let unread_hub = hub.clone();
+        tokio::spawn(async move {
+            let mut unread = Unread::new();
+            loop {
+                tokio::time::sleep(UNREAD_TICK).await;
+                if unread_hub.is_finished() {
+                    break;
+                }
+                if unread.expired(unread_hub.readers(), Instant::now()) {
+                    unread_cancel.cancel();
+                    break;
+                }
+            }
+        });
+    }
     Ok(attach_stream(hub, 0))
 }
 
@@ -8745,23 +8765,35 @@ impl RenderCtx {
 /// frame), the page that reloaded, and a page whose socket dropped and asks again for the seq it
 /// wanted next. `since` is that seq, so a reader that has drawn nothing asks for 0.
 fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
+    // `#1674`: the run is told how many pages are reading it — this one counts from here, not from
+    // the first byte it reads, so a page that has not painted anything yet is still a page waiting.
+    let reader = hub.reader();
     let stream = stream::unfold(
-        (hub, since.max(1), VecDeque::<(u64, Frame)>::new(), false),
-        |(hub, next, mut pending, told)| async move {
+        (
+            hub,
+            since.max(1),
+            VecDeque::<(u64, Frame)>::new(),
+            false,
+            reader,
+        ),
+        |(hub, next, mut pending, told, reader)| async move {
             loop {
                 if let Some((seq, frame)) = pending.pop_front() {
                     return Some((
                         Ok::<_, Infallible>(sse(frame.name, frame.data)),
-                        (hub, seq + 1, pending, told),
+                        (hub, seq + 1, pending, told, reader),
                     ));
                 }
-                // Registered before the ring is read — and on a clone, so the registration outlives
-                // the borrow while the state moves on. A frame pushed between the read and the wait
-                // wakes this reader, instead of being missed until the run says something else.
-                let waiter = {
-                    let hub = hub.clone();
-                    async move { hub.changed().await }
-                };
+                // `#1673`: registered before the ring is read, and *actually* registered: an async
+                // block does nothing until it is polled, and `Notify::notified` takes its place in
+                // the queue on the first poll — so awaiting one only after `hub.after` missed a
+                // frame pushed in that window, and hung for ever if that frame was the finish.
+                // `enable` makes the registration happen here, and answers whether a wakeup was
+                // already pending (which the ring read will see anyway). Its own handle, so the
+                // registration does not keep `hub` from moving into the state below.
+                let waker_hub = hub.clone();
+                let mut waiter = Box::pin(waker_hub.notified());
+                let woken = waiter.as_mut().enable();
                 let read = hub.after(next, REPLAY_BATCH);
                 if !told && read.evicted_through >= next && read.evicted_through > 0 {
                     // The oldest frames of a very long run are gone. Say so rather than paint a
@@ -8780,7 +8812,7 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                                 "lost_through": read.evicted_through,
                             }),
                         )),
-                        (hub, first, pending, true),
+                        (hub, first, pending, true, reader),
                     ));
                 }
                 if !read.frames.is_empty() {
@@ -8790,11 +8822,50 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                 if read.finished {
                     return None;
                 }
-                waiter.await;
+                // A wakeup that was already pending is a frame the read above has just handed over,
+                // so waiting for the next one would be the hang this replaced.
+                if !woken {
+                    waiter.as_mut().await;
+                }
             }
         },
     );
     Sse::new(stream.boxed()).keep_alive(KeepAlive::default())
+}
+
+/// `#1674`: how long a run with no page attached keeps going before it is stopped.
+///
+/// The run is not cancelled when the socket drops — that is what `#1601` is for, and a reload, a
+/// navigation within the dashboard or a sleeping laptop all drop it and come back. But "comes back"
+/// has to be bounded: an unattended run keeps calling the model, holds one of the four chat slots
+/// and, with `approval_timeout = 0`, waits for ever on a card nobody will press. Two minutes is
+/// longer than any reload and shorter than a budget.
+const UNREAD_GRACE: Duration = Duration::from_secs(120);
+
+/// How often that clock is read. Nothing here needs to be prompt to the second.
+const UNREAD_TICK: Duration = Duration::from_secs(5);
+
+/// The clock behind [`UNREAD_GRACE`], as a value a test can drive without waiting two minutes.
+struct Unread {
+    /// When the last reader left, or `None` while somebody is attached.
+    since: Option<Instant>,
+}
+
+impl Unread {
+    fn new() -> Self {
+        Self { since: None }
+    }
+
+    /// One tick: `true` when the run has had no reader for the whole grace period. A reader that
+    /// comes back clears it, so a reload never shortens the run's life.
+    fn expired(&mut self, readers: usize, now: Instant) -> bool {
+        if readers > 0 {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.duration_since(since) >= UNREAD_GRACE
+    }
 }
 
 /// How many frames one read of the ring hands back. The replay of a long run is walked in batches
@@ -11995,6 +12066,86 @@ mod tests {
         );
     }
 
+    /// `#1691`: the display mode is a fetch of its own, and a blank session used to paint its first
+    /// frames in `folded` before the configured `tool_display` / `reasoning_display` arrived. The
+    /// send path owns the pane from its first row, so it waits for the mode first.
+    #[test]
+    fn a_live_turn_waits_for_the_display_mode() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("await displayReady;\n    disownRead();"),
+            "`submit()` paints a turn before it knows how the page is configured"
+        );
+    }
+
+    /// `#1690`: the server refuses to move a directory holding an entry the pane never draws — a
+    /// `.env` and its variants, anything under a hidden root — until the client says the person was
+    /// told. The page never sent `unseen`, so such a directory could not be removed at all.
+    #[test]
+    fn the_page_consents_to_the_entries_it_cannot_draw() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("body = { entries: rows, unseen: true };"),
+            "a directory is removed with the consent the server asks for"
+        );
+        assert!(
+            page.contains("may also hold entries this pane never draws"),
+            "and the person is told about them in words before it goes"
+        );
+    }
+
+    /// `#1688`: `[web] tool_display = hidden` builds a row and never appends it, so the transcript
+    /// search in `callRow` found nothing and every result of a hidden call fell through to printing
+    /// its raw output — the one thing the mode exists to keep off the page. The row is where the
+    /// mark, the verdict and the diff still land, so it is kept by id rather than discarded.
+    #[test]
+    fn a_hidden_tool_row_is_still_found_by_its_result() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const hiddenRows = new Map();"),
+            "nothing remembers a row the page never appended"
+        );
+        assert!(
+            page.contains("if (c.callId) hiddenRows.set(c.callId, el);"),
+            "`addCall` must remember the row it built and did not append"
+        );
+        assert!(
+            page.contains("const off = hiddenRows.get(id);"),
+            "`callRow` must look outside the transcript"
+        );
+        assert!(
+            page.contains(
+                "if (toolMode !== 'hidden') add(data.is_error ? 'error' : 'tool', data.output);"
+            ),
+            "and a result with no row must not print the raw output that mode hides"
+        );
+    }
+
+    /// `#1689`: a collapsed row (`×N`) keeps every `call_id` but one set of slots, so the second
+    /// result overwrote the first — a failure followed by a success read as ✓, and an earlier
+    /// write's diff was wiped by the next result.
+    #[test]
+    fn a_collapsed_tool_row_keeps_each_calls_outcome() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("function recordOutcome(el, id, state) {"),
+            "the row has no per-id record of how each call went"
+        );
+        assert!(
+            page.contains("> STATE_RANK[worst]) worst = s;"),
+            "the one mark a collapsed row shows must be the worst of its calls"
+        );
+        assert!(
+            page.contains("applyChange(row, data.change, data.call_id)")
+                && page.contains("attachOutput(row, data.output, data.call_id)"),
+            "each result's body belongs to its own call id"
+        );
+        assert!(
+            page.contains("slots.find(n => n.dataset.call === id)"),
+            "and the body slot is chosen by that id, not by whichever arrived first"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
@@ -12574,8 +12725,13 @@ mod tests {
             INDEX_HTML.contains("const hidden = toolMode === 'hidden';"),
             "hidden is decided once, where the card is built"
         );
+        // `#1688`: the card is still built and still never appended — the guarantee this test has
+        // always named — and it is kept by id so its result has somewhere to land.
         assert!(
-            INDEX_HTML.contains("if (hidden) return el;"),
+            INDEX_HTML.contains(
+                "if (hidden) {\n      // `#1688`: remembered by id, because nothing on the page names \
+                 this row any more.\n      if (c.callId) hiddenRows.set(c.callId, el);\n      return el;\n    }"
+            ),
             "a hidden card is built and never appended: the verdict still has somewhere to land"
         );
         assert!(
@@ -14143,6 +14299,32 @@ mod tests {
         assert!(csp.contains("script-src 'self' 'unsafe-inline';"), "{csp}");
         assert!(!csp.contains("https:"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    /// `#1673`/`#1674`: an unattended run is stopped once its grace has run out, and a run whose page
+    /// comes back is not. The clock is driven here instead of slept, so the test costs nothing.
+    #[test]
+    fn an_unattended_run_is_stopped_when_its_grace_runs_out() {
+        let t0 = Instant::now();
+        let mut unread = Unread::new();
+        assert!(
+            !unread.expired(0, t0),
+            "the first tick is when the clock starts"
+        );
+        let half = t0 + UNREAD_GRACE / 2;
+        assert!(!unread.expired(0, half));
+        assert!(
+            !unread.expired(1, half),
+            "a page that came back clears the clock"
+        );
+        assert!(
+            !unread.expired(0, half),
+            "and it starts again from the return"
+        );
+        assert!(
+            unread.expired(0, half + UNREAD_GRACE),
+            "no page for the whole grace: the run is stopped like the button stops it"
+        );
     }
 
     #[tokio::test]
