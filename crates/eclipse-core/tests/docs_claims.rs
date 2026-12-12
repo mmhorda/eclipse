@@ -1,0 +1,115 @@
+//! The shipped prose is part of the product, and the same facts live in it twice.
+//!
+//! `CHANGELOG.md` says what a release changed and which config shape it ended at; `docs/TODO.md`
+//! says where the tree stands and what is not done; `docs/USER.md` says what a person sees. Each of
+//! those has now drifted from the code it describes in the same way, which is not carelessness but
+//! the cost of two copies: a release note is written by hand from a diff, and a hand-written copy of
+//! a number is a number that goes stale on the next bump. The audit that found them (`#1706`–`#1709`)
+//! fixed the sentences; this file is what stops them rotting again, because a claim nobody checks
+//! is a claim that is only true on the day it is written.
+//!
+//! These are deliberately narrow assertions about *facts* — a shape number, a version, an API field
+//! name, a tag — and never about wording. Rewriting a paragraph is free; contradicting the tree is
+//! not.
+
+use std::path::{Path, PathBuf};
+
+/// The repository root, from this crate's manifest directory.
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the crate lives two levels below the root")
+}
+
+fn read(relative: &str) -> String {
+    std::fs::read_to_string(root().join(relative))
+        .unwrap_or_else(|error| panic!("{relative} is part of the tree: {error}"))
+}
+
+/// One `## …` section, heading line included: the text from that heading to the next one.
+///
+/// `heading` is a substring the heading has to contain, so the caller names the section the way a
+/// person would look for it rather than by its number in the file.
+fn section(document: &str, heading: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in document.lines() {
+        if line.starts_with("## ") {
+            if inside {
+                break;
+            }
+            inside = line.contains(heading);
+        }
+        if inside {
+            out.push(line);
+        }
+    }
+    assert!(
+        !out.is_empty(),
+        "no `## …{heading}…` section: the docs moved and this test was not told"
+    );
+    out.join("\n")
+}
+
+/// Every `` `#1234` `` issue tag in the `### ` headings of one section, in order.
+fn heading_issues(section: &str) -> Vec<String> {
+    section
+        .lines()
+        .filter(|line| line.starts_with("### "))
+        .filter_map(|line| {
+            // A heading names its issue the way the file does everywhere else: ``(`#1639`)``.
+            let (open, _) = line.match_indices("(`#").next()?;
+            let rest = &line[open + 3..];
+            let (tag, _) = rest.split_once('`')?;
+            Some(tag.to_string())
+        })
+        .collect()
+}
+
+/// `#1706`: the newest release's sections are one per issue, and the shape numbers they name are
+/// one per step.
+///
+/// `[0.33.0]` carried `#1639` twice — a second heading for the same change, saying shape 25 where
+/// the first said 26 — and an intro that counted two issues and two shape bumps for a release with
+/// three of each. A duplicate is invisible to whoever writes it (they read the section they just
+/// added, not the one above) and obvious to whoever reads it a month later.
+#[test]
+fn the_newest_release_names_each_issue_and_each_shape_once() {
+    let changelog = read("CHANGELOG.md");
+    // The first `## ` heading with a version in it: `[Unreleased]` has none, so it is never this.
+    let newest = section(&changelog, "[0.");
+    let issues = heading_issues(&newest);
+    assert!(!issues.is_empty(), "the newest release has no sections");
+    let mut seen = issues.clone();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        issues.len(),
+        "one issue appears under two headings: {issues:?}"
+    );
+
+    // The shape steps: each `### ` section that moves the shape names the number it moved it to,
+    // and a release cannot take two different steps to the same number.
+    let shapes: Vec<u32> = newest
+        .lines()
+        .filter_map(|line| line.split_once("config shape goes to **"))
+        .filter_map(|(_, rest)| rest.split_once("**"))
+        .filter_map(|(number, _)| number.trim().parse().ok())
+        .collect();
+    assert!(!shapes.is_empty(), "no shape step in the newest release");
+    let mut steps = shapes.clone();
+    steps.sort();
+    steps.dedup();
+    assert_eq!(
+        steps.len(),
+        shapes.len(),
+        "two steps claim the same shape: {shapes:?}"
+    );
+    assert!(
+        shapes.contains(&eclipse_core::config::CONFIG_VERSION),
+        "the newest release never names the shape this build ships ({}), it names {shapes:?}",
+        eclipse_core::config::CONFIG_VERSION
+    );
+}
