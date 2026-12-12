@@ -144,6 +144,19 @@ pub struct Pending {
     pub at: u64,
 }
 
+/// `#1681`: `now()` in seconds for the name to stay readable, then a per-process counter and the
+/// pid so two calls in the same second — in this process or another — differ.
+fn nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{:x}{:03x}{:x}",
+        now(),
+        CALLS.fetch_add(1, Ordering::Relaxed) % 0x1000,
+        std::process::id()
+    )
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -203,6 +216,10 @@ pub fn clear_marker(state: &Path) {
 pub fn take_marker(state: &Path, running: &str, at: u64) -> Option<Marker> {
     let marker = read_marker(state);
     clear_marker(state);
+    // `#1683`: the consumer clears the pending marker, so it stays through the restart rather than
+    // going early. A unit that exits without restarting is covered by `unit_is_active` and
+    // `MAX_AGE_SECS` in `queued_already`.
+    clear_pending(state);
     let marker = marker?;
     if at.saturating_sub(marker.at) > MAX_AGE_SECS {
         return None;
@@ -377,13 +394,33 @@ pub fn clear_pending(state: &Path) {
     let _ = std::fs::remove_file(pending_path(state));
 }
 
-fn write_pending(state: &Path, pending: &Pending) {
+/// `#1681`: `create_new` is the exclusivity `queued_already` only pretends to have. Two fronts can
+/// both read "nothing queued" before either writes; the loser of that race must not overwrite the
+/// winner's file and then spawn a second unit under the same name.
+fn write_pending(state: &Path, pending: &Pending) -> Result<()> {
     if let Some(dir) = pending_path(state).parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| {
+            crate::error::Error::provider(format!(
+                "could not make {} for the pending marker: {e}",
+                dir.display()
+            ))
+        })?;
     }
-    if let Ok(text) = serde_json::to_string(pending) {
-        let _ = std::fs::write(pending_path(state), text + "\n");
-    }
+    let text = serde_json::to_string(pending)
+        .map_err(|e| crate::error::Error::provider(format!("could not write the marker: {e}")))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(pending_path(state))
+        .map_err(|e| {
+            // `AlreadyExists` is the race this exists for: somebody else's request is in flight.
+            crate::error::Error::provider(format!(
+                "another maintenance request was queued first ({e}), so nothing was queued here"
+            ))
+        })?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| std::io::Write::write_all(&mut file, b"\n"))
+        .map_err(|e| crate::error::Error::provider(format!("could not write the marker: {e}")))
 }
 
 /// `systemctl --user is-active <unit>` — the one question [`queued_already`] asks, answered the way
@@ -464,7 +501,11 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
             already.verb, already.unit
         )));
     }
-    let nonce = format!("{:x}", now());
+    // `#1681`: `unit_name` promises "a short nonce so two requests a second apart are two units",
+    // and a hex of whole seconds is not that — two presses in the same second, or a second one
+    // after a unit that exited at once, computed the same name and collided on
+    // `systemd-run --unit=`. Seconds keep the name readable; the rest is what makes it unique.
+    let nonce = nonce();
     let unit = unit_name(verb, &nonce);
     write_pending(
         state,
@@ -473,7 +514,7 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
             verb: verb.word().to_string(),
             at: now(),
         },
-    );
+    )?;
     let mut cmd = std::process::Command::new(prog);
     cmd.args(detach_argv(verb, &unit, bin))
         .stdout(std::process::Stdio::null())
@@ -536,9 +577,24 @@ pub fn note_before_restart(env: crate::config::EnvFn, version: &str, at: u64) ->
         chat: env(ENV_CHAT),
         bot: env(ENV_BOT),
     };
-    let _ = write_marker(&state, &marker);
-    clear_pending(&state);
-    Some(marker)
+    // `#1683`: `let _ = write_marker(...)` reported a marker that may not exist — the box would
+    // come back with nothing to tell the chat, and the failure was the only clue. And the pending
+    // marker is cleared by `take_marker`, the consumer (`Pending`'s own doc comment), not here:
+    // cleared early, it opened the door to a second maintenance request while this restart was
+    // still in flight.
+    match write_marker(&state, &marker) {
+        Ok(()) => Some(marker),
+        Err(e) => {
+            eprintln!(
+                "[maintenance] the {} restarted without leaving a marker: {e}",
+                marker.verb
+            );
+            // The work still has to happen — a restart with no marker is a smaller loss than a
+            // restart that never ran — so the marker is returned anyway, and the journal says it
+            // will not be found.
+            Some(marker)
+        }
+    }
 }
 
 /// The `eclipse` binary a detached unit should run: the install record's, else the sibling of
@@ -597,20 +653,42 @@ fn check_with(
             bin.display()
         ))
     })?;
-    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() {
-        if text.is_empty() {
-            text = err.clone();
-        } else if !err.is_empty() {
-            text.push('\n');
-            text.push_str(&err);
+    // `#1682`: a check that exited non-zero is not a check that found nothing new — it did not
+    // run. Answering `Ok` with whatever landed on stdout said "up to date" for a box where the
+    // question was never asked, and the stderr that would have said why was dropped whenever the
+    // exit was zero.
+    let joined = |text: String, err: String| -> String {
+        match (text.is_empty(), err.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => err,
+            (false, true) => text,
+            (false, false) => format!("{text}\n{err}"),
         }
+    };
+    let text = joined(text, err);
+    if !out.status.success() {
+        return Err(crate::error::Error::provider(if text.is_empty() {
+            format!(
+                "`{} upgrade --check` exited {} and said nothing, so whether there is an upgrade \
+                 is unknown",
+                bin.display(),
+                out.status
+            )
+        } else {
+            format!(
+                "`{} upgrade --check` exited {}: {text}",
+                bin.display(),
+                out.status
+            )
+        }));
     }
-    if text.is_empty() {
-        text = "`upgrade --check` said nothing".to_string();
-    }
-    Ok(text)
+    Ok(if text.is_empty() {
+        "`upgrade --check` said nothing".to_string()
+    } else {
+        text
+    })
 }
 
 #[cfg(test)]
@@ -680,12 +758,17 @@ mod tests {
         let bin = Path::new("/usr/local/bin/eclipse");
         let good = check_with(bin, |_| said(0, "3 new commits on origin/develop\n", "")).unwrap();
         assert_eq!(good, "3 new commits on origin/develop");
-        // Not zero with nothing on stdout: the stderr is the answer, not an empty card.
-        let only_err = check_with(bin, |_| said(1, "", "not a git checkout\n")).unwrap();
-        assert_eq!(only_err, "not a git checkout");
+        // `#1682`: a non-zero exit is a check that did not run, not a check that found nothing.
+        // Not zero with nothing on stdout: the stderr is the answer, and it is an error.
+        let only_err = check_with(bin, |_| said(1, "", "not a git checkout\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(only_err.contains("not a git checkout"), "{only_err}");
         // Both: neither is thrown away, because the two halves say different things.
-        let both = check_with(bin, |_| said(1, "asking origin\n", "no network\n")).unwrap();
-        assert_eq!(both, "asking origin\nno network");
+        let both = check_with(bin, |_| said(1, "asking origin\n", "no network\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(both.contains("asking origin\nno network"), "{both}");
         // Nothing at all is still a sentence, not a blank card.
         let silent = check_with(bin, |_| said(0, "  \n", "")).unwrap();
         assert!(silent.contains("said nothing"), "{silent}");
@@ -834,11 +917,105 @@ mod tests {
 
     /// `#1612`: a queued unit that has not finished is the reason a second press is refused. The
     /// question asked of systemd is by name, and "I could not tell" reads as "nothing queued" —
+    /// `#1681`: two fronts read "nothing queued" before either writes, so the write itself has to
+    /// be the thing that decides. The loser must not overwrite the winner's marker.
+    #[test]
+    fn a_second_pending_marker_is_refused_not_overwritten() {
+        let dir = state();
+        let first = Pending {
+            unit: "eclipse-restart-1".into(),
+            verb: "restart".into(),
+            at: now(),
+        };
+        write_pending(dir.path(), &first).expect("the first write wins");
+        let second = Pending {
+            unit: "eclipse-upgrade-2".into(),
+            verb: "upgrade".into(),
+            at: now(),
+        };
+        let refused = write_pending(dir.path(), &second);
+        assert!(refused.is_err(), "a second request overwrote a queued one");
+        // The file still names the request that won.
+        let held: Pending =
+            serde_json::from_str(&std::fs::read_to_string(pending_path(dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(held.unit, first.unit);
+    }
+
+    /// `#1681`: `unit_name` promises two requests a second apart are two units, and a hex of whole
+    /// seconds is not that — a second press in the same second computed the same name.
+    #[test]
+    fn two_requests_in_one_second_are_two_units() {
+        let a = nonce();
+        let b = nonce();
+        assert_ne!(a, b, "the same second handed out the same unit");
+        assert_ne!(
+            unit_name(Verb::Restart, &a),
+            unit_name(Verb::Restart, &b),
+            "and the names derived from them differ"
+        );
+    }
+
+    /// `#1682`: a check that exited non-zero did not run, so "nothing to do" is a lie.
+    #[test]
+    fn a_check_that_fails_is_an_error_and_keeps_its_stderr() {
+        let failed = check_with(&PathBuf::from("/bin/eclipse"), |_| {
+            Ok(std::process::Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                stdout: b"".to_vec(),
+                stderr: b"the index is locked".to_vec(),
+            })
+        });
+        let why = failed.expect_err("a failed check answered Ok").to_string();
+        assert!(why.contains("the index is locked"), "{why}");
+
+        // A check that worked but was noisy says so rather than dropping the warning.
+        let noisy = check_with(&PathBuf::from("/bin/eclipse"), |_| {
+            Ok(std::process::Output {
+                status: std::os::unix::process::ExitStatusExt::from_raw(0),
+                stdout: b"v0.34.0 is available".to_vec(),
+                stderr: b"warning: no signature".to_vec(),
+            })
+        })
+        .unwrap();
+        assert!(noisy.contains("no signature"), "{noisy}");
+    }
+
+    /// `#1683`: the pending marker is cleared by the consumer, so a restart in flight still looks
+    /// queued — and a box whose unit exits without restarting falls back to `MAX_AGE_SECS`.
+    #[test]
+    fn taking_the_marker_clears_the_pending_one() {
+        let dir = state();
+        write_pending(
+            dir.path(),
+            &Pending {
+                unit: "eclipse-restart-ab".into(),
+                verb: "restart".into(),
+                at: now(),
+            },
+        )
+        .unwrap();
+        let marker = Marker {
+            verb: "restart".into(),
+            version: "0.33.0".into(),
+            at: now(),
+            front: "cli".into(),
+            chat: None,
+            bot: None,
+        };
+        write_marker(dir.path(), &marker).unwrap();
+        assert!(take_marker(dir.path(), "0.33.0", now()).is_some());
+        assert!(
+            !pending_path(dir.path()).exists(),
+            "the pending marker outlived the marker it belonged to"
+        );
+    }
+
     /// blocking the verb forever on unreachable bus would be worse than a rare double queue.
     #[test]
     fn a_unit_in_flight_refuses_a_second_request() {
         let dir = state();
-        write_pending(
+        let _ = write_pending(
             dir.path(),
             &Pending {
                 unit: "eclipse-upgrade-ab".into(),
