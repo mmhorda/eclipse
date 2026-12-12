@@ -2219,7 +2219,7 @@ again with `force: true` if the file really has to be replaced whole.",
         let before = if lsp.enabled() {
             crate::lsp::write::snapshot(&path).await
         } else {
-            None
+            crate::lsp::write::Before::Missing
         };
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -2250,6 +2250,8 @@ again with `force: true` if the file really has to be replaced whole.",
         let after = if lsp.enabled() {
             crate::lsp::write::snapshot(&path)
                 .await
+                .as_text()
+                .map(str::to_string)
                 .unwrap_or_else(|| content.to_string())
         } else {
             content.to_string()
@@ -2258,7 +2260,7 @@ again with `force: true` if the file really has to be replaced whole.",
         // would serialise every edit in the process behind a network-ish wait, and `#1619`'s
         // formatter already owns that critical section.
         drop(edit);
-        let verdict = lsp.after_write(&path, before.as_deref(), &after).await;
+        let verdict = lsp.after_write(&path, before, &after).await;
         let mut sentence = format!("wrote {} bytes to {}", content.len(), path.display());
         if let Some(note) = note {
             sentence.push(' ');
