@@ -3701,6 +3701,37 @@ a `session_search` call, and the `tool` row whose `tool_call_id` names it), skip
 against the limit, and a page that held nothing but them widens the read rather than answering "no
 match" about a transcript that matches.
 
+A read is paged, not one answer: `before_message_id` reads the `limit` rows immediately before a
+row, exclusive, and the heading of every page names the row the next page starts from
+(`before_message_id=<seq of the first row shown>`). `seq` is dense within a session, so a row number
+is a position and the store needs no cursor column. The newest-rows shape names the page behind it
+for the same reason — the place a conversation is left is where walking back begins — and a page
+that lands on the first row answers `nothing older than #N` rather than an empty window.
+
+`window_for_budget` sizes a read-around to the budget instead (`#1728`): it starts at
+`default_window` rows either side, then grows older-first while the rows still fit, measuring each
+candidate with `row_len` — which counts a message bigger than the read as the whole read, so the
+window never promises a row the render then refuses to show.
+An explicit `window` bypasses it and is read exactly. `render` shows rows **whole** now, where it
+used to cut every row at half the budget: with the window sized to the budget, a fixed half only
+ever truncated rows that had room, and a tail row cut at what happened to be left read like the end
+of the row rather than the end of the page. The one exception is the first row of a read, which is
+cut to fit — a single message bigger than the whole budget still has to be readable.
+
+For the archive shape, `search()` ranks before it caps (`#1728`). Rank is `sessions.origin` —
+`bot:`, `flare:` and `subagent:` are automation, everything else is a conversation — so the ranking
+needs no column and no flag. The page it ranks has to be wider than the page it shows: when the first
+answer held nothing but automation rows and the page was full, the read widens ×4 up to
+`DEMOTION_PAGE_CAP` (200), the shape `#498` gives the tool's own tail. The listing behind the ranking
+is `list_all_with_archived`, not `list_with_archived`, so a bot's conversation gets its name and its
+rank rather than a bare id.
+
+The three-row cap is keyed by `lineage_root` (`#1728`), which walks `origin`: a `subagent:<parent>`
+child's root is its parent (up to eight levels, for a delegate that delegates), and a
+`flare:<run>:<n>` worker's root is the run. So a parent and the children it started share one budget
+and the parent's own rows are the ones it is spent on. The cap is a listing rule only — the store,
+`sessions search` and a named search are per row.
+
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
 `- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question

@@ -74,11 +74,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 ## What is next
 
 **0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
-every one closed and named in the changelog. What is next is the five roadmap asks under
-[Later](#later--asked-for-not-scheduled) — the browser, the setup wizard, the formatter table, the
-rest of `session_search`, and Eclipse's own docs — and the open list on GitHub, which this file does
-not duplicate. The next release is cut once that list is empty, and the number it carries is Max's
-call.
+every one closed and named in the changelog. Since it, the formatter table and the rest of
+`session_search` have landed on `develop` — 0.35.0's work, not yet cut. What is next is what is left
+of the roadmap under [Later](#later--asked-for-not-scheduled) — the browser, the setup wizard and
+Eclipse's own docs — and the open list on GitHub, which this file does not duplicate. The next
+release is cut once that list is empty, and the number it carries is Max's call.
 
 Nothing in the audit changed the config shape: it still ships **26**, the number `0.33.0` ended on,
 so an upgrade from 0.33.0 needs no migration step. The design record of everything before this is
@@ -97,10 +97,6 @@ Nothing here has a design yet; each is a request kept so it is not lost in a cha
   each connection it is supposed to have, and records the result so `config check` can report drift
   later — not a file with commented keys and a hope. A connection that cannot be reached is said out
   loud at setup time, not discovered mid-task.
-- **The rest of `session_search`, Hermes-shaped.** Lineage dedup (a session compressed twice is one
-  conversation, not two), demotion so an automation source cannot starve the user's own sessions,
-  adaptive hydration, and a browse-recents shape. Each is a ranking refinement on a mechanism that
-  exists.
 - **Eclipse knows how to use and extend Eclipse.** A `docs` tool, or an index over the docs tree,
   that answers "how does X work here" against the shipped tree — and checks the answer against the
   tree rather than trusting prose. Needs a shape decision (tool vs skill index) first.
@@ -263,6 +259,15 @@ which is what the workflow's ancestor check exists to refuse.
     same pid serves the OpenAI-compatible API and the web UI — the shape Hermes proved. Cron keeps
     its own timer rather than moving inside, so a wedged tick cannot take the dashboard with it.
     Max, 2026-11-29.
+
+20. **A conversation's lineage is its `origin`, not a column.** Decided 2026-12-12 for `#1728`, after
+    the fact was checked rather than assumed. Compaction describes a trimmed middle into the
+    session's own `memory` row and never forks the transcript, so a session compressed twice is one
+    `sessions` row already and the duplicate "lineage dedup" was written to catch cannot exist. The
+    only lineage the store holds is the prefix on `origin`: `subagent:<parent>:<route>` for a
+    delegate's child, `flare:<run>:<n>` for a flare worker. The archive listing therefore groups hits
+    by that root — a child's rows spend the parent's three-row budget, a run's workers spend the
+    run's — and no `parent` column, fork or second conversation id is added.
 
 ## If this session is dead
 
