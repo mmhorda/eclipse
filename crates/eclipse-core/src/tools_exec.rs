@@ -572,8 +572,18 @@ fn write_private(path: &Path, text: &str) -> Result<(), ToolError> {
     let mut file = options
         .open(path)
         .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", path.display())))?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| ToolError::Failed(format!("cannot write {}: {e}", path.display())))
+    // `#1645`: the file exists from the line above, so a failed write has to take it with it. The
+    // caller's `TempFile` guard is built after this returns, and its `?` used to leave a `0700`
+    // executable in the scripts directory — the leak that guard was added to stop (#874).
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(ToolError::Failed(format!(
+            "cannot write {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -588,6 +598,32 @@ mod tests {
             64 * 1024,
             Duration::from_millis(500),
         )
+    }
+
+    /// `#1645`: whatever way the write fails, it leaves no executable behind. The file exists from
+    /// the `create_new` that `write_private` opens, so a `?` out of it used to leave a mode-`0700`
+    /// script in the scripts directory — the leak `TempFile` was added to stop (#874).
+    #[test]
+    fn a_failed_write_leaves_no_executable_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".exec-probe.sh");
+        std::fs::write(&path, "old").unwrap();
+        assert!(
+            write_private(&path, "new").is_err(),
+            "`create_new` refuses a file that is already there"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "old",
+            "and the refusal leaves what was there alone"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let gone = dir.path().join("no-such-dir").join(".exec-probe.sh");
+        assert!(write_private(&gone, "new").is_err());
+        assert!(
+            !gone.exists(),
+            "a write that never opened a file leaves none"
+        );
     }
 
     fn scope<'a>(
