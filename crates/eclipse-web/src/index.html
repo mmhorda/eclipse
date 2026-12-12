@@ -9139,7 +9139,13 @@
         n.querySelector('.name').textContent === name);
       const rows = li ? li.querySelectorAll(':scope > ul > li').length : 0;
       if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
-      body = { entries: rows };
+      // `#1526`/`#1690`: the count above is the count this pane *drew*. A `.env`, its variants and
+      // anything under a hidden root are never rows, so that confirmation cannot cover them, and
+      // the server refuses a directory holding any of them until the client says the person was
+      // told. The page had no way to say it, so such a directory could not be removed at all.
+      if (!window.confirm(name + ' may also hold entries this pane never draws (a `.env` and its ' +
+        'variants, a path the shell hides): they go with it. Move the directory whole?')) return;
+      body = { entries: rows, unseen: true };
     }
     try {
       const r = await post('/api/fs/remove?path=' + encodeURIComponent(path), body);

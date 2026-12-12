@@ -12007,6 +12007,22 @@ mod tests {
         );
     }
 
+    /// `#1690`: the server refuses to move a directory holding an entry the pane never draws — a
+    /// `.env` and its variants, anything under a hidden root — until the client says the person was
+    /// told. The page never sent `unseen`, so such a directory could not be removed at all.
+    #[test]
+    fn the_page_consents_to_the_entries_it_cannot_draw() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("body = { entries: rows, unseen: true };"),
+            "a directory is removed with the consent the server asks for"
+        );
+        assert!(
+            page.contains("may also hold entries this pane never draws"),
+            "and the person is told about them in words before it goes"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
