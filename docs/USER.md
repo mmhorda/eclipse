@@ -4913,7 +4913,14 @@ says so rather than offering a page above it.
 eight rows either way whatever they held — nine lines of `ok` in a quiet stretch, and a busy stretch
 cut in half for the same eight kilobytes. The window starts at four rows either side and grows while
 the read's budget has room, so the quiet half of a session comes back whole. A `window` you name
-yourself is read exactly: an explicit number is a request, not a hint.
+yourself is read exactly: an explicit number, not a hint.
+
+**Your own conversations rank above the machinery.** A bot's lane, a flare worker and the child a
+`delegate` call ran write into the same archive, and a search covers them when `children` asks for
+them. They are never hidden — a hit in one is still findable by naming its session — but they cannot
+fill the list: rows from your own conversations come first and the automation's follow, newest
+first inside each group. A bot that says a word forty times costs one row, not the page, and the
+header says how many matches were read rather than how many fitted.
 
 **Every session has a name.** Two stages, and the order is the point.
 

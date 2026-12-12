@@ -3718,6 +3718,14 @@ ever truncated rows that had room, and a tail row cut at what happened to be lef
 of the row rather than the end of the page. The one exception is the first row of a read, which is
 cut to fit — a single message bigger than the whole budget still has to be readable.
 
+For the archive shape, `search()` ranks before it caps (`#1728`). Rank is `sessions.origin` —
+`bot:`, `flare:` and `subagent:` are automation, everything else is a conversation — so the ranking
+needs no column and no flag. The page it ranks has to be wider than the page it shows: when the first
+answer held nothing but automation rows and the page was full, the read widens ×4 up to
+`DEMOTION_PAGE_CAP` (200), the shape `#498` gives the tool's own tail. The listing behind the ranking
+is `list_all_with_archived`, not `list_with_archived`, so a bot's conversation gets its name and its
+rank rather than a bare id.
+
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
 `- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question

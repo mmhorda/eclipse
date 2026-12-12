@@ -98,22 +98,44 @@ impl SessionSearchTool {
         limit: usize,
         children: bool,
     ) -> Result<String, ToolError> {
-        let hits = if named.is_empty() {
+        let asked = limit.clamp(1, 10);
+        // `#240`: the labels come from every session, archived ones included. A hit in an
+        // archived session is still a hit and still gets a name — the flag decides what the list
+        // shows, not what the archive answers. Bots are in the map too (`#1728`): with `children`
+        // a lane's conversation can be a hit, and it needs a name and a rank rather than a bare id.
+        let listed = self.store.list_all_with_archived().map_err(store_error)?;
+        let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
+            listed.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let mut hits = if named.is_empty() {
             self.store
-                .search_with(query, limit.clamp(1, 10), children)
+                .search_with(query, asked, children)
                 .map_err(store_error)?
         } else {
             self.store
-                .search_in_session(query, limit.clamp(1, 10), children, named)
+                .search_in_session(query, asked, children, named)
                 .map_err(store_error)?
         };
+        // `#1728`: rank, do not filter — a bot's lane, a flare worker and a delegate's child write
+        // into the same archive, and forty rows from one of them filled the ten the store answers
+        // with, so the person's own conversation on the same topic never appeared. Rank has to be
+        // decided over a page wider than the one shown, or it is a reordering of a page an
+        // automation source already filled. Widen until a person's own row appears, the archive
+        // runs out, or the page cap is reached — the shape `#498` gives the tool's own tail.
+        if named.is_empty() {
+            let mut page = asked;
+            while page < DEMOTION_PAGE_CAP
+                && hits.len() >= page
+                && !hits.iter().any(|h| source_rank(&by_id, &h.session_id) == 0)
+            {
+                page = (page * 4).min(DEMOTION_PAGE_CAP);
+                hits = self
+                    .store
+                    .search_with(query, page, children)
+                    .map_err(store_error)?;
+            }
+        }
         let clean = crate::compact::clean(query, 120);
-        // `#240`: the labels come from every session, archived ones included. A hit in an
-        // archived session is still a hit and still gets a name — the flag decides what the list
-        // shows, not what the archive answers.
-        let listed = self.store.list_with_archived().map_err(store_error)?;
-        let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
-            listed.iter().map(|s| (s.id.as_str(), s)).collect();
 
         let label = |id: &str| -> String {
             if !current.is_empty() && id == current {
@@ -129,20 +151,30 @@ impl SessionSearchTool {
             out
         };
 
-        let mine: Vec<&crate::session::SearchHit> = if named.is_empty() {
-            // At most three rows from one session, so one chatty conversation cannot fill a
-            // list that is meant to be a map of where a topic lives.
-            let mut per_session: std::collections::HashMap<&str, usize> = Default::default();
-            hits.iter()
-                .filter(|h| {
-                    let seen = per_session.entry(h.session_id.as_str()).or_insert(0);
-                    *seen += 1;
-                    *seen <= 3
-                })
-                .collect()
+        // The store answers newest first, and a stable sort keeps that order inside each rank, so
+        // the list is still "most recent first" per source rather than a reshuffle.
+        let mut ordered: Vec<&crate::session::SearchHit> = if named.is_empty() {
+            hits.iter().collect()
         } else {
             hits.iter().filter(|h| h.session_id == named).collect()
         };
+        ordered.sort_by_key(|h| source_rank(&by_id, &h.session_id));
+
+        // At most three rows from one session, so one chatty conversation cannot fill a list that
+        // is meant to be a map of where a topic lives. Applied after the rank, so the cap cannot
+        // spend the list on an automation source's rows first (`#1728`).
+        let mut mine: Vec<&crate::session::SearchHit> = Vec::new();
+        {
+            let mut per_session: std::collections::HashMap<&str, usize> = Default::default();
+            for hit in ordered {
+                let seen = per_session.entry(hit.session_id.as_str()).or_insert(0);
+                *seen += 1;
+                if *seen <= 3 {
+                    mine.push(hit);
+                }
+            }
+        }
+        mine.truncate(asked);
 
         if mine.is_empty() {
             // The named search above only looked at the one session; the "who else had it"
@@ -183,12 +215,24 @@ impl SessionSearchTool {
 
         let sessions: std::collections::HashSet<&str> =
             mine.iter().map(|h| h.session_id.as_str()).collect();
+        // The count is what was *read*, not what this page kept: a ranking that drops rows for a
+        // reason has to say how many it read, or "3 match(es)" about a topic that matched a dozen
+        // times is a wrong answer that reads like a right one (`#1728`).
+        let read = hits.len();
         let mut out = if named.is_empty() {
-            format!(
-                "archive: {} match(es) for \"{clean}\" in {} session(s)",
-                mine.len(),
-                sessions.len()
-            )
+            if mine.len() < read {
+                format!(
+                    "archive: {} of {read} read match(es) for \"{clean}\" in {} session(s)",
+                    mine.len(),
+                    sessions.len()
+                )
+            } else {
+                format!(
+                    "archive: {} match(es) for \"{clean}\" in {} session(s)",
+                    mine.len(),
+                    sessions.len()
+                )
+            }
         } else {
             format!("session {named}: {} match(es) for \"{clean}\"", mine.len())
         };
@@ -207,6 +251,12 @@ impl SessionSearchTool {
                 crate::compact::clean(&hit.snippet, 240)
             ));
         }
+        if mine.len() < read {
+            out.push_str(
+                "\n… the rest is ranked below this page: your own conversations first, three rows \
+                 per conversation. Name a session to read one in full.",
+            );
+        }
         out.push_str(
             "\nRead around any row with session_search(session=\"<id>\", around_message_id=<n>).",
         );
@@ -218,6 +268,33 @@ impl SessionSearchTool {
 /// session and the row, which is what the reader needs to know.
 fn store_error(error: crate::error::Error) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+/// How far an archive search will widen its read to find one of the person's own rows before it
+/// answers with what an automation source wrote (`#1728`). Bounded because a bot can write without
+/// end and a search box is not the place to read a whole corpus.
+const DEMOTION_PAGE_CAP: usize = 200;
+
+/// Whether a session's rows were written by something other than the person at the keyboard
+/// (`#1728`): a bot's lane, a flare worker, or the child a `delegate` call ran.
+///
+/// These are already `sessions.origin`, so the ranking needs no column and no flag: `bot:<name>`,
+/// `flare:<run>:<n>` and `subagent:<parent>:<route>` are the three sources the store names, and
+/// everything else is a conversation. A session the listing does not hold ranks as a person's — a
+/// row deleted between the search and the listing is not evidence of automation.
+fn is_automation(info: &crate::session::SessionInfo) -> bool {
+    info.is_bot() || info.is_flare() || info.subagent().is_some()
+}
+
+/// A hit's rank in an archive listing: the person's own conversations first, then the automation's.
+fn source_rank(
+    by_id: &std::collections::HashMap<&str, &crate::session::SessionInfo>,
+    id: &str,
+) -> u8 {
+    by_id
+        .get(id)
+        .copied()
+        .map_or(0, |info| u8::from(is_automation(info)))
 }
 
 fn role_name(message: &crate::message::Message) -> &'static str {
@@ -866,6 +943,47 @@ mod tests {
             "{there}"
         );
         assert!(!there.contains("this session"), "{there}");
+    }
+
+    /// `#1728`: a delegate's child writes into the same archive, and twelve fresh rows from it held
+    /// every slot the store answered with, so the person's own conversation on the same word never
+    /// appeared. Rank, do not filter: the automation hit stays findable, it just ranks below.
+    #[tokio::test]
+    async fn an_automation_source_cannot_fill_the_page_ahead_of_the_person_own_sessions() {
+        let store = fixture();
+        // The person's row is the older one, so recency alone would never reach it.
+        store
+            .append("other", &Message::user("the needle is in the human's room"))
+            .unwrap();
+        store.begin_subagent("child", "s1", "worker").unwrap();
+        for i in 0..12 {
+            store
+                .append(
+                    "child",
+                    &Message::user(format!("needle from the child {i}")),
+                )
+                .unwrap();
+        }
+
+        let text = call(store, json!({"query": "needle", "limit": 3}))
+            .await
+            .unwrap();
+        let first = text
+            .lines()
+            .find(|line| line.contains(" · #"))
+            .unwrap_or_else(|| panic!("no rows in {text}"));
+        assert!(
+            first.contains("session `other`"),
+            "the person's own hit ranks first whatever the clock says: {text}"
+        );
+        assert!(
+            text.contains("read match(es)"),
+            "the count says how much was read, not how much was kept: {text}"
+        );
+        assert!(
+            text.contains("the rest is ranked below this page"),
+            "a ranking the reader cannot see is a list that looks complete: {text}"
+        );
     }
 
     #[tokio::test]
