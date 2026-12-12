@@ -21,7 +21,7 @@
 //! polish that belongs in a commit of its own.
 
 use crate::ui::Style;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use eclipse_core::verify::{self, Options, Phase, Recipe, Verdict};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -46,7 +46,18 @@ pub struct Args {
 pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
     let root = match path {
         Some(p) => PathBuf::from(p),
-        None => std::env::current_dir().context("cannot read the current directory")?,
+        // `#1678`: under `--json` every way out is a JSON object, and a bare `Err` here was the one
+        // that was not.
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                return refuse(
+                    Path::new("."),
+                    args.json,
+                    format!("cannot read the current directory: {e}"),
+                )
+            }
+        },
     };
     let root = root.canonicalize().unwrap_or(root);
     if !root.is_dir() {
@@ -90,13 +101,26 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
                 );
             }
         };
+        // `#1678`: the save happens before the recipe is printed. It used to run afterwards, so a
+        // `--save --json` that could not write answered with a bare `Err` *after* printing the
+        // recipe — one document short of the shape `--json` promises, and the document it did print
+        // had no verdict and no error in it.
+        let written = if args.save {
+            match verify::save(&root, &recipe) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    return refuse(&root, args.json, format!("could not write the recipe: {e}"))
+                }
+            }
+        } else {
+            None
+        };
         if args.json {
             println!("{}", serde_json::to_string_pretty(&recipe)?);
         } else {
             describe(&recipe);
         }
-        if args.save {
-            let written = verify::save(&root, &recipe)?;
+        if let Some(written) = written {
             // Where the file went is a status line, and a program parsing `--json` is not reading
             // stderr — so on that path stdout stays exactly one JSON document.
             if args.json {
@@ -324,6 +348,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `#1678`: `--save --json` that cannot write used to print the recipe and then fail with a
+    /// bare `Err`. Under `--json` every way out is one JSON object, and this one is a failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cannot_write_answers_instead_of_erroring() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("save-shape");
+        // A project that already declares its recipe: `save` then rewrites that file rather than
+        // reaching for the store, so a directory that refuses the write is enough to fail it. (A
+        // root with no recipe would be saved into `$ECLIPSE_HOME`, which is nobody's to litter.)
+        let local = root.join(".eclipse");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            local.join("environment.json"),
+            "{ \"version\": 1, \"recipe\": { \"name\": \"x\", \"kind\": \"generic\", \n              \"bootstrap\": [], \"build\": [\"true\"], \"test\": [], \"start\": null } }\n",
+        )
+        .unwrap();
+        let before = std::fs::metadata(&local).unwrap().permissions();
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let args = Args {
+            save: true,
+            json: true,
+            ..Args::default()
+        };
+        let result = run(&style(), Some(root.to_str().unwrap()), &args);
+        std::fs::set_permissions(&local, before).unwrap();
+        let code = result.expect("under --json a failure is an answer, not a bare Err");
+        assert_eq!(code, EXIT_FAIL, "and it is the code a failure carries");
     }
 
     /// `#1295`: every way out of `--json` is a JSON object — including the paths with no report.

@@ -260,6 +260,17 @@ pub async fn gate(
         // is asked, never in whether the reader is told.
         Ok(None) => {
             let sentence = no_recipe_sentence(&root, workspace);
+            // `#1677`: if this run is already being held to a recipe, it was there a moment ago and
+            // the edit removed it. Asking for a new one asks the model to write the exam it is
+            // sitting: whatever it writes now is a rewrite, and the next `gate` refuses it — with
+            // the failing tree still behind it. So the retry names what actually happened.
+            if budget.held && mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                budget.attempts += 1;
+                return Decision::Retry {
+                    note: deleted_recipe_note(&root),
+                    sentence,
+                };
+            }
             return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                 budget.attempts += 1;
                 let note = format!(
@@ -540,6 +551,16 @@ const CARD_LISTING_MAX: usize = 1800;
 
 /// The listing a card shows, or the reason it cannot be shown in full.
 fn card_listing(commands: &[String]) -> Result<String, String> {
+    // `#1675`: a card naming no command at all is not a menu. `ask` still put one up — a summary
+    // ending in a colon and nothing after it — and the person was asked to approve nothing, which
+    // is the one thing an approval must never be.
+    if commands.is_empty() {
+        return Err(
+            "the recipe declares nothing to run, so there is nothing to approve and nothing was \
+             run"
+            .to_string(),
+        );
+    }
     let listing = commands.join("\n");
     let width = listing.chars().count();
     if width <= CARD_LISTING_MAX {
@@ -598,6 +619,12 @@ fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<Strin
     let mut commands = Vec::new();
     for phase in phases {
         for command in recipe.commands(*phase) {
+            // `#1676`: `test: ["   "]` drew a card line with no command on it and then ran
+            // `/bin/sh -c "   "`, which exits 0 and read as a pass. A blank command is not a
+            // command: it is not shown, and `verify::run` reports the phase unverified.
+            if command.trim().is_empty() {
+                continue;
+            }
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
@@ -676,6 +703,21 @@ fn rewritten_recipe_note(path: &Path) -> String {
 ///
 /// `#1537`: the corrupt branch is `rewritten_recipe_note` in its other spelling — the exam is not
 /// just edited but broken — and the advice is the same, because the fix is the same.
+/// `#1677`: the recipe this run is being judged by was deleted rather than edited.
+///
+/// `rewritten_recipe_note`'s other spelling: the file is gone, so there is nothing to read the
+/// next time, and a freshly written recipe would be a rewrite by provenance. The way out is the
+/// same — put the check back and fix what it reported.
+fn deleted_recipe_note(_root: &Path) -> String {
+    format!(
+        "{} was deleted during this run, and it is the recipe this run is already being held to. \
+         Writing a new one replaces the check instead of passing it, and the next `gate` reads it \
+         as a rewrite and refuses it. Put the file back the way it was and fix what the recipe \
+         reported, or leave it alone and say plainly what still fails.",
+        verify::RECIPE_FILE
+    )
+}
+
 fn unreadable_recipe_note(root: &Path, why: &str) -> String {
     format!(
         "{} cannot be read any more, and it is the recipe this run is already being held to: {why}. \
@@ -783,6 +825,36 @@ mod tests {
         dir
     }
 
+    /// `#1675`: a card naming no command at all is not a menu. `ask` still put one up — a summary
+    /// ending in a colon and nothing after it — and the person was asked to approve nothing.
+    #[test]
+    fn a_card_that_names_no_command_is_not_a_card() {
+        let why = card_listing(&[]).expect_err("nothing to approve is not a card");
+        assert!(why.contains("nothing to approve"), "{why}");
+        assert_eq!(
+            card_listing(&["build: cargo build".to_string()]).unwrap(),
+            "build: cargo build",
+            "and a listing with something in it is unchanged"
+        );
+    }
+
+    /// `#1676`: `test: ["   "]` drew a card line with no command on it, and the same blank string
+    /// was the phase's only entry — so the card named a phase that ran nothing.
+    #[test]
+    fn a_blank_command_is_not_put_on_the_card() {
+        let mut r = verify::Recipe {
+            name: "test".into(),
+            build: vec!["cargo build".into()],
+            test: vec!["   ".into()],
+            ..verify::Recipe::default()
+        };
+        let listed = card_commands(&r, &verify::Phase::all());
+        assert_eq!(listed, vec!["build: cargo build".to_string()], "{listed:?}");
+        // A recipe whose only command is blank has nothing to approve at all.
+        r.build.clear();
+        assert!(card_listing(&card_commands(&r, &verify::Phase::all())).is_err());
+    }
+
     /// `#1519`: a registry with no `shell` tool is not a registry that may run the recipe.
     ///
     /// The rule is written in this module's header, on [`Consent::Refused`] and in
@@ -870,6 +942,48 @@ mod tests {
             other => panic!("block should ask the model, not decide for it: {other:?}"),
         }
         assert_eq!(budget.attempts, 1, "the retry spends one attempt");
+    }
+
+    /// `#1677`: a recipe this run is already being held to, deleted rather than edited, is not a
+    /// project that never had one. Asking for a new one asks the model to write the exam it is
+    /// sitting — and once it does, the next `gate` refuses it as a rewrite.
+    #[tokio::test]
+    async fn a_held_recipe_that_was_deleted_is_not_asked_for_again() {
+        let root = scratch("block-deleted-recipe");
+        let wrote = vec![root.join("game/index.html")];
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        let mut budget = Budget {
+            held: true,
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        match decision {
+            Decision::Retry { note, .. } => {
+                assert!(
+                    note.contains("was deleted during this run"),
+                    "names what happened: {note}"
+                );
+                assert!(
+                    !note.contains("verify --save"),
+                    "and does not ask for a new recipe it would refuse: {note}"
+                );
+            }
+            other => panic!("a deleted held recipe is a retry, not a verdict: {other:?}"),
+        }
+        assert_eq!(budget.attempts, 1, "and it spends the retry it claims");
     }
 
     #[tokio::test]
