@@ -4418,11 +4418,17 @@ an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Dec
 **bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
 section renders no button and no pane, so nothing changes for someone who has none.
 
-**Reading one** reuses its conversation: `POST /api/bots/<name>/open` returns the id of the
-conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
+**Reading one** reuses a conversation it already has: `POST /api/bots/<name>/open` returns the id of
+a conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
 create one (`#1494`) — a bot that has not spoken yet answers "no conversation yet", because the row
 would be empty and nobody would ever talk in it. A conversation starts on the bot's own lane, at its
 first message there.
+
+**Which conversation** the tab opens is the bot's most recent one (`#1672`): a chat keeps a
+conversation of its own, so a bot addressed from two Telegram chats has two rows, and `open` answers
+the live `bot:<name>` row written to last — whichever chat that was. The tab is a view onto the newest
+conversation, not a place a bot keeps one; `/new` files the conversation *that chat* is on, which is
+the row the tab shows when that chat is the latest to speak.
 
 Whichever front you read it in, **the front answers**: the dashboard's turn in that transcript runs
 on the dashboard's agent with the dashboard's instructions, memory and skills, and the row's
