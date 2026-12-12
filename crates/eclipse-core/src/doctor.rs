@@ -192,6 +192,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_config_version(cfg, env, &mut found);
     check_setup_record(cfg, env, &mut found);
     check_docs(env, &mut found);
+    check_browser(cfg, &mut found);
     check_context_rail(cfg, &mut found);
     check_judge(cfg, env, &mut found);
     check_formatters(cfg, &mut found);
@@ -266,6 +267,46 @@ fn check_docs(env: EnvFn<'_>, found: &mut Vec<Finding>) {
                  install looks like, so the `docs` tool cannot search the source"
             ),
         )),
+    }
+}
+
+/// The browser this install drives, and whether it is one this build can reach (`#1725`).
+///
+/// Two rows, not five: the endpoint is one connection, and five tools that share it fail together.
+/// This deliberately does **not** probe — `eclipse doctor` is instant and local, and a row that
+/// opened a socket would make it wait on a container that is down. What the tool would find when it
+/// is called is the question `eclipse config check` answers, by asking.
+fn check_browser(cfg: &Config, found: &mut Vec<Finding>) {
+    if cfg.browser.url.trim().is_empty() {
+        found.push(Finding::new(
+            Level::Note,
+            "browser",
+            "browser: off (`[browser] url` is empty), so none of the five `browser_*` tools is \
+             offered and the model is never told a browser exists",
+        ));
+        return;
+    }
+    match crate::tools_browser::endpoint(&cfg.browser) {
+        Ok(base) => found.push(Finding::new(
+            Level::Note,
+            "browser",
+            format!(
+                "browser: {base} — five tools (`browser_navigate`, `browser_click`, \
+                 `browser_type`, `browser_read`, `browser_screenshot`) under `[tools] \
+                 browser`; `eclipse config check` asks it whether it answers"
+            ),
+        )),
+        Err(why) => found.push(
+            Finding::new(
+                Level::Warn,
+                "browser",
+                format!("browser: {why}, so no browser tool is offered"),
+            )
+            .fix(
+                "point `[browser] url` at the DevTools port (`http://host:9222`, the one a \
+                 `browserless` container publishes), or empty it to remove the tools",
+            ),
+        ),
     }
 }
 

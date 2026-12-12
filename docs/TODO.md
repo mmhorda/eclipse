@@ -76,25 +76,23 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 **0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
 every one closed and named in the changelog. Since it, the formatter table, the rest of
-`session_search`, the setup record and the `docs` tool have landed on `develop` — 0.35.0's work, not
-yet cut. What is next is what is left of the roadmap under
-[Later](#later--asked-for-not-scheduled) — the browser — and the open list on GitHub, which this
-file does not duplicate. The next release is cut once that list is empty, and the number it carries
-is Max's call.
+`session_search`, the setup record, the `docs` tool and the browser have landed on `develop` —
+0.35.0's work, not yet cut. What is next is the open list on GitHub, which this file does not
+duplicate; the roadmap list under [Later](#later--asked-for-not-scheduled) is now empty. The next
+release is cut once that list is empty, and the number it carries is Max's call.
 
-Nothing in the audit changed the config shape: it still ships **26**, the number `0.33.0` ended on,
-so an upgrade from 0.33.0 needs no migration step. The design record of everything before this is
-[HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
-[Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
+Nothing in the audit changed the config shape: it still ships **26** until the next cut, when the
+browser's `[browser]` block and `[tools] browser` take it to **27**. The design record of everything
+before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
+under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
 ### Later — asked for, not scheduled
 
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
-- **The browser.** The one auxiliary still missing: `[vision]`, `[search]` and the `[audio]` routes
-  are in, and what is left means no clicking, no logging in and no reading a page that is not served
-  as text. The shape is a client for something a self-hoster
-  already runs (a browser container), so it is a tool plus a connection, not a new dependency.
+The browser was the last entry here and is no longer: `#1725` landed on `develop` for 0.35.0 as five
+`browser_*` tools over a container's DevTools port (decision 23), so the roadmap list this file kept
+is empty and what is left is the open issues on GitHub.
 
 ### The tails
 
@@ -281,6 +279,30 @@ which is what the workflow's ancestor check exists to refuse.
     useful answer, so the config shape stays **26** and this release's one shape move belongs to the
     browser alone. What `check` does not do is judge the inference: a citation that holds is a
     sentence the tree does not contradict, not a proof of the mechanism it was cited for.
+
+23. **The browser is a client for a container, and one `[tools] browser` key covers all five verbs.**
+    Decided for `#1725`. The transport is Chrome's DevTools protocol over a websocket, because that
+    is what a self-hoster's browser already speaks — nothing is bundled, nothing is installed, and an
+    empty `[browser] url` is a build whose model is never told a browser exists. Four things this
+    decision fixes that a later reader would otherwise re-open:
+
+    - **One policy key for five tools.** The question being answered is whether an agent may drive
+      the browser you are logged into, not whether "click" is safer than "type"; five keys would be
+      five ways to half-enable one capability, and `type` without `click` is a browser that cannot
+      log in. `ask` by default, like `fetch` and `search`.
+    - **The configured host wins over the printed one.** `/json/version` answers a
+      `webSocketDebuggerUrl` built from the `Host` header it was asked with, so a container names
+      itself `localhost` or a container name — right about itself, wrong from anywhere else. The
+      path comes from the browser, the scheme and host from `[browser] url`.
+    - **One connection per call, nothing held.** No shared socket, no lock, no reconnect state: a
+      navigate and a read are two handshakes, which a LAN makes cheap, and a cancelled run leaves
+      nothing behind. The page persists because the browser keeps it.
+    - **The probe is `config check`'s, not `doctor`'s.** `config check` dials `/json/version` and
+      says whether it answers (a `warn`, and a `--strict` failure, when it does not); `doctor` names
+      the address and stays instant. This is the one row in `config check` that asks a machine
+      rather than comparing the file — recorded here because it looks like a contradiction of
+      decision 21, and is not: the record is a fact about setup time that nothing re-checks, while a
+      `[browser] url` is a setting whose whole value is that something answers now.
 
 ## If this session is dead
 

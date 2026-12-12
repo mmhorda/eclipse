@@ -8693,12 +8693,24 @@ fn config_docs_writes_a_self_contained_page_beside_the_config() {
         assert!(html.contains(key), "the manual names `{key}`");
     }
     // Self-contained: a page that fetches a font or a script is a page that breaks offline, and
-    // this is the documentation for a tool that runs offline.
+    // this is the documentation for a tool that runs offline. What has to be absent is a
+    // *reference* — `src=`, `href=`, an `@import` — not the four letters `http`: a key's
+    // description may name an example address (`[browser] url` does, because "the DevTools port"
+    // is not a thing anybody can type), and the page prints that as text, which fetches nothing.
     assert!(!html.contains("<script"), "no scripts: {html:.2000}");
-    assert!(
-        !html.contains("http://") && !html.contains("https://"),
-        "no remote assets"
-    );
+    for reference in [
+        "src=\"http",
+        "src='http",
+        "href=\"http",
+        "href='http",
+        "@import",
+        "url(http",
+    ] {
+        assert!(
+            !html.contains(reference),
+            "the page pulls in a remote asset: {reference}"
+        );
+    }
     assert!(html.starts_with("<!doctype html>"), "{html:.200}");
     // The text twin, for the reader that is not a person. Same rows, no markup: an agent that has
     // to answer "what does this key accept" should not be stripping tags to find out.

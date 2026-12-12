@@ -74,6 +74,7 @@ pub mod token;
 pub mod tools;
 pub mod tools_audio;
 pub mod tools_bridge;
+pub mod tools_browser;
 pub mod tools_compose;
 pub mod tools_cron;
 pub mod tools_defer;

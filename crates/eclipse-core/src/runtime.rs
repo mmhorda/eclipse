@@ -862,6 +862,16 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `#1725`: the same rule for the browser — an empty `[browser] url` is a build with no browser.
+    // The five tools share one policy key (`[tools] browser`) because driving a browser is one
+    // capability; a screenshot is kept in the attachments store every other picture goes through.
+    crate::tools_browser::Browser::register(
+        &mut registry,
+        cfg,
+        cfg.attachments_dir(env)
+            .map(|dir| (dir, cfg.attachments.max_total_bytes)),
+        problems,
+    );
     // `#1190`: a picture the run produced or fetched is something the agent can look at. It reads
     // a file, confined like `read_file`, and asks wherever reading asks.
     crate::tools_image::register(&mut registry, read_roots.clone(), cfg.tools.read_file);
@@ -1032,6 +1042,11 @@ const OWN_TOOLS: &[&str] = &[
     "session_search",
     "plan",
     "docs",
+    crate::tools_browser::NAVIGATE,
+    crate::tools_browser::CLICK,
+    crate::tools_browser::TYPE,
+    crate::tools_browser::READ,
+    crate::tools_browser::SCREENSHOT,
     "cronjob_manage",
     "skill_view",
     "skill_manage",
