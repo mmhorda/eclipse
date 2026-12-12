@@ -267,6 +267,39 @@ have a different answer, so a streak of them is either a model that lost track (
 which is cheaper than ending a run it could still finish) or one that is degenerating (worth
 ending).
 
+**A streak, however, is the minority shape of a loop** (`#1745`). Two probes alternated for 154
+iterations in a real session — check a download, re-list a directory — and every alternation reset
+the streak counter to 0, so the guard reported nothing for two and a half minutes while the turn
+burned its budget. Three tests now sit in the loop, and they are three because the shapes want
+opposite answers:
+
+- **A cycle, frozen.** The last `CYCLE_HISTORY` (64) observations are kept as
+  `(call identity, result digest)` triples and `trailing_cycle` looks for the shortest period
+  2..=`CYCLE_MAX_PERIOD` (4) whose trailing laps are all identical to the final one. Identical means
+  the *call* and its *answer* both repeated: a lap that returns what the lap before returned cannot
+  tell the model anything. One sentence at `max_identical_tool_calls` laps, the end of the run at
+  twice that — the streak guard's own pair of numbers, because it is the same judgement about a
+  longer unit.
+- **A poll, moving.** The same two calls with an answer that changes every lap (a file growing, a
+  log advancing) is not a cycle by that test and must not be called one — an honest wait looks
+  exactly like it from the results alone, and a guard that fired on it would forbid the one
+  legitimate way left to wait for a slow command. So what is counted is the *rate*: one identity
+  asked `4 ×` the threshold times in one turn (12 at the default) earns a sentence naming the count
+  and the way out — `sleep` inside one call, within `shell_timeout_secs` — and `8 ×` ends the run.
+  Both multiples of a key a person already set rather than two keys of their own: a config shape
+  change to say the same judgement twice is how a settings file becomes a second program. A
+  successful `write_file` or `patch` resets that count, because an edit between two identical calls
+  is what makes the second one a new question — twelve honest re-runs of one test command are work,
+  and this is the only thing in the loop that can tell them from a poll.
+- **Neither, for a call that is different.** The tests pin the negative as hard as the positive: two
+  laps of an A,B cycle is below the warning, and a run whose calls differ keeps no note in its
+  transcript.
+
+The three notes are the same mechanism as the streak's (a `Message::user` appended after every
+result of the turn, `#1685`) and only one is written per turn — the cycle's, then the streak's, then
+the poll's — because a transcript carrying three sentences about one lap is noise, and the cycle is
+the sharpest description of what the model just did.
+
 A script's licence is the third of these guarantees rather than a setting
 (`tools_compose.rs`, `#1639`). A call from inside `execute_code` reaches the registry through
 `tools_bridge.rs`, and a scripted call has nowhere to pause, so an `ask` tool met there used to be

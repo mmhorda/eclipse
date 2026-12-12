@@ -4466,6 +4466,33 @@ impl Agent {
         let mut last_call: Option<(String, String)> = None;
         let mut repeats_in_a_row = 0usize;
         let mut identical_stop: Option<(String, usize)> = None;
+        // `#1745`: a streak is one shape of loop and it is not the common one. Two probes
+        // alternated for 154 iterations — check a download, re-list a directory — and every
+        // alternation reset the counter above to 0, so the guard read "no repeats" the whole way.
+        // Two detectors, because the two shapes want opposite answers:
+        //
+        // - a *cycle* whose every lap returns the same text is a streak seen from the side; the
+        //   test is a trailing run of identical laps, not a running pair;
+        // - a *poll* whose result moves on every attempt (a file growing, a log advancing) is not
+        //   a cycle by that test and must not be called one — an honest wait looks exactly like
+        //   it. What is wrong there is the rate: one command asked over and over in one turn.
+        let mut cycle_history: Vec<(String, String, u64)> = Vec::new();
+        // One note per run, not one per lap: the stop follows a few laps later, and a transcript
+        // that repeats the same sentence every lap is its own kind of noise.
+        let mut cycle_warning: Option<Message> = None;
+        let mut cycle_warned = false;
+        let mut cycle_stop: Option<(usize, usize, String)> = None;
+        // How many times each call has been asked since the last write, and the ones already told
+        // about. `#1745`: the count is reset by a successful write — a model editing and re-running
+        // the same test command is doing work, and the edit is what says so. Without that, twelve
+        // honest `cargo test` runs in one run would earn a sentence about polling.
+        let mut asked: std::collections::HashMap<(String, String), (usize, u64)> =
+            std::collections::HashMap::new();
+        let mut write_epoch: u64 = 0;
+        let mut poll_warned: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut poll_warning: Option<Message> = None;
+        let mut poll_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
         // The reply the schema refused and why, kept for the case where the budget runs out before
@@ -5178,6 +5205,9 @@ impl Agent {
                 if !outcome.is_error && !outcome.malformed {
                     if let Some(path) = written_path(name, &outcome.output) {
                         scope.writes.push(path);
+                        // `#1745`: the world moved, so an identical call after this one is asking a
+                        // new question even though its arguments did not change.
+                        write_epoch = write_epoch.wrapping_add(1);
                     }
                 }
                 // A hook may rewrite what the model will read. Redaction and repair are the
@@ -5209,6 +5239,9 @@ impl Agent {
                 // delivered here, on the next result the model reads, never as a wait.
                 let output = self.tools.lsp_attach(output);
                 scope.turn_results.push(name, &output);
+                // `#1745`: what the model is about to read, as one number. A lap is only a lap if
+                // the call *and* its answer repeated — a poll whose result moves is doing work.
+                let result_fingerprint = result_digest(&output);
                 // A model that cannot produce a parseable call will keep not producing one
                 // until the iteration cap. Fail at the actual problem instead, once it has
                 // happened enough times in a row to be a pattern rather than a slip.
@@ -5254,7 +5287,7 @@ impl Agent {
                     // holds the number of *repeats* — 0 on the first call. Started at 1 it made
                     // `max_identical_tool_calls = 1` warn on a call that was not a repeat.
                     repeats_in_a_row = 0;
-                    last_call = Some(key);
+                    last_call = Some(key.clone());
                 }
                 let in_a_row = repeats_in_a_row + 1;
                 if self.max_identical_calls > 0 {
@@ -5272,11 +5305,78 @@ impl Agent {
                         identical_stop = Some((name.clone(), in_a_row));
                     }
                 }
+                // `#1745`, first shape: trailing laps of one set of calls whose every result was
+                // the text the lap before returned. The streak above cannot see it — A, B, A, B
+                // resets that counter on every call — so this is the count that would have
+                // stopped the poll loop at its sixth lap instead of its 154th call.
+                if !outcome.malformed {
+                    cycle_history.push((key.0.clone(), key.1.clone(), result_fingerprint));
+                    let excess = cycle_history.len().saturating_sub(CYCLE_HISTORY);
+                    if excess > 0 {
+                        cycle_history.drain(..excess);
+                    }
+                }
+                if self.max_identical_calls > 0 {
+                    if let Some((period, laps)) = trailing_cycle(&cycle_history) {
+                        if laps >= self.max_identical_calls.saturating_mul(2) {
+                            cycle_stop = Some((period, laps, name.clone()));
+                        } else if laps >= self.max_identical_calls && !cycle_warned {
+                            cycle_warned = true;
+                            cycle_warning = Some(Message::user(format!(
+                                "You have now run the same {period} calls {laps} times over, and \
+                                 every lap returned exactly what the lap before it returned. That \
+                                 is a loop, not work: another lap cannot tell you anything the \
+                                 last one did not. Change the approach — a different argument, a \
+                                 different tool — or, if this is the answer you have, use it and \
+                                 answer."
+                            )));
+                        }
+                    }
+                    // `#1745`, second shape: one command asked over and over while its answer
+                    // keeps moving. Not a cycle by the test above, and rightly so — an honest
+                    // wait looks identical to a bad one from the results alone. The rate is what
+                    // is wrong, so the rate is what is counted.
+                    let entry = asked.entry(key.clone()).or_insert((0, write_epoch));
+                    if entry.1 != write_epoch {
+                        *entry = (0, write_epoch);
+                    }
+                    entry.0 += 1;
+                    let times = entry.0;
+                    if times >= self.max_identical_calls.saturating_mul(POLL_STOP_MULTIPLE) {
+                        poll_stop = Some((name.clone(), times));
+                    } else if times == self.max_identical_calls.saturating_mul(POLL_WARN_MULTIPLE)
+                        && poll_warned.insert(key.clone())
+                    {
+                        poll_warning = Some(Message::user(format!(
+                            "You have spent {times} `{name}` calls with the same arguments in \
+                             this turn. If you are waiting for something to finish, wait inside \
+                             one call — `sleep` and check again there, within the tool's own \
+                             timeout — instead of spending a turn per check. Otherwise use what \
+                             you have and answer."
+                        )));
+                    }
+                }
             }
-            // `#1685`: after the turn's results, never among them.
-            if let Some(note) = repeat_warning {
+            // `#1685`: after the turn's results, never among them. `#1745`: one note, the most
+            // specific one — a transcript carrying three sentences about the same lap is noise,
+            // and the cycle is the sharpest description of what the model just did.
+            if let Some(note) = cycle_warning
+                .take()
+                .or(repeat_warning)
+                .or_else(|| poll_warning.take())
+            {
                 self.store.append(session_id, &note)?;
                 history.push(note);
+            }
+            // `#1745`: laps of the same calls, each answering what the last lap answered. Stopped
+            // before the streak guard's turn only because it fires on the earlier shape.
+            if let Some((period, laps, name)) = cycle_stop {
+                *turns = turn + 1;
+                return Err(Error::Stopped(format!(
+                    "{laps} laps of the same {period} tool calls (ending with `{name}`), each \
+                     returning what the lap before it returned, after a warning; the model is \
+                     looping rather than working"
+                )));
             }
             // `#1632`: the warning was given and the model repeated the call anyway. Ending here is
             // the point of the guard — the next thing that streak would burn is the rest of the run.
@@ -5285,6 +5385,16 @@ impl Agent {
                 return Err(Error::Stopped(format!(
                     "{count} identical `{name}` calls in a row with the same arguments, after a \
                      warning; the model is looping rather than working"
+                )));
+            }
+            // `#1745`: one command, asked over and over, its answer moving as it goes. Warned once
+            // and still going: the turn is a poll, and the thing it is watching can be waited for
+            // in one call.
+            if let Some((name, count)) = poll_stop {
+                *turns = turn + 1;
+                return Err(Error::Stopped(format!(
+                    "{count} `{name}` calls with the same arguments in a single turn, after a \
+                     warning; the model is polling rather than working"
                 )));
             }
             // The turn stops here: the calls that ran are in the transcript, the ones nobody
@@ -5355,6 +5465,63 @@ fn call_identity(name: &str, arguments: &str) -> (String, String) {
         .and_then(|value| serde_json::to_string(&value).ok())
         .unwrap_or_else(|| arguments.trim().to_string());
     (name.to_string(), args)
+}
+
+/// `#1745`: the longest cycle the batch detector looks for. Two is the shape that costs a run —
+/// check A, check B, check A — and four covers a model replaying a slightly longer ritual. Beyond
+/// that the call history gets too long to be worth the false positives.
+const CYCLE_MAX_PERIOD: usize = 4;
+
+/// Enough room for [`CYCLE_MAX_PERIOD`] laps at the stop threshold `max_identical_tool_calls`
+/// allows, plus slack, so a detector at the edge still counts the laps it can see.
+const CYCLE_HISTORY: usize = 64;
+
+/// `#1745`: one call asked this many times over in one turn earns a sentence, and eight times the
+/// same over ends the turn. Both are multiples of `max_identical_tool_calls` rather than keys of
+/// their own: a threshold a person has already set for "how many repeats are suspicious" is the
+/// same judgement, and a second key would be a config-shape change to say the same thing twice.
+const POLL_WARN_MULTIPLE: usize = 4;
+const POLL_STOP_MULTIPLE: usize = 8;
+
+/// One result, as a number that only equals another result's when the text is the same.
+///
+/// `DefaultHasher` rather than a cryptographic digest: this answer is compared inside one process,
+/// inside one turn, and never written down, so a collision costs a wrong lap count in a run that
+/// already has to be repeating itself to be asked at all.
+fn result_digest(output: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    output.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `#1745`: the trailing repeating cycle of `history`, as `(period, laps)` — the shortest period
+/// (2..=[`CYCLE_MAX_PERIOD`]) whose last `laps` blocks are identical to the final one, or `None`.
+///
+/// Laps are counted from the *end* only, and a block is identical only when the call and its
+/// result are both unchanged. That is what tells a loop from a wait: an honest poll of a growing
+/// file has one changing result per lap, so no block ever matches, and the poll guard — which
+/// counts the rate rather than the shape — is left to judge it.
+fn trailing_cycle(history: &[(String, String, u64)]) -> Option<(usize, usize)> {
+    let len = history.len();
+    for period in 2..=CYCLE_MAX_PERIOD.min(len / 2) {
+        let final_lap = &history[len - period..];
+        let mut laps = 1;
+        while let Some(end) = len.checked_sub(laps * period) {
+            if end < period {
+                break;
+            }
+            if &history[end - period..end] == final_lap {
+                laps += 1;
+            } else {
+                break;
+            }
+        }
+        if laps >= 2 {
+            return Some((period, laps));
+        }
+    }
+    None
 }
 
 /// Cut `text` to `max` characters, on a character boundary, with the ellipsis that says so.
@@ -7332,6 +7499,266 @@ mod tests {
             })
             .count();
         assert_eq!(warnings, 1, "one warning per streak, not one per repeat");
+    }
+
+    /// `#1745`: a streak is not the shape that costs a run. A session alternated two probes for
+    /// 154 iterations — check the download, re-list the directory — and every alternation reset
+    /// the streak counter above to 0, so the guard read "no repeats" the whole way. A cycle whose
+    /// every lap returns the two same answers is one sentence at three laps and the end of the
+    /// run at six.
+    #[tokio::test]
+    async fn two_calls_alternating_with_the_same_answers_are_a_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "A").unwrap();
+        std::fs::write(ws.join("b.txt"), "B").unwrap();
+        let check = |n: usize| {
+            let mut reply = Message::assistant("checking both");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: if n.is_multiple_of(2) {
+                        r#"{"path":"a.txt"}"#.into()
+                    } else {
+                        r#"{"path":"b.txt"}"#.into()
+                    },
+                },
+            }];
+            reply
+        };
+        let p = Scripted::new((0..20).map(check).collect());
+        let a = agent(p, dir.path(), 40).with_max_identical_calls(3);
+        let err = a
+            .run(None, "watch it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                // Six laps of a two-call cycle: the guard names the shape, not one call.
+                assert!(reason.contains("laps of the same 2 tool calls"), "{reason}");
+                assert!(reason.contains("after a warning"), "{reason}");
+            }
+            other => panic!("expected the cycle guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        let warnings = saved
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("run the same 2 calls"))
+            })
+            .count();
+        assert_eq!(warnings, 1, "one sentence per cycle, not one per lap");
+        // The sentence is not the streak's: a model that alternates never made two identical
+        // calls in a row, and telling it so would describe something it did not do.
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("identical `read_file` calls in a row"))),
+            "a cycle is not a streak: {saved:#?}"
+        );
+    }
+
+    /// `#1745`: the other half of the same failure — a poll whose result *moves*. The cycle guard
+    /// must not fire on it (an honest wait looks exactly like this from the results alone), so
+    /// what is counted instead is the rate: one command asked twelve times in a turn earns a
+    /// sentence, twenty-four ends it. The probe is alternated with a constant one, because that is
+    /// the shape that reaches this guard at all — a *consecutive* repeat of one command is the
+    /// streak guard's business and dies at six.
+    #[tokio::test]
+    async fn one_command_asked_over_and_over_is_stopped_even_when_its_answer_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws").join("note.txt"), "NOTE").unwrap();
+        let mut script = Vec::new();
+        for n in 0..60usize {
+            let (name, arguments) = if n.is_multiple_of(2) {
+                ("shell", r#"{"command":"date +%N"}"#.to_string())
+            } else {
+                ("read_file", r#"{"path":"note.txt"}"#.to_string())
+            };
+            let mut reply = Message::assistant("checking the download");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments,
+                },
+            }];
+            script.push(reply);
+        }
+        let p = Scripted::new(script);
+        let cfg = ToolsConfig {
+            shell: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let a = agent_cfg(p, dir.path(), 80, cfg).with_max_identical_calls(3);
+        let err = a
+            .run(None, "watch it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(
+                    reason.contains("24 `shell` calls with the same arguments"),
+                    "{reason}"
+                );
+                assert!(reason.contains("polling rather than working"), "{reason}");
+            }
+            other => panic!("expected the poll guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        // This command's own sentence, once. (The constant companion `read_file` reaches twelve
+        // calls of its own before the run ends and earns its own sentence — same rule, own
+        // subject — so the count is scoped to the command being polled.)
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|m| m.content.as_deref().is_some_and(
+                    |c| c.contains("12 `shell` calls with the same arguments in this turn")
+                ))
+                .count(),
+            1,
+            "one sentence per call, not one per repeat: {saved:#?}"
+        );
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("run the same"))),
+            "a moving result is not a cycle and must not be called one: {saved:#?}"
+        );
+    }
+
+    /// `#1745`: neither guard may fire on work that is not a loop. Two laps of a cycle is short of
+    /// the warning, calls that differ are not repeats at all, and a turn that ends normally keeps
+    /// no note in its transcript.
+    #[tokio::test]
+    async fn a_short_alternation_and_differing_calls_are_not_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for n in 0..4 {
+            std::fs::write(ws.join(format!("f{n}.txt")), format!("F{n}")).unwrap();
+        }
+        let mut script = Vec::new();
+        for n in 0..4usize {
+            // Two laps of a two-call cycle: below every threshold.
+            let mut reply = Message::assistant("looking");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("cycle_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: if n.is_multiple_of(2) {
+                        r#"{"path":"f0.txt"}"#.into()
+                    } else {
+                        r#"{"path":"f1.txt"}"#.into()
+                    },
+                },
+            }];
+            script.push(reply);
+        }
+        for n in 0..2usize {
+            let mut reply = Message::assistant("reading each once");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("once_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path":"f{}.txt"}}"#, n + 2),
+                },
+            }];
+            script.push(reply);
+        }
+        script.push(Message::assistant("done"));
+        let p = Scripted::new(script);
+        let a = agent(p, dir.path(), 40).with_max_identical_calls(3);
+        let run = a.run(None, "look around", &DenyAll, &|_| {}).await.unwrap();
+        assert_eq!(run.reply, "done");
+        let saved = a.store().load(&run.session_id).unwrap();
+        assert!(
+            !saved.iter().any(|m| m.role == Role::User
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("run the same")
+                        || c.contains("with the same arguments in this turn"))),
+            "a run that was not looping keeps no loop note: {saved:#?}"
+        );
+    }
+
+    /// `#1745`: the rate is not the whole story either. A model editing a file and re-running the
+    /// same test command is doing work, and asking thirty times is not polling — the write between
+    /// two identical calls says the world moved. Without the reset, twelve honest `cargo test` runs
+    /// in one run would earn a sentence about waiting.
+    #[tokio::test]
+    async fn a_write_between_two_identical_calls_stops_the_count_from_being_a_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws").join("note.txt"), "NOTE").unwrap();
+        let mut script = Vec::new();
+        for n in 0..30usize {
+            let (name, arguments) = if n.is_multiple_of(2) {
+                (
+                    "write_file",
+                    format!(r#"{{"path":"out.txt","content":"version {n}"}}"#),
+                )
+            } else {
+                ("read_file", r#"{"path":"note.txt"}"#.to_string())
+            };
+            let mut reply = Message::assistant("editing, then checking");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments,
+                },
+            }];
+            script.push(reply);
+        }
+        script.push(Message::assistant("done"));
+        let p = Scripted::new(script);
+        let cfg = ToolsConfig {
+            write_file: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let a = agent_cfg(p, dir.path(), 100, cfg).with_max_identical_calls(3);
+        let run = a
+            .run(None, "make it work", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(run.reply, "done");
+        let saved = a.store().load(&run.session_id).unwrap();
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("with the same arguments in this turn"))),
+            "an edit between two identical calls is progress, not polling: {saved:#?}"
+        );
     }
 
     #[tokio::test]
