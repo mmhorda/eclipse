@@ -4909,6 +4909,12 @@ page names the page behind it (`older rows: before_message_id=N`), so history re
 time without a query — the shape a person uses a scroll wheel for. A page that reaches the first row
 says so rather than offering a page above it.
 
+**A read is as long as the transcript makes it worth.** Reading around a `[#N]` ref used to mean
+eight rows either way whatever they held — nine lines of `ok` in a quiet stretch, and a busy stretch
+cut in half for the same eight kilobytes. The window starts at four rows either side and grows while
+the read's budget has room, so the quiet half of a session comes back whole. A `window` you name
+yourself is read exactly: an explicit number is a request, not a hint.
+
 **Every session has a name.** Two stages, and the order is the point.
 
 The first is free and cannot fail: the first line of what you typed, whitespace collapsed, cut at

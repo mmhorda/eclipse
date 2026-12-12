@@ -3708,6 +3708,16 @@ is a position and the store needs no cursor column. The newest-rows shape names 
 for the same reason — the place a conversation is left is where walking back begins — and a page
 that lands on the first row answers `nothing older than #N` rather than an empty window.
 
+`window_for_budget` sizes a read-around to the budget instead (`#1728`): it starts at
+`default_window` rows either side, then grows older-first while the rows still fit, measuring each
+candidate with `row_len` — which counts a message bigger than the read as the whole read, so the
+window never promises a row the render then refuses to show.
+An explicit `window` bypasses it and is read exactly. `render` shows rows **whole** now, where it
+used to cut every row at half the budget: with the window sized to the budget, a fixed half only
+ever truncated rows that had room, and a tail row cut at what happened to be left read like the end
+of the row rather than the end of the page. The one exception is the first row of a read, which is
+cut to fit — a single message bigger than the whole budget still has to be readable.
+
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
 `- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question

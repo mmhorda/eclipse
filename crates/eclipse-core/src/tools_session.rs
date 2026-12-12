@@ -25,9 +25,18 @@ use serde_json::{json, Value};
 
 pub struct SessionSearchTool {
     store: SessionStore,
-    /// Rows either side of `around_message_id` when the caller does not say.
+    /// Rows either side of `around_message_id` to start from when the caller does not say. It is
+    /// a floor, not the size of the read: the budget decides the rest (`#1728`).
     default_window: usize,
 }
+
+/// What one read may spend on rows. The read shapes share it, so a page is one size whatever
+/// asked for it.
+const READ_BUDGET: usize = 8_000;
+
+/// The room a heading is given when a window is sized to the budget: reserved before the rows are
+/// counted, so a long heading cannot push the last row into the truncation notice.
+const HEADING_ALLOWANCE: usize = 256;
 
 impl SessionSearchTool {
     pub fn new(store: SessionStore) -> Self {
@@ -46,7 +55,18 @@ impl SessionSearchTool {
                 Some(seq) => format!("[#{seq}]"),
                 None => "[#?]".to_string(),
             };
-            let body = render_body(message, budget / 2);
+            // A row is rendered **whole** unless it alone is bigger than the read (`#1728`): a
+            // window sized to the budget has already decided how many rows fit, so cutting the
+            // tail row at whatever happens to be left elides a row that fits, and the elision then
+            // looks like the end of the row rather than the end of the page. The first row is the
+            // exception — one message bigger than the whole budget still has to be readable, cut
+            // to fit, or a read could return a notice and nothing else.
+            let cap = if index == 0 {
+                budget.saturating_sub(16).max(1)
+            } else {
+                budget.max(1)
+            };
+            let body = render_body(message, cap);
             let line = format!("\n{reference} {}: {body}", role_name(message));
             if used + line.len() > budget {
                 // `#421`: this said `messages.len()`, the size of the whole window, so a reader
@@ -233,6 +253,63 @@ fn render_body(message: &crate::message::Message, cap: usize) -> String {
     parts.join(" ")
 }
 
+/// What one row costs a read: the ref, the role, and the body.
+///
+/// Measured generously — a message bigger than the read counts as the whole read — because a
+/// window that underestimated a row would promise a row the render then refuses to show.
+fn row_len(message: &crate::message::Message, cap: usize) -> usize {
+    let reference = match message.seq {
+        Some(seq) => format!("[#{seq}]").len(),
+        None => "[#?]".len(),
+    };
+    reference + role_name(message).len() + render_body(message, cap).len() + 3
+}
+
+/// The rows a read-around shows: at least `window` either side of `centre`, then as many more as
+/// `budget` can carry, older first.
+///
+/// `#1728`: the window was four rows either side whatever was in them, so a read around a row in a
+/// quiet session came back as nine lines of `ok` and a read in a busy one came back cut in half —
+/// the same eight kilobytes either way, spent on whatever the transcript happened to hold. The
+/// budget is what decides now. `window` is the floor, and a caller's own `window` argument is
+/// honoured exactly (see `call_scoped`), because a request for two rows either side is a request.
+fn window_for_budget(
+    all: &[crate::message::Message],
+    centre: usize,
+    window: usize,
+    budget: usize,
+) -> (usize, usize) {
+    let rows_budget = budget.saturating_sub(HEADING_ALLOWANCE).max(1);
+    let mut start = centre.saturating_sub(window);
+    let mut end = (centre + window + 1).min(all.len());
+    let mut used: usize = (start..end).map(|i| row_len(&all[i], rows_budget)).sum();
+    loop {
+        let mut grew = false;
+        // Older first, then newer, so a window that grows by one row grows where a reader is
+        // looking: back at what led to the row the ref named.
+        if start > 0 {
+            let add = row_len(&all[start - 1], rows_budget);
+            if used + add <= rows_budget {
+                start -= 1;
+                used += add;
+                grew = true;
+            }
+        }
+        if end < all.len() {
+            let add = row_len(&all[end], rows_budget);
+            if used + add <= rows_budget {
+                end += 1;
+                used += add;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (start, end)
+}
+
 #[async_trait]
 impl Tool for SessionSearchTool {
     fn name(&self) -> &str {
@@ -268,7 +345,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
                 },
                 "window": {
                     "type": "integer",
-                    "description": "Rows either side of `around_message_id` (default 4)."
+                    "description": "Rows either side of `around_message_id`. Unset means at least 4, and the read grows to fill the budget; an explicit number is read exactly."
                 },
                 "limit": {
                     "type": "integer",
@@ -378,10 +455,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
                         .into(),
                 ));
             }
-            let window = match int_field(&args, "window")? {
-                Some(w) => (w.max(0) as usize).min(20),
-                None => self.default_window,
-            };
+            let asked = int_field(&args, "window")?;
             let all = self.store.load(&session).map_err(store_error)?;
             let total = all.len();
             let centre = all
@@ -393,8 +467,15 @@ in this session or a previous one — and read the hit with `around_message_id`.
                         total
                     ))
                 })?;
-            let start = centre.saturating_sub(window);
-            let end = (centre + window + 1).min(total);
+            let (start, end) = match asked {
+                // An explicit `window` is a request, not a floor: a caller that asked for two rows
+                // either side gets two, and the budget does not overrule it.
+                Some(w) => {
+                    let w = (w.max(0) as usize).min(20);
+                    (centre.saturating_sub(w), (centre + w + 1).min(total))
+                }
+                None => window_for_budget(&all, centre, self.default_window, READ_BUDGET),
+            };
             let slice = &all[start..end];
             return Ok(self.render(
                 slice,
@@ -403,7 +484,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
                     end - 1,
                     total
                 ),
-                8_000,
+                READ_BUDGET,
             ));
         }
 
@@ -454,7 +535,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
                     end - 1,
                     end - start
                 ),
-                8_000,
+                READ_BUDGET,
             ));
         }
 
@@ -475,7 +556,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
                 all.len() - start,
                 all.len()
             ),
-            8_000,
+            READ_BUDGET,
         ))
     }
 }
@@ -668,6 +749,48 @@ mod tests {
         assert!(
             text.contains("[#0] user: read the config"),
             "the window shows what led to it: {text}"
+        );
+    }
+
+    /// `#1728`: the window was four rows either side whatever was in them — a read around a row in
+    /// a quiet session was nine lines of `ok`, and the same eight kilobytes were spent on it. The
+    /// read now fills the budget, and an explicit `window` still means exactly what it says.
+    #[tokio::test]
+    async fn a_read_around_a_row_fetches_more_rows_when_the_rows_are_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let store = SessionStore::new(path.join("sessions"));
+        for i in 0..40 {
+            store
+                .append("quiet", &Message::user(format!("ok {i}")))
+                .unwrap();
+        }
+        let text = call(
+            store.clone(),
+            json!({"session": "quiet", "around_message_id": 20}),
+        )
+        .await
+        .unwrap();
+        let rows = text.matches("[#").count();
+        assert!(
+            rows > 9,
+            "the budget is what was left unspent, not the window: {rows} rows in {text}"
+        );
+        assert!(
+            text.contains("[#0]"),
+            "cheap rows reach the top of the session: {text}"
+        );
+
+        let text = call(
+            store,
+            json!({"session": "quiet", "around_message_id": 20, "window": 2}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text.matches("[#").count(),
+            5,
+            "an explicit window is a request, not a hint: {text}"
         );
     }
 
