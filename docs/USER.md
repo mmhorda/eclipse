@@ -4037,8 +4037,9 @@ overriding the section for that call.
 
 `fetch` reads HTML as text, which is enough for a page that is served as a document and useless for
 one a script builds, or one behind a login. The browser tools drive a browser **you already run** —
-a `browserless` container, a headless Chrome started with `--remote-debugging-port`, anything that
-speaks Chrome's DevTools protocol:
+either a Chrome-family one (`browserless`, a headless Chrome started with
+`--remote-debugging-port`, anything that speaks DevTools protocol) or a **camoufox container**, the
+Firefox/Juggler anti-detection browser, which answers its own HTTP API instead:
 
 ```toml
 [browser]
@@ -4091,16 +4092,29 @@ browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
   `search`. A browser is one capability; a person choosing here is deciding whether an agent may
   drive the browser they are logged into, and `type` allowed with `click` denied would be a browser
   that cannot log in. `deny` removes all five.
-- **`eclipse config check` asks it whether it answers.** Every other line in that report compares
-  the file against what the build knows; whether a container answers is not in any file, so this one
-  is dialled, with the same `timeout_secs`, and a `warn` naming the address when it does not. Under
-  `--strict` that is a non-zero exit. `eclipse doctor` names the address and stays instant — it
-  never opens a socket.
-- **The address you configure is the one used.** A container prints its debugging socket as
+- **Two browsers, discovered rather than declared.** A Chrome-family container answers
+  `/json/version` with a debugging socket; a camoufox container answers `/health` with
+  `engine: camoufox`. There is no `backend` key — the address already says which browser, and a
+  second way to say it is a way to be wrong. A camoufox container whose browser is stopped is
+  started on the first browser call, because that call is already the request to use it.
+- **An endpoint that is neither is one sentence, not a 404 dump.** A container's home page, a proxy
+  that rewrote the answer, or a Firefox container pointed at as if it were Chrome produces:
+  `… answers neither protocol this build drives: a Chrome-family DevTools port answers
+  /json/version with a debugging socket (…), and a camoufox container answers /health with
+  engine: camoufox (…)`. That sentence is what `#1749` was filed about.
+- **`eclipse config check` asks it whether it answers, and what answered.** Every other line in
+  that report compares the file against what the build knows; whether a container answers is not in
+  any file, so this one is dialled, with the same `timeout_secs`, and a `warn` naming the address
+  when it does not. The answer names the backend — `camoufox at http://… (browser running; …)` or
+  `Chrome/… at http://… over CDP` — because "something answered" is not the claim the tools make.
+  Under `--strict` a failure is a non-zero exit. `eclipse doctor` names the address and stays
+  instant — it never opens a socket.
+- **The address you configure is the one used.** A DevTools container prints its debugging socket as
   `ws://localhost:9222/…` or `ws://<container-name>:9222/…`, which is right about the container and
   wrong about the LAN. So the *path* comes from the browser and the *host* from `[browser] url`.
   `http` and `https` both work; `https://` upgrades the socket to `wss://`, so a container behind
-  your own reverse proxy with a real certificate is fine.
+  your own reverse proxy with a real certificate is fine. A camoufox container has no such printed
+  socket: every verb is a plain HTTP request to the address in the key.
 - **Every call opens its own connection.** Nothing is held between calls: a navigate and a read are
   two handshakes, which on a LAN is milliseconds, and in exchange there is no socket to leak and no
   lock between two runs that touch the same container. The *page* persists, because the browser keeps

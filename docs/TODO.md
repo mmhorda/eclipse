@@ -305,6 +305,14 @@ which is what the workflow's ancestor check exists to refuse.
       decision 21, and is not: the record is a fact about setup time that nothing re-checks, while a
       `[browser] url` is a setting whose whole value is that something answers now.
 
+    `#1749` added a second transport without moving the decision: a Firefox build — camoufox, the
+    anti-detection container — speaks Juggler and publishes no DevTools port, so the client also
+    speaks that container's own HTTP API, and `/health` answering `engine: camoufox` is how the
+    transport is **discovered**. Still no `backend` key, still one policy, still nothing held
+    between calls. What changed is that "a browser container" is no longer a synonym for "a
+    Chrome-family container", and an endpoint that speaks neither now answers with one sentence
+    naming both instead of a raw 404.
+
 ## If this session is dead
 
 The tree is `/mnt/sandbox/projects/eclipse` on the shared mount, and GitHub has everything that is
