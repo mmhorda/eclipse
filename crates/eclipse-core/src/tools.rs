@@ -2039,15 +2039,17 @@ pub(crate) fn path_facts_from_literals(root: &Path, code: &str) -> Vec<String> {
     let roots = [root.to_path_buf()];
     let mut out: Vec<String> = Vec::new();
     for (_, path) in crate::judge::literal_paths(code) {
-        // A file has an extension; a directory is there or it is not. `"/v1/models"` is neither,
-        // which is how a URL stops being a place on this disk.
+        // `#1646`: the extension test was there to drop a URL path (`"/v1/models"`), and it took
+        // every extensionless file with it — `/etc/passwd` and `~/.ssh/id_rsa` are places on this
+        // disk and were missing from the page of the program that names them. A literal is kept
+        // when its last segment is named like a file *or* when it is on disk.
         let named = path.rsplit('/').next().unwrap_or_default().contains('.');
         let target = if Path::new(&path).is_absolute() {
             PathBuf::from(&path)
         } else {
             root.join(&path)
         };
-        if !named && !target.is_dir() {
+        if !named && !literal_on_disk(&target, &path) {
             continue;
         }
         let fact = path_fact(&roots, &path);
@@ -2060,6 +2062,22 @@ pub(crate) fn path_facts_from_literals(root: &Path, code: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether a program's literal names something on this disk (`#1646`).
+///
+/// `~` is read as the home it means: the gate is about what the program will touch, and
+/// `~/.ssh/id_rsa` touches it whether or not the workspace has a `~` directory. `symlink_metadata`
+/// rather than `exists`, so a dangling link — a row this disk really has — is not lost (`#1692`).
+fn literal_on_disk(target: &Path, literal: &str) -> bool {
+    let resolved = match literal.strip_prefix("~/") {
+        Some(rest) => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => return false,
+        },
+        None => target.to_path_buf(),
+    };
+    resolved.symlink_metadata().is_ok()
 }
 
 /// The fact for a tool's own `path` argument, against the one root that tool writes through.
@@ -3257,8 +3275,7 @@ impl Tool for Fetch {
         };
         Ok(format!(
             "status: {status}\n{location}{note}{}{marker}",
-            truncate(text, self.max_bytes)
-        ))
+            truncate(text, self.max_bytes)\n{location}{note}{text}{marker}"))
     }
 }
 
@@ -4233,6 +4250,31 @@ mod tests {
         // page at all.
         assert!(path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty());
         assert!(path_facts_from_literals(dir.path(), "print(len(items))").is_empty());
+    }
+
+    /// `#1646`: an extension is not what makes a path a place. The extension test was there to drop
+    /// a URL (`/v1/models`); it also dropped every extensionless file, so `/etc/passwd` and a
+    /// `./Makefile` never appeared on the page of the program that names them.
+    #[test]
+    fn a_program_that_names_an_extensionless_file_is_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "all:\n").unwrap();
+        let code = "open('Makefile').read(); open('./Makefile').read(); \
+                    print(open('/etc/passwd').read())";
+        let facts = path_facts_from_literals(dir.path(), code);
+        assert!(
+            facts.iter().any(|f| f.contains("Makefile")),
+            "a file with no extension is still a file: {facts:?}"
+        );
+        assert!(
+            facts.iter().any(|f| f.contains("/etc/passwd")),
+            "and one outside the workspace is exactly what the page is for: {facts:?}"
+        );
+        // The URL stays off it: no extension, and nothing on this disk by that name.
+        assert!(
+            path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty(),
+            "/v1/models is a URL, not a place"
+        );
     }
 
     /// `#1348`: a path a turn was handed is readable, and the same path is not writable.
