@@ -147,3 +147,28 @@ fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
         "the bullet no longer says what a reload does: {bullet}"
     );
 }
+
+/// `#1708`: what is next names this release, and does not re-list work that shipped.
+///
+/// The section still said `0.31.5 is released` and described `#1620`, `#1621` and `#1619` as
+/// upcoming while all three had shipped in `0.32.0` — a contributor reading the plan would have
+/// started work that was already merged.
+#[test]
+fn what_is_next_names_this_release_and_no_shipped_issue() {
+    let todo = read("docs/TODO.md");
+    let next = section(&todo, "What is next");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        next.contains(version),
+        "the plan names a release other than {version}: {next}"
+    );
+    for shipped in ["#1619", "#1620", "#1621"] {
+        let described = next
+            .lines()
+            .any(|line| line.starts_with("**") && line.contains(shipped));
+        assert!(
+            !described,
+            "`{shipped}` has a paragraph of its own in What is next, and it shipped: {next}"
+        );
+    }
+}
