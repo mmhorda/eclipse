@@ -3351,17 +3351,33 @@ async fn press_maintenance(
                     .map_err(|e| format!("{e}"))
             })
             .await;
-            if let Ok(Err(why)) = queued {
-                // Nothing was queued, so nothing will restart and no "back" line is owed: the
-                // chat's next message answers normally. The card is already redrawn, so a second
-                // edit would be a correction nobody reads — the journal is where this goes.
-                eprintln!(
-                    "[telegram] maintenance: the {} was not queued: {why}",
-                    after_verb.word()
-                );
+            // `#1666`: `if let Ok(Err(why))` also swallowed a queue task that never answered — a
+            // `spawn_blocking` that panicked reported nothing at all.
+            match queued {
+                Ok(Ok(_)) => {}
+                Ok(Err(why)) => {
+                    // Nothing was queued, so nothing will restart and no "back" line is owed: the
+                    // chat's next message answers normally. The card is already redrawn, so a
+                    // second edit would be a correction nobody reads — the journal is where this
+                    // goes.
+                    eprintln!(
+                        "[telegram] maintenance: the {} was not queued: {why}",
+                        after_verb.word()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[telegram] maintenance: the {} queue task ended without an answer: {err}",
+                        after_verb.word()
+                    );
+                }
             }
         })
     });
+    // `#1666`: the card has been answered, so the conversation's slot must stop naming it. Left
+    // in place, the next `/model` or `/new` in this chat redraws *this* message instead of drawing
+    // its own — a card about a restart that already happened.
+    forget_card(&bot, chat, api_base, &token);
     Pressed {
         toast: "queued".to_string(),
         redraw: Some((said, no_keyboard())),
@@ -3723,22 +3739,48 @@ async fn serve_press(
         return;
     }
     let pressed = press(state, Some(transport), chat, &api_base, data).await;
+    deliver_press(&client, &api_base, &token, timeout, &label, &query, pressed).await;
+}
+
+/// Answer one press in the chat it came from (`#1095`, `#1143`, `#1666`): acknowledge the client,
+/// rewrite the card, and only then run the work the press deferred.
+///
+/// The order is the point of all three. The acknowledgement stops the spinner, the rewrite is the
+/// sentence that says what the press did, and the work — a restart, an upgrade — replaces the
+/// process that would send it. Split out of `serve_press` so that ordering is one function with one
+/// test, and so the deferred work can be watched without a real queue behind it.
+///
+/// `#1666`: the work is skipped when the card would not take the answer. A restart queued under a
+/// card still showing `Restart the gateway?` is exactly the failure `#1612`'s ordering exists to
+/// prevent — the message died with the old buttons on it.
+async fn deliver_press(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    timeout: Duration,
+    label: &str,
+    query: &CallbackQuery,
+    pressed: Pressed,
+) {
     // `#1205`: exactly one answer per `callback_query.id`, and the toast rides it. The lane used to
     // answer here and then answer *again* with the toast on every path that drew nothing;
     // Telegram refuses the second answer, so "closed — the message itself stays" never appeared.
     let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
-    if let Err(err) =
-        answer_callback_query(&client, &api_base, &token, &query.id, toast, timeout).await
+    if let Err(err) = answer_callback_query(client, api_base, token, &query.id, toast, timeout).await
     {
-        let clean = sanitize(&err, &token);
+        let clean = sanitize(&err, token);
         eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
     }
     // The card becomes the answer: what was chosen, or why nothing was.
+    //
+    // `#1666`: a press with nothing to redraw has already said its sentence — the answer above
+    // carried it (`#1205`) — so only a failed edit leaves the chat untold.
+    let mut on_screen = true;
     if let (Some((text, markup)), Some(card)) = (pressed.redraw, query.message.as_ref()) {
         if let Err(err) = edit_message_text(
-            &client,
-            &api_base,
-            &token,
+            client,
+            api_base,
+            token,
             card.chat.id,
             card.message_id,
             Reply::redraw(&text, &markup),
@@ -3746,17 +3788,27 @@ async fn serve_press(
         )
         .await
         {
-            let clean = sanitize(&err, &token);
+            let clean = sanitize(&err, token);
             eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
+            on_screen = false;
         }
     }
     // `#1612`, `#1613`: and only now, with the answer on screen, the work that replaces this
-    // process. A queue before the edit is a queue that can kill the message explaining it.
-    if let Some(after) = pressed.after {
+    // process. A queue before the edit is a queue that can kill the message explaining the verb.
+    //
+    // `#1666`: which is why a failed edit stops it. The chat was not told, and the card it is
+    // looking at still offers the button it pressed — restarting under that is the lie.
+    let Some(after) = pressed.after else {
+        return;
+    };
+    if on_screen {
         after().await;
+    } else {
+        eprintln!(
+            "[telegram] lane ({label}): the card would not take the answer, so the work behind the \
+             press was not queued"
+        );
     }
-    // A press with nothing to redraw has already said its sentence: the answer above carried it
-    // (`#1205`), and a second one would be refused and dropped.
 }
 
 /// The conversation this chat is on, as the store holds it right now — `None` when it has none
@@ -6174,7 +6226,22 @@ mod tests {
                                     v["text"].as_str().unwrap_or("").to_string(),
                                 ));
                             }
-                            ("200 OK", r#"{"ok":true,"result":{}}"#.to_string())
+                            // `#1666`: a card the bot may not rewrite — too old, deleted by hand,
+                            // or a bot without the right in a group — is a 400, not a retry.
+                            let turned_down = refused
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|m| m == "editMessageText");
+                            if turned_down {
+                                (
+                                    "400 Bad Request",
+                                    r#"{"ok":false,"description":"Bad Request: message can't be edited"}"#
+                                        .to_string(),
+                                )
+                            } else {
+                                ("200 OK", r#"{"ok":true,"result":{}}"#.to_string())
+                            }
                         } else if path.contains("/audio/transcriptions") {
                             // `#1144`: what the route the config names answers, so a voice note
                             // proves which config it was read against.
@@ -6271,10 +6338,13 @@ mod tests {
         /// Refuse every `setMessageReaction` with a 400, the way Telegram refuses a message that
         /// is no longer there (`#1487`). Not retried by the lane, unlike `throttle_next`.
         fn refuse_reactions(&self) {
-            self.refuse
-                .lock()
-                .unwrap()
-                .push("setMessageReaction".to_string());
+            self.refuse_method("setMessageReaction");
+        }
+
+        /// Refuse every call of one method with a 400 (`#1666`): a card that may not be rewritten,
+        /// a message that is no longer there. Not retried by the lane, unlike `throttle_next`.
+        fn refuse_method(&self, method: &str) {
+            self.refuse.lock().unwrap().push(method.to_string());
         }
 
         /// How many downloads the lane asked for (`#1139`).
@@ -10760,6 +10830,141 @@ allowed_chats = []
         assert!(text.contains("cancelled"), "{text}");
         assert!(text.contains("gateway is unchanged"), "{text}");
         assert!(pressed.after.is_none(), "a cancel owes no work");
+    }
+
+    /// `#1666`: the work behind a press runs only once the card has been rewritten. A restart
+    /// queued under a card that still asks `Restart the gateway?` is a restart the chat was never
+    /// told about — the message dies with the buttons that asked for it still on screen.
+    #[tokio::test]
+    async fn a_press_whose_card_would_not_take_the_answer_queues_nothing() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let client = reqwest::Client::new();
+        let query: CallbackQuery = serde_json::from_value(serde_json::json!({
+            "id": "press-1666",
+            "data": "tok-1666-restart:0",
+            "message": { "message_id": 5, "chat": { "id": 987_654_301_i64, "type": "private" } },
+        }))
+        .expect("a callback query");
+        let restarting = || {
+            Pressed {
+                toast: "queued".to_string(),
+                redraw: Some((
+                    "restarting the gateway serving this chat".to_string(),
+                    no_keyboard(),
+                )),
+                after: None,
+            }
+        };
+        let watched = || {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&ran);
+            let after: After = Box::new(move || {
+                Box::pin(async move { flag.store(true, Ordering::SeqCst) })
+            });
+            (ran, after)
+        };
+
+        // The card cannot be rewritten — too old, deleted by hand, a bot without the right — so
+        // the answer never lands, and the queue must not happen under it.
+        tg.refuse_method("editMessageText");
+        let (ran, after) = watched();
+        deliver_press(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            Duration::from_secs(2),
+            "nox",
+            &query,
+            Pressed {
+                after: Some(after),
+                ..restarting()
+            },
+        )
+        .await;
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "the restart was queued while the card still showed the buttons that asked for it"
+        );
+
+        // And the same press on a card that does take the answer still queues it: the guard is the
+        // failed edit, not the verb.
+        let ok = FakeTelegram::start(vec![]).await;
+        let (ran, after) = watched();
+        deliver_press(
+            &client,
+            &ok.base_url,
+            "111:test-secret",
+            Duration::from_secs(2),
+            "nox",
+            &query,
+            Pressed {
+                after: Some(after),
+                ..restarting()
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "a press whose card was rewritten did not queue its work"
+        );
+        assert_eq!(
+            ok.edited.lock().unwrap().len(),
+            1,
+            "the card was not rewritten at all"
+        );
+    }
+
+    /// `#1666`: a confirmed maintenance card stops being the conversation's slot. Left behind, the
+    /// next `/model` or `/new` in that chat rewrote the message about a restart that had already
+    /// happened instead of drawing its own card.
+    #[tokio::test]
+    async fn a_confirmed_restart_card_leaves_no_slot_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let chat = 987_654_302_i64;
+        let api_base = "http://127.0.0.1:9";
+        let answer = maintenance_card_if(
+            &st,
+            "nox",
+            chat,
+            eclipse_core::maintenance::Verb::Restart,
+            Ok(()),
+        );
+        let LaneAnswer::Card { slot, .. } = answer else {
+            panic!("a card, because the press is the consent");
+        };
+        let slot = slot.expect("the card owns the conversation's slot");
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, api_base),
+                LiveCard {
+                    token: slot.token.clone(),
+                    message_id: 4242,
+                },
+            );
+
+        let pressed = press(
+            st.clone(),
+            None,
+            chat,
+            api_base,
+            &format!("{}:0", slot.token),
+        )
+        .await;
+        assert!(
+            pressed.after.is_some(),
+            "a confirm defers the queue — that is the ordering the verb turns on"
+        );
+        assert!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox", chat, api_base))
+                .is_none(),
+            "the answered card kept the slot: the next `/model` would have rewritten it"
+        );
     }
 
     /// `#1612`: `check` takes no card — it is a read, and the lane answers it as words. The apply
