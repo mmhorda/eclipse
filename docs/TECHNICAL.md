@@ -85,6 +85,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
+| `tools_browser` | `#1725`: the five `browser_*` tools over Chrome's DevTools protocol — `navigate`, `click`, `type`, `read`, `screenshot` — against the container in `[browser]`. Registered only when `[browser] url` is non-empty, all five under one `[tools] browser` policy. One websocket per call, the configured host wins over the one the browser prints, and a screenshot is kept through `attachments::Store` like every other picture. `probe` is the `GET /json/version` `config check` dials; `doctor` only names the address. See *The browser*. |
 | `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
@@ -3449,6 +3450,59 @@ check it, while a tool can resolve a citation and refuse a claim the line does n
   of the roots. A `docs/NAME` citation resolves against the install's docs first and the checkout's
   second, and a later root's identically-named file is skipped — otherwise a search could print a
   citation that `check` then resolves against another file.
+
+## The browser, as a client for someone else's engine (`#1725`)
+
+`crates/eclipse-core/src/tools_browser.rs`: five tools (`browser_navigate`, `browser_click`,
+`browser_type`, `browser_read`, `browser_screenshot`), one endpoint, one policy key
+(`[tools] browser`). The shape decision is 23 in `docs/TODO.md`, and it is the same one `[search]`
+carries: a client for a container the operator runs. Nothing is bundled, nothing is installed, and
+an empty `[browser] url` registers no tool at all — the model is never told a browser exists.
+
+- **The transport is CDP over a websocket.** `/json/version` gives the browser-level socket,
+  `Target.getTargets` finds a page, `Target.attachToTarget {flatten: true}` gives a `sessionId`, and
+  every page command carries it — so one socket drives one page in a browser that may have several.
+  A browser with no page target (its last tab was closed) gets `Target.createTarget {about:blank}`
+  rather than a sentence telling the person to open one.
+- **One connection per call.** `Session::open` from each verb, dropped at the end. Nothing is held
+  between calls: no lock, no reconnect state, no socket to leak when a run is cancelled. What
+  persists is the *page*, because the browser keeps it.
+- **The configured host wins.** `/json/version` builds `webSocketDebuggerUrl` from the `Host` header
+  it was asked with, so a container answers `ws://localhost:9222/…` or `ws://<container-name>:…` —
+  true of the container, false from anywhere else. `Endpoint::socket` keeps the printed *path* and
+  the configured *scheme and host*, and `https` upgrades to `wss`. That is one rule with one test
+  (`the_socket_takes_its_host_from_the_config_and_its_path_from_the_browser`), and it is why a
+  Traefik-fronted endpoint works with nothing extra.
+- **Reading is a `Runtime.evaluate`, and every string is escaped into it.** Selectors and typed text
+  go through `serde_json::to_string` before they are pasted into a script literal, so a selector
+  cannot leave the expression it was quoted into. That is the whole of the injection surface: CDP's
+  `Runtime.evaluate` is the protocol, not a shortcut.
+- **`input` and `change`, through the element's own setter.** Setting `.value` directly leaves a
+  framework's state untouched and the form unsubmittable; going through
+  `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set` and then dispatching
+  both events is what makes a React/Vue form really filled in. `submit` calls `form.requestSubmit()`
+  and falls back to Enter key events.
+- **A navigation is detected by the *failure* of an evaluate, not by a promise.** A click that
+  navigates destroys the execution context that would have answered `document.readyState`, so
+  `after_action` treats a refused evaluate and a `readyState !== "complete"` as the same signal: wait
+  for `Page.loadEventFired` (bounded by `timeout_secs`), then describe the page. `describe` retries
+  three times 120 ms apart, because a freshly created context refuses the first evaluate often
+  enough to matter.
+- **A screenshot is a picture on the same path as every other picture.** `Page.captureScreenshot` →
+  base64 → `attachments::kind` for the type → `attachments::Store::keep` under the run's session
+  (so it is pruned by the attachment ceiling like everything else) → `ImagePart::from_bytes` on the
+  result. The text carries `Stored::note`, the same sentence a user-message attachment prints, so
+  two mechanisms cannot describe one file differently. Past `message::MAX_PICTURE_BYTES` it is
+  refused rather than shrunk, the rule `#1288` set for `view_image`.
+- **`Page.enable` is best-effort.** It is what makes the load event arrive; a backend that refuses
+  it still gets working verbs, with the wait falling back to "the page said it was still loading".
+- **The probe is one `GET /json/version`.** `probe` is what `eclipse config check` calls and what
+  `doctor` deliberately does not: doctor names the address and stays instant, because a row that
+  dialled a container would make an instant report wait on a machine that is down. The distinction
+  is written where the code is (`doctor::check_browser`), not only here.
+- **One `[tools] browser` key for five tools.** Decided, not assumed: the question a person answers
+  is whether an agent may drive their logged-in browser, and five keys would be five ways to
+  half-enable one capability (`type` without `click` is a browser that cannot log in).
 
 ## `doctor`: probes, findings, and the repairs that are safe
 

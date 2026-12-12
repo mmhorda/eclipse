@@ -23,6 +23,11 @@ tracing.workspace = true
 tokio.workspace = true
 toml.workspace = true
 url.workspace = true
+# `#1725`: the browser tools speak CDP, which is a websocket. The crate was already in the
+# workspace for `eclipse-web`'s terminal; the TLS feature is what makes a Traefik-fronted
+# `https://browser.example.com` usable, and every crate it pulls in is already in the lock through
+# `reqwest`'s `rustls-tls`.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -4022,6 +4022,79 @@ overriding the section for that call.
   decided to make. With `url` empty the tool is not registered at all: not offered, not
   described, and a call naming it is refused.
 
+### Driving a browser: the five `browser_*` tools
+
+`fetch` reads HTML as text, which is enough for a page that is served as a document and useless for
+one a script builds, or one behind a login. The browser tools drive a browser **you already run** —
+a `browserless` container, a headless Chrome started with `--remote-debugging-port`, anything that
+speaks Chrome's DevTools protocol:
+
+```toml
+[browser]
+url = "http://192.168.1.120:9222"        # empty = there is no browser tool at all
+token = "${ECLIPSE_BROWSER_TOKEN:-}"    # empty = no Authorization header
+timeout_secs = 30                       # one command, one handshake, one page load
+```
+
+Nothing is bundled and nothing is installed: this is a client for an endpoint, the same shape
+`[search]` and the `[audio]` routes have. An empty `url` is a build whose model is never told a
+browser exists — not five tools whose every call fails.
+
+```
+browser_navigate {"url": "https://news.example.com"}
+  https://news.example.com/today
+  The Daily Thing
+
+browser_read {"selector": "article"}
+  …
+
+browser_click {"selector": "button[type=submit]"}
+  clicked <button> "Sign in"
+    now at https://news.example.com/feed
+
+browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
+  typed 15 character(s) into <input> "#email" and submitted with the form
+    now at https://news.example.com/feed
+```
+
+- **`browser_navigate`** goes somewhere, waits for the load, and reports the address and title it
+  landed on. A page that has not settled in `timeout_secs` says so instead of waiting forever, and
+  `browser_read` then shows what has arrived.
+- **`browser_click`** presses the element a CSS selector names, after scrolling it into view, and
+  tells you what it pressed — the tag and the element's own text — and where the page is afterwards.
+  A selector that matches nothing is an error naming the selector *and* what the page is showing, so
+  "the button is called something else" is a one-call discovery rather than a silent no-op.
+- **`browser_type`** fills a field the way a person does: focus, set the value through the element's
+  own setter, then fire `input` and `change`. That last part is why it works on a page built with a
+  framework — the handlers that make the form submittable actually run. `submit: true` presses the
+  form's own submit button, or sends Enter when there is no form.
+- **`browser_read`** gives the text the page renders, with the address and title above it —
+  `selector` narrows it to one element, `format: "html"` gives that element's markup instead. This
+  is what `fetch` cannot do: read a page that exists only after JavaScript has run.
+- **`browser_screenshot`** takes a PNG, of the viewport or (with `full_page`) the whole scrollable
+  page. It rides the same path as every other picture: kept in the attachments store under the
+  session, attached to the result, under the same 2 MiB ceiling `view_image` enforces. A later turn
+  can look at it again by the path the answer names.
+
+- **`[tools] browser` is the policy** — one key for all five, default `ask` like `fetch` and
+  `search`. A browser is one capability; a person choosing here is deciding whether an agent may
+  drive the browser they are logged into, and `type` allowed with `click` denied would be a browser
+  that cannot log in. `deny` removes all five.
+- **`eclipse config check` asks it whether it answers.** Every other line in that report compares
+  the file against what the build knows; whether a container answers is not in any file, so this one
+  is dialled, with the same `timeout_secs`, and a `warn` naming the address when it does not. Under
+  `--strict` that is a non-zero exit. `eclipse doctor` names the address and stays instant — it
+  never opens a socket.
+- **The address you configure is the one used.** A container prints its debugging socket as
+  `ws://localhost:9222/…` or `ws://<container-name>:9222/…`, which is right about the container and
+  wrong about the LAN. So the *path* comes from the browser and the *host* from `[browser] url`.
+  `http` and `https` both work; `https://` upgrades the socket to `wss://`, so a container behind
+  your own reverse proxy with a real certificate is fine.
+- **Every call opens its own connection.** Nothing is held between calls: a navigate and a read are
+  two handshakes, which on a LAN is milliseconds, and in exchange there is no socket to leak and no
+  lock between two runs that touch the same container. The *page* persists, because the browser keeps
+  its tab — a call attaches to whichever page is open, and opens one if the browser has none.
+
 ### Audio: transcribing and speaking
 
 Audio is a client for OpenAI-compatible speech endpoints you already run (or opt into), split into

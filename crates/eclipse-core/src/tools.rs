@@ -3372,6 +3372,15 @@ pub fn icon(name: &str) -> &'static str {
         // *Wide*, the rule `💻` above paid for; a book rather than `📚`, which already means the
         // skills index and is a shelf, not a page.
         "docs" => "📖",
+        // `#1725`: the five browser verbs. Every glyph here is *Wide* (the rule `💻` above paid
+        // for): a compass for going somewhere, a finger for a click, an alphabet for typing, a
+        // scroll for reading what a page renders, and the camera `view_image` already wears for a
+        // screenshot — the same face for the same thing, a tool whose answer is a picture.
+        "browser_navigate" => "🧭",
+        "browser_click" => "👆",
+        "browser_type" => "🔤",
+        "browser_read" => "📜",
+        "browser_screenshot" => "📷",
         "question" => "❓",
         "plan" => "🗺",
         // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
