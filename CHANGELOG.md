@@ -6,6 +6,197 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.34.0] — 2026-12-12
+
+The audit of `0.30.0..0.33.0` filed 66 findings and this release is all of them: nine batches against
+one tree, each fix carrying a test that fails before it, one commit per issue, and one PR per batch.
+Nothing here adds, removes or renames a key — the config shape does not move, and this build ships
+**26**, the number `0.33.0` ended on — so an upgrade is a set of repairs rather than a migration. Two of the repairs change behaviour a person can see: a group chat
+no longer draws a tool's raw arguments, and a chat now has a conversation of its own instead of
+sharing the bot's. Both are described where they are fixed.
+
+### The turn, the transcript, and the run nobody was reading (`#1673`–`#1693`)
+
+A multi-call turn used to be split by its own warning: the repeated-call sentence was appended as a
+`Message::user` inside the per-call result loop, so a two-call turn was committed as `assistant →
+tool(1) → user → tool(2)` — an order no OpenAI-compatible provider accepts, and a 400 waiting for
+the next request. It is held in the loop and appended once every result of the turn is in (#1685).
+Two smaller lies in the same ledger: `identical_in_a_row` started at 1, so `max_identical_tool_calls
+= 1` warned about a call that had repeated nothing (#1686); and `written_path` cut a `write_file`
+sentence at the first `" ("` to strip the `#1619` formatter note, so `notes (1).md` was recorded as
+`notes` — a path that does not exist — for the verify gate and the diagnostics tool (#1687).
+
+The dashboard's stream could lose the frame that ends a run. `attach_stream` built its waiter as an
+un-polled `async` block and awaited it only after `hub.after(…)`; `Notify::notified` registers on the
+first poll and `notify_waiters` leaves no permit, so a frame pushed in that window was lost — and if
+it was the finish, the tab hung for ever. `Hub::notified` now hands back the future and `enable()`
+registers it before the read (#1673). A run nobody is reading has a deadline again: removing
+`CancelOnDrop` left it calling the model, holding one of the `MAX_CONCURRENT_CHATS` slots until
+`max_iterations`, and waiting for ever on an approval card when `approval_timeout = 0`. `Hub` counts
+its readers and the chat front cancels the run once it has had none for two minutes; a reload clears
+the clock, so reattaching never shortens a run (#1674).
+
+Three ways the transcript drew the wrong thing. With `[web] tool_display = hidden` the row was built
+and never appended, so `callRow` searched a transcript it was not in and every result fell through
+to printing its raw output — the one thing the mode exists to keep off the page; the row is kept by
+`call_id` instead, and a result with no row at all is dropped (#1688). A `×N` row kept every
+`call_id` it swallowed but one set of state, verdict and diff slots, so a failure followed by a
+success read ✓ and an earlier write's diff was wiped; each result is recorded against its own id,
+the row's mark is the worst of them (#1689). And the send path did not wait for `displayReady`, so a
+blank session painted its first frames `folded` and kept that shape for the whole turn whatever
+`[web] tool_display` and `[web] reasoning_display` said (#1691). The page can also remove a
+directory holding entries it cannot draw, by saying what it is not showing (#1690), and two
+same-named dangling links both reach the trash instead of one renaming over the other (#1692). On
+the terminal, a hidden call takes its result with it (#1693).
+
+### A credential is a value, and every surface that printed one (`#1694`–`#1702`)
+
+Four surfaces printed secrets they were supposed to hide. A provider's transport error printed the
+credential its `url` field redacts (#1700); a redirect hint printed the token from the `Location`
+header (#1701); an audio failure printed the endpoint's credential (#1702). The redactor itself was
+the fifth and worst: its scheme matcher read `Bearer` only, demanded a space, and held every token
+to sixteen characters with a digit or mixed case — so a lowercase key, a short one, a URL-encoded
+header line and every `Basic` line went out in the clear. `Basic` is read now, `%20` counts as the
+space, and in front of `Authorization:` the `***` test is not asked because there the word is a
+scheme, not a sentence (#1697). A key's value is no longer cut at the first `.` or `:` either, which
+had read `?token=v1.abcdef0123` as the two characters `v1` (#1698).
+
+Two caps that undid each other: `page_room` floored the page at `MIN_ROOM` whatever `max_bytes` said,
+so a budget of 64..=150 bytes was spent on the page and the notice explaining the cut went over it —
+where the notice fits, the room is what is left after it (#1694). And `fetch` truncated the body
+*before* the outcome hook ran, halving a secret before any length-bounded pattern could see it and
+then pushing the result back over the cap with its `status` line; the read is bounded, and the
+runtime caps what the model reads, after redaction (#1648).
+
+### The language server: a write that never waits, and a stall with a ceiling (`#1654`–`#1703`)
+
+`Hook::after_write` awaited `client_for_edit` before spawning the check and outside `wait_timeout`,
+holding `Registry::gate` while a cold server handshake ran — so the write, and every write behind it,
+waited on a server that might never answer. The registry is asked inside the spawned task now and the
+write path only checks `enabled()` (#1654, major). `reap_idle` evicted a `(server, root)` key and told
+the `Arc<Client>` to stop even when another root still held it, so an in-flight check there read
+`None` — clean — and the key left behind pointed at a dead process; the process stops only when no
+key holds it (#1656, major). An inline verdict now clears the `pending_baseline` it superseded, so
+the next edit diffs against the verdict rather than reporting the same error twice (#1655);
+`snapshot()` answers `Before::{Missing, Text, Unreadable}` instead of an `Option`, so a file over the
+1 MiB read cap is no longer reported as a file that never existed (#1657); and a deferred note is
+dropped when the file it names is gone, at the queue and again when notes are taken (#1658).
+
+Two more in the same file. A server that died during `initialize` was reported as "it exited during
+the handshake" while the reason sat in 4 KB of drained stderr nothing ever read: a handshake failure
+now waits briefly for the pipe to close and quotes the server's own last words (#1664). And
+`request()` checked `is_alive()` before taking the pending table while the reader marks the client
+dead and clears that table under the same lock, so a connection that died in the window left a
+sender in a table nobody would drain; the check happens holding the lock (#1665). The server
+catalogue is a table a person writes, which needed the config parser to treat an empty array of
+tables as a structure rather than a list setting (#1703).
+
+### The check a run runs on itself (`#1659`–`#1663`, `#1675`–`#1679`)
+
+The diagnostics tool passed `SystemTime::now()` and the `paths`-narrowed slice as the ledger, so
+`written_by_this_run` could not see a recipe the run had written: naming one source path was enough
+to have a self-written `build` command executed. `RunWrites` records when the run's scope was made,
+the run loop uses that same clock, and `paths` narrows only what the block reports on — the plan
+question is asked of the whole ledger, exactly as the run-end rung already asked it (#1659, major).
+A narrowed check no longer marks the whole ledger answered (#1660); a failed block strips its
+closing fence tag as well as its opening line (#1661); a build that forces colour is parsed instead
+of reporting "no diagnostics" because every line begins with an escape (#1662); and the block's
+ceiling counts the fence, the header and the `…and N more` line before the first finding, which is
+what its own doc comment always claimed (#1663).
+
+The verify gate asked people to approve nothing, and passed things nobody wrote. `ask` built a card
+from an empty command list — a summary ending in a colon and nothing after it (#1675); `test: ["  "]`
+drew a card line with no command and then ran `/bin/sh -c "   "`, which exits 0, so a phase nobody
+wrote reported a pass (#1676); a held recipe the run deleted was asked for again, which is the model
+writing the exam it is sitting (#1677); `verify --save --json` printed the recipe before saving, so a
+write that failed left a document with no verdict and a bare `Err` on stderr (#1678); and a worker
+this process had killed was reported as one that crashed on signal 9 (#1679).
+
+### Formatting: a formatter that is missing, wrong, or silent (`#1649`–`#1653`)
+
+A file with no formatter is unsupported, not an approval request (#1649). `rustfmt` is told the
+edition the manifest declares, or none at all (#1651). A formatter's stderr and a missed deadline
+each say what happened instead of being folded into one sentence (#1652). A file outside the root
+resolves against its own directory and stops there (#1653). And the version probe `config check` and
+`doctor` run has a deadline, so a stalled formatter can no longer hang the report (#1650).
+
+### Tools at their edges: a flare, a lock, a failed write, a path with no extension (`#1644`–`#1648`)
+
+`flares` sat in `COMPOSABLE`, so `[tools] compose` could grant it — though a flare writes
+`flare_jobs` rows and, with `write: true`, hands each child `write_file`/`patch` at `Allow`, which is
+the boundary `delegate` sits behind. It moves to `DURABLE` (#1644). The approval page of a program
+that names `/etc/passwd` or `./Makefile` listed neither, because every literal whose last segment
+had no `.` was dropped unless it was an existing directory; the extension test still drops a URL's
+path (#1646). `lock_for_edit` keyed on `canonicalize(path)` with a raw-path fallback, so a file that
+does not exist yet took a different lock reached as `link_dir/new.rs` than as `real_dir/new.rs`, and
+two edits of one file ran at once — the key is now the deepest existing ancestor, canonicalised, with
+the missing tail appended (#1647). A failed `write_all` left the `0700` executable it had already
+created sitting in a directory on `PATH`; the failed write removes it (#1645).
+
+### Maintenance, loops, goals, and the record a rollback leaves (`#1680`–`#1684`, `#1695`, `#1699`, `#1705`)
+
+Three findings in the maintenance path. The systemd unit nonce came from `now()` at one-second
+resolution, so two presses in the same second computed one unit name and collided on
+`systemd-run --unit=`, and `write_pending` overwrote, so the loser of the `queued_already` race won
+anyway — the nonce carries a counter and the pid now (#1681); the pending marker is exclusive
+(#1682); and a check that failed is an error rather than a "no news" (#1683). A gate note — a
+compiler dump, a judge's paragraph — reached the prompt whole and inline, so a thousand lines of
+diagnostics arrived as top-level instruction; it is bounded the way `judge_prompt` bounds a reply,
+and quoted line by line, because a fence would be the wrong container for a note that has its own
+backticks (#1680). A one-shot loop whose turn ran and whose bookkeeping then failed was re-armed and
+could run the same prompt three times; the sweep now ends it through `record_ended_once` (#1684).
+
+A rollback that could not finish deleting returned before saving its ledger, so the working tree came
+back rolled back while the ledger still described the tree as it was — and the next safe restore read
+the rollback's own work as a hand-edit and skipped it (#1695). An attach whose copy could never fit
+pruned other sessions' files first and *then* measured, so an impossible copy still emptied what the
+store held; what pruning could free is measured first, and where that is not enough nothing is
+deleted and the refusal names the budget (#1699). A profile with no base file still has a write
+target (#1705).
+
+### The Telegram lane, batch B8: what a card may say, and who may see a call (`#1666`–`#1672`)
+
+`serve_press` logged an `editMessageText` failure and ran the press's deferred work anyway, so a
+`/restart` or `/upgrade` was queued and replaced the process while the card still asked the
+question — the failure `#1612`/`#1613`'s ordering exists to prevent. The tail of a press is now
+`deliver_press`: acknowledge, rewrite, and only then the work, with the work skipped when the card
+would not take the answer; and an answered maintenance card drops its slot, so the next press is not
+read against a card that is gone (#1666). A command answered by the table painted `Stage::Done` with
+`reactor.set(…).await`, holding `Reactor::shown` across a Bot API call, so every `/model`, `/help`
+and `/stop` could be delayed by a throttled `setMessageReaction`; the command path paints its last
+stage the way `run_bot_turn` has since `#1505` (#1667). `/new` pointed at a session with no messages,
+or one that was archived, dropped neither the pointer nor the grants — so the next turn went back
+into it with the chat's standing approvals armed — and now unpoints and forgets before answering
+(#1668). A press that cannot mint a card token closes the card it pressed instead of leaving the slot
+on a dead token (#1671).
+
+`[gateway] tool_display = "full"` drew up to 400 UTF-16 units of a call's raw `arguments` in *any*
+chat, which for `write_file` is the file. `TelegramChat` now reads `Chat.type`, the lane carries it
+as `dm`, and `Progress` draws the arguments only in the bot's own DM — a group keeps the call row and
+loses what the call was handed; absent or unrecognised `type` is not a DM, so the fallback is the
+closed answer (#1670).
+
+And the change the lane needed underneath: a chat with no pointer fell through `lane_session` to
+`bot_session`, so every chat of one bot read and wrote one transcript while each kept its own
+`(bot, chat)` grants — a DM and a group saw each other's history, and `/new` in one filed the row the
+other was talking in. `lane_session` now mints and points in one `IMMEDIATE` transaction: the live
+pointer, else a row of the bot's that no chat is on — the bot's own conversation, adopted by the first
+chat to speak, so an install with one chat keeps the transcript it was reading — else a fresh row.
+`lane_row` answers the pointer alone, so a chat that has never spoken is on nothing and its `/new`
+no longer offers to file another chat's conversation (#1672). No schema change: the pointer was
+already the `(bot, chat)` fact, so there is no `chat` column and no migration.
+
+One finding in this batch was closed as filed-and-wrong: `#1669` claimed `pressed.redraw` was not
+clipped to Telegram's 4096 UTF-16 limit, and the clip was there under `block_text`'s own budget —
+the issue records the probe and the reason rather than a fix.
+
+### Docs (`#1706`–`#1709`)
+
+Four sentences stopped being true and were corrected rather than reworded: the `0.33.0` section
+(#1706), the approvals bullet, which now describes the three answers and what a reload does
+(#1707), `TODO.md`'s "what is next", which named a version it had already shipped (#1708), and the
+honest-state paragraph, which capped release binaries at a tag (#1709).
+
 ## [0.33.0] — 2026-12-12
 
 A quiet release in size and not in behaviour: three issues that all exist because the interfaces
