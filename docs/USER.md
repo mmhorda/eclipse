@@ -956,10 +956,16 @@ as argv with a literal `$FILE`:
 
 With no `format` key, a small table decides by extension — `rustfmt` for `.rs`, `prettier` then
 `biome` for JS/TS/JSON/CSS/Markdown/YAML/HTML, `clang-format` for C and C++, `ruff` for Python,
-`gofmt` for Go — and **only when your project shows it wants one**: a `Cargo.toml` above the file, a
-`prettier` dependency or config file, a `biome.json`, a `.clang-format`, a Ruff config or
-`[tool.ruff]`, a `go.mod`. A project that never opted into a formatter never has to opt out: you get
-`no formatter for .md`, which is the whole answer, and nothing is ever installed for you.
+`gofmt` for Go, `rubocop` for Ruby, `php-cs-fixer` for PHP, `ktlint` for Kotlin — and **only when
+your project shows it wants one**: a `Cargo.toml` above the file, a `prettier` dependency or config
+file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`, `rubocop` in the
+`Gemfile` or a `.rubocop.yml`, `friendsofphp/php-cs-fixer` in `composer.json` or a
+`.php-cs-fixer(.dist).php`, a `build.gradle`/`build.gradle.kts` that applies the ktlint plugin. A
+manifest that merely exists is not a declaration: most Ruby and PHP projects have a `Gemfile` or a
+`composer.json` and no opinion about formatting, so the file has to *name* the formatter — or be
+the formatter's own config, which says it by existing. A project that never opted into a formatter
+never has to opt out: you get `no formatter for .md`, which is the whole answer, and nothing is ever
+installed for you.
 
 `"format": []` in a recipe says *not this project*, and beats the table. `[tools] format = "off"` is
 the blunt switch: nothing formats, anywhere. `[tools] shell = "deny"` also stops it, because a
