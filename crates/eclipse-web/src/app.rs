@@ -12066,6 +12066,86 @@ mod tests {
         );
     }
 
+    /// `#1691`: the display mode is a fetch of its own, and a blank session used to paint its first
+    /// frames in `folded` before the configured `tool_display` / `reasoning_display` arrived. The
+    /// send path owns the pane from its first row, so it waits for the mode first.
+    #[test]
+    fn a_live_turn_waits_for_the_display_mode() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("await displayReady;\n    disownRead();"),
+            "`submit()` paints a turn before it knows how the page is configured"
+        );
+    }
+
+    /// `#1690`: the server refuses to move a directory holding an entry the pane never draws — a
+    /// `.env` and its variants, anything under a hidden root — until the client says the person was
+    /// told. The page never sent `unseen`, so such a directory could not be removed at all.
+    #[test]
+    fn the_page_consents_to_the_entries_it_cannot_draw() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("body = { entries: rows, unseen: true };"),
+            "a directory is removed with the consent the server asks for"
+        );
+        assert!(
+            page.contains("may also hold entries this pane never draws"),
+            "and the person is told about them in words before it goes"
+        );
+    }
+
+    /// `#1688`: `[web] tool_display = hidden` builds a row and never appends it, so the transcript
+    /// search in `callRow` found nothing and every result of a hidden call fell through to printing
+    /// its raw output — the one thing the mode exists to keep off the page. The row is where the
+    /// mark, the verdict and the diff still land, so it is kept by id rather than discarded.
+    #[test]
+    fn a_hidden_tool_row_is_still_found_by_its_result() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const hiddenRows = new Map();"),
+            "nothing remembers a row the page never appended"
+        );
+        assert!(
+            page.contains("if (c.callId) hiddenRows.set(c.callId, el);"),
+            "`addCall` must remember the row it built and did not append"
+        );
+        assert!(
+            page.contains("const off = hiddenRows.get(id);"),
+            "`callRow` must look outside the transcript"
+        );
+        assert!(
+            page.contains(
+                "if (toolMode !== 'hidden') add(data.is_error ? 'error' : 'tool', data.output);"
+            ),
+            "and a result with no row must not print the raw output that mode hides"
+        );
+    }
+
+    /// `#1689`: a collapsed row (`×N`) keeps every `call_id` but one set of slots, so the second
+    /// result overwrote the first — a failure followed by a success read as ✓, and an earlier
+    /// write's diff was wiped by the next result.
+    #[test]
+    fn a_collapsed_tool_row_keeps_each_calls_outcome() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("function recordOutcome(el, id, state) {"),
+            "the row has no per-id record of how each call went"
+        );
+        assert!(
+            page.contains("> STATE_RANK[worst]) worst = s;"),
+            "the one mark a collapsed row shows must be the worst of its calls"
+        );
+        assert!(
+            page.contains("applyChange(row, data.change, data.call_id)")
+                && page.contains("attachOutput(row, data.output, data.call_id)"),
+            "each result's body belongs to its own call id"
+        );
+        assert!(
+            page.contains("slots.find(n => n.dataset.call === id)"),
+            "and the body slot is chosen by that id, not by whichever arrived first"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
@@ -12645,8 +12725,13 @@ mod tests {
             INDEX_HTML.contains("const hidden = toolMode === 'hidden';"),
             "hidden is decided once, where the card is built"
         );
+        // `#1688`: the card is still built and still never appended — the guarantee this test has
+        // always named — and it is kept by id so its result has somewhere to land.
         assert!(
-            INDEX_HTML.contains("if (hidden) return el;"),
+            INDEX_HTML.contains(
+                "if (hidden) {\n      // `#1688`: remembered by id, because nothing on the page names \
+                 this row any more.\n      if (c.callId) hiddenRows.set(c.callId, el);\n      return el;\n    }"
+            ),
             "a hidden card is built and never appended: the verdict still has somewhere to land"
         );
         assert!(

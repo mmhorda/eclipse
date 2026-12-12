@@ -1772,6 +1772,15 @@
   // no card at all while every call stays in the session: a display, not a deletion, exactly as
   // `reasoning_display = hidden` is. The words come from the same catalogue `/settings` writes.
   let toolMode = 'folded';
+  // `#1688`: with `hidden` a row is built and never put in the page, so the transcript cannot be
+  // searched for it — `callRow` walked `log`, found nothing, and every result of a hidden call fell
+  // through to printing its raw output. The row still exists (it is where the mark, the verdict and
+  // the diff land), so its `call_id` is held here instead. `clearLog` empties it with the pane.
+  const hiddenRows = new Map();
+  // `#1689`: how bad each state is, for the one mark a collapsed row can show. A row that stands for
+  // several calls shows the worst of them, because a summary that hides a call that did not work is
+  // a summary that lies.
+  const STATE_RANK = { ok: 0, running: 1, refused: 2, failed: 3 };
 
   const firstRunBox = document.getElementById('firstrun');
   const configureBtn = document.getElementById('configurebtn');
@@ -1849,6 +1858,8 @@
     composing = null;
     live = null;
     thinking = null;
+    // `#1688`: the rows behind `hidden` name calls of the session that just left.
+    hiddenRows.clear();
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
     pinned = true;
@@ -1988,7 +1999,7 @@
       body.textContent = c.args || '';
       el.append(body);
     }
-    callState(el, c.state || 'running');
+    recordOutcome(el, c.callId, c.state || 'running');
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
     // identical calls are two facts, and each keeps its own verdict.
@@ -2006,7 +2017,11 @@
       if (tag) tag.textContent = '×' + n;
       return prev;
     }
-    if (hidden) return el;
+    if (hidden) {
+      // `#1688`: remembered by id, because nothing on the page names this row any more.
+      if (c.callId) hiddenRows.set(c.callId, el);
+      return el;
+    }
     log.appendChild(el);
     // `#1626`: `full` draws the call with its arguments, and the arguments are the card's body —
     // so every card opens. `folded` keeps `#1611`'s rule: the newest previewable call is the one
@@ -2056,6 +2071,51 @@
     if (mark) mark.textContent = GLYPH[state] || GLYPH.ok;
   }
 
+  // `#1689`: a collapsed row (`×N`) stands for every call it swallowed, but it kept one set of
+  // slots, so the second result overwrote the first — a failure followed by a success read as ✓,
+  // and an earlier write's diff was wiped. Each result is now recorded against its own `call_id`
+  // and the row's mark is the worst of them.
+  function recordOutcome(el, id, state) {
+    if (!el) return;
+    if (!el._outcomes) el._outcomes = new Map();
+    el._outcomes.set(id || '', state || 'ok');
+    let worst = 'ok';
+    for (const s of el._outcomes.values()) {
+      if ((STATE_RANK[s] === undefined ? 0 : STATE_RANK[s]) > STATE_RANK[worst]) worst = s;
+    }
+    callState(el, worst);
+  }
+
+  // The ids a row stands for, in the order it swallowed them (`#1206`).
+  function rowIds(el) {
+    return (el.dataset.calls || el.dataset.call || '').split(' ').filter(Boolean);
+  }
+
+  // The body slot one result owns. A row drawn for one call has a single slot of each kind, as it
+  // always did; a collapsed row grows one per call, so a second result adds to the row instead of
+  // replacing what the first one said.
+  function bodySlot(el, id, cls) {
+    const slots = [...el.querySelectorAll('.' + cls)];
+    if (rowIds(el).length <= 1 || !id) return slots[0] || null;
+    return slots.find(n => n.dataset.call === id) || null;
+  }
+
+  function newSlot(el, id, cls, caption) {
+    const ids = rowIds(el);
+    if (ids.length > 1 && id) {
+      const n = ids.indexOf(id);
+      const cap = document.createElement('div');
+      cap.className = 'cap';
+      cap.textContent = caption + ' ' + (n + 1) + '/' + ids.length;
+      el.append(cap);
+    }
+    const node = document.createElement(cls === 'diff' ? 'div' : 'pre');
+    node.className = cls;
+    if (id) node.dataset.call = id;
+    el.append(node);
+    return node;
+  }
+
   // `#1179`: the count the tool reported, set when its result arrives. The mark still says whether
   // the call worked; this says how much it did (`exit 0 · 14 lines`, `12 matches in 3 files`).
   function setVerdict(el, text) {
@@ -2065,17 +2125,9 @@
 
   // The output belongs to the call, behind its row — the dashboard's stand-in for the tool log the
   // terminal writes. Never a block of its own in the conversation.
-  function attachOutput(el, text) {
+  function attachOutput(el, text, id) {
     if (!el || text == null) return;
-    let out = el.querySelector('.out');
-    if (!out) {
-      const cap = document.createElement('div');
-      cap.className = 'cap';
-      cap.textContent = 'output';
-      out = document.createElement('pre');
-      out.className = 'out';
-      el.append(cap, out);
-    }
+    const out = bodySlot(el, id, 'out') || newSlot(el, id, 'out', 'output');
     out.textContent = text;
   }
 
@@ -2087,7 +2139,7 @@
   // `#1611`: this is also where a `write_file` earns its file. The rows arrive with the result —
   // from the arguments and the checkpoint store's before-copy — and they replace the preview that
   // was standing in for them: a diff says what changed, which a preview of the new content cannot.
-  function applyChange(el, change) {
+  function applyChange(el, change, id) {
     if (!el || !change) return;
     const summary = el.querySelector('summary');
     if (summary && change.label && !summary.querySelector('.change')) {
@@ -2096,16 +2148,16 @@
       count.textContent = ' · ' + change.label;
       summary.appendChild(count);
     }
-    const old = el.querySelector('.out');
+    // `#1689`: this call's own output and diff, never another call's — a collapsed row keeps one
+    // pair per id, so an earlier write's diff survives the result that follows it.
+    const old = bodySlot(el, id, 'out');
     if (old) old.remove();
+    // The preview stands for the row rather than for one call of it, and it is replaced by the first
+    // change that arrives.
     const stood = el.querySelector('.preview');
     if (stood) stood.remove();
-    let box = el.querySelector('.diff');
-    if (!box) {
-      box = document.createElement('div');
-      box.className = 'diff';
-      el.appendChild(box);
-    }
+    let box = bodySlot(el, id, 'diff');
+    if (!box) box = newSlot(el, id, 'diff', 'diff');
     box.textContent = '';
     const rows = change.rows || [];
     for (const row of rows.slice(0, DIFF_ROWS)) {
@@ -2546,6 +2598,9 @@
       const exact = Array.from(log.querySelectorAll('details.tool')).find(el =>
         el.dataset.call === id || (el.dataset.calls || '').split(' ').includes(id));
       if (exact) return exact;
+      // `#1688`: and a row `hidden` never appended is found by its id alone.
+      const off = hiddenRows.get(id);
+      if (off) return off;
     }
     // A result whose call this tab never saw (a resumed run) still lands somewhere sensible: the
     // oldest row with that name that has no output yet.
@@ -3253,14 +3308,14 @@
       if (info.verdict) setVerdict(row, info.verdict);
       // `#656`: an edit's rows come with the call's own record, so replay draws them before the
       // tool message is reached and the result below does not have to re-read the text.
-      if (info.change) applyChange(row, info.change);
+      if (info.change) applyChange(row, info.change, c.id);
       if (info.file) applyFile(row, info.file);
       callRows.set(c.id, { row, seq: m.seq || 0 });
     });
     if (m.role === 'tool') {
       const known = callRows.get(m.tool_call_id);
       const row = known && known.row;
-      if (row && !row.querySelector('.diff')) attachOutput(row, m.content);
+      if (row && !bodySlot(row, m.tool_call_id, 'diff')) attachOutput(row, m.content, m.tool_call_id);
       return;
     }
     // `#346`: a picture the turn carried is shown with it, because the session has to be able to
@@ -3304,9 +3359,9 @@
       const known = callRows.get(c.id);
       if (!known) return;
       const info = calls[i] || {};
-      if (info.state) callState(known.row, info.state);
+      if (info.state) recordOutcome(known.row, c.id, info.state);
       if (info.verdict) setVerdict(known.row, info.verdict);
-      if (info.change) applyChange(known.row, info.change);
+      if (info.change) applyChange(known.row, info.change, c.id);
       if (info.file) applyFile(known.row, info.file);
     });
   }
@@ -6105,13 +6160,18 @@
         // stays the one line every call gets.
         if (data.name === 'plan') loadPanel(sessionId, true);
         const row = callRow(data.call_id, data.name);
-        if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
-        callState(row, data.state);
+        if (!row) {
+          // `#1688`: `hidden` draws no call row at all, so a result with no row is not a reason to
+          // print the raw output that mode exists to keep off the page.
+          if (toolMode !== 'hidden') add(data.is_error ? 'error' : 'tool', data.output);
+          break;
+        }
+        recordOutcome(row, data.call_id, data.state);
         // `#1179`: the tool's own count, beside the mark it already had.
         setVerdict(row, data.verdict);
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
-        if (data.change) applyChange(row, data.change);
-        else attachOutput(row, data.output);
+        if (data.change) applyChange(row, data.change, data.call_id);
+        else attachOutput(row, data.output, data.call_id);
         // `#1611`: a write whose before-state nobody kept shows its preview and says so, rather
         // than borrowing the diff's authority for a claim it cannot make.
         if (!data.change && row.dataset.name === 'write_file') notePreview(row);
@@ -6868,6 +6928,11 @@
     };
     // `#1156`: the line about to go owns the pane from here, so a session read still in flight is
     // disowned rather than left to paint a stored transcript over this turn.
+    // `#1691`: the display mode (`[web] tool_display`, `[web] reasoning_display`) is a fetch of its
+    // own, and a blank session used to paint its first frames in `folded` before it landed — the
+    // frames then kept that shape for the whole turn. The pane's first row is drawn below, so this
+    // is the one place that has to wait for it.
+    await displayReady;
     disownRead();
     busy = true;
     // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the
@@ -9134,7 +9199,13 @@
         n.querySelector('.name').textContent === name);
       const rows = li ? li.querySelectorAll(':scope > ul > li').length : 0;
       if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
-      body = { entries: rows };
+      // `#1526`/`#1690`: the count above is the count this pane *drew*. A `.env`, its variants and
+      // anything under a hidden root are never rows, so that confirmation cannot cover them, and
+      // the server refuses a directory holding any of them until the client says the person was
+      // told. The page had no way to say it, so such a directory could not be removed at all.
+      if (!window.confirm(name + ' may also hold entries this pane never draws (a `.env` and its ' +
+        'variants, a path the shell hides): they go with it. Move the directory whole?')) return;
+      body = { entries: rows, unseen: true };
     }
     try {
       const r = await post('/api/fs/remove?path=' + encodeURIComponent(path), body);
