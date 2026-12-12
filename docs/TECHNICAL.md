@@ -1613,11 +1613,17 @@ about its own edit.
 with a literal `$FILE` element replaced in place — never a shell string, so there is no
 interpolation surface. A recipe's `"format": ["rustfmt", "--edition", "2021", "$FILE"]` is tried
 first; absent, the built-in table decides by extension (`rustfmt`, `prettier` then `biome`,
-`clang-format`, `ruff`, `gofmt`). An argv with no `$FILE` is reported and not run.
+`clang-format`, `ruff`, `gofmt`, `rubocop`, `php-cs-fixer`, `ktlint`). An argv with no `$FILE` is
+reported and not run.
 
 **A requirement is not "the command exists".** A built-in entry runs only when the project shows it
 opted in: a `Cargo.toml` walking up from the file, `prettier` in a `package.json`'s dependencies or a
-prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`.
+prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`,
+`rubocop` named in the `Gemfile` or a `.rubocop.yml`, `friendsofphp/php-cs-fixer` named in
+`composer.json` or a `.php-cs-fixer.php`, a `build.gradle`/`build.gradle.kts` naming ktlint. That is
+the same standard applied to a manifest as to a binary: a `Gemfile` or a `composer.json` sits in
+nearly every Ruby and PHP project, so those two are read for the formatter's own name and the Gradle
+script for ktlint's plugin id, while a config file the formatter owns says so by existing.
 The walk is bounded at the workspace root, so a `Cargo.toml` in `/tmp` cannot claim a `TempDir`. A
 project that never opted in must not have to opt out: an unmet requirement is silence in resolution
 and `(no formatter for .md)` in the sentence, never a failure. Nothing is ever installed to satisfy

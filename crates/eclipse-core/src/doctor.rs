@@ -280,6 +280,9 @@ const FORMATTERS: &[&str] = &[
     "clang-format",
     "ruff",
     "gofmt",
+    "rubocop",
+    "php-cs-fixer",
+    "ktlint",
 ];
 
 fn check_formatters(cfg: &Config, found: &mut Vec<Finding>) {

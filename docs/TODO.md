@@ -89,10 +89,6 @@ so an upgrade from 0.33.0 needs no migration step. The design record of everythi
 
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
-- **A bigger built-in formatter table.** Ruby, PHP, Kotlin — the three a project is most likely to
-  want and the built-in table does not name. `[tools] format` runs whatever the recipe declares, so
-  this is a comfort, not a gap: it decides whether a repo with no `.eclipse/environment.json` gets
-  its files formatted at all.
 - **The browser.** The one auxiliary still missing: `[vision]`, `[search]` and the `[audio]` routes
   are in, and what is left means no clicking, no logging in and no reading a page that is not served
   as text. The shape is a client for something a self-hoster
