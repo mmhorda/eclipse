@@ -1362,4 +1362,61 @@ mod tests {
         );
     }
 
+    /// `#1652`: the reason a formatter refused is the one thing that lets a model fix the file.
+    /// `stderr` was `/dev/null`, so a syntax error arrived as `(rustfmt exited 1; …)` and nothing
+    /// else.
+    #[tokio::test]
+    async fn a_formatters_own_complaint_reaches_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let formatter = fake(
+            dir.path(),
+            "angry.sh",
+            "echo 'x.rs:1: unexpected token' >&2\nexit 1",
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        let note = outcome.note().expect("said");
+        assert!(
+            note.contains("unexpected token"),
+            "the formatter's own sentence has to survive: {note}"
+        );
+        assert!(note.contains("exited 1"), "{note}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the model's bytes\n",
+            "and the bytes are still the model's"
+        );
+    }
+
+    /// `#1652`, the other half: a timeout is not a spawn failure. Both used to carry `code: None`
+    /// and both read "could not be run", though one of them is worth retrying and the other is not.
+    #[test]
+    fn a_formatter_that_missed_the_deadline_says_so_rather_than_could_not_be_run() {
+        let late = Outcome::Failed {
+            name: "rustfmt".to_string(),
+            code: None,
+            why: Some(format!("did not finish within {}s", TIMEOUT.as_secs())),
+        };
+        assert_eq!(
+            late.note().as_deref(),
+            Some("(rustfmt did not finish within 10s; file left as written)")
+        );
+        let absent = Outcome::Failed {
+            name: "rustfmt".to_string(),
+            code: None,
+            why: None,
+        };
+        assert_eq!(
+            absent.note().as_deref(),
+            Some("(rustfmt could not be run; file left as written)")
+        );
+    }
+
 }
