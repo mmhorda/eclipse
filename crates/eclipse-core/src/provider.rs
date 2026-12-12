@@ -475,7 +475,12 @@ fn deepest_cause(e: &dyn std::error::Error) -> String {
         text = inner.to_string();
         source = inner.source();
     }
-    text
+    // `#1700`: when nothing replaced it, `text` is reqwest's own `error sending request for url
+    // (<url>)` — the raw URL, userinfo and query secret included. That is the one field in the
+    // failure that was *not* passed through `printable_url`, so `Transport.message` printed the
+    // credential its sibling `url` had just hidden. The redactor takes a string, not a URL: it
+    // looks for the two shapes and leaves the sentence alone when there is nothing in it.
+    crate::config::redact_url(&text).unwrap_or(text)
 }
 
 /// Say how many attempts were spent, so "it failed" never hides "it retried four times".
@@ -1089,10 +1094,14 @@ impl OpenAiProvider {
             // A redirect is refused rather than followed (`#1069`), so "HTTP 307" with an empty
             // body would read like a server fault. It is a `base_url` that names a hop.
             return Some(match location {
+                // `#1701`: the header is the server's text, and a `Location` may carry the token
+                // the request already sent (or a userinfo of its own). Same rule as every other
+                // URL in this module: the shape stays, the credential does not.
                 Some(to) => format!(
-                    "this endpoint answers with a redirect to {to}; redirects are not followed, \
+                    "this endpoint answers with a redirect to {}; redirects are not followed, \
                      because the request carries the prompt and the bearer token — point \
-                     provider.base_url at the address the server names"
+                     provider.base_url at the address the server names",
+                    to
                 ),
                 None => "this endpoint answers with a redirect; redirects are not followed, \
                          because the request carries the prompt and the bearer token — point \
@@ -1732,6 +1741,33 @@ mod tests {
             hits.load(Ordering::SeqCst),
             0,
             "the redirect target received a request: the prompt and the key travelled"
+        );
+    }
+
+    /// `#1700`: reqwest's own sentence carries the raw URL, and when the error has no inner source
+    /// that sentence *is* the whole message. The `url` field beside it is passed through
+    /// `printable_url`; this field was not, so the credential the failure hid appeared one line
+    /// below it in the same message.
+    #[test]
+    fn a_transport_message_does_not_print_the_credential_the_url_field_hides() {
+        #[derive(Debug)]
+        struct Plain(String);
+        impl std::fmt::Display for Plain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Plain {}
+
+        let said = deepest_cause(&Plain(
+            "error sending request for url (https://alice:hunter2@gw.internal/v1/chat?token=sk-live-42)"
+                .to_string(),
+        ));
+        assert!(!said.contains("hunter2"), "the userinfo is printed: {said}");
+        assert!(!said.contains("sk-live-42"), "the query secret is printed: {said}");
+        assert!(
+            said.contains("gw.internal"),
+            "the host is what makes the sentence useful: {said}"
         );
     }
 
