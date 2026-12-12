@@ -73,14 +73,17 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.33.0 is released.** What is next is the open list on GitHub — the backlog is the open issues, and
-this file names neither a range nor a count of them — then the design notes below and the tails. The
-next release is cut once that list is empty, and the number it carries is Max's call.
+**0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
+every one closed and named in the changelog. What is next is the five roadmap asks under
+[Later](#later--asked-for-not-scheduled) — the browser, the setup wizard, the formatter table, the
+rest of `session_search`, and Eclipse's own docs — and the open list on GitHub, which this file does
+not duplicate. The next release is cut once that list is empty, and the number it carries is Max's
+call.
 
-The three items this section used to describe shipped in **0.32.0**: a run knows what its own edit
-broke (`#1620`), the language server's opinion on the edit (`#1621`), and formatting on the edit
-(`#1619`). Their design record is [HISTORY.md](HISTORY.md), not a plan; the one question they left
-open is under [Later](#later--asked-for-not-scheduled).
+Nothing in the audit changed the config shape: it still ships **26**, the number `0.33.0` ended on,
+so an upgrade from 0.33.0 needs no migration step. The design record of everything before this is
+[HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
+[Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
 ### Later — asked for, not scheduled
 
