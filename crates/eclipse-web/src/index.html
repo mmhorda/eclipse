@@ -3178,7 +3178,7 @@
     master = rows.map(sessionRow);
     groupList();
     markActive();
-    paintLive();
+    paintRunning();
     return true;
   }
 
@@ -3199,13 +3199,18 @@
     if (!r.ok) return;
     const rows = await r.json();
     running = new Map((rows || []).map(h => [h.id, h.holder]));
-    paintLive();
+    paintRunning();
   }
 
   // The mark sits before the name; the element is made when a row first needs one and removed when
   // it stops, so a row nothing is running carries nothing, and a row the server rendered is the
   // same shape as one this page rebuilt.
-  function paintLive() {
+  //
+  // `#1817`: this painter was called `paintLive`, the same name the stats row's live painter has
+  // (`#344`, above). Both are depth-1 declarations in one function body, and a classic script takes
+  // the **later** one — so the stats frame called this and the row never repainted. The two
+  // functions are about different things and now say so.
+  function paintRunning() {
     for (const li of list.querySelectorAll('li.session')) {
       const holder = running.get(li.dataset.id);
       let mark = li.querySelector('.live');

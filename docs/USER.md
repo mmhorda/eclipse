@@ -6502,9 +6502,10 @@ that went to somebody's API cannot be un-sent by reading a log.
 ### The row above the composer
 
 `ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (100%)` is what the last
-turn in this session cost, and every field in it is a measurement: nothing is printed until a turn
-has finished, and the context field is the string the terminal prints above its prompt, character
-for character.
+turn in this session cost, and every field in it is a measurement: nothing is printed before it has
+been measured, and the context field is the string the terminal prints above its prompt, character
+for character. A turn in flight owns the row — each of its own `stats` events repaints it, and the
+`… ago` suffix is absent while it runs, because there is no finished turn to disclaim.
 
 It is written down with the session when the turn ends, so it is still there after you navigate
 away, open something else and come back — and after a restart. A row that is showing a turn nobody
@@ -6902,7 +6903,10 @@ add form ready and its preset picker focused). Everything in the view is backed 
   surfaces cannot disagree about how full the window is; the rest keeps the terminal's spellings
   (`30.0K`, `1m35s`), and a field the server never reported is `--`, never `0`, so "not measured"
   and "measured zero" cannot be confused. No window stated is said in words (`ctx 30.0K tokens ·
-  no budget`) rather than divided by the rail. The bar clears when you start or open a chat —
+  no budget`) rather than divided by the rail. While a run is in flight the row is that run's, repainted
+  from every `stats` event it sends, so a turn with twelve tool calls shows twelve sets of numbers
+  going by; the age at the end appears only once the turn has finished. The bar clears when you start
+  or open a chat —
   stored messages carry no usage — but it clears to `ctx --/328K ░░░░░░░░░░│░`, not to `ctx --`:
   the window and the threshold are facts about the process, not about a turn.
 - **The effort in force** stands beside the model at the right of that row: `effort high` when the
