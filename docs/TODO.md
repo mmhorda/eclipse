@@ -17,11 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.33.0**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.0**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v26** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v27** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -74,15 +74,17 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
-every one closed and named in the changelog. Since it, the formatter table, the rest of
-`session_search`, the setup record, the `docs` tool and the browser have landed on `develop` —
-0.35.0's work, not yet cut. What is next is the open list on GitHub, which this file does not
-duplicate; the roadmap list under [Later](#later--asked-for-not-scheduled) is now empty. The next
-release is cut once that list is empty, and the number it carries is Max's call.
+**0.35.0 is released**, and it is the whole open list: the formatter table (`#1727`) and the Bots-tab
+sentence (`#1733`), the rest of `session_search` (`#1728`), the setup record (`#1726`), the `docs`
+tool (`#1729`) and the browser (`#1725`). The audit of `0.30.0..0.33.0` closed before it, in 0.34.0.
+What is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
+[Later](#later--asked-for-not-scheduled) is now empty. The next release is cut once that list is
+empty, and the number it carries is Max's call.
 
-Nothing in the audit changed the config shape: it still ships **26** until the next cut, when the
-browser's `[browser]` block and `[tools] browser` take it to **27**. The design record of everything
+This release **moves the config shape to 27**, once, and the browser is the only mover: `[browser]`
+(`url`, `token`, `timeout_secs`) and the one `[tools] browser` policy that gates all five verbs
+(decision 23). Nothing else in the cycle touched it — the setup record is a state file and the `docs`
+tool has no config key (decisions 21 and 22). The design record of everything
 before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
 under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
