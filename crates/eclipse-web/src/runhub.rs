@@ -13,7 +13,7 @@
 //! instead of being handed a transcript with a silent hole in it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::Notify;
@@ -61,6 +61,9 @@ pub struct Hub {
     ring: Mutex<Ring>,
     finished: AtomicBool,
     notify: Notify,
+    /// `#1674`: how many pages are reading this run right now. A run nobody is reading still spends
+    /// model requests and holds a chat slot, so the front that started it watches this number.
+    readers: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -80,6 +83,7 @@ impl Hub {
             ring: Mutex::new(Ring::default()),
             finished: AtomicBool::new(false),
             notify: Notify::new(),
+            readers: AtomicUsize::new(0),
         }
     }
 
@@ -150,6 +154,19 @@ impl Hub {
         }
     }
 
+    /// One reader of this run, counted until the guard is dropped — which happens when the page's
+    /// stream is (`#1674`). The count is what tells a reload, which comes back in a second, from a
+    /// tab that was closed for good.
+    pub fn reader(self: &Arc<Self>) -> Reader {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        Reader(self.clone())
+    }
+
+    /// How many pages are attached right now.
+    pub fn readers(&self) -> usize {
+        self.readers.load(Ordering::SeqCst)
+    }
+
     /// A future that resolves when a frame is pushed or the run finishes.
     ///
     /// `#1673`: this returns the *un-polled* `Notified`, and a caller that means to read the ring
@@ -166,6 +183,15 @@ impl Hub {
     /// reader that read — provided the caller polls it, which [`Self::notified`] says more about.
     pub async fn changed(&self) {
         self.notify.notified().await;
+    }
+}
+
+/// One page reading a run's frames, counted while it exists (`#1674`).
+pub struct Reader(Arc<Hub>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

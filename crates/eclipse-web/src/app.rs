@@ -8299,6 +8299,8 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
+    // `#1674`: the watchdog's own handle. The run task below takes `cancel` by value.
+    let unread_cancel = cancel.clone();
     // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
     // page is streaming can reach it. A turn with no keyboard never fills it.
     let steer = eclipse_core::steer::Steer::new();
@@ -8442,6 +8444,24 @@ async fn chat(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&writer_token);
     });
+    // `#1674`: the run's own watchdog. Same stop as the button presses, for the same reason the
+    // button exists — nothing is reading this turn and nobody is coming back for it.
+    {
+        let unread_hub = hub.clone();
+        tokio::spawn(async move {
+            let mut unread = Unread::new();
+            loop {
+                tokio::time::sleep(UNREAD_TICK).await;
+                if unread_hub.is_finished() {
+                    break;
+                }
+                if unread.expired(unread_hub.readers(), Instant::now()) {
+                    unread_cancel.cancel();
+                    break;
+                }
+            }
+        });
+    }
     Ok(attach_stream(hub, 0))
 }
 
@@ -8745,14 +8765,23 @@ impl RenderCtx {
 /// frame), the page that reloaded, and a page whose socket dropped and asks again for the seq it
 /// wanted next. `since` is that seq, so a reader that has drawn nothing asks for 0.
 fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
+    // `#1674`: the run is told how many pages are reading it — this one counts from here, not from
+    // the first byte it reads, so a page that has not painted anything yet is still a page waiting.
+    let reader = hub.reader();
     let stream = stream::unfold(
-        (hub, since.max(1), VecDeque::<(u64, Frame)>::new(), false),
-        |(hub, next, mut pending, told)| async move {
+        (
+            hub,
+            since.max(1),
+            VecDeque::<(u64, Frame)>::new(),
+            false,
+            reader,
+        ),
+        |(hub, next, mut pending, told, reader)| async move {
             loop {
                 if let Some((seq, frame)) = pending.pop_front() {
                     return Some((
                         Ok::<_, Infallible>(sse(frame.name, frame.data)),
-                        (hub, seq + 1, pending, told),
+                        (hub, seq + 1, pending, told, reader),
                     ));
                 }
                 // `#1673`: registered before the ring is read, and *actually* registered: an async
@@ -8783,7 +8812,7 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                                 "lost_through": read.evicted_through,
                             }),
                         )),
-                        (hub, first, pending, true),
+                        (hub, first, pending, true, reader),
                     ));
                 }
                 if !read.frames.is_empty() {
@@ -8802,6 +8831,41 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
         },
     );
     Sse::new(stream.boxed()).keep_alive(KeepAlive::default())
+}
+
+/// `#1674`: how long a run with no page attached keeps going before it is stopped.
+///
+/// The run is not cancelled when the socket drops — that is what `#1601` is for, and a reload, a
+/// navigation within the dashboard or a sleeping laptop all drop it and come back. But "comes back"
+/// has to be bounded: an unattended run keeps calling the model, holds one of the four chat slots
+/// and, with `approval_timeout = 0`, waits for ever on a card nobody will press. Two minutes is
+/// longer than any reload and shorter than a budget.
+const UNREAD_GRACE: Duration = Duration::from_secs(120);
+
+/// How often that clock is read. Nothing here needs to be prompt to the second.
+const UNREAD_TICK: Duration = Duration::from_secs(5);
+
+/// The clock behind [`UNREAD_GRACE`], as a value a test can drive without waiting two minutes.
+struct Unread {
+    /// When the last reader left, or `None` while somebody is attached.
+    since: Option<Instant>,
+}
+
+impl Unread {
+    fn new() -> Self {
+        Self { since: None }
+    }
+
+    /// One tick: `true` when the run has had no reader for the whole grace period. A reader that
+    /// comes back clears it, so a reload never shortens the run's life.
+    fn expired(&mut self, readers: usize, now: Instant) -> bool {
+        if readers > 0 {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.duration_since(since) >= UNREAD_GRACE
+    }
 }
 
 /// How many frames one read of the ring hands back. The replay of a long run is walked in batches
