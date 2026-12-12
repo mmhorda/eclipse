@@ -362,6 +362,12 @@ says so if the server does not answer right now (it saves the config anyway: a s
 not started yet is not a reason to refuse). It never starts a server and never prints a secret
 back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug report.
 
+**It also writes down what each probe answered.** Which address was asked, the day it was asked,
+whether it answered and — when nothing did — why: `state/setup.json`, one entry per connection. That
+record is what lets `eclipse config check` say later that the file and the machines have drifted
+apart, in its own words and with the day it is from, so a SearXNG that was down the afternoon you
+set up is a line you can read rather than a failure you rediscover mid-task.
+
 If you answer nothing at all (Ctrl-D, or a script that runs out of input), it writes nothing —
 a half-written config would be worse than none.
 
@@ -1008,6 +1014,23 @@ Two things it cannot see, both worth knowing before you trust it: a key set to n
 (`stop = []`) is invisible to the comparison and is reported, so remove the line rather than empty
 it; and inside `[hooks.<name>]` the keys belong to the hook, so `hooks` validates those itself and
 this check says nothing about them.
+
+**The other thing it compares is time.** `eclipse setup` writes down what each of its probes was
+told — the model server, SearXNG, the transcription endpoint, a second named machine — into
+`state/setup.json`, and `config check` reads that record against the file:
+
+```
+$ eclipse config check
+note: setup recorded http://127.0.0.1:8080/v1 on 2026-12-12; the config now says http://127.0.0.1:9000/v1
+  fix: run `eclipse setup` again to record what it now points at — or leave it, if moving it was the point
+```
+
+A moved address is a note: the record is stale, and the file is the thing that runs. A provider the
+wizard recorded as **not answering** while the file still points at it is the one warning, because
+every turn needs it — the line quotes the reason it gave and the day it was asked, and says that
+nothing has re-checked since. `eclipse doctor` shows the same rows. Nothing here probes: this is
+the record against the file, and the run itself is the authority on whether a machine answers now.
+An install set up with `config init` has no record and sees none of this.
 
 ### Terminal and dashboard settings
 

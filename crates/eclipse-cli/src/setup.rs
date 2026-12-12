@@ -15,6 +15,7 @@
 
 use anyhow::{bail, Context, Result};
 use eclipse_core::config;
+use eclipse_core::setup_record::{self, Probe};
 use std::io::Write;
 use std::path::Path;
 
@@ -201,6 +202,9 @@ struct RouteDraft {
     profile: String,
     api_key_env: Option<String>,
     typed_key: Option<String>,
+    /// What the model-list probe was told, carried out so `setup.json` can record it (`#1726`).
+    answered: bool,
+    why: Option<String>,
 }
 
 /// The optional last question: a second endpoint, as a named `[[provider.route]]` (`#641`).
@@ -265,32 +269,34 @@ async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Optio
     let probe_key = typed_key
         .clone()
         .or_else(|| config::dotenv_var(dotenv, "ECLIPSE_API_KEY"));
-    let models: Option<Vec<String>> = match eclipse_core::provider::list_models(
-        &base_url,
-        probe_key.as_deref(),
-        std::time::Duration::from_secs(4),
-    )
-    .await
-    {
-        Ok(list) if !list.is_empty() => {
-            println!("\n  {base_url} says it serves:");
-            for (i, m) in list.iter().take(12).enumerate() {
-                println!("    {}) {m}", i + 1);
+    let (models, answered, why): (Option<Vec<String>>, bool, Option<String>) =
+        match eclipse_core::provider::list_models(
+            &base_url,
+            probe_key.as_deref(),
+            std::time::Duration::from_secs(4),
+        )
+        .await
+        {
+            Ok(list) if !list.is_empty() => {
+                println!("\n  {base_url} says it serves:");
+                for (i, m) in list.iter().take(12).enumerate() {
+                    println!("    {}) {m}", i + 1);
+                }
+                (Some(list), true, None)
             }
-            Some(list)
-        }
-        Ok(_) => {
-            println!("\n  {base_url} answered but listed no models; type one by hand.");
-            None
-        }
-        Err(why) => {
-            println!("\n  {base_url} did not answer: {why}");
-            println!(
-                "  the route is written anyway; a machine you have not started is not an error"
-            );
-            None
-        }
-    };
+            Ok(_) => {
+                println!("\n  {base_url} answered but listed no models; type one by hand.");
+                (None, true, None)
+            }
+            Err(why) => {
+                let why = why.to_string();
+                println!("\n  {base_url} did not answer: {why}");
+                println!(
+                    "  the route is written anyway; a machine you have not started is not an error"
+                );
+                (None, false, Some(why))
+            }
+        };
     let model = loop {
         let Some(answer) = ask("Model", None)? else {
             return Ok(None);
@@ -321,6 +327,8 @@ async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Optio
         profile,
         api_key_env,
         typed_key,
+        answered,
+        why,
     }))
 }
 
@@ -447,6 +455,11 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     let config_path = &target.path;
     let dotenv = config_path.parent().unwrap_or(Path::new(".")).join(".env");
     let existing = std::fs::read_to_string(config_path).ok();
+    // `#1726`: what each probe was told, collected as the run goes and written once the config is
+    // written. It is a record of *this* run's answers, so nothing here is read back from an older
+    // record — a connection this run does not probe keeps what the last one recorded.
+    let at_ms = eclipse_core::session::now_ms();
+    let mut probes: Vec<Probe> = Vec::new();
     // A first run starts from the starter config, comments and all: the file the user ends up
     // reading should be the documented one, not a three-line minimum. A profile gets the
     // overlay starter instead — restating the base's every default would pin them.
@@ -599,6 +612,15 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             (None, Some(why.to_string()))
         }
     };
+    // `#1726`: the answer, not the scrollback. `Ok(_)` with an empty list still answered, so the
+    // verdict is the error alone — a server that answers and lists nothing is a config to fix by
+    // hand, not a dead connection.
+    probes.push(Probe::provider(
+        &base_url,
+        unreachable.is_none(),
+        unreachable.clone(),
+        at_ms,
+    ));
     let model = loop {
         let Some(answer) = ask("Model", current("provider", "model").as_deref())? else {
             return Ok(Outcome::Cancelled);
@@ -690,14 +712,17 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         {
             Ok(n) => {
                 println!("  {search_url} answers; `web_search` will be on ({n} result(s) for a test query).");
+                probes.push(Probe::search(&search_url, true, None, at_ms));
                 true
             }
             Err(why) => {
+                let why = why.to_string();
                 println!("  {search_url} did not answer: {why}");
                 println!(
                     "  not writing `[search] url`; put it in {} when the instance is up.",
                     config_path.display()
                 );
+                probes.push(Probe::search(&search_url, false, Some(why), at_ms));
                 false
             }
         }
@@ -772,14 +797,23 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
                     println!(
                         "  {audio_url} answered the 1s silent clip; `[audio] transcribe = \"aux-audio\"` will be written."
                     );
+                    probes.push(Probe::audio(&audio_url, &audio_model, true, None, at_ms));
                     Some((audio_url, audio_model, allow_cloud))
                 }
                 Err(why) => {
+                    let why = why.to_string();
                     println!("  {audio_url} did not answer the 1s silent clip: {why}");
                     println!(
                         "  not writing `[audio]`; add it to {} when the transcription endpoint is up.",
                         config_path.display()
                     );
+                    probes.push(Probe::audio(
+                        &audio_url,
+                        &audio_model,
+                        false,
+                        Some(why),
+                        at_ms,
+                    ));
                     None
                 }
             }
@@ -805,6 +839,16 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         .map(|c| c.declared_routes().into_iter().map(|r| r.name).collect())
         .unwrap_or_default();
     let second = ask_second_endpoint(&dotenv, &route_names).await?;
+    if let Some(route) = &second {
+        probes.push(Probe::route(
+            &route.name,
+            &route.base_url,
+            &route.model,
+            route.answered,
+            route.why.clone(),
+            at_ms,
+        ));
+    }
 
     // Nothing is written until the whole result loads the way the real loader loads it.
     let mut text = base.clone();
@@ -985,7 +1029,30 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         println!("    audio     transcribe -> aux-audio ({audio_model} @ {url})");
     }
 
+    write_probes(target, probes);
+
     Ok(Outcome::Wrote(Done { dashboard }))
+}
+
+/// `#1726`: what the probes were told, written down where `config check` and `doctor` look.
+///
+/// One entry per connection, merged over what an earlier run recorded. A failure here is
+/// bookkeeping and never fails a config that already wrote: the line names the file it could not
+/// write, and `config check` simply has nothing to compare against.
+fn write_probes(target: &Target, probes: Vec<Probe>) {
+    if probes.is_empty() {
+        return;
+    }
+    let Some(state) = config::state_dir_for(&config::process_env, target.profile.as_deref()) else {
+        return;
+    };
+    let mut record = setup_record::SetupRecord::read(&state).unwrap_or_default();
+    record.merge(probes);
+    let path = setup_record::SetupRecord::path(&state);
+    match record.write(&state) {
+        Ok(()) => println!("    probes    recorded in {}", path.display()),
+        Err(e) => println!("    probes    not recorded ({}): {e}", path.display()),
+    }
 }
 
 /// Write `[[provider.route]]` (`aux-audio`) and `[audio] transcribe = "aux-audio"` into the config

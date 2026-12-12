@@ -2685,6 +2685,101 @@ fn setup_writes_ollama_cloud_even_when_the_probe_cannot_answer() {
     assert!(text.contains("profile = \"ollama-cloud\""), "{text}");
 }
 
+/// `#1726`: the answers the wizard's probes got are written down, so `config check` can say later
+/// that the file and the machine have drifted apart — which nothing could say while they lived only
+/// in one run's scrollback.
+#[test]
+fn setup_records_what_each_probe_answered_and_config_check_names_the_drift() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "hello", 1);
+
+    // provider preset, url, key (none), model 1, profile 1, tools 1, search (none), audio (none),
+    // dashboard n; the second endpoint is EOF.
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\nn\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let record = home.path().join(".eclipse/state/setup.json");
+    let text = std::fs::read_to_string(&record).expect("setup writes the record");
+    assert!(
+        text.contains("\"connection\":\"provider\""),
+        "the provider is one of the recorded connections: {text}"
+    );
+    assert!(
+        text.contains(&format!("\"url\":\"{base}\"")),
+        "the address that was probed, not the file's later spelling: {text}"
+    );
+    assert!(text.contains("\"answered\":true"), "{text}");
+
+    // The file moves on — a hand edit, or a later `config set` — and the record is now stale.
+    let cfg = home.path().join(".eclipse/config.toml");
+    let edited = std::fs::read_to_string(&cfg).unwrap().replace(
+        &format!("base_url = \"{base}\""),
+        "base_url = \"http://127.0.0.1:1/v1\"",
+    );
+    std::fs::write(&cfg, edited).unwrap();
+
+    let check = run(home.path(), &["config", "check"]);
+    let said = stdout(&check);
+    assert!(
+        check.status.success(),
+        "a moved address is not a failure: {said}"
+    );
+    assert!(
+        said.contains(&format!("setup recorded {base} on ")),
+        "the record is quoted with its day: {said}"
+    );
+    assert!(
+        said.contains("the config now says http://127.0.0.1:1/v1"),
+        "and against what the file says now: {said}"
+    );
+}
+
+/// `#1726`: a provider that did not answer is recorded with the reason, and `config check` warns
+/// about it rather than leaving the install to find out mid-turn — the wizard writes the address
+/// anyway, so this is the one failing probe a person has to be able to see again.
+#[test]
+fn setup_records_a_provider_that_did_not_answer_and_config_check_warns_about_it() {
+    let home = tempfile::tempdir().unwrap();
+    // Nothing listens on port 9: the probe is refused at once rather than timing out.
+    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\nn\n";
+    let out = run_with_env_stdin(
+        home.path(),
+        &[("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")],
+        &["setup"],
+        answers,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("could not list models"),
+        "said out loud at setup time: {out:?}"
+    );
+
+    let record = std::fs::read_to_string(home.path().join(".eclipse/state/setup.json")).unwrap();
+    assert!(record.contains("\"answered\":false"), "{record}");
+    assert!(
+        record.contains("\"detail\":\""),
+        "the reason is kept, not just the verdict: {record}"
+    );
+
+    let check = run(home.path(), &["config", "check"]);
+    let said = stdout(&check);
+    assert!(
+        said.contains("warn:"),
+        "the provider is the loud one: {said}"
+    );
+    assert!(
+        said.contains("setup recorded http://127.0.0.1:9/v1 on ")
+            && said.contains("as not answering"),
+        "{said}"
+    );
+    assert!(
+        said.contains("eclipse setup` again"),
+        "and it names what re-records it: {said}"
+    );
+}
+
 /// `#641`: a config that still says `profile = "llamacpp"` loads, and `config check` names the new
 /// word without failing — a rename that breaks every existing config is a rename nobody installs
 /// twice.

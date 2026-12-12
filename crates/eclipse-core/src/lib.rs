@@ -64,6 +64,7 @@ pub mod sandbox;
 #[cfg(test)]
 pub(crate) mod scratch;
 pub mod session;
+pub mod setup_record;
 pub mod skills;
 pub mod skills_install;
 pub mod steer;
