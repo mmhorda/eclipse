@@ -280,6 +280,10 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
     // at once: turns back to back, token spend continuous, and a row reading "next: now" for ever.
     // The sweep's clock is still the right one for `loop_tick_begin`'s skipped-tick record.
     let ended = eclipse_core::session::now_ms() as i64;
+    // `#1684`: what the repair path has to record depends on what happened. A one-shot loop whose
+    // turn *ran* has had its moment: recording it as a failure re-arms it at the past instant it was
+    // due, and the next sweep runs the same prompt again — up to three times.
+    let ran_once = matches!(tick, loops::Tick::Ran(_)) && state.is_once();
     if let Err(why) = agent.loop_tick_end(&root, &mut state, ended, tick).await {
         eprintln!("loop tick for {session} ran but could not be recorded: {why}");
         // `#1511`: the turn ran and the record that would have re-armed it was never written, so
@@ -304,14 +308,45 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
         // `Ok(true)` is a record still waiting to be re-armed; `Ok(false)`, or a panic in the
         // blocking pool, is a record that needs nothing from here.
         if matches!(repair.await, Ok(true)) {
-            record_unrun(
-                root,
-                state,
-                ended,
-                format!("the tick's record could not be written: {why}"),
-            )
-            .await;
+            let said = format!("the tick's record could not be written: {why}");
+            if ran_once {
+                record_ended_once(root, state, said).await;
+            } else {
+                record_unrun(root, state, ended, said).await;
+            }
         }
+    }
+}
+
+/// `#1684`: a one-shot loop whose turn ran and whose record could not be written is finished, not
+/// failed. `Outcome::Failed` does not end a `Schedule::Once` loop — `arm(ended)` puts `next_due_ms`
+/// back to the `Once` instant that has already passed, so the sweep re-runs the prompt.
+///
+/// The same read-at-the-write rule as `record_unrun` (`#1390`): a `/loop stop` typed since the turn
+/// started is the later word.
+async fn record_ended_once(root: PathBuf, state: State, why: String) {
+    let session = state.session.clone();
+    let done = tokio::task::spawn_blocking(move || -> eclipse_core::Result<()> {
+        let mut state = match loops::load(&root, &state.session)? {
+            Some(stored)
+                if stored.created_ms != state.created_ms || stored.status != Status::Running =>
+            {
+                return Ok(());
+            }
+            Some(stored) => stored,
+            None => state,
+        };
+        state.end(loops::Ended::Once);
+        state.note = Some(why);
+        loops::save(&root, &state)
+    })
+    .await;
+    match done {
+        Ok(Err(e)) => eprintln!("loop tick for {session} could not be recorded: {e}"),
+        Err(_) => {
+            eprintln!("loop tick for {session} could not be recorded: the blocking pool is gone")
+        }
+        Ok(Ok(())) => {}
     }
 }
 
@@ -449,6 +484,40 @@ pub fn manage(st: &AppState, session: Option<&str>, arg: &str) -> Result<String,
 mod tests {
     use super::*;
     use eclipse_core::cron::Schedule;
+
+    /// `#1684`: a one-shot whose turn ran and whose record could not be written is finished.
+    /// `Outcome::Failed` does not end a `Once` loop — it re-arms `next_due_ms` to the instant that
+    /// has already passed, and the next sweep runs the same prompt again.
+    #[tokio::test]
+    async fn a_once_loop_that_ran_is_ended_when_its_record_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = loops::Spec {
+            prompt: "the one thing".into(),
+            schedule: Schedule::Once { at_ms: 5_000 },
+            times: None,
+            until: None,
+        };
+        let mut state = loops::State::start("s1", spec, loops::Owner::Gateway, 1_000);
+        state.status = loops::Status::Running;
+        state.next_due_ms = 5_000;
+        loops::save(dir.path(), &state).unwrap();
+
+        record_ended_once(
+            dir.path().to_path_buf(),
+            state.clone(),
+            "the tick's record could not be written".to_string(),
+        )
+        .await;
+
+        let after = loops::load(dir.path(), "s1").unwrap().unwrap();
+        assert_eq!(
+            after.status,
+            loops::Status::Ended,
+            "a one-shot that ran was left armed at its past instant"
+        );
+        assert_eq!(after.ended, Some(loops::Ended::Once));
+        assert!(!after.due(9_999_999), "and it is not due again");
+    }
 
     /// A provider that answers after `pause`, so a tick's turn has a length the test can measure.
     struct Quiet(std::time::Duration);
