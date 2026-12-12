@@ -3302,9 +3302,12 @@ impl Tool for Fetch {
         } else {
             ""
         };
-        Ok(format!(
-            "status: {status}\n{location}{note}{}{marker}",
-            truncate(text, self.max_bytes)\n{location}{note}{text}{marker}"))
+        // `#1648`: the body was bounded by `limit` above and is *not* cut again here. Cutting it in
+        // the tool ran before the outcome hook's redaction, so a secret straddling the cap was cut
+        // in half before any length-bounded pattern could see it, and the `status` line then put
+        // the result back over the cap. The runtime caps what the model reads, after redaction
+        // (`#414`).
+        Ok(format!("status: {status}\n{location}{note}{text}{marker}"))
     }
 }
 
@@ -5875,6 +5878,36 @@ mod tests {
 
     const PAGE: &str = "<!doctype html><html><head><title>T</title><script>evil()</script></head>\
         <body><h1>Hello</h1><p>one &amp; two</p></body></html>";
+
+    /// `#1648`: the tool bounds its *read*, not its answer. Cutting the text here ran before the
+    /// outcome hook's redaction, so a secret straddling the cap was halved before any length-bounded
+    /// pattern could see it, and the `status` line then put the result back over the cap. An HTML
+    /// page is where text can be longer than the cap with the read still inside it.
+    #[tokio::test]
+    async fn fetch_does_not_cut_its_answer_before_the_runtime_can() {
+        let long = "y".repeat(6000);
+        let body: &'static str = Box::leak(
+            format!("<!doctype html><html><body><p>{long}</p></body></html>").into_boxed_str(),
+        );
+        let out = fetch_from_mock(
+            "content-type: text/html\r\n",
+            body,
+            FetchHtml::Text,
+            json!({}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !out.output.contains("[response body truncated]"),
+            "the read was bounded, so the answer is not cut: {}",
+            &out.output[..80.min(out.output.len())]
+        );
+        assert!(
+            out.output.len() > 4096,
+            "the answer is longer than the cap here, and the runtime caps it after redaction: {}",
+            out.output.len()
+        );
+    }
 
     #[tokio::test]
     async fn fetch_converts_html_to_text_by_default() {
