@@ -74,16 +74,19 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.1 is released**, and it is a repair with no feature in it: the repeated-call guard now counts
-laps of a repeating cycle and the rate of one call asked over and over (`#1745`), not only a streak
-of a single call — a session had spent 154 iterations alternating two probes while the guard read
-zero. What is next is the open issues on GitHub, which this file does not duplicate; the roadmap
-list under [Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list
-is empty, and the number it carries is Max's call.
+**0.35.2 is released**, and it repairs what 0.35.0 shipped: the five `browser_*` tools spoke Chrome's
+DevTools protocol only, so camoufox — a Firefox build with `-juggler-pipe` and no DevTools port,
+which is the browser this install actually runs — answered `404 Cannot GET /json/version` and the
+model was handed the body. The transport is discovered now (`/json/version` naming a debugging
+socket is CDP, `/health` answering `engine: camoufox` is the container), the reads run the same
+scripts on both, and an endpoint that speaks neither gets one sentence naming both (`#1749`). What
+is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
+[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
+and the number it carries is Max's call.
 
-This release **keeps the config shape at 27**: `#1745` adds no key, because both of its thresholds
-are multiples of `max_identical_tool_calls` — one judgement about what a suspicious repeat is,
-rather than a second setting saying the same thing twice. The design record of everything
+This release **keeps the config shape at 27**: `#1749` adds no key, because the backend is
+discovered by probing the address a person already configured — a `backend` setting would be a
+second way to say which browser, and a second way to be wrong. The design record of everything
 before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
 under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
