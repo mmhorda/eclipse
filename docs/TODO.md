@@ -17,7 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.0**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.1**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
@@ -74,17 +74,16 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.0 is released**, and it is the whole open list: the formatter table (`#1727`) and the Bots-tab
-sentence (`#1733`), the rest of `session_search` (`#1728`), the setup record (`#1726`), the `docs`
-tool (`#1729`) and the browser (`#1725`). The audit of `0.30.0..0.33.0` closed before it, in 0.34.0.
-What is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
-[Later](#later--asked-for-not-scheduled) is now empty. The next release is cut once that list is
-empty, and the number it carries is Max's call.
+**0.35.1 is released**, and it is a repair with no feature in it: the repeated-call guard now counts
+laps of a repeating cycle and the rate of one call asked over and over (`#1745`), not only a streak
+of a single call — a session had spent 154 iterations alternating two probes while the guard read
+zero. What is next is the open issues on GitHub, which this file does not duplicate; the roadmap
+list under [Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list
+is empty, and the number it carries is Max's call.
 
-This release **moves the config shape to 27**, once, and the browser is the only mover: `[browser]`
-(`url`, `token`, `timeout_secs`) and the one `[tools] browser` policy that gates all five verbs
-(decision 23). Nothing else in the cycle touched it — the setup record is a state file and the `docs`
-tool has no config key (decisions 21 and 22). The design record of everything
+This release **keeps the config shape at 27**: `#1745` adds no key, because both of its thresholds
+are multiples of `max_identical_tool_calls` — one judgement about what a suspicious repeat is,
+rather than a second setting saying the same thing twice. The design record of everything
 before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
 under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
