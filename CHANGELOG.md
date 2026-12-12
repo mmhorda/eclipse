@@ -6,6 +6,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.1] — unreleased
+
+The version bump and `docs/TODO.md`'s head numbers land with the release commit.
+
+A repair, not a feature: the loop guard's first shape (`#1632`) counts one kind of loop and a
+two-call alternation is not it. So the ledger's own sentence holds: the config shape does not move
+— it stays at **27**, no key is added, renamed or removed, and nothing here needs a migration.
+
+### The repeated-call guard counts laps, and the rate, not only a streak (`#1745`)
+
+`max_identical_tool_calls` kept one slot and counted calls that equalled the one immediately before
+it, so a model alternating A, B, A, B reset the counter on **every** call and could run to
+`max_iterations` with the guard reading zero. A real session did exactly that on 2026-12-12: 154
+iterations in one turn, two `shell` probes alternated by a model waiting for a 1.3 GB download, 107
+of those calls being the same two commands, and not one repeat in a row for the guard to see — the
+longest consecutive identical run in the whole session was one call.
+
+Two tests join the streak. `trailing_cycle` keeps the last 64 observations as
+`(call identity, result digest)` and looks for the shortest period 2–4 whose trailing laps are all
+identical to the final one: a frozen cycle earns one sentence at three laps and ends the run at six.
+A second count covers the shape the first cannot: one call asked again and again in a turn whose
+answer keeps *moving* — a file growing, a log advancing — is not a cycle by that test and must not
+be called one, because an honest wait looks the same, so the rate is what is judged: twelve identical
+calls in one turn is a sentence naming the count and the way out (`sleep` inside one call, within
+`shell_timeout_secs`), twenty-four ends the run; a successful `write_file` or `patch` resets that
+count, so the edit-test-edit rhythm a real fix needs is never called a poll. Both thresholds are
+multiples of
+`max_identical_tool_calls` rather than keys of their own; `0` still turns the whole guard off. The
+tests pin the negatives as hard as the positives — two laps is below the warning, a moving result is
+never called a cycle, and a turn whose calls differ keeps no note in its transcript.
+
 ## [0.35.0] — 2026-12-12
 
 The last five asks on the roadmap, and the one auxiliary that was still missing. Two of them were

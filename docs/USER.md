@@ -2457,6 +2457,17 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   error names `N`. `1` is the minimum — `--max-iterations 0` is refused, because a run
   allowed no request is not a run. The startup panel and `/status` show the budget the
   process will actually use.
+- **A turn that only repeats itself is stopped, and there are three shapes of that.** One call
+  asked again and again with the same arguments earns one sentence saying the answer will not
+  change, and the run ends at twice the threshold (`[agent] max_identical_tool_calls`,
+  default `3`). A *set* of calls replayed lap after lap — check A, check B, check A — is not a
+  streak at all (every alternation resets that counter), so laps of a cycle are counted on the
+  call **and** the answer it returned, with the same sentence and the same stop. And when the
+  answer really does move — a download growing, a log advancing, an honest wait — neither test
+  fits, because that is exactly what waiting looks like; what is counted there is the rate, so
+  the twelfth identical call in one turn is a sentence and the twenty-fourth ends the run. The
+  sentence says what to do instead: `sleep` and check again *inside* one call, within
+  `shell_timeout_secs`.
 - **Ctrl-C stops the run** instead of killing the process: `[cancelled]` goes to stderr and
   the exit code is `130`. What it stops, in detail:
   - **The model request.** The request is dropped, which closes the connection — a server

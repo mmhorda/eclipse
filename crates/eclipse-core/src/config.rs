@@ -903,11 +903,16 @@ pub struct AgentConfig {
     /// tool, or arguments that are not JSON). 0 disables it, which is the default: a model that
     /// slips once should get another chance, and only a repeat is a pattern.
     pub max_consecutive_malformed_tool_calls: usize,
-    /// `#1632`: how many times in a row one call may repeat *unchanged* — same tool, same
-    /// arguments — before the run says so, and twice this before it stops. Default 3, because
-    /// the guard above only sees calls that could not be used, while a perfectly valid call
-    /// repeated is the commoner degeneration: it parses, it runs, it returns the same answer, and
-    /// nothing tells the model that asking again will not help. 0 disables it.
+    /// `#1632`: how many times one call may repeat *unchanged* — same tool, same arguments —
+    /// before the run says so, and twice this before it stops. Default 3, because the guard above
+    /// only sees calls that could not be used, while a perfectly valid call repeated is the
+    /// commoner degeneration: it parses, it runs, it returns the same answer, and nothing tells
+    /// the model that asking again will not help. 0 disables it.
+    ///
+    /// `#1745`: the same number governs the two shapes a streak cannot see. A cycle of calls —
+    /// A, B, A, B — is counted in laps instead of in a row, and one call asked again and again in
+    /// a turn with an answer that keeps changing is counted by its rate. Both are multiples of
+    /// this value rather than settings of their own: the judgement is the same one.
     pub max_identical_tool_calls: usize,
     pub system_prompt: String,
     /// How many model <-> tool round trips one turn may take. No cap by default: the same
