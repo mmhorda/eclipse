@@ -6,6 +6,50 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.5] — 2026-12-13
+
+Four repairs in one run, and none of them moves a key: a dashboard row that had been painting the
+wrong function since `#1595`, an approval card that printed a call's arguments in a group, a docs
+citation that could follow a symlink out of the tree, and two failure messages that named an
+endpoint with its credential still in it; the config shape does not move — these are a renamed
+function, a card that prints less, a canonicalised path check and two redacted messages — and this
+build ships **27**: no key is added, renamed or removed, so nothing here needs a migration.
+
+### The dashboard's stats row repaints itself again (`#1817`)
+
+`#1595` added a `paintLive()` for the session rail beside `#344`'s `paintLive(d)` for the stats row.
+Both are `function` declarations at depth 1 in the same function body, and `index.html` is served as
+a classic script, where a duplicate name is legal and the **later** declaration wins without a word.
+From `#1595` onward the `stats` frame therefore called the rail painter with a frame it ignored, and
+the row kept the last stored turn's numbers — dimmed, wearing the `… ago` suffix a live turn drops —
+until the page was reloaded. The rail painter is `paintRunning` now, and
+`no_two_functions_in_the_page_share_a_name` refuses the class rather than the instance: no name is
+declared twice anywhere in the page.
+
+### A group's card keeps the call's arguments for the DM (`#1771`)
+
+The approval card is sent with `Markdown` and printed `clip(&call.args, 400)` in every chat, which
+put a command line — a path, a flag, sometimes a credential — in front of everyone in a group, the
+privacy `#1670` had kept for DMs. The arguments are a DM's business now, and both they and the
+summary are escaped for the parser the card carries: a filename with an underscore was a `400`
+waiting to happen, and the downgrade that followed re-sent the same words with the backticks still
+in them.
+
+### A citation cannot leave the tree through a symlink (`#1763`)
+
+`docs`' `resolve` refused `..`, a root and a drive prefix, then joined the rest and asked
+`is_file()` — which follows a symlink, so a link inside a docs root named a file outside the tree
+and `check` quoted its first line back. Both sides are canonicalised now and the answer is served
+only when the target still sits under the root it was asked for.
+
+### A dropped reply names its endpoint redacted (`#1789`)
+
+`#1700` put every failure message through `deepest_cause`, which redacts; the two paths that read a
+reply a chunk at a time formatted `{e}` straight into the message, and reqwest's own sentence
+carries the URL — userinfo and a secret-named query parameter included. `OpenAiProvider`'s `Debug`
+printed the raw `url` for the same reason. All three go through the redactor now, beside the field
+`printable_url` was already applied to.
+
 ## [0.35.4] — 2026-12-12
 
 One repair, and it is a repair to the page rather than to the model: a config that named a language
