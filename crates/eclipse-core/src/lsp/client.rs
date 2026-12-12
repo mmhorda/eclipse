@@ -376,7 +376,7 @@ impl Client {
                         // wait: whatever it has said so far is all there is.
                         client.stderr_tail().await,
                     ),
-                });
+                })
             }
             Err(other) => return Err(other),
         };
@@ -446,12 +446,15 @@ impl Client {
         // the state is read under it too. Checking `is_alive()` first left a window where the
         // sender went into a table nothing would ever drain, and the caller sat out the whole
         // budget to be told `NoAnswer` about a server that had already gone.
-        if !self.is_alive() {
-            return Err(Failure::Closed {
-                server: self.server.clone(),
-            });
+        {
+            let mut pending = self.inner.pending.lock().await;
+            if !self.inner.alive.load(Ordering::SeqCst) {
+                return Err(Failure::Closed {
+                    server: self.server.clone(),
+                });
+            }
+            pending.insert(id, tx);
         }
-        self.inner.pending.lock().await.insert(id, tx);
         self.inner
             .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
@@ -788,6 +791,43 @@ mod tests {
         assert!(
             why.contains("boom: bad initializationOptions"),
             "the server's own reason is in the sentence: {why}"
+        );
+    }
+
+    /// `#1665`: `request` read `is_alive()` before taking the table the reader clears, so a
+    /// connection that died in between was told `NoAnswer` after the full budget instead of
+    /// `Closed`. The window is forced here by holding the table across the reader's exit.
+    #[tokio::test]
+    async fn a_request_that_races_the_reader_hears_closed_not_a_timeout() {
+        let shared = inner(true);
+        let call = {
+            let client = client_over(Arc::clone(&shared));
+            tokio::spawn(async move {
+                client
+                    .request("initialize", json!({}), Duration::from_millis(400))
+                    .await
+            })
+        };
+        // The reader's exit path, holding the table the way it does: mark dead, clear, release.
+        let mut pending = shared.pending.lock().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shared.alive.store(false, Ordering::SeqCst);
+        pending.clear();
+        drop(pending);
+
+        let started = std::time::Instant::now();
+        let heard = call.await.expect("the request task did not panic");
+        assert_eq!(
+            heard,
+            Err(Failure::Closed {
+                server: "fake".to_string()
+            }),
+            "a connection that went away is closed, not slow"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "and it is said at once, not after the budget: {:?}",
+            started.elapsed()
         );
     }
 }
