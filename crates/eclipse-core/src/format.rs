@@ -1419,4 +1419,26 @@ mod tests {
         );
     }
 
+
+    /// `#1653`: a file outside the workspace root resolved against its own neighbourhood, and the
+    /// loop then ran to `/` — a `Cargo.toml` or `.prettierrc` belonging to an unrelated project
+    /// above the workspace could be picked up, which is the surprise the bound exists to prevent.
+    #[test]
+    fn a_file_outside_the_root_looks_only_in_its_own_directory() {
+        let root = Path::new("/work/project");
+        let outside = Path::new("/work/scripts/deploy.sh");
+        assert_eq!(
+            walk_up(outside, root),
+            vec![PathBuf::from("/work/scripts")],
+            "one directory, and not `/work` and `/` above it"
+        );
+        // Inside the root, the walk still stops at the root rather than at `/`.
+        assert_eq!(
+            walk_up(Path::new("/work/project/src/app.rs"), root),
+            vec![
+                PathBuf::from("/work/project/src"),
+                PathBuf::from("/work/project")
+            ]
+        );
+    }
 }
