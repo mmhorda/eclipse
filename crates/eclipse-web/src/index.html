@@ -6868,6 +6868,11 @@
     };
     // `#1156`: the line about to go owns the pane from here, so a session read still in flight is
     // disowned rather than left to paint a stored transcript over this turn.
+    // `#1691`: the display mode (`[web] tool_display`, `[web] reasoning_display`) is a fetch of its
+    // own, and a blank session used to paint its first frames in `folded` before it landed — the
+    // frames then kept that shape for the whole turn. The pane's first row is drawn below, so this
+    // is the one place that has to wait for it.
+    await displayReady;
     disownRead();
     busy = true;
     // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the

@@ -11995,6 +11995,18 @@ mod tests {
         );
     }
 
+    /// `#1691`: the display mode is a fetch of its own, and a blank session used to paint its first
+    /// frames in `folded` before the configured `tool_display` / `reasoning_display` arrived. The
+    /// send path owns the pane from its first row, so it waits for the mode first.
+    #[test]
+    fn a_live_turn_waits_for_the_display_mode() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("await displayReady;\n    disownRead();"),
+            "`submit()` paints a turn before it knows how the page is configured"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
