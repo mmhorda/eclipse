@@ -2863,7 +2863,43 @@ fn no_keyboard() -> serde_json::Value {
 /// hopeless but not enough to be comfortable with, given the token is the only thing standing
 /// between a stranger in a group chat and a button that runs a command. Sixteen bytes.
 fn card_token() -> Option<String> {
+    // `#1671`: `random_hex` fails only when the system RNG does, which no test can stage — so a
+    // test build can break the mint on purpose, on its own thread and only for as long as a guard
+    // says so. Nothing of this survives into a release build.
+    #[cfg(test)]
+    {
+        if NO_CARD_TOKEN.with(|broken| broken.get()) {
+            return None;
+        }
+    }
     eclipse_core::token::random_hex(16).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether `card_token` is broken on this thread (`#1671`). A thread-local rather than a
+    /// `static` on purpose: a test that fails the mint must not reach a press another test is
+    /// running beside it.
+    static NO_CARD_TOKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Breaks `card_token` on this thread until it is dropped (`#1671`).
+#[cfg(test)]
+struct NoCardToken(bool);
+
+#[cfg(test)]
+impl NoCardToken {
+    fn set() -> Self {
+        Self(NO_CARD_TOKEN.with(|broken| broken.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoCardToken {
+    fn drop(&mut self) {
+        let was = self.0;
+        NO_CARD_TOKEN.with(|broken| broken.set(was));
+    }
 }
 
 /// One row of the provider step: an endpoint, the lanes that share it, and how many models it
@@ -3519,8 +3555,14 @@ async fn press(
                     format!("route `{route}` lists no models — /model <name> still sets one"),
                 ),
                 Ok(models) => {
+                    // `#1671`: `press` has already taken this card's token out of `CARDS`, so a
+                    // mint that fails leaves the message on screen with buttons that reach
+                    // nothing, and the conversation's slot naming the token nobody can press. A
+                    // card that cannot be redrawn is closed, not left standing.
                     let Some(token) = card_token() else {
-                        return stale_press();
+                        let said =
+                            "⌛ this card is no longer live — /model draws a fresh one".to_string();
+                        return settled(&card.bot, chat, api_base, token, said.clone(), said);
                     };
                     let back = rows.len() > 1;
                     // The model list closes as well as climbs (`#1124`); `Back` is not a way out
@@ -3565,8 +3607,12 @@ async fn press(
             routes,
         } => {
             if choice == "b" && back {
+                // `#1671`: the same dead token as the provider step above — the card on screen
+                // loses its buttons here for the same reason.
                 let Some(token) = card_token() else {
-                    return stale_press();
+                    let said =
+                        "⌛ this card is no longer live — /model draws a fresh one".to_string();
+                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
                 };
                 // The rows the first card was drawn from, not a second look at the endpoints —
                 // and the same renderer, so the card comes back whole: counts, model line, and
@@ -7539,6 +7585,161 @@ mod tests {
         // And a second Close is "closed", not "no longer live".
         let again = press(st, None, chat, &tg.base_url, &format!("{live}:x")).await;
         assert_eq!(again.toast, "closed");
+    }
+
+    /// `#1671`: a press that cannot mint the next card's token closes the card it pressed. `press`
+    /// has already taken that card's token out of `CARDS`, so returning a stale press left a
+    /// message whose buttons reach nothing and a slot naming a token nobody can press — a live
+    /// looking card that is dead.
+    #[tokio::test]
+    async fn a_picker_that_cannot_mint_a_token_closes_the_card_it_pressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
+        let chat = 987_654_321;
+        let api_base = "http://127.0.0.1:9";
+        remember(
+            "tok-1671",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Models {
+                    route: Some("default".into()),
+                    options: vec!["small".into(), "big".into()],
+                    back: true,
+                    routes: vec![RouteRow {
+                        id: "default".into(),
+                        label: "default · pc1".into(),
+                        models: Some(2),
+                    }],
+                },
+            },
+        );
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, api_base),
+                LiveCard {
+                    token: "tok-1671".into(),
+                    message_id: 777,
+                },
+            );
+
+        // `⬅ Back` goes to the provider step, which needs a token for the card it redraws.
+        let pressed = {
+            let _broken = NoCardToken::set();
+            press(st.clone(), None, chat, api_base, "tok-1671:b").await
+        };
+        let (text, markup) = pressed
+            .redraw
+            .expect("the card stayed on screen with buttons that reach nothing");
+        assert!(text.contains("no longer live"), "{text}");
+        assert_eq!(
+            markup["inline_keyboard"],
+            serde_json::json!([]),
+            "the dead card kept its buttons"
+        );
+        assert!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox", chat, api_base))
+                .is_none(),
+            "the conversation's slot still names a token that is not in `CARDS`"
+        );
+
+        // The provider step presses the same arm from the other side. It names a route, so it needs
+        // an agent that has one — `test_state_with_provider` builds an agent with none.
+        let tg = FakeTelegram::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: format!("{}/v1", tg.base_url),
+            model: "small".to_string(),
+            ..Default::default()
+        };
+        let routed = Agent::new(
+            Arc::new(NamedEcho {
+                name: "nox".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "you are nox".into(),
+            3,
+        )
+        .with_provider_config(cfg.clone())
+        .with_routes(
+            vec![eclipse_core::runtime::AgentRoute {
+                name: "pc1".into(),
+                label: "pc1".into(),
+                config: cfg.clone(),
+                provider: Arc::new(Canned),
+            }],
+            eclipse_core::config::ChainSource::Pinned,
+        );
+        let st = Arc::new(AppState::new(
+            Some(Arc::new(Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            ))),
+            store,
+            "small".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot("nox", bot_cfg, Ok(Arc::new(routed)));
+        let chat = 987_654_322;
+        remember(
+            "tok-1671-routes",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Routes {
+                    rows: vec![RouteRow {
+                        id: "pc1".into(),
+                        label: "pc1".into(),
+                        models: Some(1),
+                    }],
+                },
+            },
+        );
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, &tg.base_url),
+                LiveCard {
+                    token: "tok-1671-routes".into(),
+                    message_id: 778,
+                },
+            );
+        let pressed = {
+            let _broken = NoCardToken::set();
+            press(st.clone(), None, chat, &tg.base_url, "tok-1671-routes:0").await
+        };
+        let (text, markup) = pressed
+            .redraw
+            .expect("the provider card stayed on screen with buttons that reach nothing");
+        assert!(text.contains("no longer live"), "{text}");
+        assert_eq!(
+            markup["inline_keyboard"],
+            serde_json::json!([]),
+            "the dead provider card kept its buttons"
+        );
+        assert!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox", chat, &tg.base_url))
+                .is_none(),
+            "the conversation's slot still names a token that is not in `CARDS`"
+        );
     }
 
     /// `#1095`: the press is what makes the card a picker rather than a picture — it switches the
