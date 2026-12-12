@@ -936,6 +936,18 @@ fn base_registry(
         );
     }
 
+    // `#1729`: the program's own documentation and source, answered with a citation that `check`
+    // then verifies. It reads two fixed places — `<config>/docs` and the checkout `install.json`
+    // records — so there is nothing to gate and no `Policy` key: `allow`, on the same argument
+    // `session_search` and `skill_view` are `allow` (decision 22 in `docs/TODO.md`).
+    registry.register(
+        Arc::new(crate::tools_docs::Docs::for_install(
+            env,
+            cfg.tools.max_output_bytes,
+        )),
+        crate::config::Policy::Allow,
+    );
+
     // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
     // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
@@ -1019,6 +1031,7 @@ const OWN_TOOLS: &[&str] = &[
     "memory",
     "session_search",
     "plan",
+    "docs",
     "cronjob_manage",
     "skill_view",
     "skill_manage",

@@ -1,0 +1,1088 @@
+//! `#1729`: the `docs` tool — Eclipse's own manual and source, answered with a citation.
+//!
+//! `docs/TODO.md` kept this as the last roadmap ask with a shape decision attached, and the
+//! decision (`#1729`, D1) is that it is a **tool**, not a skill index. The reason is the issue's own
+//! done-when: an index is prose about prose, so nothing can check it, and the first sentence it gets
+//! wrong stays wrong until a person notices. A tool can do the one thing the index cannot —
+//! **resolve a citation and refuse to serve a claim the line it names does not support**.
+//!
+//! Three actions, one contract:
+//!
+//! - `search` — the lines that carry the question's words, each printed as `path:line` with the
+//!   heading it sits under. This is what a model answers *from*.
+//! - `check` — a list of `path:line` citations, with the words the answer relies on. A line that
+//!   does not hold them is flagged, not served: the summary names how many do not hold, and each
+//!   row says where the words actually are.
+//! - `index` — what this install can answer from at all, so a zero-hit search is a fact about the
+//!   install rather than a mystery.
+//!
+//! **What `check` does not do.** It checks the *citation*, not the inference: a quote that holds at
+//! its line is a sentence the tree does not contradict, which is not the same claim as "the
+//! mechanism is as the answer describes it". Saying otherwise would be the mistake `#1710` names —
+//! describing a policy as though it were an enforcement. The judgement stays with the reader; what
+//! this tool removes is the citation that was invented.
+//!
+//! **Two halves, from two places.** The prose is whatever this install ships: `<config>/docs/`
+//! (`configuration.txt` today, and the markdown when a build or a person puts it there) plus the
+//! recorded checkout's `docs/`. The source is `crates/**/*.rs` under the checkout `install.json`
+//! records — a release install has no checkout, so the source half is empty there and `index` says
+//! so in one sentence. The docs are **not** compiled in: a copy embedded in the binary would be a
+//! second copy of 1.1 MB of prose that could not be edited, and `cargo package` refuses a crate
+//! whose `include_str!` points above the package root, so an embedded copy would have failed the
+//! release publish rather than the gate.
+//!
+//! Nothing here is a config key. It reads two fixed places, one of them named by a machine-written
+//! file — the same shape as `session_search` and `skill_view`, which read the store and the skill
+//! roots with no policy of their own. A `Policy` would have an `ask` nobody can answer usefully,
+//! and a key with no legitimate human author is the shape decision 21 refuses for the setup record.
+
+use std::path::{Component, Path, PathBuf};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::config::EnvFn;
+use crate::tools::{str_arg, Tool, ToolError};
+
+pub const NAME: &str = "docs";
+
+/// The suffixes a prose file may have. `configuration.txt` is the settings manual the agent is
+/// meant to read (its `.html` twin is for a browser and is not indexed: the same words twice would
+/// halve the room every row gets).
+const PROSE_SUFFIXES: [&str; 2] = ["md", "txt"];
+
+/// Directories the walk never enters, for the reason `search_files` never enters them: a `target/`
+/// walk is most of a second and a search is not a place to spend it.
+const SKIP_DIRS: [&str; 7] = [
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    ".venv",
+    "__pycache__",
+];
+
+/// A file larger than this is skipped: the docs tree is prose and the source tree is source, and
+/// something bigger than this in either is a generated artefact.
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How many files one action may read. A backstop against a root that has been pointed at a home
+/// directory; the count is reported, so a truncated index is a stated one.
+const MAX_FILES: usize = 4_000;
+
+/// The first bytes of a file are checked for NUL, as in `search_files`: a match in a binary is a
+/// row of replacement characters.
+const SNIFF_BYTES: usize = 8 * 1024;
+
+/// How much of one line a row shows. A prose line is one sentence; a minified line is not.
+const ROW_CHARS: usize = 220;
+
+const DEFAULT_LIMIT: usize = 10;
+const MAX_LIMIT: usize = 40;
+
+/// Words a question is made of rather than about. Short on purpose: a word dropped here is a word
+/// that cannot make a hit, and a wrong hit is cheaper to skip than a right one to lose.
+const STOP: [&str; 36] = [
+    "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from",
+    "how", "i", "in", "is", "it", "of", "on", "or", "should", "that", "the", "then", "there",
+    "this", "to", "was", "what", "when", "where", "which", "with", "work",
+];
+
+/// Where the tool may read, discovered once and read by both the registry and `doctor`.
+///
+/// `checkout` is kept even when the directory is gone: "recorded, and not there" is the finding
+/// `doctor` has to report, and it cannot be reported by a field that quietly became `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// `<config>/docs` — what `eclipse config docs` writes into, and where an install's markdown
+    /// lands when one ships it.
+    pub install_docs: Option<PathBuf>,
+    /// The checkout `install.json` records. `None` for a release install.
+    pub checkout: Option<PathBuf>,
+}
+
+/// The two halves as this installation has them.
+pub fn sources(env: EnvFn<'_>) -> Sources {
+    let install_docs = crate::config::config_dir(env).map(|dir| dir.join("docs"));
+    let checkout = crate::update::InstallMarker::path(env)
+        .and_then(|path| crate::update::InstallMarker::load(&path).ok().flatten())
+        .and_then(|marker| marker.workspace);
+    Sources {
+        install_docs,
+        checkout,
+    }
+}
+
+impl Sources {
+    /// The prose roots, in the order a citation resolves against them: the install's own docs
+    /// first, then the checkout's. Two copies of `USER.md` is the only case where the order
+    /// matters, and then the install's copy is the one the run was built against.
+    fn prose_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(dir) = &self.install_docs {
+            roots.push(dir.clone());
+        }
+        if let Some(ws) = &self.checkout {
+            roots.push(ws.join("docs"));
+        }
+        roots
+    }
+
+    /// The checkout, if it is still there and still looks like this tree.
+    pub fn checkout_dir(&self) -> Option<&Path> {
+        self.checkout
+            .as_deref()
+            .filter(|ws| ws.join("crates").is_dir())
+    }
+}
+
+/// One file the tool read, with the path its citation prints.
+struct Leaf {
+    /// `docs/TECHNICAL.md`, `crates/eclipse-core/src/format.rs` — the same spelling the repository
+    /// uses, so a citation copied out of this tool reads like a path in the tree.
+    cite: String,
+    text: String,
+}
+
+pub struct Docs {
+    sources: Sources,
+    version: &'static str,
+    max_bytes: usize,
+}
+
+impl Docs {
+    pub fn new(sources: Sources, version: &'static str, max_bytes: usize) -> Self {
+        Self {
+            sources,
+            version,
+            max_bytes,
+        }
+    }
+
+    /// The tool an install gets: its own docs directory, and the checkout the marker names.
+    pub fn for_install(env: EnvFn<'_>, max_bytes: usize) -> Self {
+        Self::new(sources(env), env!("CARGO_PKG_VERSION"), max_bytes)
+    }
+
+    /// The prose this install can read, one entry per citation path.
+    ///
+    /// The first root that has a name wins, and a later root's identically-named file is skipped —
+    /// otherwise a citation could be printed from one root and resolved against another.
+    fn prose(&self) -> Vec<Leaf> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for root in self.sources.prose_roots() {
+            for path in walk(&root, &is_prose) {
+                let Ok(rest) = path.strip_prefix(&root) else {
+                    continue;
+                };
+                let cite = format!("docs/{}", rest.display());
+                if !seen.insert(cite.clone()) {
+                    continue;
+                }
+                if let Some(text) = read_text(&path) {
+                    out.push(Leaf { cite, text });
+                }
+            }
+        }
+        out
+    }
+
+    /// The source half: `crates/**/*.rs` under the recorded checkout, and nothing without one.
+    fn code(&self) -> Vec<Leaf> {
+        let Some(root) = self.sources.checkout_dir() else {
+            return Vec::new();
+        };
+        walk(&root.join("crates"), &|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("rs")
+        })
+        .into_iter()
+        .filter_map(|path| {
+            let cite = path.strip_prefix(root).ok()?.display().to_string();
+            let text = read_text(&path)?;
+            Some(Leaf { cite, text })
+        })
+        .collect()
+    }
+
+    /// `docs/…` or `crates/…` as a citation prints it, with the file it names, or `None` when the
+    /// tree does not have it.
+    ///
+    /// A citation is a path *inside* the tree. `..`, a root, or a drive letter is refused here
+    /// rather than confined later: there is no reading of a relative path in a citation, and the
+    /// tool reads files that are not under the workspace's read roots, so the only thing keeping it
+    /// to the tree is this function.
+    fn resolve(&self, path: &str) -> Option<(String, PathBuf)> {
+        let raw = Path::new(path);
+        if raw.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return None;
+        }
+        let rest = path.strip_prefix("docs/").unwrap_or(path);
+        for root in self.sources.prose_roots() {
+            let candidate = root.join(rest);
+            if candidate.is_file() {
+                return Some((format!("docs/{rest}"), candidate));
+            }
+        }
+        if path.starts_with("crates/") {
+            let root = self.sources.checkout_dir()?;
+            let candidate = root.join(path);
+            if candidate.is_file() {
+                return Some((path.to_string(), candidate));
+            }
+        }
+        None
+    }
+
+    fn index(&self) -> String {
+        let prose = self.prose();
+        let mut out = format!(
+            "docs {} · what this install can answer from\n",
+            self.version
+        );
+        if prose.is_empty() {
+            out.push_str(
+                "  nothing: no `.md` or `.txt` file under a directory this install reads\n",
+            );
+            for root in self.sources.prose_roots() {
+                out.push_str(&format!("  looked in: {}\n", root.display()));
+            }
+        }
+        let mut lines_total = 0usize;
+        for leaf in &prose {
+            let lines = leaf.text.lines().count();
+            lines_total += lines;
+            let first = leaf
+                .text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            out.push_str(&format!(
+                "  {:<24} {:>7} lines  {}\n",
+                leaf.cite,
+                lines,
+                clip(first, 70)
+            ));
+        }
+        if !prose.is_empty() {
+            out.push_str(&format!(
+                "  {} file(s), {lines_total} lines of prose\n",
+                prose.len()
+            ));
+        }
+        match (self.sources.checkout_dir(), &self.sources.checkout) {
+            (Some(dir), _) => {
+                let code = self.code();
+                let lines: usize = code.iter().map(|leaf| leaf.text.lines().count()).sum();
+                out.push_str(&format!(
+                    "code: {} — {} file(s) under crates/, {lines} lines\n",
+                    dir.display(),
+                    code.len()
+                ));
+            }
+            (None, Some(recorded)) => out.push_str(&format!(
+                "code: none — `install.json` records {} and it is not there, so the source cannot \
+                 be searched\n",
+                recorded.display()
+            )),
+            (None, None) => out.push_str(
+                "code: none — a release install has no checkout, so questions about the source \
+                 cannot be answered here; the documentation above is what this build ships\n",
+            ),
+        }
+        out
+    }
+
+    fn search(&self, query: &str, scope: Scope, limit: usize) -> String {
+        let terms = terms(query);
+        if terms.is_empty() {
+            return format!(
+                "search: no word in {query:?} is a word to look for; ask with the nouns from the question"
+            );
+        }
+        let mut hits: Vec<Hit> = Vec::new();
+        let mut files = 0usize;
+        let leaves = match scope {
+            Scope::Docs => self.prose(),
+            Scope::Code => self.code(),
+            Scope::All => {
+                let mut all = self.prose();
+                all.extend(self.code());
+                all
+            }
+        };
+        for leaf in &leaves {
+            files += 1;
+            let code = leaf.cite.starts_with("crates/");
+            let mut heading = String::new();
+            for (index, line) in leaf.text.lines().enumerate() {
+                let lower = line.to_lowercase();
+                if is_heading(line) {
+                    heading = line.trim().trim_end_matches('#').trim().to_string();
+                }
+                // A line answers the question only if **every** term is somewhere in reach — on the
+                // line, or in the heading over it. Asking for half of them was the first cut, and on
+                // the real tree `compaction budget` returned 1886 lines, most of which held one word
+                // under a heading about the other.
+                let heading_lower = heading.to_lowercase();
+                let mut covered = 0;
+                let mut on_line = 0;
+                let mut in_heading = 0;
+                for term in &terms {
+                    let here = lower.contains(term.as_str());
+                    let above = heading_lower.contains(term.as_str());
+                    if here || above {
+                        covered += 1;
+                    }
+                    if here {
+                        on_line += 1;
+                    }
+                    if above {
+                        in_heading += 1;
+                    }
+                }
+                if covered < terms.len() || on_line == 0 {
+                    continue;
+                }
+                hits.push(Hit {
+                    cite: leaf.cite.clone(),
+                    line: index + 1,
+                    heading: heading.clone(),
+                    text: line.trim().to_string(),
+                    // The words on the line itself are what the answer will quote; a heading is a
+                    // pointer to them. One on the line is worth three in the heading above it.
+                    score: 3 * on_line + in_heading,
+                    code,
+                });
+            }
+        }
+        // Rank first, then cut: a page chosen by file order is a page that answers with whatever
+        // happens to be in `USER.md`, which is how a search tool ends up unused (`#1728`).
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then(a.code.cmp(&b.code))
+                .then(a.cite.cmp(&b.cite))
+                .then(a.line.cmp(&b.line))
+        });
+        let found = hits.len();
+        let mut out =
+            format!("docs search {query:?}: {found} line(s) of {files} file(s) answer it\n");
+        if found == 0 {
+            out.push_str(
+                "  no line carries these words — `{\"action\":\"index\"}` says which half this \
+                 install has, or search fewer words\n",
+            );
+            return out;
+        }
+        // Two rows per section, at most: one long section can hold every term in a dozen places,
+        // and a page of four rows from one heading is a page that found one paragraph.
+        let mut per_section: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        let mut chosen: Vec<&Hit> = Vec::new();
+        for hit in &hits {
+            if chosen.len() >= limit {
+                break;
+            }
+            let seen = per_section
+                .entry((hit.cite.as_str(), hit.heading.as_str()))
+                .or_insert(0);
+            if *seen >= 2 {
+                continue;
+            }
+            *seen += 1;
+            chosen.push(hit);
+        }
+        let mut used = out.len();
+        for (index, hit) in chosen.iter().enumerate() {
+            // A heading is already the breadcrumb of the rows under it, so a heading that is the hit
+            // does not print itself twice.
+            let above = if hit.heading.is_empty() || hit.heading == hit.text {
+                String::new()
+            } else {
+                clip(&hit.heading, 80)
+            };
+            let row = if above.is_empty() {
+                format!(
+                    "\n{}:{}\n  {}\n",
+                    hit.cite,
+                    hit.line,
+                    clip(&hit.text, ROW_CHARS)
+                )
+            } else {
+                format!(
+                    "\n{}:{} · {}\n  {}\n",
+                    hit.cite,
+                    hit.line,
+                    above,
+                    clip(&hit.text, ROW_CHARS)
+                )
+            };
+            // The first row is always shown (`#1532`): a notice that says "40 more" and nothing
+            // else teaches less than one clipped row.
+            if used + row.len() > self.max_bytes && index > 0 {
+                out.push_str(&format!(
+                    "\n… {} more line(s) answer it; narrow the query.\n",
+                    found - index
+                ));
+                return out;
+            }
+            used += row.len();
+            out.push_str(&row);
+        }
+        if found > chosen.len() {
+            out.push_str(&format!(
+                "\n… {} more line(s) answer it; raise `limit` or narrow the query.\n",
+                found - chosen.len()
+            ));
+        }
+        out
+    }
+
+    fn check(&self, citations: &[Value]) -> Result<String, ToolError> {
+        if citations.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "`check` needs `citations`: at least one `{path, line, quote}`".to_string(),
+            ));
+        }
+        let mut rows = Vec::new();
+        let (mut holds, mut unchecked, mut flagged) = (0usize, 0usize, 0usize);
+        for (index, entry) in citations.iter().enumerate() {
+            let position = index + 1;
+            let object = entry.as_object().ok_or_else(|| {
+                ToolError::InvalidArgs(format!("citation {position} is not an object"))
+            })?;
+            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| {
+                ToolError::InvalidArgs(format!("citation {position}: `path` must be a string"))
+            })?;
+            let line = object.get("line").and_then(Value::as_u64).ok_or_else(|| {
+                ToolError::InvalidArgs(format!("citation {position}: `line` must be a number"))
+            })? as usize;
+            let end = object
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .filter(|n| *n >= line);
+            let quote = object.get("quote").and_then(Value::as_str);
+
+            let Some((cite, file)) = self.resolve(path) else {
+                flagged += 1;
+                rows.push(format!(
+                    "{position}. {path}:{line} — does not hold: the tree this install can read has \
+                     no {path}"
+                ));
+                continue;
+            };
+            let Some(text) = read_text(&file) else {
+                flagged += 1;
+                rows.push(format!(
+                    "{position}. {cite}:{line} — does not hold: the file is not readable as text"
+                ));
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            if line == 0 || line > lines.len() {
+                flagged += 1;
+                rows.push(format!(
+                    "{position}. {cite}:{line} — does not hold: {cite} has {} line(s); there is no \
+                      line {line}",
+                    lines.len()
+                ));
+                continue;
+            }
+            let cited = match quote {
+                None => {
+                    unchecked += 1;
+                    rows.push(format!(
+                        "{position}. {cite}:{line} — unchecked (no `quote`): the line reads: {}",
+                        clip(lines[line - 1].trim(), ROW_CHARS)
+                    ));
+                    continue;
+                }
+                Some(quote) => quote,
+            };
+            let span = end.unwrap_or(line);
+            if span_holds(&lines, line, span, cited) {
+                holds += 1;
+                rows.push(format!(
+                    "{position}. {cite}:{line} — holds: {}",
+                    clip(lines[line - 1].trim(), ROW_CHARS)
+                ));
+                continue;
+            }
+            flagged += 1;
+            match find_span(&lines, cited) {
+                Some(at) => rows.push(format!(
+                    "{position}. {cite}:{line} — does not hold there: those words are at line \
+                     {at}. Cite {cite}:{at}."
+                )),
+                None => rows.push(format!(
+                    "{position}. {cite}:{line} — does not hold: {cite} has {} line(s) and none of \
+                     them says \"{}\". The sentence is not in this tree.",
+                    lines.len(),
+                    clip(cited.trim(), 160)
+                )),
+            }
+        }
+        let total = citations.len();
+        let mut out = if flagged > 0 {
+            format!(
+                "flagged: {flagged} of {total} citation(s) do not hold against the tree — do not \
+                 state the part they carry until the citation and the claim agree.\n"
+            )
+        } else if unchecked > 0 {
+            format!(
+                "checked: {holds} citation(s) hold; {unchecked} of {total} named no quote, so only \
+                 the line was read.\n"
+            )
+        } else {
+            format!("ok: {total} citation(s) hold against the tree.\n")
+        };
+        for row in rows {
+            out.push_str(&row);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+}
+
+/// Which half a search reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    All,
+    Docs,
+    Code,
+}
+
+struct Hit {
+    cite: String,
+    line: usize,
+    heading: String,
+    text: String,
+    score: usize,
+    code: bool,
+}
+
+#[async_trait]
+impl Tool for Docs {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn description(&self) -> &str {
+        "Eclipse's own documentation and source, answered with a citation. `search` finds the lines \
+         that carry a question and prints them as `path:line`; `check` reads a `path:line` citation \
+         and the words it relies on, and flags one the tree does not hold rather than serving it; \
+         `index` says which halves this install can answer from. A citation that holds is checked, \
+         not endorsed: the mechanism is still yours to get right."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "check", "index"],
+                    "description": "`search` (default) answers a question with cited lines; `check` verifies citations before you state them; `index` lists what this install has."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "`search`: the words to look for — the nouns from the question, not a sentence."
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "docs", "code"],
+                    "description": "`search`: `all` (default) reads the documentation and the source under `install.json`'s checkout; `docs` reads only the prose; `code` only `crates/`."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "`search`: how many rows to return (default 10, at most 40)."
+                },
+                "citations": {
+                    "type": "array",
+                    "description": "`check`: the citations the answer rests on.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "`docs/USER.md` or `crates/eclipse-core/src/format.rs`"},
+                            "line": {"type": "integer", "description": "the 1-based line the answer cites"},
+                            "end_line": {"type": "integer", "description": "the last line, for a quote that spans a few"},
+                            "quote": {"type": "string", "description": "the words the answer relies on, copied from the tree; leave it out and the line is read back but not called a pass"}
+                        },
+                        "required": ["path", "line"]
+                    }
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("search");
+        match action {
+            "check" => {
+                let count = args
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                format!("docs check {count} citation(s)")
+            }
+            "index" => "docs index".to_string(),
+            _ => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                format!("docs search {query:?}")
+            }
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        match args.get("action").and_then(Value::as_str) {
+            None | Some("search") => {
+                let query = str_arg(&args, "query")?;
+                let scope = match args.get("scope").and_then(Value::as_str) {
+                    None | Some("all") => Scope::All,
+                    Some("docs") => Scope::Docs,
+                    Some("code") => Scope::Code,
+                    Some(other) => {
+                        return Err(ToolError::InvalidArgs(format!(
+                            "`scope` is `all`, `docs` or `code`, not `{other}`"
+                        )))
+                    }
+                };
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, MAX_LIMIT))
+                    .unwrap_or(DEFAULT_LIMIT);
+                Ok(self.search(query, scope, limit))
+            }
+            Some("check") => {
+                let list = args
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.check(&list)
+            }
+            Some("index") => Ok(self.index()),
+            Some(other) => Err(ToolError::InvalidArgs(format!(
+                "`action` is `search`, `check` or `index`, not `{other}`"
+            ))),
+        }
+    }
+}
+
+/// The words a query is made of: lowercase, deduplicated, stop-words and one-letter words gone.
+fn terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in query.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+        let word = word.trim_matches('-').to_lowercase();
+        if word.len() < 2 || STOP.contains(&word.as_str()) || out.contains(&word) {
+            continue;
+        }
+        out.push(word);
+    }
+    out
+}
+
+fn is_prose(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| PROSE_SUFFIXES.contains(&ext))
+        .unwrap_or(false)
+}
+
+/// A markdown heading, which is what gives a row its breadcrumb and its second look.
+fn is_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ')
+}
+
+/// `text` with every run of whitespace — newlines included — become one space.
+///
+/// A quote has to match a file it was not copied from verbatim: a wrapped paragraph is written as
+/// one line by whoever quotes it, so the comparison forgets where the line breaks are on both
+/// sides. [`find_span`] is the one caller that needs the line structure, and it keeps that
+/// separately.
+fn squeeze(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether the lines `from..=to` say `quote`.
+fn span_holds(lines: &[&str], from: usize, to: usize, quote: &str) -> bool {
+    let end = to.min(lines.len());
+    if from == 0 || from > end {
+        return false;
+    }
+    let said = lines[from - 1..end]
+        .iter()
+        .map(|line| squeeze(line))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let needle = squeeze(quote);
+    !needle.is_empty() && said.contains(&needle)
+}
+
+/// The first line of the quote, when the file says it somewhere other than where it was cited.
+///
+/// The whole file is flattened with a space between lines, and where each line *starts* in that
+/// flattened text is kept beside it — so a quote written across a line break is found and reported
+/// at the line its first word is on, which is the line the answer should have cited. Searching one
+/// line at a time would miss it; searching every window and reporting the window's first line
+/// would name the paragraph instead of the sentence.
+fn find_span(lines: &[&str], quote: &str) -> Option<usize> {
+    let needle = squeeze(quote);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut joined = String::new();
+    let mut begins: Vec<usize> = Vec::with_capacity(lines.len());
+    for line in lines {
+        begins.push(joined.len());
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&squeeze(line));
+    }
+    let at = joined.find(&needle)?;
+    let line = begins
+        .partition_point(|begin| *begin <= at)
+        .saturating_sub(1);
+    Some(line + 1)
+}
+
+/// Every file under `root` that `keep` accepts, in a stable order, bounded by [`MAX_FILES`].
+fn walk(root: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    descend(root, keep, &mut out);
+    out
+}
+
+fn descend(root: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+    if out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if out.len() >= MAX_FILES {
+            return;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with('.') || SKIP_DIRS.contains(&name))
+                .unwrap_or(true);
+            if !skip {
+                descend(&path, keep, out);
+            }
+        } else if kind.is_file() && keep(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// A file's text, or `None` when it is too big, unreadable or not text.
+fn read_text(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let sniff = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    if sniff.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `text` on one line, cut to `max` characters.
+///
+/// A row is a sentence out of a document, so its own indentation and line breaks are noise: the
+/// squeeze makes a wrapped mechanism one row and a code line readable at the left margin.
+fn clip(text: &str, max: usize) -> String {
+    let flat = squeeze(text);
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max).collect();
+    // A cut mid-word reads as a typo; back up to the last space unless that would lose most of the
+    // row (a minified line has none).
+    if let Some(at) = out.rfind(' ') {
+        if at > max / 2 {
+            out.truncate(at);
+        }
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, body) in files {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        dir
+    }
+
+    fn tool_with(dir: &Path) -> Docs {
+        Docs::new(
+            Sources {
+                install_docs: Some(dir.join("docs")),
+                checkout: None,
+            },
+            "0.0.0-test",
+            64 * 1024,
+        )
+    }
+
+    fn with_checkout(dir: &Path) -> Docs {
+        Docs::new(
+            Sources {
+                install_docs: Some(dir.join("docs")),
+                checkout: Some(dir.join("checkout")),
+            },
+            "0.0.0-test",
+            64 * 1024,
+        )
+    }
+
+    const MANUAL: &str = "# The manual\n\n\
+        ## Compaction\n\n\
+        A session is compacted when the window is 85% full.\n\
+        The log keeps 40% of the handoff budget.\n";
+
+    /// The whole point: a question is answered with the line that answers it, and the line is
+    /// named so the answer can be checked.
+    #[tokio::test]
+    async fn a_question_is_answered_with_the_line_that_says_it() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "search", "query": "handoff budget"}))
+            .await
+            .unwrap();
+        assert!(out.contains("docs/USER.md:6"), "{out}");
+        assert!(out.contains("40% of the handoff budget"), "{out}");
+        assert!(
+            out.contains("## Compaction"),
+            "the breadcrumb is missing: {out}"
+        );
+    }
+
+    /// `#1729`'s done-when, in one test: an answer the tree contradicts is flagged, not served.
+    #[tokio::test]
+    async fn a_quoted_line_the_tree_does_not_hold_is_flagged_not_served() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 5, "quote": "A session is compacted when the window is 85% full."}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("ok: 1 citation(s) hold"), "{out}");
+
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 5, "quote": "A session is compacted at half a window."}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("flagged:"), "{out}");
+        assert!(out.contains("do not state"), "{out}");
+    }
+
+    /// A citation that is off by a few lines still tells the person where the words are, rather
+    /// than only that they are somewhere else.
+    #[tokio::test]
+    async fn a_quote_that_moved_is_reported_at_the_line_that_holds_it() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 2, "quote": "The log keeps 40% of the handoff budget."}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.contains("at line 6"), "{out}");
+        assert!(out.contains("Cite docs/USER.md:6"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_citation_to_a_file_the_tree_does_not_have_is_flagged() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/TECHNICAL.md", "line": 1, "quote": "anything"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("flagged:"), "{out}");
+        assert!(out.contains("no docs/TECHNICAL.md"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_line_past_the_end_of_a_file_is_flagged_with_the_line_count() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 900, "quote": "anything"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("9 line(s)") || out.contains("line(s); there is no line 900"),
+            "{out}"
+        );
+        assert!(out.starts_with("flagged:"), "{out}");
+    }
+
+    /// A mechanism is often one wrapped sentence; a quote that spans two lines holds when both
+    /// say it in order.
+    #[tokio::test]
+    async fn a_quote_spanning_two_lines_holds_when_both_lines_say_it() {
+        let dir = tree(&[(
+            "docs/TECHNICAL.md",
+            "# Wiring\n\nThe record is merged on the connection\nname, and never re-probed.\n",
+        )]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/TECHNICAL.md", "line": 3, "end_line": 4, "quote": "merged on the connection name"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("ok:"), "{out}");
+    }
+
+    /// Reading a line back is useful; calling it a pass is not.
+    #[tokio::test]
+    async fn a_citation_that_names_no_quote_is_read_but_not_called_a_pass() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [{"path": "docs/USER.md", "line": 5}]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("checked:"), "{out}");
+        assert!(out.contains("unchecked"), "{out}");
+        assert!(out.contains("85% full"), "the line is not read back: {out}");
+    }
+
+    /// A release install has no checkout, and the tool says so instead of answering from a tree it
+    /// does not have.
+    #[tokio::test]
+    async fn the_source_half_is_searched_only_when_the_install_records_a_checkout() {
+        let dir = tree(&[
+            ("docs/USER.md", MANUAL),
+            (
+                "checkout/crates/eclipse-core/src/format.rs",
+                "const BUILTINS: &[Entry] = &[ktlint];\n",
+            ),
+        ]);
+        let without = tool_with(dir.path())
+            .call(json!({"action": "search", "query": "ktlint"}))
+            .await
+            .unwrap();
+        assert!(without.contains("0 line(s) of 1 file(s)"), "{without}");
+
+        let with = with_checkout(dir.path())
+            .call(json!({"action": "search", "query": "ktlint"}))
+            .await
+            .unwrap();
+        assert!(
+            with.contains("crates/eclipse-core/src/format.rs:1"),
+            "{with}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_index_names_the_half_this_install_cannot_answer_from() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "index"}))
+            .await
+            .unwrap();
+        assert!(out.contains("docs/USER.md"), "{out}");
+        assert!(
+            out.contains("a release install has no checkout"),
+            "the missing half is not named: {out}"
+        );
+    }
+
+    /// A citation is a path inside the tree, and the tool reads files that are not under the
+    /// workspace's read roots — so this is the only thing keeping it there.
+    #[tokio::test]
+    async fn a_citation_cannot_walk_out_of_the_tree_with_a_parent_component() {
+        let dir = tree(&[
+            ("docs/USER.md", MANUAL),
+            ("secret.md", "a sentence the tool must never read\n"),
+        ]);
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/../secret.md", "line": 1, "quote": "a sentence the tool must never read"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("flagged:"), "{out}");
+        assert!(!out.contains("holds:"), "{out}");
+    }
+
+    /// Two roots can hold the same name; the install's copy is the one a citation resolves to, so
+    /// a search and a check can never disagree about which file they read.
+    #[tokio::test]
+    async fn the_first_root_that_has_a_document_is_the_one_a_citation_resolves_to() {
+        let dir = tree(&[
+            ("docs/USER.md", MANUAL),
+            (
+                "checkout/docs/USER.md",
+                "# The manual\n\nsomething else entirely\n",
+            ),
+        ]);
+        let out = with_checkout(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 5, "quote": "85% full"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("ok:"), "{out}");
+        let index = with_checkout(dir.path())
+            .call(json!({"action": "index"}))
+            .await
+            .unwrap();
+        assert_eq!(index.matches("docs/USER.md").count(), 1, "{index}");
+    }
+
+    #[test]
+    fn a_stop_word_never_becomes_a_thing_to_look_for() {
+        assert_eq!(terms("how does the window work"), vec!["window"]);
+        assert_eq!(
+            terms("Session_Search and session_search"),
+            vec!["session_search"]
+        );
+    }
+}
