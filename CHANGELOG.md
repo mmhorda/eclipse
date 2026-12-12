@@ -6,9 +6,7 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-## [0.35.1] — unreleased
-
-The version bump and `docs/TODO.md`'s head numbers land with the release commit.
+## [0.35.1] — 2026-12-12
 
 A repair, not a feature: the loop guard's first shape (`#1632`) counts one kind of loop and a
 two-call alternation is not it. So the ledger's own sentence holds: the config shape does not move
