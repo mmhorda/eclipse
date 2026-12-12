@@ -3817,7 +3817,8 @@ async fn deliver_press(
     // answer here and then answer *again* with the toast on every path that drew nothing;
     // Telegram refuses the second answer, so "closed — the message itself stays" never appeared.
     let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
-    if let Err(err) = answer_callback_query(client, api_base, token, &query.id, toast, timeout).await
+    if let Err(err) =
+        answer_callback_query(client, api_base, token, &query.id, toast, timeout).await
     {
         let clean = sanitize(&err, token);
         eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
@@ -6871,7 +6872,8 @@ mod tests {
     async fn a_command_does_not_wait_for_its_closing_mark() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
-        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(330, "/help", None)])]).await;
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(330, "/help", None)])]).await;
         let held = tg.hold_closing_mark();
         let started = tokio::time::Instant::now();
         let adapters = spawn_test_lane(st, &tg, &["nox"]);
@@ -8637,7 +8639,13 @@ mod tests {
         let st = state_on(SessionStore::new(path));
 
         grant_for_chat("nox", 91, "shell");
-        let said = unpoint(&st, "nox", 91, "1796939987426-1-1", "which is not mine to file");
+        let said = unpoint(
+            &st,
+            "nox",
+            91,
+            "1796939987426-1-1",
+            "which is not mine to file",
+        );
         assert!(
             said.starts_with("could not start a new session"),
             "a store that cannot write answered `{said}`"
@@ -11178,22 +11186,19 @@ allowed_chats = []
             "message": { "message_id": 5, "chat": { "id": 987_654_301_i64, "type": "private" } },
         }))
         .expect("a callback query");
-        let restarting = || {
-            Pressed {
-                toast: "queued".to_string(),
-                redraw: Some((
-                    "restarting the gateway serving this chat".to_string(),
-                    no_keyboard(),
-                )),
-                after: None,
-            }
+        let restarting = || Pressed {
+            toast: "queued".to_string(),
+            redraw: Some((
+                "restarting the gateway serving this chat".to_string(),
+                no_keyboard(),
+            )),
+            after: None,
         };
         let watched = || {
             let ran = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&ran);
-            let after: After = Box::new(move || {
-                Box::pin(async move { flag.store(true, Ordering::SeqCst) })
-            });
+            let after: After =
+                Box::new(move || Box::pin(async move { flag.store(true, Ordering::SeqCst) }));
             (ran, after)
         };
 
