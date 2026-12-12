@@ -1764,7 +1764,10 @@ mod tests {
                 .to_string(),
         ));
         assert!(!said.contains("hunter2"), "the userinfo is printed: {said}");
-        assert!(!said.contains("sk-live-42"), "the query secret is printed: {said}");
+        assert!(
+            !said.contains("sk-live-42"),
+            "the query secret is printed: {said}"
+        );
         assert!(
             said.contains("gw.internal"),
             "the host is what makes the sentence useful: {said}"
