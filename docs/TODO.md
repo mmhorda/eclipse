@@ -73,46 +73,23 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.31.5 is released.** What is next is the open list on GitHub — the backlog is the open issues, and
+**0.33.0 is released.** What is next is the open list on GitHub — the backlog is the open issues, and
 this file names neither a range nor a count of them — then the design notes below and the tails. The
 next release is cut once that list is empty, and the number it carries is Max's call.
 
-**A run knows what its own edit broke** (`#1620`): the project's declared `build` command, run by a
-`diagnostics` tool the model can call and once more at the end of a run that wrote files, reporting
-only the errors and warnings located in the files that run wrote, errors first and bounded, with a
-20-second budget on the run-end rung so a turn never waits for a compiler. The findings come from
-the bounded tail of the build's output. `[tools] diagnostics` is `allow` by default; `deny` turns
-off both rungs, and the command still needs the consent `[tools] shell` already gives it. The shape
-is v22 for the new key. What is left of the trio is the language server (`#1621`), which reuses this
-sanitizer and is a second opinion on top of the CLI check, not a replacement for it.
-
-**A language server's opinion, on the edit** (`#1621`, both halves): `crates/eclipse-core/src/lsp/`
-speaks LSP by hand — `Content-Length` framing, the handshake with `initializationOptions` passed
-through verbatim, full-text document sync, `publishDiagnostics` routed per URI, the server→client
-requests answered (`workspace/configuration` with nulls, because `rust-analyzer` publishes nothing
-until it gets one), sibling worktrees as separate roots, a multi-root server *attached* rather than
-spawned twice, a broken set that names a failure once, and idle clients reaped on a timer. On the edit,
-`write_file` and `patch` hand the pre- and post-write text to a hook **after** the edit lock is
-dropped; it spawns the check and waits for the verdict for at most `wait_timeout` (80 ms), so a fast
-server's answer rides in the edit's own result and anything slower is delivered on the next tool
-result or the turn's closing note. Only the difference against the pre-write verdict is reported, a
-second edit of one file inherits the first's baseline and replaces its note (reported once), and the
-block is `diagnostics`'s own fence and sanitizer with a language server's header. `[lsp]` is shape
-v23, `enabled = false` ships and is a complete no-op — the test asserts no process starts — and
-`doctor` lists found / absent / broken with the timeout each cost. `wait_mode = "deferred"` is the
-zero-cost mode; `inline` is the 80 ms one, and that is the whole trade.
-
-**Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
-command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it
-wants one — under the edit lock, before the sentence, and the sentence says what moved. A formatter
-never fails an edit. `[tools] format` (`auto`/`off`) turns it off, and the recipe's `format: []` opts
-one project out; the shape is v21 for the new key. What the next round has to decide is whether the
-built-in table grows (Ruby, PHP, Kotlin) or waits for a project to ask.
+The three items this section used to describe shipped in **0.32.0**: a run knows what its own edit
+broke (`#1620`), the language server's opinion on the edit (`#1621`), and formatting on the edit
+(`#1619`). Their design record is [HISTORY.md](HISTORY.md), not a plan; the one question they left
+open is under [Later](#later--asked-for-not-scheduled).
 
 ### Later — asked for, not scheduled
 
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
+- **A bigger built-in formatter table.** Ruby, PHP, Kotlin — the three a project is most likely to
+  want and the built-in table does not name. `[tools] format` runs whatever the recipe declares, so
+  this is a comfort, not a gap: it decides whether a repo with no `.eclipse/environment.json` gets
+  its files formatted at all.
 - **The browser.** The one auxiliary still missing: `[vision]`, `[search]` and the `[audio]` routes
   are in, and what is left means no clicking, no logging in and no reading a page that is not served
   as text. The shape is a client for something a self-hoster

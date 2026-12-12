@@ -1,0 +1,193 @@
+//! The shipped prose is part of the product, and the same facts live in it twice.
+//!
+//! `CHANGELOG.md` says what a release changed and which config shape it ended at; `docs/TODO.md`
+//! says where the tree stands and what is not done; `docs/USER.md` says what a person sees. Each of
+//! those has now drifted from the code it describes in the same way, which is not carelessness but
+//! the cost of two copies: a release note is written by hand from a diff, and a hand-written copy of
+//! a number is a number that goes stale on the next bump. The audit that found them (`#1706`–`#1709`)
+//! fixed the sentences; this file is what stops them rotting again, because a claim nobody checks
+//! is a claim that is only true on the day it is written.
+//!
+//! These are deliberately narrow assertions about *facts* — a shape number, a version, an API field
+//! name, a tag — and never about wording. Rewriting a paragraph is free; contradicting the tree is
+//! not.
+
+use std::path::{Path, PathBuf};
+
+/// The repository root, from this crate's manifest directory.
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the crate lives two levels below the root")
+}
+
+fn read(relative: &str) -> String {
+    std::fs::read_to_string(root().join(relative))
+        .unwrap_or_else(|error| panic!("{relative} is part of the tree: {error}"))
+}
+
+/// One `## …` section, heading line included: the text from that heading to the next one.
+///
+/// `heading` is a substring the heading has to contain, so the caller names the section the way a
+/// person would look for it rather than by its number in the file.
+fn section(document: &str, heading: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in document.lines() {
+        if line.starts_with("## ") {
+            if inside {
+                break;
+            }
+            inside = line.contains(heading);
+        }
+        if inside {
+            out.push(line);
+        }
+    }
+    assert!(
+        !out.is_empty(),
+        "no `## …{heading}…` section: the docs moved and this test was not told"
+    );
+    out.join("\n")
+}
+
+/// Every `` `#1234` `` issue tag in the `### ` headings of one section, in order.
+fn heading_issues(section: &str) -> Vec<String> {
+    section
+        .lines()
+        .filter(|line| line.starts_with("### "))
+        .filter_map(|line| {
+            // A heading names its issue the way the file does everywhere else: ``(`#1639`)``.
+            let (open, _) = line.match_indices("(`#").next()?;
+            let rest = &line[open + 3..];
+            let (tag, _) = rest.split_once('`')?;
+            Some(tag.to_string())
+        })
+        .collect()
+}
+
+/// `#1706`: the newest release's sections are one per issue, and the shape numbers they name are
+/// one per step.
+///
+/// `[0.33.0]` carried `#1639` twice — a second heading for the same change, saying shape 25 where
+/// the first said 26 — and an intro that counted two issues and two shape bumps for a release with
+/// three of each. A duplicate is invisible to whoever writes it (they read the section they just
+/// added, not the one above) and obvious to whoever reads it a month later.
+#[test]
+fn the_newest_release_names_each_issue_and_each_shape_once() {
+    let changelog = read("CHANGELOG.md");
+    // The first `## ` heading with a version in it: `[Unreleased]` has none, so it is never this.
+    let newest = section(&changelog, "[0.");
+    let issues = heading_issues(&newest);
+    assert!(!issues.is_empty(), "the newest release has no sections");
+    let mut seen = issues.clone();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        issues.len(),
+        "one issue appears under two headings: {issues:?}"
+    );
+
+    // The shape steps: each `### ` section that moves the shape names the number it moved it to,
+    // and a release cannot take two different steps to the same number.
+    let shapes: Vec<u32> = newest
+        .lines()
+        .filter_map(|line| line.split_once("config shape goes to **"))
+        .filter_map(|(_, rest)| rest.split_once("**"))
+        .filter_map(|(number, _)| number.trim().parse().ok())
+        .collect();
+    assert!(!shapes.is_empty(), "no shape step in the newest release");
+    let mut steps = shapes.clone();
+    steps.sort();
+    steps.dedup();
+    assert_eq!(
+        steps.len(),
+        shapes.len(),
+        "two steps claim the same shape: {shapes:?}"
+    );
+    assert!(
+        shapes.contains(&eclipse_core::config::CONFIG_VERSION),
+        "the newest release never names the shape this build ships ({}), it names {shapes:?}",
+        eclipse_core::config::CONFIG_VERSION
+    );
+}
+
+/// `#1707`: the approvals bullet describes the card the page actually draws.
+///
+/// It promised a two-button approve/deny prompt and said a reload cancels a pending approval. The
+/// card has three answers (`#1607`) and a closed body does not touch the run (`#1601`), so a person
+/// who believed the bullet reloaded to cancel and got the same card back.
+#[test]
+fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
+    let user = read("docs/USER.md");
+    let start = user
+        .find("- **Approvals.**")
+        .expect("the dashboard's approvals bullet");
+    let end = user[start..]
+        .find("\n- **")
+        .map(|at| start + at)
+        .unwrap_or(user.len());
+    let bullet = &user[start..end];
+    assert!(
+        bullet.contains("allow_for_run"),
+        "the third answer has no field name in it: {bullet}"
+    );
+    assert!(
+        bullet.contains("**Allow `<tool>` for this run**"),
+        "the card's middle answer is not named: {bullet}"
+    );
+    assert!(
+        !bullet.contains("the pending approval is cancelled"),
+        "a reload still reads as a cancel: {bullet}"
+    );
+    assert!(
+        bullet.contains("does **not** cancel"),
+        "the bullet no longer says what a reload does: {bullet}"
+    );
+}
+
+/// `#1709`: the honest-state paragraph names no tag it cannot keep current.
+///
+/// It said release binaries stopped at `v0.30.0` while every tag up to `v0.33.0` had one. A number
+/// with a `v` in front of it in prose is a promise somebody has to remember to edit; the tag list
+/// is one command, and the paragraph now says that instead.
+#[test]
+fn the_honest_state_names_no_release_tag_it_cannot_keep() {
+    let user = read("docs/USER.md");
+    let honest = section(&user, "Honest state of the project");
+    assert!(
+        honest.contains("release binaries exist for every"),
+        "the release-binary sentence is gone: {honest}"
+    );
+    assert!(
+        !honest.contains("through `v"),
+        "the sentence caps the binaries at a tag again: {honest}"
+    );
+}
+
+/// `#1708`: what is next names this release, and does not re-list work that shipped.
+///
+/// The section still said `0.31.5 is released` and described `#1620`, `#1621` and `#1619` as
+/// upcoming while all three had shipped in `0.32.0` — a contributor reading the plan would have
+/// started work that was already merged.
+#[test]
+fn what_is_next_names_this_release_and_no_shipped_issue() {
+    let todo = read("docs/TODO.md");
+    let next = section(&todo, "What is next");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        next.contains(version),
+        "the plan names a release other than {version}: {next}"
+    );
+    for shipped in ["#1619", "#1620", "#1621"] {
+        let described = next
+            .lines()
+            .any(|line| line.starts_with("**") && line.contains(shipped));
+        assert!(
+            !described,
+            "`{shipped}` has a paragraph of its own in What is next, and it shipped: {next}"
+        );
+    }
+}

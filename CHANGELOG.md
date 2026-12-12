@@ -8,8 +8,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [0.33.0] — 2026-12-12
 
-A quiet release in size and not in behaviour: two issues that both exist because the interfaces
-were the one part of the product with no setting, and a config shape that moves twice. Every key
+A quiet release in size and not in behaviour: three issues that all exist because the interfaces
+were the one part of the product with no setting, and a config shape that moves three times, from
+**23** to **26**. Every key
 added here defaults to exactly what shipped before it, so an upgrade changes nothing on screen
 until the file asks.
 
@@ -26,7 +27,8 @@ names the tool, the grant and the reason — and says a retry cannot change it. 
 never granted and is dropped from the list with a sentence from `config check` rather than failing
 the file. A licence only exists if a **person** answered the card, so `execute_code = "allow"` and
 `/yolo` hand a script nothing, and `shell` gets its own line on the card. The bridge also bounds one
-execution at 1000 calls, because `max_identical_tool_calls` never sees a script.
+execution at 1000 calls, because `max_identical_tool_calls` never sees a script. The config shape
+goes to **25**.
 
 ### A dial for how much of a tool call a surface draws (`#1626`)
 
@@ -43,23 +45,6 @@ commentary. `full` never repeats an argument the call already draws as a block �
 written file — and `folded` still sends no arguments to Telegram at all (`#166` stands). There is no
 per-session key, unlike `/reasoning`: a call row is not something you ask to see mid-run, and a row
 already printed cannot be unprinted. The config shape goes to **26**.
-
-### One card per script execution, naming what it may call (`#1639`)
-
-A call from inside `execute_code` has nowhere to pause, so an `ask` tool met there was not asked
-about fifty times — it was **refused the first time**, and a composition that needed `shell` or
-`patch` could not be written at all. The fix is a bounded licence granted up front rather than a
-quieter gate: the execution asks **once**, and the card names the tools it may call, from
-`[tools] compose` (default: `read_file`, `search_files`, `shell`, `write_file`, `patch`, nested
-`execute_code`, `skill_view`, memory recall). Inside that grant a gated tool runs without asking
-again; outside it the call is refused, the script carries on, and the answer names the tool, the
-grant and the reason — and says a retry cannot change it. Two limits sit below the key: durable
-state (`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`, `delegate`, and
-`memory`'s write actions) is never granted and is dropped from the list with a sentence from
-`config check` rather than failing the file; and a licence only exists if a **person** answered the
-card, so `execute_code = "allow"` and `/yolo` hand a script nothing. `shell` gets its own line on
-the card. The bridge also bounds one execution at 1000 calls, because
-`max_identical_tool_calls` never sees a script. The config shape goes to **25**.
 
 ### A repeated call is stopped before it can spend the run (`#1632`)
 
