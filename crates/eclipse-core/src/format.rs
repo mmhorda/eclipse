@@ -77,7 +77,15 @@ pub enum Outcome {
     /// the model is told there is no formatter, so it stops expecting one to have run.
     Unsupported { ext: String },
     /// It was tried and did not succeed, so the bytes on disk are the model's own.
-    Failed { name: String, code: Option<i32> },
+    ///
+    /// `why` is what the program said about it (`#1652`): the first line of its stderr when it
+    /// exited non-zero, or the deadline it missed. `None` is "it never started" — the two used to
+    /// share `code: None` and both read "could not be run".
+    Failed {
+        name: String,
+        code: Option<i32>,
+        why: Option<String>,
+    },
     /// Something said not to run it, and the sentence says what — a denied shell, a recipe this
     /// run wrote, a `format` command with no `$FILE`.
     Skipped { why: String },
@@ -104,12 +112,15 @@ impl Outcome {
             Outcome::Failed {
                 name,
                 code: Some(code),
-            } => {
-                format!("({name} exited {code}; file left as written)")
-            }
-            Outcome::Failed { name, code: None } => {
-                format!("({name} could not be run; file left as written)")
-            }
+                why,
+            } => match why {
+                Some(why) => format!("({name} exited {code}: {why}; file left as written)"),
+                None => format!("({name} exited {code}; file left as written)"),
+            },
+            Outcome::Failed { name, code: None, why } => match why {
+                Some(why) => format!("({name} {why}; file left as written)"),
+                None => format!("({name} could not be run; file left as written)"),
+            },
             Outcome::Skipped { why } => format!("({why})"),
             Outcome::Off => return None,
         })
@@ -165,12 +176,7 @@ enum Needs {
 /// preference and it is the one it configured first; a command that exits non-zero falls through
 /// to the next entry, and the sentence names the one that failed.
 const BUILTINS: &[(&[&str], &[&str], &str, Needs)] = &[
-    (
-        &[".rs"],
-        &["rustfmt", "--edition", "2021", "$FILE"],
-        "rustfmt",
-        Needs::CargoToml,
-    ),
+    (&[".rs"], &["rustfmt", "--edition", EDITION, FILE], "rustfmt", Needs::CargoToml),
     (
         &[
             ".js", ".jsx", ".ts", ".tsx", ".json", ".css", ".scss", ".md", ".yaml", ".yml", ".html",
@@ -234,7 +240,7 @@ pub fn candidates(root: &Path, recipe: &verify::Recipe, path: &Path) -> Vec<Cand
         if !exts.contains(&ext.as_str()) || !met(*needs, root, path) {
             continue;
         }
-        if let Some(argv) = substitute(argv, path) {
+        if let Some(argv) = substitute(&with_edition(argv, root, path), path) {
             out.push(Candidate {
                 name: (*name).to_string(),
                 argv,
@@ -243,6 +249,73 @@ pub fn candidates(root: &Path, recipe: &verify::Recipe, path: &Path) -> Vec<Cand
         }
     }
     out
+}
+
+/// The literal that stands in for the edition the project builds with (`#1651`).
+const EDITION: &str = "$EDITION";
+
+/// The argv with `--edition $EDITION` resolved from the nearest `Cargo.toml`.
+///
+/// `--edition` on the command line is an override, not a default: it beats `rustfmt.toml` and, with
+/// `2021` written into the table, rejected every 2024-edition file this build was asked to format.
+/// The crate's own `[package] edition` — or the workspace's — is the answer. When a manifest names
+/// none, both arguments are dropped and `rustfmt.toml` (which can set one) decides.
+fn with_edition(argv: &[&str], root: &Path, path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(argv.len() + 1);
+    let mut resolved = false;
+    for arg in argv {
+        if *arg != EDITION {
+            out.push((*arg).to_string());
+            continue;
+        }
+        if resolved {
+            continue;
+        }
+        resolved = true;
+        match edition_of(root, path) {
+            Some(edition) => out.push(edition),
+            // Nothing to say: drop the `--edition` that precedes the placeholder.
+            None => {
+                if out.last().map(String::as_str) == Some("--edition") {
+                    out.pop();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `edition` the nearest manifest declares, as the string `rustfmt` expects.
+fn edition_of(root: &Path, path: &Path) -> Option<String> {
+    for dir in walk_up(path, root) {
+        let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let Ok(manifest) = text.parse::<toml::Value>() else {
+            continue;
+        };
+        let declared = manifest
+            .get("package")
+            .and_then(|package| package.get("edition"))
+            // A virtual manifest inherits it: `[workspace.package] edition = "2024"`.
+            .or_else(|| {
+                manifest
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("package"))
+                    .and_then(|package| package.get("edition"))
+            })
+            .and_then(toml::Value::as_str);
+        if let Some(edition) = declared {
+            return Some(edition.to_string());
+        }
+        // The nearest manifest is the answer even when it declares none: a member crate that
+        // inherits `edition.workspace = true` is the ordinary shape, and its own file is where the
+        // search stops.
+        if manifest.get("package").is_some() {
+            break;
+        }
+    }
+    None
 }
 
 /// The argv with every `$FILE` replaced by the file's absolute path.
@@ -332,21 +405,24 @@ const PRETTIER_CONFIGS: &[&str] = &[
 /// is somebody else's project, and a formatter chosen from outside the project the edit belongs to
 /// is a surprise, not a detection.
 fn walk_up(path: &Path, root: &Path) -> Vec<PathBuf> {
+    let Some(start) = path.parent() else {
+        return Vec::new();
+    };
+    // `#1653`: a file outside `root` (a scripts directory is the one way) resolves against its own
+    // directory and stops there. Walking up from it never met `root`, so the loop ran to `/` and
+    // could pick up a `Cargo.toml` or a `.prettierrc` belonging to an unrelated project above the
+    // workspace — the exact surprise this function exists to prevent.
+    if !path.starts_with(root) {
+        return vec![start.to_path_buf()];
+    }
     let mut dirs = Vec::new();
-    let mut dir = path.parent();
+    let mut dir = Some(start);
     while let Some(current) = dir {
         dirs.push(current.to_path_buf());
         if current == root {
             break;
         }
         dir = current.parent();
-    }
-    // A file outside `root` (a scripts directory is the one way) still resolves against its own
-    // neighbourhood rather than nothing at all.
-    if dirs.is_empty() {
-        if let Some(parent) = path.parent() {
-            dirs.push(parent.to_path_buf());
-        }
     }
     dirs
 }
@@ -377,9 +453,11 @@ pub async fn run(
     let mut failed: Option<Outcome> = None;
     for candidate in candidates {
         let mut cmd = tokio::process::Command::from(candidate.command(root, recipe));
+        // `#1652`: stderr is captured, not discarded — the reason a formatter refused the file is
+        // the one thing that lets a model fix it, and "exited 1" alone sends it guessing.
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let spawned = match cmd.spawn() {
             Ok(child) => child,
@@ -389,6 +467,7 @@ pub async fn run(
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
                     code: None,
+                    why: None,
                 });
                 continue;
             }
@@ -411,20 +490,46 @@ pub async fn run(
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
                     code: status.status.code(),
+                    why: stderr_reason(&status.stderr),
                 });
             }
-            // The timeout drops the child, and `kill_on_drop` is what makes that a kill.
+            // The timeout drops the child, and `kill_on_drop` is what makes that a kill. It ran and
+            // ran too long, which is a different sentence from "it never started".
             _ => {
                 let _ = tokio::fs::write(path, &before).await;
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
                     code: None,
+                    why: Some(format!(
+                        "did not finish within {}s",
+                        TIMEOUT.as_secs()
+                    )),
                 });
             }
         }
     }
     failed.unwrap_or(Outcome::Unsupported {
         ext: extension(path),
+    })
+}
+
+/// The reason a formatter gave, in one bounded line (`#1652`).
+///
+/// The first non-empty line of its stderr, capped: a type error, a parse error, "unknown option" —
+/// the sentence a model can act on. `None` when it said nothing, so the note stays "exited 1"
+/// rather than trailing a colon into nothing.
+fn stderr_reason(stderr: &[u8]) -> Option<String> {
+    const CAP: usize = 200;
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .to_string();
+    Some(if line.chars().count() > CAP {
+        format!("{}…", line.chars().take(CAP).collect::<String>())
+    } else {
+        line
     })
 }
 
@@ -630,8 +735,15 @@ impl Step {
         }
         let mut found = candidates(root, recipe, path);
         if !can_run_recipe {
+            // `#1649`: only a candidate that *came from* the project's `format` command needs the
+            // approval — the built-in table does not. Asking first and looking afterwards meant a
+            // file with no formatter at all (`.txt`, a `Makefile`, a `.rs` outside a Cargo project)
+            // was told "the project's `format` command needs an approval": a command the project
+            // may not declare, needing an approval nobody could grant, instead of the one answer
+            // the person can act on — there is no formatter for this file.
+            let needs_consent = found.iter().any(|candidate| candidate.from_recipe);
             found.retain(|candidate| !candidate.from_recipe);
-            if found.is_empty() {
+            if needs_consent && found.is_empty() {
                 return Outcome::Skipped {
                     why: "formatting skipped: the project's `format` command needs an approval an \
                           edit cannot ask for (`tools.shell` is ask)"
@@ -721,10 +833,9 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args[0], "--edition");
-        assert_eq!(args[1], "2021");
+        // `#1651`: no edition is claimed for a manifest that declares none — `rustfmt.toml` decides.
         assert_eq!(
-            args[2],
+            args[0],
             file.to_string_lossy(),
             "`$FILE` is replaced in place, as one argument: {args:?}"
         );
@@ -1083,7 +1194,9 @@ mod tests {
             outcome,
             Outcome::Failed {
                 name: "half.sh".to_string(),
-                code: Some(1)
+                code: Some(1),
+                // The script says nothing on stderr, so the note keeps its old shape.
+                why: None,
             }
         );
         assert_eq!(
@@ -1167,4 +1280,31 @@ mod tests {
         assert_eq!(Mode::default(), Mode::Auto);
         assert_eq!(Mode::Off.name(), "off");
     }
+    /// `#1649`: under the shipped `tools.shell = "ask"` an edit cannot ask for a shell command, so a
+    /// candidate that came from the project's `format` command is dropped. Asking that question
+    /// *first* and looking at the list afterwards meant a file with no formatter at all was told
+    /// "the project's `format` command needs an approval" — a command the project does not declare,
+    /// needing an approval nobody could grant, on every `.md` write.
+    #[tokio::test]
+    async fn a_file_with_no_formatter_at_all_is_unsupported_and_not_an_approval_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        let asking = Step::new(Mode::Auto, Consent::Ask, after_the_recipe());
+        let outcome = asking.apply(dir.path(), None, &file).await;
+        assert_eq!(
+            outcome,
+            Outcome::Unsupported {
+                ext: ".txt".to_string()
+            },
+            "there is no formatter for `.txt`, and no approval can conjure one"
+        );
+        assert_eq!(
+            outcome.note().as_deref(),
+            Some("(no formatter for .txt)"),
+            "the sentence the model can act on"
+        );
+    }
+
 }
