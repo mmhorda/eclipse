@@ -310,6 +310,97 @@ async fn a_server_that_cannot_spawn_is_named_once_and_never_retried() {
     registry.shutdown_all().await;
 }
 
+/// Kill the process the trace says was started.
+///
+/// This is the crash the registry never noticed: the child is gone, and the client's reader sees a
+/// closed pipe. `SIGKILL`, not `shutdown`, because the case that matters is the one where nothing
+/// got a chance to say goodbye. The fixture records the pid it started as, which is the only handle
+/// on the child a test has.
+fn kill_the_child(trace: &Path) {
+    let pid = std::fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value.get("event").and_then(serde_json::Value::as_str) == Some("start"))
+        .and_then(|value| {
+            value
+                .pointer("/extra/pid")
+                .and_then(serde_json::Value::as_i64)
+        })
+        .expect("the fixture traces the pid it started as");
+    let killed = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .status()
+        .expect("`kill` is on PATH on every box that runs this gate");
+    assert!(killed.success(), "the child would not die: {killed:?}");
+}
+
+/// `#1798`: `client_for` handed back the cached `Arc<Client>` without asking whether the server was
+/// still running, so after it exited every later edit in that root wrote into a closed channel,
+/// waited out its budget and read a silent `None` — the write verdict stopped for the session.
+#[tokio::test]
+async fn a_dead_server_is_replaced_by_the_next_edit() {
+    let Some(_) = python() else {
+        skipped("a_dead_server_is_replaced_by_the_next_edit");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let trace = tmp.path().join("trace.jsonl");
+    let root = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
+
+    let registry = Registry::new();
+    let cfg = LspConfig {
+        enabled: true,
+        ..LspConfig::default()
+    };
+    let spec = spec("fake", "answer", &trace, ".rs");
+
+    let dead = registry
+        .client_for(&cfg, &spec, &root)
+        .await
+        .expect("spawn");
+    assert!(dead.is_alive());
+
+    kill_the_child(&trace);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dead.is_alive() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !dead.is_alive(),
+        "the child was killed but the client still calls itself alive"
+    );
+
+    let alive = registry
+        .client_for(&cfg, &spec, &root)
+        .await
+        .expect("the next edit re-spawns");
+    assert!(alive.is_alive(), "the replacement is a running server");
+    assert!(
+        !Arc::ptr_eq(&alive, &dead),
+        "the registry handed back the dead client, so the next edit writes into a closed channel"
+    );
+    assert_eq!(
+        registry.clients().await.len(),
+        1,
+        "the dead key was left beside the replacement"
+    );
+    assert_eq!(
+        trace_events(&trace)
+            .iter()
+            .filter(|e| *e == "start")
+            .count(),
+        2,
+        "a second process was never started: {:?}",
+        trace_events(&trace)
+    );
+
+    registry.shutdown_all().await;
+}
+
 /// A spec whose command differs from [`spec`] only in its mode and name.
 fn spec_named(name: &str, mode: &str, trace: &Path, ext: &str) -> ServerSpec {
     let mut made = spec("placeholder", mode, trace, ext);
