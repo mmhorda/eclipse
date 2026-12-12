@@ -21,7 +21,7 @@
 //! polish that belongs in a commit of its own.
 
 use crate::ui::Style;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use eclipse_core::verify::{self, Options, Phase, Recipe, Verdict};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,11 +109,7 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             match verify::save(&root, &recipe) {
                 Ok(path) => Some(path),
                 Err(e) => {
-                    return refuse(
-                        &root,
-                        args.json,
-                        format!("could not write the recipe: {e}"),
-                    )
+                    return refuse(&root, args.json, format!("could not write the recipe: {e}"))
                 }
             }
         } else {

@@ -558,7 +558,7 @@ fn card_listing(commands: &[String]) -> Result<String, String> {
         return Err(
             "the recipe declares nothing to run, so there is nothing to approve and nothing was \
              run"
-                .to_string(),
+            .to_string(),
         );
     }
     let listing = commands.join("\n");
