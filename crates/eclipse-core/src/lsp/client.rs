@@ -376,7 +376,7 @@ impl Client {
                         // wait: whatever it has said so far is all there is.
                         client.stderr_tail().await,
                     ),
-                })
+                });
             }
             Err(other) => return Err(other),
         };
