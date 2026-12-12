@@ -113,3 +113,37 @@ fn the_newest_release_names_each_issue_and_each_shape_once() {
         eclipse_core::config::CONFIG_VERSION
     );
 }
+
+/// `#1707`: the approvals bullet describes the card the page actually draws.
+///
+/// It promised a two-button approve/deny prompt and said a reload cancels a pending approval. The
+/// card has three answers (`#1607`) and a closed body does not touch the run (`#1601`), so a person
+/// who believed the bullet reloaded to cancel and got the same card back.
+#[test]
+fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
+    let user = read("docs/USER.md");
+    let start = user
+        .find("- **Approvals.**")
+        .expect("the dashboard's approvals bullet");
+    let end = user[start..]
+        .find("\n- **")
+        .map(|at| start + at)
+        .unwrap_or(user.len());
+    let bullet = &user[start..end];
+    assert!(
+        bullet.contains("allow_for_run"),
+        "the third answer has no field name in it: {bullet}"
+    );
+    assert!(
+        bullet.contains("**Allow `<tool>` for this run**"),
+        "the card's middle answer is not named: {bullet}"
+    );
+    assert!(
+        !bullet.contains("the pending approval is cancelled"),
+        "a reload still reads as a cancel: {bullet}"
+    );
+    assert!(
+        bullet.contains("does **not** cancel"),
+        "the bullet no longer says what a reload does: {bullet}"
+    );
+}
