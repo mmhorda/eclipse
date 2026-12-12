@@ -142,9 +142,20 @@ impl Registry {
         };
         let _gate = self.gate.lock().await;
 
-        if let Some(client) = self.clients.lock().await.get(&key).cloned() {
-            self.touch(&key).await;
-            return Ok(client);
+        let cached = self.clients.lock().await.get(&key).cloned();
+        if let Some(client) = cached {
+            if client.is_alive() {
+                self.touch(&key).await;
+                return Ok(client);
+            }
+            // `#1798`: the server exited — a crash, a framing error, an OOM kill — and the channel
+            // every later edit would write through is closed. Keeping the key made those edits
+            // wait out their `publish_after` budget and read `None`, which is a write verdict that
+            // silently stops for the rest of the session. The dead client is *not* shut down here:
+            // its reader task and child are already gone, and another root may still hold the
+            // `Arc`. `clients` first, then `last_used`, never both at once (`reap_idle`'s order).
+            self.clients.lock().await.remove(&key);
+            self.last_used.lock().await.remove(&key);
         }
 
         // The broken set, before any spawn: this is what makes a missing binary cost one timeout
@@ -169,12 +180,17 @@ impl Registry {
         }
 
         // Another root of a server that accepts workspace folders: attach, never spawn a second
-        // copy. A worktree pair is the case that matters.
+        // copy. A worktree pair is the case that matters. A dead client is not a candidate: it
+        // would answer `attach_root` and hand back a key pointing at nothing (`#1798`).
         let attachable = {
             let clients = self.clients.lock().await;
             clients
                 .iter()
-                .find(|(k, client)| k.server == spec.name && client.supports_workspace_folders())
+                .find(|(k, client)| {
+                    k.server == spec.name
+                        && client.supports_workspace_folders()
+                        && client.is_alive()
+                })
                 .map(|(_, client)| Arc::clone(client))
         };
         if let Some(client) = attachable {

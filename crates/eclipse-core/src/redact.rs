@@ -193,8 +193,9 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
     if b[i] == b'-' {
         return private_key(b, i);
     }
-    // Most patterns start on a word edge, so `task-…` and `desk_…` do not begin `sk-`.
-    let word_edge = after_hit || i == 0 || !is_word(b[i - 1]);
+    // Most patterns start on a word edge, so `task-…` and `desk_…` do not begin `sk-`. A `%XX`
+    // escape is not part of a word even though its last byte is a hex digit (`#1786`).
+    let word_edge = after_hit || i == 0 || !is_word(b[i - 1]) || escape_ending_at(b, i).is_some();
     let found = if word_edge {
         prefixed_token(b, i)
             .or_else(|| url_password(b, i))
@@ -220,6 +221,41 @@ fn is_ident(c: u8) -> bool {
 
 fn is_b64url(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// The byte a `%XX` escape ending exactly at `k` spells, and where that escape starts.
+///
+/// `#1786`: a header that survived a URL encode spells its space `%20`, so the byte in front of the
+/// scheme word is the `0` of an escape. Read as a letter or digit it hides the scheme from every
+/// matcher behind `word_edge` — and the header gate, walking back, stops on it instead of crossing
+/// it. An escape is a delimiter, not part of a word.
+fn escape_ending_at(b: &[u8], k: usize) -> Option<(usize, u8)> {
+    if k < 3 || b[k - 3] != b'%' {
+        return None;
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|digit| digit as u8);
+    Some((k - 3, hex(b[k - 2])? * 16 + hex(b[k - 1])?))
+}
+
+/// The gap between a scheme and its colon, or a colon and its name, walked backwards.
+///
+/// Whitespace, one quote and one escape on either side of the colon; the `\r\n` of a header a client
+/// folded; and the `%20`, `%09`, `%0d`, `%0a` a URL encode leaves where one of those bytes was
+/// (`#1786`). Nothing else is stepped over, which is what keeps `Bearer of this letter` a phrase
+/// rather than a credential.
+fn between_back(b: &[u8], mut k: usize) -> usize {
+    const PLAIN: &[u8] = b" \t\"'\\\r\n";
+    loop {
+        let escaped = escape_ending_at(b, k)
+            .is_some_and(|(_, byte)| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+        if escaped {
+            k -= 3;
+        } else if k > 0 && PLAIN.contains(&b[k - 1]) {
+            k -= 1;
+        } else {
+            return k;
+        }
+    }
 }
 
 /// End of the run of bytes at `from` that satisfy `pred`.
@@ -369,19 +405,13 @@ fn bearer(b: &[u8], i: usize) -> Option<Hit> {
 /// quotes and escapes that can stand between them (`\"Authorization\": \"Bearer …` inside a JSON
 /// string is the same header) and then over the name is what tells the two apart.
 fn after_authorization(b: &[u8], i: usize) -> bool {
-    // The gap the scheme word followed, plus one quote and one escape on either side of the colon.
-    const BETWEEN: &[u8] = b" \t\"'\\";
-    let mut k = i;
-    while k > 0 && BETWEEN.contains(&b[k - 1]) {
-        k -= 1;
-    }
+    // The gap the scheme word followed, plus one quote and one escape on either side of the colon —
+    // and a fold or a `%20`/`%09`/`%0d`/`%0a` where one of those bytes would have been (`#1786`).
+    let k = between_back(b, i);
     if !(k > 0 && matches!(b[k - 1], b':' | b'=')) {
         return false;
     }
-    let mut k = k - 1;
-    while k > 0 && BETWEEN.contains(&b[k - 1]) {
-        k -= 1;
-    }
+    let k = between_back(b, k - 1);
     const NAME: &[u8] = b"authorization";
     if k < NAME.len() {
         return false;
@@ -923,6 +953,40 @@ mod tests {
         );
         // Without a header in front the old guard stands: `Basic` opens a sentence too.
         passes("Basic authentication is not the same as bearer");
+    }
+
+    /// `#1786`: the space between the colon and the scheme survived a URL encode as `%20`, so the
+    /// byte in front of `Bearer` is `0` — which `is_word` calls a letter or digit — and the scheme
+    /// was never tried; the header walk could not cross the escape either. The credential went out
+    /// in the clear while the module promised the header is what makes it one.
+    #[test]
+    fn a_percent_encoded_authorization_header_still_carries_its_credential() {
+        fires(
+            "Authorization:%20Bearer abcdef0123456789",
+            "Authorization:%20Bearer [redacted:bearer-token]",
+        );
+        // The same escape in front of a `Basic` blob too short for the headerless floor.
+        fires(
+            "Authorization:%20Basic dXNlcjpwYXNz",
+            "Authorization:%20Basic [redacted:basic-credential]",
+        );
+    }
+
+    /// `#1786`: a client that wrapped its request folded the header after the colon. The `\r\n` is
+    /// the same colon for the purpose of the gate; without it the floor fell back to sixteen
+    /// characters and `varied` was required again, so a short or all-lowercase token went out
+    /// unredacted — a 12-character `Basic` blob among them.
+    #[test]
+    fn a_folded_authorization_header_is_read_as_one_header() {
+        fires(
+            "Authorization: \r\n Basic dXNlcjpwYXNz",
+            "Authorization: \r\n Basic [redacted:basic-credential]",
+        );
+        // No digit and no mixed case: only the header can say this run of characters is a key.
+        fires(
+            "Authorization: \r\n Bearer abcdefghijkl",
+            "Authorization: \r\n Bearer [redacted:bearer-token]",
+        );
     }
 
     // JWT -------------------------------------------------------------------------------------
