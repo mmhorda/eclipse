@@ -8755,13 +8755,16 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                         (hub, seq + 1, pending, told),
                     ));
                 }
-                // Registered before the ring is read — and on a clone, so the registration outlives
-                // the borrow while the state moves on. A frame pushed between the read and the wait
-                // wakes this reader, instead of being missed until the run says something else.
-                let waiter = {
-                    let hub = hub.clone();
-                    async move { hub.changed().await }
-                };
+                // `#1673`: registered before the ring is read, and *actually* registered: an async
+                // block does nothing until it is polled, and `Notify::notified` takes its place in
+                // the queue on the first poll — so awaiting one only after `hub.after` missed a
+                // frame pushed in that window, and hung for ever if that frame was the finish.
+                // `enable` makes the registration happen here, and answers whether a wakeup was
+                // already pending (which the ring read will see anyway). Its own handle, so the
+                // registration does not keep `hub` from moving into the state below.
+                let waker_hub = hub.clone();
+                let mut waiter = Box::pin(waker_hub.notified());
+                let woken = waiter.as_mut().enable();
                 let read = hub.after(next, REPLAY_BATCH);
                 if !told && read.evicted_through >= next && read.evicted_through > 0 {
                     // The oldest frames of a very long run are gone. Say so rather than paint a
@@ -8790,7 +8793,11 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                 if read.finished {
                     return None;
                 }
-                waiter.await;
+                // A wakeup that was already pending is a frame the read above has just handed over,
+                // so waiting for the next one would be the hang this replaced.
+                if !woken {
+                    waiter.as_mut().await;
+                }
             }
         },
     );
@@ -14143,6 +14150,32 @@ mod tests {
         assert!(csp.contains("script-src 'self' 'unsafe-inline';"), "{csp}");
         assert!(!csp.contains("https:"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    /// `#1673`/`#1674`: an unattended run is stopped once its grace has run out, and a run whose page
+    /// comes back is not. The clock is driven here instead of slept, so the test costs nothing.
+    #[test]
+    fn an_unattended_run_is_stopped_when_its_grace_runs_out() {
+        let t0 = Instant::now();
+        let mut unread = Unread::new();
+        assert!(
+            !unread.expired(0, t0),
+            "the first tick is when the clock starts"
+        );
+        let half = t0 + UNREAD_GRACE / 2;
+        assert!(!unread.expired(0, half));
+        assert!(
+            !unread.expired(1, half),
+            "a page that came back clears the clock"
+        );
+        assert!(
+            !unread.expired(0, half),
+            "and it starts again from the return"
+        );
+        assert!(
+            unread.expired(0, half + UNREAD_GRACE),
+            "no page for the whole grace: the run is stopped like the button stops it"
+        );
     }
 
     #[tokio::test]
