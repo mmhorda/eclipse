@@ -3881,21 +3881,26 @@ async fn deliver_press(
 }
 
 /// The conversation this chat is on, as the store holds it right now — `None` when it has none
-/// (`#1507`).
+/// (`#1507`, `#1672`).
 ///
-/// Read, never created. `lane_session` answers the same question by *minting* the bot's row when
-/// the bot has none, so asking it "is there anything to file?" answered "yes" on a chat that had
-/// never spoken — and `/new` asked a person to confirm filing a row it had just created. The
-/// pointer rule is `lane_session`'s: a pointer at a filed or deleted row is not followed.
+/// Read, never created. `lane_session` answers the same question by *minting* a row, so asking it
+/// "is there anything to file?" answered "yes" on a chat that had never spoken — and `/new` asked
+/// a person to confirm filing a row it had just created. The pointer rule is `lane_session`'s: a
+/// pointer at a filed or deleted row is not followed.
+///
+/// Since `#1672` the answer hangs on the pointer alone. It used to fall back to
+/// `bot_conversation(bot)`, the bot's newest row, which was right when a bot had one conversation
+/// and is a guess at someone else's once several chats have their own: `/new` in a chat that never
+/// spoke filed the row another chat was talking in, and the card it drew named a transcript this
+/// chat had never seen.
 fn lane_row(state: &Shared, bot: &str, chat: i64) -> Option<eclipse_core::session::SessionInfo> {
-    let rows = state.store.list_all_with_archived().ok()?;
-    match state.store.lane_pointer(bot, chat).ok().flatten() {
-        Some(id) => rows.into_iter().find(|row| row.id == id && !row.archived),
-        None => {
-            let own = state.store.bot_conversation(bot).ok().flatten()?;
-            rows.into_iter().find(|row| row.id == own)
-        }
-    }
+    let id = state.store.lane_pointer(bot, chat).ok().flatten()?;
+    state
+        .store
+        .list_all_with_archived()
+        .ok()?
+        .into_iter()
+        .find(|row| row.id == id && !row.archived)
 }
 
 /// Whether this chat is still on `id` — the row a card was drawn for (`#1503`).
@@ -3966,10 +3971,10 @@ async fn lane_command(
         // lose work. No card: nothing is about to be filed, so there is nothing to confirm.
         Parsed::Run(command, arg) if command.name == "/new" => {
             // `#1507`: the lookup that guards "nothing to file" must not be the one that creates
-            // the row it tests — `lane_session` falls back to `bot_session`, which INSERTs. A row
-            // with no messages is not a conversation yet either (the rule `/resume`'s list
-            // applies), so a chat that has never spoken gets the promise instead of a card asking
-            // it to confirm filing an empty row, which the ✅ then archived.
+            // the row it tests — `lane_session` mints a row and points at it (`#1672`). A row with
+            // no messages is not a conversation yet either (the rule `/resume`'s list applies), so
+            // a chat that has never spoken gets the promise instead of a card asking it to confirm
+            // filing an empty row, which the ✅ then archived.
             // `#1668`: the pointer is what has to be inspected, and the filter below cannot see it.
             // `lane_row` answers `None` for a filed or deleted row and the filter drops an empty
             // one, so a pointer at a conversation that is gone, filed, or another bot's with
@@ -7139,7 +7144,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
-        let before = st.store.bot_session("nox").unwrap();
+        // `#1672`: a chat is on a conversation because its pointer says so — that is what adoption
+        // of the bot's own row looks like from here, and it is the row `/new` files. The chat these
+        // stubbed updates come from is 42.
+        let before = st.store.lane_session("nox", 42).unwrap();
         // `#1507`: a row with no messages is not a conversation to file — the card asks about a
         // transcript, so the fixture needs one.
         st.store
@@ -8701,6 +8709,37 @@ mod tests {
         forget_grants("nox", 91);
     }
 
+    /// `#1672`: a chat that has never spoken has nothing to file. `/new` on it used to reach
+    /// `bot_conversation(bot)` — the bot's newest row — so one chat's `/new` could file the
+    /// conversation another chat was still talking in, under a card that named a transcript this
+    /// chat had never seen.
+    #[tokio::test]
+    async fn a_chat_that_never_spoke_files_nothing_of_another_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+
+        // The DM is talking; the group has never said a word.
+        let talking = st.store.lane_session("nox", 42).unwrap();
+        st.store
+            .append(&talking, &Message::user("in the dm"))
+            .unwrap();
+
+        let answer = lane_command(st.clone(), "nox", -1001, "/new").await;
+        let Some(LaneAnswer::Text(said)) = answer else {
+            panic!("`/new` on a chat with no conversation drew a card");
+        };
+        assert!(
+            said.starts_with("a new session starts"),
+            "a chat with nothing of its own was asked to file something: {said}"
+        );
+        assert_eq!(
+            st.store.bot_conversation("nox").unwrap(),
+            Some(talking),
+            "another chat's conversation was filed"
+        );
+    }
+
     /// `#1503`: a `/new` card names the row it was drawn for, and a press is only about that row.
     /// `/resume` between the card and the ✅ neither invalidates the card nor takes its slot, so the
     /// press used to archive a row nobody was looking at — and drop the grants of the row the chat
@@ -8715,6 +8754,8 @@ mod tests {
         st.store
             .append(&drawn, &Message::user("what the card is about"))
             .unwrap();
+        // `#1672`: this chat is on the row the card is about, which is what `/new` files.
+        st.store.point_lane("nox", 42, &drawn).unwrap();
         let elsewhere = st.store.new_id();
         st.store
             .append(&elsewhere, &Message::user("where the chat moves"))

@@ -4461,8 +4461,9 @@ secret. If `token_env` is omitted or its variable is unset, the gateway skips th
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
 
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses the conversation this
-chat is pointed at — its own `origin = "bot:<name>"` row until `/resume` moves it — the same
-transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
+chat is pointed at — its own `origin = "bot:<name>"` row, adopted from the conversation the bot
+already had the first time this chat speaks and minted fresh after that, moved only by `/resume` —
+the same transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
 `eclipse sessions list`, badged `[bot · <name>]`. The badge is provenance, not ownership: open one
 of those rows in the dashboard and the dashboard's agent answers it.
 
@@ -4496,8 +4497,8 @@ leaves a reason behind.
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
 `/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive`, `/resume` —
-and acted on the conversation this chat is pointed at (the bot's own `bot:<name>` one until
-something moves it). The line never reaches the model, so nothing
+and acted on the conversation this chat is pointed at (a `bot:<name>` row of this chat's own until
+`/resume` moves it). The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
 and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
 that names the conversation it would file and offers `✅ Start a new session` / `⛔ Cancel` on one
@@ -4517,7 +4518,10 @@ message continues that transcript instead of the bot's own. `<n>` counts the lis
 *shown* — a transcript written in between cannot renumber the choice you already made — and
 `/resume` with no argument draws that list again if it is not to hand. The pointer is written down (it
 survives a restart) and it is per conversation, which is the key the standing grants already use:
-a DM and a group with the same bot keep their own, so moving one never moves the other. A
+a DM and a group with the same bot keep their own conversation and their own grants, so moving one
+never moves the other and neither can read the other's history. A chat that has never spoken is on
+nothing yet: its first message takes the bot's existing conversation if no other chat is on it —
+so an install with one chat keeps the transcript it was reading — and opens a new row otherwise. A
 conversation you filed with `/new` is reachable by id, and resuming it puts it back in the list.
 `/id` answers the session this chat is on. `/new` pointed at somebody else's conversation is
 honest about it: the pointer is dropped, the transcript is left exactly as it was, and nothing is
