@@ -1307,4 +1307,59 @@ mod tests {
         );
     }
 
+    /// `#1651`: `--edition` on the command line is an *override*; `2021` written into the table beat
+    /// `rustfmt.toml` and rejected every 2024-edition file. A manifest that declares an edition is
+    /// the answer.
+    #[test]
+    fn rustfmt_is_told_the_edition_the_manifest_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let file = src.join("lib.rs");
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        let candidate = resolve(dir.path(), &recipe(None), &file).expect("a Cargo.toml above it");
+        let argv: Vec<String> = candidate
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--edition".to_string(),
+                "2024".to_string(),
+                file.to_string_lossy().into_owned(),
+            ],
+            "the crate's own edition, not a number baked into this table"
+        );
+    }
+
+    /// `#1651`, the other half: a manifest that names no edition (the fixture `project()` writes)
+    /// leaves the choice to `rustfmt.toml`, which can set one — so the two arguments are dropped
+    /// rather than defaulted to a guess.
+    #[test]
+    fn a_manifest_with_no_edition_leaves_the_choice_to_rustfmt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        project(dir.path());
+        let file = src.join("lib.rs");
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        let candidate = resolve(dir.path(), &recipe(None), &file).expect("a Cargo.toml above it");
+        let argv: Vec<String> = candidate
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv.iter().any(|arg| arg == "--edition"),
+            "no edition was declared, so none is claimed: {argv:?}"
+        );
+    }
+
 }
