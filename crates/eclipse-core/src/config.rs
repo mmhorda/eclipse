@@ -3727,11 +3727,16 @@ impl Where {
     /// is that file and nothing else (`#1044`), so a base that is not the default path was named
     /// by hand, and only a profile session on the default base writes the overlay.
     pub fn write_target(&self, env: EnvFn) -> Option<PathBuf> {
-        let base = self.config.as_deref()?;
+        // `#1705`: `self.config` is the base file this process *read*, so a `--profile` session
+        // started before anyone created `~/.eclipse/config.toml` has `None` here. The overlay path
+        // (`profiles/<name>/config.toml`) needs only `home`, and `explicit_base` already answers
+        // `false` without a base — so the `?` made `/set` report "no target" for a write it could
+        // have made, until someone created the base by hand.
+        let base = self.config.as_deref();
         write_target(
             self.home.as_deref(),
-            self.explicit_base(env).then_some(base),
-            Some(base),
+            if self.explicit_base(env) { base } else { None },
+            base,
             self.profile.as_deref(),
         )
     }
@@ -10328,5 +10333,34 @@ mod audit_867 {
             cfg.global_context_dir(&env),
             Some(std::path::PathBuf::from("/etc/e"))
         );
+    }
+
+    /// `#1705`: `Where::config` is the base file this process *read*. A `--profile` session that
+    /// started before `~/.eclipse/config.toml` existed has `None` there — and `/set` still has a
+    /// file to write, because the overlay path needs only `home`. The `?` on the base made `/set`
+    /// answer "no write target" for a write it could have made.
+    #[test]
+    fn a_profile_with_no_base_file_still_has_a_write_target() {
+        let profiled = Where {
+            profile: Some("work".into()),
+            config: None,
+            overlay: None,
+            home: Some(std::path::PathBuf::from("/home/x/.eclipse")),
+            sessions: None,
+        };
+        assert_eq!(
+            profiled.write_target(&|_| None),
+            Some(std::path::PathBuf::from(
+                "/home/x/.eclipse/profiles/work/config.toml"
+            )),
+            "the overlay is resolved from `home` alone"
+        );
+        // The default profile has no overlay: with no base file read there is nowhere to write,
+        // and that answer has to stay `None` rather than inventing a path.
+        let plain = Where {
+            profile: None,
+            ..profiled
+        };
+        assert_eq!(plain.write_target(&|_| None), None);
     }
 }

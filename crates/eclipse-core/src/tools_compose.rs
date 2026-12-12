@@ -36,10 +36,14 @@ use serde_json::Value;
 /// durable state outside the workspace or outlives the run does not. `speak` and `transcribe` are
 /// here because they reach a device and a service rather than a file; `question` because the gate
 /// it opens has nobody to answer it from inside a script; `delegate` because a child agent writes a
-/// session row and spends tokens, which one card at the execution cannot price.
+/// session row and spends tokens, which one card at the execution cannot price; `flares` because it
+/// writes `flare_jobs` rows and, with `write: true`, hands every child `write_file`/`patch` at
+/// `Allow` — the same boundary `delegate` sits behind, and the `#1639` decision names "anything else
+/// that writes outside the workspace or outlives the run".
 pub const DURABLE: &[&str] = &[
     "cronjob_manage",
     "delegate",
+    "flares",
     "question",
     "skill_manage",
     "speak",
@@ -62,7 +66,6 @@ pub const COMPOSABLE: &[&str] = &[
     "diagnostics",
     "execute_code",
     "fetch",
-    "flares",
     "memory",
     "patch",
     "plan",
@@ -282,6 +285,27 @@ mod tests {
             card.lines().any(|line| line.starts_with("shell: yes")),
             "shell is called out on its own line: {card}"
         );
+    }
+
+    /// `#1644`: `flares` sits on the durable side of the boundary, not the composable one. It writes
+    /// `flare_jobs` rows and, with `write: true`, hands each child `write_file`/`patch` at `Allow` —
+    /// the same reason `delegate` is there, and the reason a card at one execution cannot stand for
+    /// it. `COMPOSABLE` is the vocabulary a config may ask for, so a name in both lists would be
+    /// grantable through the durable check's blind side.
+    #[test]
+    fn flares_is_durable_and_not_on_the_composable_vocabulary() {
+        assert!(
+            DURABLE.contains(&"flares"),
+            "a flare outlives the run it was started from"
+        );
+        assert!(
+            !COMPOSABLE.contains(&"flares"),
+            "a name in the composable list is what `[tools] compose` can grant"
+        );
+        let (compose, dropped) = Compose::resolve(&["flares".to_string()]);
+        assert!(names(&compose).is_empty(), "{:?}", names(&compose));
+        assert_eq!(dropped.len(), 1);
+        assert!(dropped[0].why.contains("durable state"), "{:?}", dropped[0]);
     }
 
     /// `#1639` decision 2: a durable name in the config is dropped, reported, and the rest of the

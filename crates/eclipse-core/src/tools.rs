@@ -1512,7 +1512,7 @@ static EDIT_LOCKS: std::sync::LazyLock<
 
 /// Take the edit lock for `path`; hold the guard across the read-modify-write.
 pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = edit_lock_key(path);
     let lock = {
         // A panic while the table was locked is not a reason to refuse every later edit: nothing
         // in it can be left half-built (an entry is one `Arc`).
@@ -1523,6 +1523,35 @@ pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<(
             .clone()
     };
     lock.lock_owned().await
+}
+
+/// The key one path's edit lock is held under (`#1647`).
+///
+/// `canonicalize` is the identity of a file that exists, and nothing at all for one that does not —
+/// and the raw path it fell back to was a *different* key for the same new file reached through a
+/// symlinked directory, so `link_dir/new.rs` and `real_dir/new.rs` took two locks and two edits
+/// could interleave. The deepest ancestor that exists is the part with an identity; the missing
+/// tail is appended to it.
+fn edit_lock_key(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut tail: Vec<std::ffi::OsString> = path.file_name().map(Into::into).into_iter().collect();
+    let mut at = path.parent();
+    while let Some(dir) = at {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            let mut key = real;
+            for part in tail.iter().rev() {
+                key.push(part);
+            }
+            return key;
+        }
+        if let Some(name) = dir.file_name() {
+            tail.push(name.to_os_string());
+        }
+        at = dir.parent();
+    }
+    path.to_path_buf()
 }
 
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
@@ -2060,15 +2089,17 @@ pub(crate) fn path_facts_from_literals(root: &Path, code: &str) -> Vec<String> {
     let roots = [root.to_path_buf()];
     let mut out: Vec<String> = Vec::new();
     for (_, path) in crate::judge::literal_paths(code) {
-        // A file has an extension; a directory is there or it is not. `"/v1/models"` is neither,
-        // which is how a URL stops being a place on this disk.
+        // `#1646`: the extension test was there to drop a URL path (`"/v1/models"`), and it took
+        // every extensionless file with it — `/etc/passwd` and `~/.ssh/id_rsa` are places on this
+        // disk and were missing from the page of the program that names them. A literal is kept
+        // when its last segment is named like a file *or* when it is on disk.
         let named = path.rsplit('/').next().unwrap_or_default().contains('.');
         let target = if Path::new(&path).is_absolute() {
             PathBuf::from(&path)
         } else {
             root.join(&path)
         };
-        if !named && !target.is_dir() {
+        if !named && !literal_on_disk(&target, &path) {
             continue;
         }
         let fact = path_fact(&roots, &path);
@@ -2081,6 +2112,22 @@ pub(crate) fn path_facts_from_literals(root: &Path, code: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether a program's literal names something on this disk (`#1646`).
+///
+/// `~` is read as the home it means: the gate is about what the program will touch, and
+/// `~/.ssh/id_rsa` touches it whether or not the workspace has a `~` directory. `symlink_metadata`
+/// rather than `exists`, so a dangling link — a row this disk really has — is not lost (`#1692`).
+fn literal_on_disk(target: &Path, literal: &str) -> bool {
+    let resolved = match literal.strip_prefix("~/") {
+        Some(rest) => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => return false,
+        },
+        None => target.to_path_buf(),
+    };
+    resolved.symlink_metadata().is_ok()
 }
 
 /// The fact for a tool's own `path` argument, against the one root that tool writes through.
@@ -3276,10 +3323,12 @@ impl Tool for Fetch {
         } else {
             ""
         };
-        Ok(format!(
-            "status: {status}\n{location}{note}{}{marker}",
-            truncate(text, self.max_bytes)
-        ))
+        // `#1648`: the body was bounded by `limit` above and is *not* cut again here. Cutting it in
+        // the tool ran before the outcome hook's redaction, so a secret straddling the cap was cut
+        // in half before any length-bounded pattern could see it, and the `status` line then put
+        // the result back over the cap. The runtime caps what the model reads, after redaction
+        // (`#414`).
+        Ok(format!("status: {status}\n{location}{note}{text}{marker}"))
     }
 }
 
@@ -4254,6 +4303,31 @@ mod tests {
         // page at all.
         assert!(path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty());
         assert!(path_facts_from_literals(dir.path(), "print(len(items))").is_empty());
+    }
+
+    /// `#1646`: an extension is not what makes a path a place. The extension test was there to drop
+    /// a URL (`/v1/models`); it also dropped every extensionless file, so `/etc/passwd` and a
+    /// `./Makefile` never appeared on the page of the program that names them.
+    #[test]
+    fn a_program_that_names_an_extensionless_file_is_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "all:\n").unwrap();
+        let code = "open('Makefile').read(); open('./Makefile').read(); \
+                    print(open('/etc/passwd').read())";
+        let facts = path_facts_from_literals(dir.path(), code);
+        assert!(
+            facts.iter().any(|f| f.contains("Makefile")),
+            "a file with no extension is still a file: {facts:?}"
+        );
+        assert!(
+            facts.iter().any(|f| f.contains("/etc/passwd")),
+            "and one outside the workspace is exactly what the page is for: {facts:?}"
+        );
+        // The URL stays off it: no extension, and nothing on this disk by that name.
+        assert!(
+            path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty(),
+            "/v1/models is a URL, not a place"
+        );
     }
 
     /// `#1348`: a path a turn was handed is readable, and the same path is not writable.
@@ -5826,6 +5900,36 @@ mod tests {
     const PAGE: &str = "<!doctype html><html><head><title>T</title><script>evil()</script></head>\
         <body><h1>Hello</h1><p>one &amp; two</p></body></html>";
 
+    /// `#1648`: the tool bounds its *read*, not its answer. Cutting the text here ran before the
+    /// outcome hook's redaction, so a secret straddling the cap was halved before any length-bounded
+    /// pattern could see it, and the `status` line then put the result back over the cap. An HTML
+    /// page is where text can be longer than the cap with the read still inside it.
+    #[tokio::test]
+    async fn fetch_does_not_cut_its_answer_before_the_runtime_can() {
+        let long = "y".repeat(6000);
+        let body: &'static str = Box::leak(
+            format!("<!doctype html><html><body><p>{long}</p></body></html>").into_boxed_str(),
+        );
+        let out = fetch_from_mock(
+            "content-type: text/html\r\n",
+            body,
+            FetchHtml::Text,
+            json!({}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !out.output.contains("[response body truncated]"),
+            "the read was bounded, so the answer is not cut: {}",
+            &out.output[..80.min(out.output.len())]
+        );
+        assert!(
+            out.output.len() > 4096,
+            "the answer is longer than the cap here, and the runtime caps it after redaction: {}",
+            out.output.len()
+        );
+    }
+
     #[tokio::test]
     async fn fetch_converts_html_to_text_by_default() {
         let out = fetch_from_mock(
@@ -6025,6 +6129,37 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "#!/bin/sh\necho two\n"
         );
+    }
+
+    /// `#1647`: one file, one lock. A file that does not exist yet has no canonical form, and the raw
+    /// path it fell back to made `link_dir/new.rs` and `real_dir/new.rs` two different keys — two
+    /// edits of one file ran at once. The deepest existing ancestor is the key's identity.
+    #[tokio::test]
+    async fn a_new_file_reached_through_a_link_takes_the_same_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let through = dir.path().join("link").join("new.rs");
+        let directly = real.join("new.rs");
+        let held = lock_for_edit(&through).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                lock_for_edit(&directly)
+            )
+            .await
+            .is_err(),
+            "the same file, reached two ways, is one lock"
+        );
+        drop(held);
+        // And a different file is a different lock, so the table is not one global mutex.
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            lock_for_edit(&real.join("other.rs"))
+        )
+        .await
+        .is_ok());
     }
 
     /// The other half of `#374`: editing through a symlink used to replace the *link* with a regular
