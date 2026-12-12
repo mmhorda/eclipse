@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.2] — 2026-12-12
+
+A repair of what 0.35.0 shipped, and the gap was invisible rather than loud: the five `browser_*`
+tools spoke Chrome's DevTools protocol, so the browser this install actually runs — camoufox, a
+Firefox build with `-juggler-pipe` and no DevTools port — answered `404 Cannot GET /json/version`
+and handed the model the body. A repair only: the config shape does not move, and this build ships
+**27** — no key is added, renamed or removed, so nothing here needs a migration.
+
+### The browser drives a camoufox container as well as a DevTools one (`#1749`)
+
+The transport is discovered rather than declared. `/json/version` answering with a debugging socket
+is CDP, `/health` answering `engine: camoufox` is the container, and the second speaks an HTTP API
+of its own — `POST /tabs/{tab}/navigate`, `/click`, `/type`, `/evaluate`, `GET /screenshot` — driven
+from `crates/eclipse-core/src/tools_browser/camofox.rs`. There is no `backend` key, because the
+address already names one browser and a second way to say it is a way to be wrong. `read` and
+`describe` run the *same* scripts on both transports, so a CSS selector and `format: "html"` mean
+what they meant before, and `click`/`type` go through the container's own endpoints because those
+are trusted Playwright input events. A container whose browser is stopped is started by the first
+call that wanted it, while `eclipse config check` only reports — and it now names the backend it
+found. An endpoint that speaks neither protocol answers with one sentence naming both, each probe
+cut to its first clause, instead of a 404 dump. Proved against the live container as well as the
+fakes: `ECLIPSE_LIVE_BROWSER=http://127.0.0.1:9377 cargo test -p eclipse-core --lib live_ --
+--ignored` drives probe, navigate, read, screenshot and a refused selector end to end, and it found
+what the fakes could not — `POST /tabs` refuses `url = "about:blank"`, so the tab is created with no
+`url` at all.
+
 ## [0.35.1] — 2026-12-12
 
 A repair, not a feature: the loop guard's first shape (`#1632`) counts one kind of loop and a
