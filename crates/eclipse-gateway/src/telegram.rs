@@ -838,7 +838,12 @@ fn run_lane_thread(
                         match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
                             // `#1487`: a command the table answered is a finished turn too.
                             Some(answer) => {
-                                reactor.set(Stage::Done).await;
+                                // `#1667`: the answer does not wait for a reaction. `set` holds
+                                // `shown` across the Bot API call, so a slow or throttled
+                                // `setMessageReaction` delayed every `/model`, `/help` and `/stop`
+                                // by up to `REACT_TIMEOUT` — `run_bot_turn` has painted its last
+                                // stage with `finish` since `#1505` for exactly this reason.
+                                reactor.finish(Stage::Done);
                                 Ok(answer)
                             }
                             // The turn paints its own outcome: it is the only frame that knows a
@@ -6769,6 +6774,36 @@ mod tests {
             2,
             "the closing mark still lands, it just lands last: {marks:?}"
         );
+    }
+
+    /// `#1667`: a slash command's answer does not wait for its closing mark. The command is
+    /// answered by the table, so `run_lane_thread` paints 🔥 itself — and awaited it under the
+    /// reactor's mutex, which put `/model`, `/help` and `/stop` behind a throttled or slow
+    /// `setMessageReaction` for as long as that call's clock allows.
+    ///
+    /// The bound is the proof: the stub holds the closing mark until the test lets go, so the
+    /// answer either arrives while the mark is still in flight or it arrives when that call gives
+    /// up on its own clock. `send_timeout` is 2 s in these timings, and the waiting version is
+    /// measured at ~2.1 s; a pass is measured at ~0.05 s.
+    #[tokio::test]
+    async fn a_command_does_not_wait_for_its_closing_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(330, "/help", None)])]).await;
+        let held = tg.hold_closing_mark();
+        let started = tokio::time::Instant::now();
+        let adapters = spawn_test_lane(st, &tg, &["nox"]);
+
+        let sent = wait_for_sends(&tg, 1).await;
+        let took = started.elapsed();
+        assert!(!sent.is_empty(), "the command's answer never arrived");
+        assert!(
+            took < Duration::from_secs(1),
+            "the command's answer waited {took:?} on a closing mark the stub was still holding"
+        );
+        // Let the mark finish so the stub is not left holding a request open.
+        held.add_permits(1);
+        adapters.shutdown();
     }
 
     /// `#1487`: the block is what watches the run's events, so it is what turns ⚡ into 🧠 — a
