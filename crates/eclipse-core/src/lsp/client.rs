@@ -161,6 +161,9 @@ struct Inner {
     next_id: AtomicI64,
     alive: AtomicBool,
     stderr: Mutex<String>,
+    /// Set by the stderr drain when the child's pipe is closed, so a handshake failure can tell
+    /// "the server said nothing" from "the drain has not caught up yet" (`#1664`).
+    stderr_done: AtomicBool,
 }
 
 impl Inner {
@@ -240,6 +243,7 @@ impl Client {
             next_id: AtomicI64::new(1),
             alive: AtomicBool::new(true),
             stderr: Mutex::new(String::new()),
+            stderr_done: AtomicBool::new(false),
         });
 
         // The writer: one message at a time, framed, flushed. An unbounded channel means an edit
@@ -297,7 +301,10 @@ impl Client {
             let mut buf = [0u8; 2048];
             loop {
                 match stderr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        tail.stderr_done.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(n) => {
                         let mut held = tail.stderr.lock().await;
                         held.push_str(&String::from_utf8_lossy(&buf[..n]));
@@ -354,14 +361,22 @@ impl Client {
             Err(Failure::Closed { .. }) => {
                 return Err(Failure::Initialize {
                     server,
-                    why: "it exited during the handshake".to_string(),
+                    why: with_last_words(
+                        "it exited during the handshake",
+                        client.stderr_after_exit().await,
+                    ),
                 })
             }
             Err(Failure::NoAnswer { .. }) => {
                 return Err(Failure::Initialize {
                     server,
-                    why: format!("no answer to `initialize` in {}s", INIT_TIMEOUT.as_secs()),
-                })
+                    why: with_last_words(
+                        &format!("no answer to `initialize` in {}s", INIT_TIMEOUT.as_secs()),
+                        // A server that is still running has not closed its pipe, so this does not
+                        // wait: whatever it has said so far is all there is.
+                        client.stderr_tail().await,
+                    ),
+                });
             }
             Err(other) => return Err(other),
         };
@@ -401,6 +416,23 @@ impl Client {
         self.inner.stderr.lock().await.clone()
     }
 
+    /// [`stderr_tail`](Self::stderr_tail) for a server that has already exited (`#1664`).
+    ///
+    /// The drain is its own task: the pipe closes when the child does, and its last read can land
+    /// after the request has already failed. "It exited during the handshake" with no reason is
+    /// exactly the sentence this tail exists to avoid, so wait — briefly, and only for a process
+    /// that is already gone — for the drain to reach the end of the pipe.
+    async fn stderr_after_exit(&self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while !self.inner.stderr_done.load(Ordering::SeqCst) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        self.stderr_tail().await
+    }
+
     /// A request with its own budget.
     pub async fn request(
         &self,
@@ -408,13 +440,17 @@ impl Client {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        // `#1665`: the reader marks the client dead and clears this table under the same lock, so
+        // the state is read under it too. Checking `is_alive()` first left a window where the
+        // sender went into a table nothing would ever drain, and the caller sat out the whole
+        // budget to be told `NoAnswer` about a server that had already gone.
         if !self.is_alive() {
             return Err(Failure::Closed {
                 server: self.server.clone(),
             });
         }
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().await.insert(id, tx);
         self.inner
             .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
@@ -674,5 +710,84 @@ fn first_line(text: &str) -> String {
         format!("{}…", line.chars().take(200).collect::<String>())
     } else {
         line.to_string()
+    }
+}
+
+/// A handshake failure's sentence, with the server's own last words when it left any (`#1664`).
+///
+/// The tail is drained into a field for exactly this: a server that dies during `initialize`
+/// usually says why on stderr, and "it exited during the handshake" with no reason is the sentence
+/// the field exists to avoid.
+fn with_last_words(why: &str, tail: String) -> String {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        why.to_string()
+    } else {
+        format!("{why}: {tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inner(alive: bool) -> Arc<Inner> {
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        // The writer is not running here: a send into a channel whose receiver is gone is a no-op,
+        // and every test below fails before the message would have mattered.
+        std::mem::forget(rx);
+        Arc::new(Inner {
+            tx,
+            pending: Mutex::new(HashMap::new()),
+            docs: Mutex::new(HashMap::new()),
+            seq: AtomicI64::new(0),
+            next_id: AtomicI64::new(1),
+            alive: AtomicBool::new(alive),
+            stderr: Mutex::new(String::new()),
+            stderr_done: AtomicBool::new(true),
+        })
+    }
+
+    fn client_over(inner: Arc<Inner>) -> Client {
+        Client {
+            server: "fake".to_string(),
+            inner,
+            child: Mutex::new(None),
+            roots: Mutex::new(Vec::new()),
+            open: Mutex::new(HashSet::new()),
+            versions: Mutex::new(HashMap::new()),
+            folders: false,
+        }
+    }
+
+    /// `#1664`: the drain kept the server's last words and nothing ever read them, so every
+    /// handshake failure said "it exited during the handshake" and threw the reason away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handshake_failure_quotes_the_servers_own_last_words() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("dies.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'boom: bad initializationOptions' >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = ServerSpec {
+            name: "dies".to_string(),
+            command: vec![script.display().to_string()],
+            extensions: vec!["rs".to_string()],
+            env: std::collections::BTreeMap::new(),
+            initialization: Value::Null,
+        };
+        let why = match Client::spawn(&spec, dir.path()).await {
+            Err(Failure::Initialize { why, .. }) => why,
+            other => panic!("a server that never answered is an initialize failure: {other:?}"),
+        };
+        assert!(
+            why.contains("boom: bad initializationOptions"),
+            "the server's own reason is in the sentence: {why}"
+        );
     }
 }
