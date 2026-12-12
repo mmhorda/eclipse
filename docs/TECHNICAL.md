@@ -3480,7 +3480,8 @@ check it, while a tool can resolve a citation and refuse a claim the line does n
 - **Confinement.** This is the one reader rooted outside the workspace's read roots, so the only
   thing keeping it to the tree is `resolve`: a citation with `..`, an absolute path or a drive
   prefix is refused before a path is joined, and a path is only served when it resolves inside one
-  of the roots. A `docs/NAME` citation resolves against the install's docs first and the checkout's
+  of the roots — canonicalised on both sides, because `is_file()` follows a symlink and a link
+  placed inside a root used to name a file outside it (`#1763`). A `docs/NAME` citation resolves against the install's docs first and the checkout's
   second, and a later root's identically-named file is skipped — otherwise a search could print a
   citation that `check` then resolves against another file.
 
