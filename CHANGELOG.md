@@ -6,6 +6,31 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.4] — 2026-12-12
+
+One repair, and it is a repair to the page rather than to the model: a config that named a language
+server without an `initialization` table came back from `GET /api/settings` with zero rows, so the
+dashboard drew "the config could not be read" over a file that loaded cleanly everywhere else. A
+repair only: the config shape does not move, and this build ships **27** — no key is added, renamed or
+removed, so nothing here needs a migration.
+
+### A language server that names no options still lists every key (`#1813`)
+
+`Config::settings()` builds its catalogue by re-serialising the whole `Config` to `toml::Value`, and
+answers a failed serialisation with an empty `Vec`. `lsp::ServerSpec::initialization` is a bare
+`serde_json::Value` whose default is `Null`, and TOML has no null — so **one** `[[lsp.server]]` entry
+without an `initialization` table made that serialisation fail, and every key this build reads
+vanished from the settings page, from `/api/settings`, and from `eclipse config keys` (which printed
+nothing and exited 0). `config check` and `doctor` stayed green throughout, because neither
+re-serialises the config. Present since the lsp client landed in 0.32.0; it fires the first time a
+config names a server and leaves the key out.
+
+A null `initialization` is now skipped when serialising; `#[serde(default)]` on the struct already
+restores it on read, so the file's shape and the `initializationOptions` a server is sent are
+unchanged — `null` still means "send none at all". `a_language_server_without_initialization_still_lists_every_key`
+failed on the unfixed code with the assertion "a null `initialization` must not empty the catalogue"
+(0 rows) and passes on this one, on the same config that reported it: 169 rows, seven of them `lsp.*`.
+
 ## [0.35.3] — 2026-12-12
 
 Three defects the 0.35.2 audit found by reading the tree back against what its own comments promised:
