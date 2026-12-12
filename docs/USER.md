@@ -4922,6 +4922,13 @@ fill the list: rows from your own conversations come first and the automation's 
 first inside each group. A bot that says a word forty times costs one row, not the page, and the
 header says how many matches were read rather than how many fitted.
 
+**One conversation, one budget of three rows.** The three rows are the *conversation's*, not the
+session's: the child a `delegate` call ran is the parent's work and the workers of one flare run are
+one job, so a parent and the children it started cannot each spend three rows describing the same
+exchange. The parent's own rows are the ones the budget is spent on, and a child is still readable in
+full by naming it. Nothing is merged or hidden on disk — only the archive listing ranks this way, and
+`sessions search` on the command line still answers per row.
+
 **Every session has a name.** Two stages, and the order is the point.
 
 The first is free and cannot fail: the first line of what you typed, whitespace collapsed, cut at

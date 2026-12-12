@@ -3726,6 +3726,12 @@ answer held nothing but automation rows and the page was full, the read widens Ã
 is `list_all_with_archived`, not `list_with_archived`, so a bot's conversation gets its name and its
 rank rather than a bare id.
 
+The three-row cap is keyed by `lineage_root` (`#1728`), which walks `origin`: a `subagent:<parent>`
+child's root is its parent (up to eight levels, for a delegate that delegates), and a
+`flare:<run>:<n>` worker's root is the run. So a parent and the children it started share one budget
+and the parent's own rows are the ones it is spent on. The cap is a listing rule only â€” the store,
+`sessions search` and a named search are per row.
+
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
 `- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question

@@ -160,14 +160,18 @@ impl SessionSearchTool {
         };
         ordered.sort_by_key(|h| source_rank(&by_id, &h.session_id));
 
-        // At most three rows from one session, so one chatty conversation cannot fill a list that
-        // is meant to be a map of where a topic lives. Applied after the rank, so the cap cannot
-        // spend the list on an automation source's rows first (`#1728`).
+        // At most three rows from one conversation, so one chatty exchange cannot fill a list that
+        // is meant to be a map of where a topic lives. The budget is the *lineage's*, not the
+        // session's (`#1728`): a delegate child's rows are the parent's work and a flare run's
+        // workers are one job, so a parent and the three children it started cannot each spend
+        // three rows describing one conversation. Applied after the rank, so the budget cannot be
+        // spent on an automation source's rows first.
         let mut mine: Vec<&crate::session::SearchHit> = Vec::new();
         {
-            let mut per_session: std::collections::HashMap<&str, usize> = Default::default();
+            let mut per_lineage: std::collections::HashMap<String, usize> = Default::default();
             for hit in ordered {
-                let seen = per_session.entry(hit.session_id.as_str()).or_insert(0);
+                let root = lineage_root(&by_id, &hit.session_id);
+                let seen = per_lineage.entry(root).or_insert(0);
                 *seen += 1;
                 if *seen <= 3 {
                     mine.push(hit);
@@ -295,6 +299,41 @@ fn source_rank(
         .get(id)
         .copied()
         .map_or(0, |info| u8::from(is_automation(info)))
+}
+
+/// The conversation a session's rows belong to (`#1728`): itself for a conversation, the parent
+/// that started it for a delegate child, the run for a flare worker.
+///
+/// This is a walk up `origin`, not a column, because there is no parent column and nothing needs
+/// one. Compaction is why: a compressed middle is described into the session's own `memory` row and
+/// its messages are never forked, so "a session compressed twice" is one `sessions` row already and
+/// the duplicate the issue feared cannot exist. The only lineage the store holds is the `origin`
+/// prefix, and walking it is the whole fact.
+fn lineage_root(
+    by_id: &std::collections::HashMap<&str, &crate::session::SessionInfo>,
+    id: &str,
+) -> String {
+    let mut current = id.to_string();
+    // A child of a child is a real shape — a delegate that delegates — so the walk goes up rather
+    // than stopping at one level. The bound is a cycle guard: `begin_subagent` never writes one,
+    // and a hand-edited row that does must not hang a search.
+    for _ in 0..8 {
+        let Some(info) = by_id.get(current.as_str()).copied() else {
+            break;
+        };
+        if let Some(child) = info.subagent() {
+            if child.parent == current.as_str() {
+                break;
+            }
+            current = child.parent.to_string();
+            continue;
+        }
+        if let Some(flare) = info.flare() {
+            return format!("flare:{}", flare.run);
+        }
+        break;
+    }
+    current
 }
 
 fn role_name(message: &crate::message::Message) -> &'static str {
@@ -983,6 +1022,43 @@ mod tests {
         assert!(
             text.contains("the rest is ranked below this page"),
             "a ranking the reader cannot see is a list that looks complete: {text}"
+        );
+    }
+
+    /// `#1728`: a delegate child's rows are the parent's work, so a parent and the children it
+    /// started cannot each spend three rows of a list describing one conversation. Compaction
+    /// cannot produce the duplicate the issue feared — it describes a middle into the session's own
+    /// `memory` row and never forks — so the lineage that needs deduping is `origin`.
+    #[tokio::test]
+    async fn a_parent_and_the_children_it_delegated_share_one_budget_in_the_archive_list() {
+        let store = fixture();
+        for i in 0..6 {
+            store
+                .append("s1", &Message::user(format!("wombat note {i}")))
+                .unwrap();
+        }
+        store.begin_subagent("kid", "s1", "worker").unwrap();
+        for i in 0..6 {
+            store
+                .append("kid", &Message::user(format!("wombat from the child {i}")))
+                .unwrap();
+        }
+
+        let text = call(store, json!({"query": "wombat", "limit": 10}))
+            .await
+            .unwrap();
+        assert_eq!(
+            text.matches(" · #").count(),
+            3,
+            "one conversation gets one budget of three rows: {text}"
+        );
+        assert!(
+            !text.contains("from the child"),
+            "the budget is the parent's own rows, which are the conversation: {text}"
+        );
+        assert!(
+            text.contains("read match(es)"),
+            "and the count says how many were read, not how many were kept: {text}"
         );
     }
 
