@@ -72,6 +72,23 @@ pub async fn get(
     reach: Reach,
     headers: &[(&str, &str)],
 ) -> Result<reqwest::Response, HttpError> {
+    request(reqwest::Method::GET, url, timeout, reach, headers, None).await
+}
+
+/// Send one request — `GET`, or any method with a body — under the same policy [`get`] states:
+/// no redirects followed, and [`Reach::Public`] names pinned to the addresses that were vetted.
+///
+/// The extra method exists for one caller: a browsing container that answers over HTTP rather than
+/// a websocket socket speaks `POST` for every verb (`tools_browser::camofox`). It is here, not
+/// beside that caller, so that "where does this process send bytes" stays one function.
+pub async fn request(
+    method: reqwest::Method,
+    url: &reqwest::Url,
+    timeout: Duration,
+    reach: Reach,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<reqwest::Response, HttpError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(HttpError::from("only http(s) URLs are allowed".to_string()));
     }
@@ -97,9 +114,12 @@ pub async fn get(
         builder = builder.no_proxy();
     }
     let client = builder.build()?;
-    let mut request = client.get(url.clone());
+    let mut request = client.request(method, url.clone());
     for (name, value) in headers {
         request = request.header(*name, *value);
+    }
+    if let Some(body) = body {
+        request = request.body(body.to_vec());
     }
     Ok(request.send().await?)
 }

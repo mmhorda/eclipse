@@ -74,16 +74,19 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.1 is released**, and it is a repair with no feature in it: the repeated-call guard now counts
-laps of a repeating cycle and the rate of one call asked over and over (`#1745`), not only a streak
-of a single call — a session had spent 154 iterations alternating two probes while the guard read
-zero. What is next is the open issues on GitHub, which this file does not duplicate; the roadmap
-list under [Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list
-is empty, and the number it carries is Max's call.
+**0.35.2 is released**, and it repairs what 0.35.0 shipped: the five `browser_*` tools spoke Chrome's
+DevTools protocol only, so camoufox — a Firefox build with `-juggler-pipe` and no DevTools port,
+which is the browser this install actually runs — answered `404 Cannot GET /json/version` and the
+model was handed the body. The transport is discovered now (`/json/version` naming a debugging
+socket is CDP, `/health` answering `engine: camoufox` is the container), the reads run the same
+scripts on both, and an endpoint that speaks neither gets one sentence naming both (`#1749`). What
+is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
+[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
+and the number it carries is Max's call.
 
-This release **keeps the config shape at 27**: `#1745` adds no key, because both of its thresholds
-are multiples of `max_identical_tool_calls` — one judgement about what a suspicious repeat is,
-rather than a second setting saying the same thing twice. The design record of everything
+This release **keeps the config shape at 27**: `#1749` adds no key, because the backend is
+discovered by probing the address a person already configured — a `backend` setting would be a
+second way to say which browser, and a second way to be wrong. The design record of everything
 before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
 under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
@@ -304,6 +307,14 @@ which is what the workflow's ancestor check exists to refuse.
       rather than comparing the file — recorded here because it looks like a contradiction of
       decision 21, and is not: the record is a fact about setup time that nothing re-checks, while a
       `[browser] url` is a setting whose whole value is that something answers now.
+
+    `#1749` added a second transport without moving the decision: a Firefox build — camoufox, the
+    anti-detection container — speaks Juggler and publishes no DevTools port, so the client also
+    speaks that container's own HTTP API, and `/health` answering `engine: camoufox` is how the
+    transport is **discovered**. Still no `backend` key, still one policy, still nothing held
+    between calls. What changed is that "a browser container" is no longer a synonym for "a
+    Chrome-family container", and an endpoint that speaks neither now answers with one sentence
+    naming both instead of a raw 404.
 
 ## If this session is dead
 
