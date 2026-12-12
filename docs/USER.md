@@ -4659,9 +4659,11 @@ standing yes for that tool in that conversation: no card again there until the s
 still asks (a grant lives in the gateway's memory, so a restart forgets it — a
 permission nobody remembers giving should not outlive the process that showed the card). A card
 nobody answers in five minutes refuses the call and says the clock did, because a turn that
-waits for ever on a phone nobody is holding is a turn that has hung. The `question` tool draws
-one numbered button per option plus `🚫 Decline`, and the answer the model reads is the
-**label**, not a number.
+waits for ever on a phone nobody is holding is a turn that has hung. The card names the tool and the
+line saying what it touches; a **DM** also shows the arguments it would run with, and a **group**
+does not — a command line is a path, a flag or a credential, and everyone in a group can read it.
+The `question` tool draws one numbered button per option plus `🚫 Decline`, and the answer the
+model reads is the **label**, not a number.
 
 **Adding the bot to a group is announced.** The gateway log names the chat — `Family chat
 (-1001234567890)` — and says whether it is in `allowed_chats`: a bot that joins a group it may not

@@ -5215,6 +5215,28 @@ fn escape(text: &str) -> String {
     out
 }
 
+/// Text on its way into a `Markdown` card, with the four characters Telegram's legacy parser reads
+/// as markup escaped (`#1771`).
+///
+/// `_`, `*`, `` ` `` and `[` start emphasis, a code span or a link. A filename with an underscore in
+/// it was enough to make the card a `400`, and the downgrade that followed re-sent the same words
+/// with the backticks still in them — so the card was both wrong and unreadable. A backslash is
+/// escaped first, or it would swallow the escape put after it.
+fn markdown_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '_' | '*' | '`' | '[' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// What the chat is told it heard, before the answer it is about to be given (`#1174`).
 ///
 /// Plain text on purpose: a transcript is whatever the person said, and the one message that can
@@ -5747,12 +5769,20 @@ impl Approver for TelegramApprover {
             note(&self.last, &self.session, call);
             return Decision::Allow;
         }
+        // `#1095`, `#1670`, `#1771`: the card names the call and what it touches. A tool's arguments
+        // are a command line — a path, a flag, sometimes a credential on one — and this card is
+        // sent with `Markdown`, so they appear in a DM, where the person who asked is the only
+        // reader, and are left out of a group, where the whole conversation would see them.
+        let args = if self.lane.dm {
+            format!("\n\n{}", markdown_text(&clip(&call.args, 400)))
+        } else {
+            String::new()
+        };
         let text = format!(
-            "🔐 {} `{}` wants to run\n\n{}\n\n{}",
+            "🔐 {} `{}` wants to run\n\n{}{args}",
             eclipse_core::tools::icon(&call.tool),
             call.tool,
-            call.summary,
-            clip(&call.args, 400)
+            markdown_text(&call.summary),
         );
         let labels = [
             "✅ Allow".to_string(),
@@ -8224,6 +8254,21 @@ mod tests {
 
     /// A gate on this lane, answering in `chat` (`#1145`: a grant is scoped to the conversation).
     fn gate_in_chat(tg: &FakeTelegram, session: &str, chat: i64) -> Arc<TelegramApprover> {
+        gate_on_lane(tg, session, chat, true)
+    }
+
+    /// The same gate on a group (`#1771`): `dm: false` is what the card reads to decide whether the
+    /// arguments are the person's business alone.
+    fn gate_in_group(tg: &FakeTelegram, session: &str, chat: i64) -> Arc<TelegramApprover> {
+        gate_on_lane(tg, session, chat, false)
+    }
+
+    fn gate_on_lane(
+        tg: &FakeTelegram,
+        session: &str,
+        chat: i64,
+        dm: bool,
+    ) -> Arc<TelegramApprover> {
         Arc::new(TelegramApprover {
             session: session.to_string(),
             lane: Lane {
@@ -8235,7 +8280,7 @@ mod tests {
                 thread: None,
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
-                dm: true,
+                dm,
             },
             last: std::sync::Mutex::new(None),
         })
@@ -8275,6 +8320,64 @@ mod tests {
             matches!(answered.by, Decider::User),
             "the press is the person's answer, not the lane's rule"
         );
+    }
+
+    /// `#1771`: a group card is read by everyone in the group, and a tool's arguments are a command
+    /// line — a path, a flag, sometimes a credential on one. They stay in the DM; the card keeps the
+    /// words that say what the call touches, escaped for the parser it is sent with.
+    #[tokio::test]
+    async fn a_group_card_leaves_the_arguments_out_and_escapes_the_summary() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_in_group(&tg, "s-group-card", 71);
+        let pending = Pending::new(
+            "",
+            "shell",
+            "read deploy_keys.txt".to_string(),
+            "--profile staging /srv/app/app.jar".to_string(),
+        );
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            !sent[0].text.contains("staging"),
+            "the arguments are in a group card: {}",
+            sent[0].text
+        );
+        assert!(
+            sent[0].text.contains("read deploy\\_keys.txt"),
+            "the summary is escaped, or a filename is a 400 waiting to happen: {}",
+            sent[0].text
+        );
+        // Nobody presses: the lane's clock answers, which is the card's own deadline and not a
+        // failure of this test.
+        let _ = asked.await.unwrap();
+    }
+
+    /// The other half of `#1771`: in a DM the arguments are shown, because the person who asked the
+    /// question is the card's only reader.
+    #[tokio::test]
+    async fn a_dm_card_still_shows_the_arguments_the_call_would_run_with() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_in_chat(&tg, "s-dm-card", 72);
+        let pending = Pending::new(
+            "",
+            "shell",
+            "read the app secrets".to_string(),
+            "--profile staging /srv/app/app.jar".to_string(),
+        );
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            sent[0].text.contains("--profile staging /srv/app/app.jar"),
+            "a DM card names the arguments it is about to run: {}",
+            sent[0].text
+        );
+        let _ = asked.await.unwrap();
     }
 
     /// `#1095`: "allow for this session" is a standing grant — the same tool in the same
