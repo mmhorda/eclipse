@@ -545,10 +545,14 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         // `#1533`: a `%XX` inside a value is the byte it stands for. `%26` is the `&` that ends
         // the query parameter, so the value stops there; `%2F` is a `/` that belongs to it, so
         // the scan steps over three bytes instead of stopping on the `%` and redacting nothing.
+        // `#1698`: a value that runs through a `.` or a `:` is a path through code far more often
+        // than it is a key — but the run used to stop at the first one, so `?token=v1.abcdef0123`
+        // was read as the two characters `v1` and left in the clear. The run goes on; what keeps a
+        // reference out is the digit rule below.
         let mut end = j;
         while end < b.len() {
             let c = b[end];
-            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=') {
+            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=' | b'.' | b':') {
                 end += 1;
                 continue;
             }
@@ -565,6 +569,21 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
     // the pass is no longer a fixed point.
     if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(')) {
+        return None;
+    }
+    // `#1698`: `token: process.env.API_KEY` and `api_key: config.keys.signing` are the shapes a
+    // dotted value takes when it is a reference rather than a secret. A credential of this shape
+    // carries a digit; a path through code does not. A password is exempt: `hunter2.scout` is a
+    // password and the `.` was never what made it one.
+    if !password
+        && b[j..end].iter().any(|c| matches!(c, b'.' | b':'))
+        && !b[j..end].iter().any(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    // `#1698`: the value run reaches through the dots a JWT is made of, so `id_token=eyJ…` would
+    // now be taken here and reported as a `token`. The shape has its own label; leave it to that.
+    if !password && jwt(b, j).is_some() {
         return None;
     }
     let len = end - j;
@@ -589,7 +608,8 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         // A percent-escape closes the value the way the byte it stands for would — `?token=…%26x=1`
         // ends where `?token=…&x=1` does (`#1533`).
         Some(&b'%') => pct_byte(b, end).is_some_and(closes_value),
-        // A full stop that ends a sentence, not one inside a dotted name.
+        // `#1698`: a `.` is part of the value now, so this arm is only reached by the password
+        // branch, where a trailing full stop is still the sentence's.
         Some(b'.') => !b.get(end + 1).is_some_and(|c| !c.is_ascii_whitespace()),
         Some(_) => false,
     };
@@ -1036,6 +1056,24 @@ mod tests {
             r#"{"json": "{\"password\": \"hunter2\"}"}"#,
             r#"{"json": "{\"password\": \"[redacted:password]\"}"}"#,
         );
+    }
+
+    /// `#1698`: the value of a key name stopped at the first `.` or `:`, so a key of the shape
+    /// `v1.abcdef…0123` was read as its first two characters — under the twelve-character floor,
+    /// and left in the clear.
+    #[test]
+    fn a_key_that_runs_through_a_dot_or_a_colon_is_still_taken() {
+        fires(
+            concat!("GET /x?token=v1.", "abcdef", "0123456789&y=2"),
+            concat!("GET /x?token=", "[redacted:", "token]&y=2"),
+        );
+        fires(
+            concat!(r#"{"api_key": "pk:"#, "abcdef", r#"0123456789"}"#),
+            concat!(r#"{"api_key": ""#, "[redacted:", r#"api_key]"}"#),
+        );
+        // A dotted value with no digit in it is a reference to something, not a key.
+        passes("token: process.env.API_KEY");
+        passes("api_key: config.keys.signing");
     }
 
     /// `#1533`: a query value ends where the query ends. `%26` is an `&` and `#` starts a
