@@ -1491,7 +1491,7 @@ static EDIT_LOCKS: std::sync::LazyLock<
 
 /// Take the edit lock for `path`; hold the guard across the read-modify-write.
 pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = edit_lock_key(path);
     let lock = {
         // A panic while the table was locked is not a reason to refuse every later edit: nothing
         // in it can be left half-built (an entry is one `Arc`).
@@ -1502,6 +1502,35 @@ pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<(
             .clone()
     };
     lock.lock_owned().await
+}
+
+/// The key one path's edit lock is held under (`#1647`).
+///
+/// `canonicalize` is the identity of a file that exists, and nothing at all for one that does not —
+/// and the raw path it fell back to was a *different* key for the same new file reached through a
+/// symlinked directory, so `link_dir/new.rs` and `real_dir/new.rs` took two locks and two edits
+/// could interleave. The deepest ancestor that exists is the part with an identity; the missing
+/// tail is appended to it.
+fn edit_lock_key(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut tail: Vec<std::ffi::OsString> = path.file_name().map(Into::into).into_iter().collect();
+    let mut at = path.parent();
+    while let Some(dir) = at {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            let mut key = real;
+            for part in tail.iter().rev() {
+                key.push(part);
+            }
+            return key;
+        }
+        if let Some(name) = dir.file_name() {
+            tail.push(name.to_os_string());
+        }
+        at = dir.parent();
+    }
+    path.to_path_buf()
 }
 
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
@@ -6046,6 +6075,37 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "#!/bin/sh\necho two\n"
         );
+    }
+
+    /// `#1647`: one file, one lock. A file that does not exist yet has no canonical form, and the raw
+    /// path it fell back to made `link_dir/new.rs` and `real_dir/new.rs` two different keys — two
+    /// edits of one file ran at once. The deepest existing ancestor is the key's identity.
+    #[tokio::test]
+    async fn a_new_file_reached_through_a_link_takes_the_same_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let through = dir.path().join("link").join("new.rs");
+        let directly = real.join("new.rs");
+        let held = lock_for_edit(&through).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                lock_for_edit(&directly)
+            )
+            .await
+            .is_err(),
+            "the same file, reached two ways, is one lock"
+        );
+        drop(held);
+        // And a different file is a different lock, so the table is not one global mutex.
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            lock_for_edit(&real.join("other.rs"))
+        )
+        .await
+        .is_ok());
     }
 
     /// The other half of `#374`: editing through a symlink used to replace the *link* with a regular
