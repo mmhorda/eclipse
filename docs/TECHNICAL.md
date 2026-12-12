@@ -3480,7 +3480,8 @@ check it, while a tool can resolve a citation and refuse a claim the line does n
 - **Confinement.** This is the one reader rooted outside the workspace's read roots, so the only
   thing keeping it to the tree is `resolve`: a citation with `..`, an absolute path or a drive
   prefix is refused before a path is joined, and a path is only served when it resolves inside one
-  of the roots. A `docs/NAME` citation resolves against the install's docs first and the checkout's
+  of the roots — canonicalised on both sides, because `is_file()` follows a symlink and a link
+  placed inside a root used to name a file outside it (`#1763`). A `docs/NAME` citation resolves against the install's docs first and the checkout's
   second, and a later root's identically-named file is skipped — otherwise a search could print a
   citation that `check` then resolves against another file.
 
@@ -4856,7 +4857,11 @@ mitigated and not tested.
 Every provider call is bounded by `provider.timeout_secs` (default 120 s) as a *silence budget*:
 a connect timeout and a per-read idle timeout, so a stream that stalls that long fails and a reply
 that keeps arriving is never cut. The API key is sent only as a bearer header to the configured
-`base_url` and is redacted in `Debug`/`config show` (the code has no logging layer).
+`base_url` and is redacted in `Debug`/`config show` (the code has no logging layer). Every failure
+message names the address through `printable_url`, and the deepest cause with it: a configured URL
+can carry a credential in its userinfo or in a secret-named query parameter, reqwest's own sentence
+prints the whole address, and the paths where it surfaces are the ones nobody chose — a body that
+drops mid-read, a stream that drops after its headers (`#1700`, `#1789`).
 Error bodies from the provider are truncated before being shown: a non-2xx body (`HttpFailure`)
 keeps 600 characters, and an unreadable 2xx (`Response`) keeps 300.
 
