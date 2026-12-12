@@ -117,7 +117,11 @@ impl Outcome {
                 Some(why) => format!("({name} exited {code}: {why}; file left as written)"),
                 None => format!("({name} exited {code}; file left as written)"),
             },
-            Outcome::Failed { name, code: None, why } => match why {
+            Outcome::Failed {
+                name,
+                code: None,
+                why,
+            } => match why {
                 Some(why) => format!("({name} {why}; file left as written)"),
                 None => format!("({name} could not be run; file left as written)"),
             },
@@ -176,7 +180,12 @@ enum Needs {
 /// preference and it is the one it configured first; a command that exits non-zero falls through
 /// to the next entry, and the sentence names the one that failed.
 const BUILTINS: &[(&[&str], &[&str], &str, Needs)] = &[
-    (&[".rs"], &["rustfmt", "--edition", EDITION, FILE], "rustfmt", Needs::CargoToml),
+    (
+        &[".rs"],
+        &["rustfmt", "--edition", EDITION, FILE],
+        "rustfmt",
+        Needs::CargoToml,
+    ),
     (
         &[
             ".js", ".jsx", ".ts", ".tsx", ".json", ".css", ".scss", ".md", ".yaml", ".yml", ".html",
@@ -500,10 +509,7 @@ pub async fn run(
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
                     code: None,
-                    why: Some(format!(
-                        "did not finish within {}s",
-                        TIMEOUT.as_secs()
-                    )),
+                    why: Some(format!("did not finish within {}s", TIMEOUT.as_secs())),
                 });
             }
         }
@@ -1418,7 +1424,6 @@ mod tests {
             Some("(rustfmt could not be run; file left as written)")
         );
     }
-
 
     /// `#1653`: a file outside the workspace root resolved against its own neighbourhood, and the
     /// loop then ran to `/` — a `Cargo.toml` or `.prettierrc` belonging to an unrelated project
