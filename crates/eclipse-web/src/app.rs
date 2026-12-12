@@ -12050,6 +12050,31 @@ mod tests {
         );
     }
 
+    /// `#1689`: a collapsed row (`×N`) keeps every `call_id` but one set of slots, so the second
+    /// result overwrote the first — a failure followed by a success read as ✓, and an earlier
+    /// write's diff was wiped by the next result.
+    #[test]
+    fn a_collapsed_tool_row_keeps_each_calls_outcome() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("function recordOutcome(el, id, state) {"),
+            "the row has no per-id record of how each call went"
+        );
+        assert!(
+            page.contains("> STATE_RANK[worst]) worst = s;"),
+            "the one mark a collapsed row shows must be the worst of its calls"
+        );
+        assert!(
+            page.contains("applyChange(row, data.change, data.call_id)")
+                && page.contains("attachOutput(row, data.output, data.call_id)"),
+            "each result's body belongs to its own call id"
+        );
+        assert!(
+            page.contains("slots.find(n => n.dataset.call === id)"),
+            "and the body slot is chosen by that id, not by whichever arrived first"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
