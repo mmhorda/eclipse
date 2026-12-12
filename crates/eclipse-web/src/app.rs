@@ -12023,6 +12023,33 @@ mod tests {
         );
     }
 
+    /// `#1688`: `[web] tool_display = hidden` builds a row and never appends it, so the transcript
+    /// search in `callRow` found nothing and every result of a hidden call fell through to printing
+    /// its raw output — the one thing the mode exists to keep off the page. The row is where the
+    /// mark, the verdict and the diff still land, so it is kept by id rather than discarded.
+    #[test]
+    fn a_hidden_tool_row_is_still_found_by_its_result() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const hiddenRows = new Map();"),
+            "nothing remembers a row the page never appended"
+        );
+        assert!(
+            page.contains("if (c.callId) hiddenRows.set(c.callId, el);"),
+            "`addCall` must remember the row it built and did not append"
+        );
+        assert!(
+            page.contains("const off = hiddenRows.get(id);"),
+            "`callRow` must look outside the transcript"
+        );
+        assert!(
+            page.contains(
+                "if (toolMode !== 'hidden') add(data.is_error ? 'error' : 'tool', data.output);"
+            ),
+            "and a result with no row must not print the raw output that mode hides"
+        );
+    }
+
     /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
     /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
     /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
@@ -12602,8 +12629,13 @@ mod tests {
             INDEX_HTML.contains("const hidden = toolMode === 'hidden';"),
             "hidden is decided once, where the card is built"
         );
+        // `#1688`: the card is still built and still never appended — the guarantee this test has
+        // always named — and it is kept by id so its result has somewhere to land.
         assert!(
-            INDEX_HTML.contains("if (hidden) return el;"),
+            INDEX_HTML.contains(
+                "if (hidden) {\n      // `#1688`: remembered by id, because nothing on the page names \
+                 this row any more.\n      if (c.callId) hiddenRows.set(c.callId, el);\n      return el;\n    }"
+            ),
             "a hidden card is built and never appended: the verdict still has somewhere to land"
         );
         assert!(

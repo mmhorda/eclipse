@@ -1772,6 +1772,11 @@
   // no card at all while every call stays in the session: a display, not a deletion, exactly as
   // `reasoning_display = hidden` is. The words come from the same catalogue `/settings` writes.
   let toolMode = 'folded';
+  // `#1688`: with `hidden` a row is built and never put in the page, so the transcript cannot be
+  // searched for it — `callRow` walked `log`, found nothing, and every result of a hidden call fell
+  // through to printing its raw output. The row still exists (it is where the mark, the verdict and
+  // the diff land), so its `call_id` is held here instead. `clearLog` empties it with the pane.
+  const hiddenRows = new Map();
 
   const firstRunBox = document.getElementById('firstrun');
   const configureBtn = document.getElementById('configurebtn');
@@ -1849,6 +1854,8 @@
     composing = null;
     live = null;
     thinking = null;
+    // `#1688`: the rows behind `hidden` name calls of the session that just left.
+    hiddenRows.clear();
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
     pinned = true;
@@ -2006,7 +2013,11 @@
       if (tag) tag.textContent = '×' + n;
       return prev;
     }
-    if (hidden) return el;
+    if (hidden) {
+      // `#1688`: remembered by id, because nothing on the page names this row any more.
+      if (c.callId) hiddenRows.set(c.callId, el);
+      return el;
+    }
     log.appendChild(el);
     // `#1626`: `full` draws the call with its arguments, and the arguments are the card's body —
     // so every card opens. `folded` keeps `#1611`'s rule: the newest previewable call is the one
@@ -2546,6 +2557,9 @@
       const exact = Array.from(log.querySelectorAll('details.tool')).find(el =>
         el.dataset.call === id || (el.dataset.calls || '').split(' ').includes(id));
       if (exact) return exact;
+      // `#1688`: and a row `hidden` never appended is found by its id alone.
+      const off = hiddenRows.get(id);
+      if (off) return off;
     }
     // A result whose call this tab never saw (a resumed run) still lands somewhere sensible: the
     // oldest row with that name that has no output yet.
@@ -6105,7 +6119,12 @@
         // stays the one line every call gets.
         if (data.name === 'plan') loadPanel(sessionId, true);
         const row = callRow(data.call_id, data.name);
-        if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
+        if (!row) {
+          // `#1688`: `hidden` draws no call row at all, so a result with no row is not a reason to
+          // print the raw output that mode exists to keep off the page.
+          if (toolMode !== 'hidden') add(data.is_error ? 'error' : 'tool', data.output);
+          break;
+        }
         callState(row, data.state);
         // `#1179`: the tool's own count, beside the mark it already had.
         setVerdict(row, data.verdict);
