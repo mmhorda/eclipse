@@ -74,9 +74,9 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 ## What is next
 
 **0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
-every one closed and named in the changelog. Since it, the formatter table and the rest of
-`session_search` have landed on `develop` — 0.35.0's work, not yet cut. What is next is what is left
-of the roadmap under [Later](#later--asked-for-not-scheduled) — the browser, the setup wizard and
+every one closed and named in the changelog. Since it, the formatter table, the rest of
+`session_search` and the setup record have landed on `develop` — 0.35.0's work, not yet cut. What is
+next is what is left of the roadmap under [Later](#later--asked-for-not-scheduled) — the browser and
 Eclipse's own docs — and the open list on GitHub, which this file does not duplicate. The next
 release is cut once that list is empty, and the number it carries is Max's call.
 
@@ -93,10 +93,6 @@ Nothing here has a design yet; each is a request kept so it is not lost in a cha
   are in, and what is left means no clicking, no logging in and no reading a page that is not served
   as text. The shape is a client for something a self-hoster
   already runs (a browser container), so it is a tool plus a connection, not a new dependency.
-- **The setup wizard.** `config init` as a walk-through that offers the local option first, probes
-  each connection it is supposed to have, and records the result so `config check` can report drift
-  later — not a file with commented keys and a hope. A connection that cannot be reached is said out
-  loud at setup time, not discovered mid-task.
 - **Eclipse knows how to use and extend Eclipse.** A `docs` tool, or an index over the docs tree,
   that answers "how does X work here" against the shipped tree — and checks the answer against the
   tree rather than trusting prose. Needs a shape decision (tool vs skill index) first.
@@ -268,6 +264,14 @@ which is what the workflow's ancestor check exists to refuse.
     delegate's child, `flare:<run>:<n>` for a flare worker. The archive listing therefore groups hits
     by that root — a child's rows spend the parent's three-row budget, a run's workers spend the
     run's — and no `parent` column, fork or second conversation id is added.
+
+21. **The setup record is a state file, not a config key.** Decided for `#1726`: what each probe
+    answered at setup time lives in `<state>/setup.json` — one entry per connection, merged on the
+    connection name — because it is bookkeeping nobody would set by hand. A config key would have
+    made "we remembered what the probe said" a shape change with a `CONFIG_VERSION` bump, a starter
+    fixture and a migration step, for a value with no legitimate human author. The file records
+    *setup time* and says which day it is from; it never claims to know a machine's present state,
+    and neither `config check` nor `doctor` re-probes to find one.
 
 ## If this session is dead
 

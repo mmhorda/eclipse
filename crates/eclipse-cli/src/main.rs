@@ -3717,6 +3717,9 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // the list stands and the file is never bricked over one line — but a person who wrote
     // `skill_manage` there believes a script may call it, so the sentence says why it may not.
     let compose_dropped = eclipse_core::tools_compose::Compose::resolve(&cfg.tools.compose).1;
+    // `#1726`: what `setup` recorded against what the file says now. Local and instant — this is a
+    // comparison, not a second probe, and an install that used `config init` has no record at all.
+    let setup_drift = eclipse_core::setup_record::drift_for(cfg, &process_env);
     let nothing_to_report = found.is_empty() && compose_dropped.is_empty();
     if json {
         let mut rows: Vec<serde_json::Value> = found
@@ -3756,6 +3759,18 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 "key": "aux",
                 "value": aux,
                 "hint": "approver, title and judge all name a route, so nothing falls back to aux",
+            }));
+        }
+        for drift in &setup_drift {
+            rows.push(serde_json::json!({
+                "kind": "setup-drift",
+                "connection": drift.connection,
+                "level": match drift.severity {
+                    eclipse_core::setup_record::Severity::Warn => "warn",
+                    eclipse_core::setup_record::Severity::Note => "note",
+                },
+                "detail": drift.detail,
+                "fix": drift.fix,
             }));
         }
         println!("{}", serde_json::Value::Array(rows));
@@ -3822,6 +3837,18 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                  each name a route, so nothing falls back to it",
                 style.dim("note:")
             );
+        }
+        // `#1726`: the record `setup` wrote against the file as it is now. Said here, before the
+        // first turn rather than as a failure in the middle of one.
+        for drift in &setup_drift {
+            let label = match drift.severity {
+                eclipse_core::setup_record::Severity::Warn => style.yellow("warn:"),
+                eclipse_core::setup_record::Severity::Note => style.dim("note:"),
+            };
+            println!("{label} {}", drift.detail);
+            if let Some(fix) = &drift.fix {
+                println!("  {} {fix}", style.dim("fix:"));
+            }
         }
     }
 

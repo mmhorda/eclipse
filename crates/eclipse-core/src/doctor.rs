@@ -190,11 +190,34 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
+    check_setup_record(cfg, env, &mut found);
     check_context_rail(cfg, &mut found);
     check_judge(cfg, env, &mut found);
     check_formatters(cfg, &mut found);
     check_lsp(cfg, &mut found);
     found
+}
+
+/// What `setup` recorded against what the config says now (`#1726`).
+///
+/// The wizard has always probed its connections; until this row the answers lived only in the
+/// scrollback of one run, so a config that moved on — or an endpoint that was dead when it was
+/// asked and is named anyway — was invisible afterwards. The comparison is local and instant on
+/// purpose: it is the record against the file, not a second verdict about a machine, and every
+/// sentence names the day the record is from. An install that never ran the wizard has no record
+/// and gets no row.
+fn check_setup_record(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    for drift in crate::setup_record::drift_for(cfg, env) {
+        let level = match drift.severity {
+            crate::setup_record::Severity::Warn => Level::Warn,
+            crate::setup_record::Severity::Note => Level::Note,
+        };
+        let mut finding = Finding::new(level, "setup", drift.detail);
+        if let Some(fix) = drift.fix {
+            finding = finding.fix(fix);
+        }
+        found.push(finding);
+    }
 }
 
 /// The language servers a run could reach (`#1621`).
@@ -2425,6 +2448,58 @@ mod tests {
             unbound.fix.as_deref(),
             Some("run `eclipse mcp auth unbound`")
         );
+    }
+
+    /// `#1726`: the record `setup` wrote reaches `doctor` as one row per disagreement, naming the
+    /// day it was recorded — a provider that did not answer when it was asked, and that the config
+    /// still points at, is the warning; everything else is a note.
+    #[test]
+    fn doctor_warns_when_setup_recorded_a_provider_that_did_not_answer() {
+        let (dir, env) = temp();
+        let mut record = crate::setup_record::SetupRecord::default();
+        record.merge(vec![
+            crate::setup_record::Probe::provider(
+                "http://127.0.0.1:9/v1",
+                false,
+                Some("connection refused".into()),
+                1_765_000_000_000,
+            ),
+            crate::setup_record::Probe::search(
+                "http://searx.lan",
+                false,
+                Some("HTTP 502".into()),
+                1_765_000_000_000,
+            ),
+        ]);
+        record
+            .write(&dir.path().join(".eclipse").join("state"))
+            .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [search]\nurl = \"http://searx.lan\"\n",
+        )
+        .unwrap();
+
+        let findings = check(&cfg, &env);
+        let rows = areas(&findings, "setup");
+        assert_eq!(rows.len(), 2, "{findings:?}");
+        let provider = rows
+            .iter()
+            .find(|f| f.detail.contains("127.0.0.1:9"))
+            .expect("the provider's row");
+        assert_eq!(provider.level, Level::Warn, "{}", provider.detail);
+        assert!(
+            provider.detail.contains("on 2025-12-06 as not answering")
+                && provider.detail.contains("connection refused"),
+            "the row carries the day and the reason: {}",
+            provider.detail
+        );
+        assert!(provider.fix.is_some(), "every row names what to do next");
+        let search = rows
+            .iter()
+            .find(|f| f.detail.contains("searx.lan"))
+            .expect("the search row");
+        assert_eq!(search.level, Level::Note, "{}", search.detail);
     }
 
     /// `#803`: a live, refreshable credential is an ok row — and the row prints the path, never

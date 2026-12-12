@@ -71,6 +71,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `lsp` | `#1621`: a language server's opinion of an edit, off by default. `framing` (`Content-Length` over any byte stream: a byte count, a read is not a frame, a header with no length skipped never guessed), `client` (one child: handshake, full-text document sync, `publishDiagnostics` routed per URI, server→client requests answered, bounded stderr tail, `kill_on_drop`), `registry` (`(server, root)` → one client, multi-root attach through `didChangeWorkspaceFolders`, the broken set with its one timeout, idle reap floored at 30 s, `lock_path` for per-document serialisation) and `LspConfig` (the `[lsp]` table, shape v23). |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
+| `setup_record` | `#1726`: what the wizard's probes were told, kept where `config check` and `doctor` can read it. `Probe` (`connection`, `url`, `model`, `answered`, `detail`, `at_ms`) and `SetupRecord` (`read` / `merge` / `write` over `<state>/setup.json`, one entry per connection), `drift` / `drift_for` (the three disagreements, and the one case that is a `warn`), `Severity`, `Drift`. Records setup time and never re-probes. See *The setup record*. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `palette` | The brand and semantic colours as `(u8, u8, u8)` triples, and the two functions that measure them: WCAG relative luminance and contrast. The single definition both surfaces read — the interface converts a triple to a terminal `Color`, the dashboard is handed them as CSS custom properties. Also the page's surfaces and its own two greys, because a grey chosen against *our* background is a different problem from a grey chosen against the user's terminal. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
@@ -123,7 +124,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | Module | Purpose |
 |--------|---------|
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
-| `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
+| `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset, SearXNG, transcription endpoint and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Probes what it can reach and — since `#1726` — writes what each probe answered into `<state>/setup.json` (`setup_record`) once the config has loaded. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
@@ -3373,6 +3374,47 @@ Two rules hold the writer:
 credentials — `_key`, `_token`, `_secret`, `_password` and friends — and *not* a count that happens to
 contain the word: `context.window_tokens` is a number, and hiding it taught nobody anything.
 
+## The setup record: what the wizard asked, and what answered (`#1726`)
+
+`eclipse setup` has always probed its connections — the provider's `GET /models`, SearXNG's test
+query, the transcription endpoint with a one-second silent clip, a second named machine — and said
+the failures out loud. What it did not do was remember them: the answers lived in the scrollback of
+one run, so nothing afterwards could tell a person that the file and the machines had drifted apart.
+
+`eclipse_core::setup_record` is that memory. One JSON file, `<state>/setup.json` (`state_dir_for`,
+so a profile's record lives under `profiles/<name>/state/` and a `--config` elsewhere still writes
+to the home's state directory):
+
+```json
+{"version":1,"at_ms":1797097062803,"probes":[
+  {"connection":"provider","url":"http://127.0.0.1:8080/v1","model":null,
+   "answered":false,"detail":"… Connection refused (os error 111) …","at_ms":1797097062803}]}
+```
+
+- **`connection` is the merge key**: `provider`, `search`, `audio`, or `route:<name>`. A second run
+  replaces the entry it probed and leaves the rest — a run that only changed the search URL must not
+  erase what the provider said last week. `answered: false` is a real answer and is kept, with the
+  reason the probe gave.
+- **A state file, not a config key** (the decision in `TODO.md`). This is bookkeeping nobody would
+  set by hand, so it must not move `CONFIG_VERSION` and must not need a migration. It is also not a
+  cache of a fact about a live machine: it records what was true at setup time, and every sentence
+  built from it names the day.
+- **The file is written after the config loads**, from the probes the run actually made, so a
+  cancelled run (nothing written) and a config that failed its read-back (rolled back) leave no
+  record claiming either. A failure writing it is one printed line and never fails an install that
+  already wrote its config.
+- **What drift means.** Three comparisons, and no fourth: `Some(url)` equal and answered (silence);
+  equal and recorded as not answering (the provider is a `warn`, since every turn needs it, a tool is
+  a `note`); a different address (a `note`: the record is stale, the file is what runs); or no
+  address for that connection any more (a `note`). `config check` prints them as notes/warns and as
+  `{"kind":"setup-drift"}` rows under `--json`; `doctor` gets one row per drift in the `setup` area.
+  **It never probes**: `config check` is a local, instant report, and the run is the authority on
+  whether an endpoint answers now. That is why the recorded failure reads "nothing has re-checked
+  since" rather than claiming a present state.
+- **`[vision]` is not a recorded connection.** It is `mode`, `route` and `allow_cloud` — no URL of
+  its own — so "probing vision" would mean sending a picture somewhere. `doctor`'s `check_vision`
+  owns that row, and `setup` records the route it points at as a route like any other.
+
 ## `doctor`: probes, findings, and the repairs that are safe
 
 `eclipse_core::doctor::check` returns `Vec<Finding>`, each with a level (`ok`, `note`, `warn`,
@@ -6218,6 +6260,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 |------|-------|---------|
 | Config | `eclipse-core/src/config.rs` (35) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute); and the context starters: all three seeded where absent, re-seeding a directory that has them creating nothing and rewriting none of the three byte for byte, a profile that has never been used seeded exactly as a base install is, and an existing profile's files never rewritten (#295); and the shipped file itself: every catalogue key present, no prose beyond the three header lines, the hooks block the build defaults to, nothing `config check` calls unread, `config_version` stamped, the `.env` template naming every variable and setting none, an empty `.env` assignment reading as absent, a later empty line unsets an earlier one, an empty `Option<String>` loading as `None` through both `""` and `${VAR:-}`, and a source scan that fails when a new `ECLIPSE_*` literal is in none of the three classification lists; and the migration (`config/migrate.rs`): a shipped file is already current, a missing key is added, a default that moved is applied only where the file still held it while a chosen value survives, an unset key is added as a comment and not a value, a rename carries the value and comments out the old line, an unknown key is left where it is, a missing baseline degrades to additions, the stamp goes above the first table, and a file that does not parse is refused |
 | Update | `eclipse-core/src/update.rs` (22), `eclipse-cli/src/upgrade.rs` (23), `eclipse-cli/tests/upgrade.rs` (21) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a checkout on a branch the track does not name refused (with an upstream of its own, so `@{u}` would have followed it), a release install asked for the develop track refused, a remote with no `origin/develop` refused by name, the develop track reporting and fast-forwarding to develop and never to main (`--check` and a full upgrade, unit and through the binary), the track's URL chosen over main's unless `[update] remote` is set, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker, and a real `install.sh --upgrade` leaving the three context files byte for byte beside a config it does not touch (#295); config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
+| The setup record | `eclipse-core/src/setup_record.rs` (6), `crates/eclipse-cli/tests/cli.rs` (2, `setup_records_…`) | a failed probe stored with the reason it gave and read back through the file; a second run replacing its entry instead of appending a second opinion beside it; the three disagreements named with the day they are from (a moved address, a recorded failure the file still points at — `warn` for the provider only — and a connection the file no longer names); no record means no row; and end to end, `eclipse setup` writing `state/setup.json` and `config check` naming both kinds of drift |
 | Update badge on screen | `eclipse-cli/src/tui/view.rs`, `eclipse-web/src/app.rs`, `crates/eclipse-gateway/src/schedule.rs` (1) | the row at 80 columns right-aligned on the first line of the live region with the readout still on the last one, and no row at all when the install is current (`TestBackend` frame); `GET /api/update` reporting the cache the CLI reads, refusing a `POST`, and hiding the badge under `check = "off"`; the gateway's journal line naming both numbers and saying nothing when nothing was asked |
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
 | Cron | `cron.rs` (29) | a view carrying the next fire and what last ran, a schedule shown in the form an editor submits back (and `hourly` = `every 1h`), a draft refusing an empty prompt, a bad schedule (in the parser's words), a bad name and a `workdir` that is not a directory, a draft that says nothing about `enabled` still being enabled, a run reading back with its answer, its capped text and the count of what was cut, and a job switched off keeping its prompt and schedule while leaving `due` empty |
