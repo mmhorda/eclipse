@@ -213,6 +213,12 @@ impl Docs {
     /// rather than confined later: there is no reading of a relative path in a citation, and the
     /// tool reads files that are not under the workspace's read roots, so the only thing keeping it
     /// to the tree is this function.
+    ///
+    /// `#1763`: refusing the components is not enough, because a symlink inside a root resolves out
+    /// of it and `is_file()` follows the link. Both sides are canonicalised and the answer is
+    /// returned only when the target still sits under the root it was asked for — `docs/TECHNICAL.md`
+    /// promises a path is served "only when it resolves inside one of the roots", and until this
+    /// the word did no work: a link to `~/.hermes/.env` in `<checkout>/docs` was quoted back.
     fn resolve(&self, path: &str) -> Option<(String, PathBuf)> {
         let raw = Path::new(path);
         if raw.components().any(|c| {
@@ -225,16 +231,14 @@ impl Docs {
         }
         let rest = path.strip_prefix("docs/").unwrap_or(path);
         for root in self.sources.prose_roots() {
-            let candidate = root.join(rest);
-            if candidate.is_file() {
-                return Some((format!("docs/{rest}"), candidate));
+            if let Some(file) = inside(&root, rest) {
+                return Some((format!("docs/{rest}"), file));
             }
         }
         if path.starts_with("crates/") {
             let root = self.sources.checkout_dir()?;
-            let candidate = root.join(path);
-            if candidate.is_file() {
-                return Some((path.to_string(), candidate));
+            if let Some(file) = inside(root, path) {
+                return Some((path.to_string(), file));
             }
         }
         None
@@ -764,6 +768,22 @@ fn find_span(lines: &[&str], quote: &str) -> Option<usize> {
     Some(line + 1)
 }
 
+/// `root/rest`, canonicalised, when it is a file that still resolves inside `root` (`#1763`).
+///
+/// A symlink is the whole reason this exists: `root.join(rest).is_file()` follows a link out of the
+/// tree, and the file it lands on is then read and quoted as though it were the project's own
+/// documentation. `canonicalize` on both sides is what makes "inside the root" mean the place the
+/// bytes actually are.
+fn inside(root: &Path, rest: &str) -> Option<PathBuf> {
+    let real_root = root.canonicalize().ok()?;
+    let candidate = root.join(rest);
+    if !candidate.is_file() {
+        return None;
+    }
+    let real = candidate.canonicalize().ok()?;
+    real.starts_with(&real_root).then_some(real)
+}
+
 /// Every file under `root` that `keep` accepts, in a stable order, bounded by [`MAX_FILES`].
 fn walk(root: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1050,6 +1070,32 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("flagged:"), "{out}");
         assert!(!out.contains("holds:"), "{out}");
+    }
+
+    /// `#1763`: refusing `..` is not enough — a symlink inside a root resolves out of it, and
+    /// `is_file()` follows the link. The citation has to name a file the tree actually holds.
+    #[tokio::test]
+    async fn a_citation_cannot_leave_the_tree_through_a_symlink() {
+        let dir = tree(&[
+            ("docs/USER.md", MANUAL),
+            ("secret.md", "a sentence the tool must never read\n"),
+        ]);
+        std::os::unix::fs::symlink(
+            dir.path().join("secret.md"),
+            dir.path().join("docs/ESCAPE.md"),
+        )
+        .unwrap();
+        let out = tool_with(dir.path())
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/ESCAPE.md", "line": 1, "quote": "a sentence the tool must never read"}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("flagged:"), "{out}");
+        assert!(
+            !out.contains("a sentence the tool must never read"),
+            "the line behind the link came back: {out}"
+        );
     }
 
     /// Two roots can hold the same name; the install's copy is the one a citation resolves to, so

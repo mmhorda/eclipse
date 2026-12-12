@@ -533,7 +533,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 impl fmt::Debug for OpenAiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiProvider")
-            .field("url", &self.url)
+            // `#1789`: a `Debug` line is printed to a person and pasted into a bug report, so the
+            // address it names goes through the same redactor every failure message uses.
+            .field("url", &printable_url(&self.url))
             .field("model", &self.model)
             .finish_non_exhaustive()
     }
@@ -1162,9 +1164,14 @@ impl OpenAiProvider {
                 Ok(Err(e)) => {
                     return Err(Error::Provider(ProviderFailure::Transport {
                         url: "the reply body".into(),
-                        message: format!("the connection dropped while reading it: {e}"),
+                        // `#1789`: reqwest's own sentence names the URL, userinfo and query secret
+                        // included, and a body that drops mid-read is exactly where it surfaces.
+                        message: format!(
+                            "the connection dropped while reading it: {}",
+                            deepest_cause(&e)
+                        ),
                         sent: true,
-                    }))
+                    }));
                 }
                 Err(_) => {
                     return Err(Error::Provider(ProviderFailure::Transport {
@@ -1361,10 +1368,14 @@ impl OpenAiProvider {
                     // A connection that drops after the headers is a reply we were reading and
                     // did not finish — the same thing as a stream that stops early, and
                     // retryable on the same terms.
+                    // `#1789`: the deepest cause, redacted — same reason as the body read above.
                     let message = if received == 0 {
-                        format!("the connection dropped before the reply arrived: {e}")
+                        format!(
+                            "the connection dropped before the reply arrived: {}",
+                            deepest_cause(&e)
+                        )
                     } else {
-                        format!("the connection dropped mid-reply: {e}")
+                        format!("the connection dropped mid-reply: {}", deepest_cause(&e))
                     };
                     return Err(Error::Provider(ProviderFailure::Truncated {
                         message,
@@ -1771,6 +1782,24 @@ mod tests {
         assert!(
             said.contains("gw.internal"),
             "the host is what makes the sentence useful: {said}"
+        );
+    }
+
+    /// `#1789`: a `Debug` line is read by a person and pasted into a bug report, and the address it
+    /// names carries the credential. The failure messages beside it were redacted; this one was not.
+    #[test]
+    fn the_provider_debug_line_names_the_address_without_its_credential() {
+        let p = OpenAiProvider::new(&cfg("https://alice:hunter2@gw.internal/v1?token=sk-live-9"))
+            .unwrap();
+        let said = format!("{p:?}");
+        assert!(!said.contains("hunter2"), "the userinfo is printed: {said}");
+        assert!(
+            !said.contains("sk-live-9"),
+            "the query secret is printed: {said}"
+        );
+        assert!(
+            said.contains("gw.internal"),
+            "the host is what makes the line useful: {said}"
         );
     }
 

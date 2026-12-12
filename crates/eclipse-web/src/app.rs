@@ -12035,6 +12035,72 @@ mod tests {
         );
     }
 
+    /// `#1817`: the page's inline `<script>` is a **classic** script, where a duplicate `function`
+    /// name in one scope is legal and the *later* declaration wins — silently, with no error and no
+    /// console warning. `#1595` added a `paintLive()` for the rail's running mark beside `#344`'s
+    /// `paintLive(d)` for the stats row, and from that commit the `stats` frame called the rail
+    /// painter with a frame it ignored: the row kept the last stored turn's numbers, wearing the
+    /// `… ago` suffix a live turn drops, until the page was reloaded.
+    ///
+    /// The rule here is blunter than JavaScript's, on purpose: no name is declared twice anywhere in
+    /// the page. A nested function that shadowed an outer one would be refused too — which is the
+    /// shape that should be written under another name anyway — and this needs no understanding of
+    /// strings or comments to catch the case that happened.
+    #[test]
+    fn no_two_functions_in_the_page_share_a_name() {
+        let page = include_str!("index.html");
+        let names = page_functions(page);
+        assert!(
+            names.len() > 200,
+            "the scan found {} functions in a nine-thousand-line page — it is not reading the script",
+            names.len()
+        );
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for name in &names {
+            *counts.entry(name.as_str()).or_default() += 1;
+        }
+        let mut twice: Vec<&str> = counts
+            .iter()
+            .filter(|(_, seen)| **seen > 1)
+            .map(|(name, _)| *name)
+            .collect();
+        twice.sort_unstable();
+        assert!(
+            twice.is_empty(),
+            "declared more than once, and the later declaration wins without saying so: {twice:?}"
+        );
+    }
+
+    /// Every `function name(` the page writes, in the order it writes them.
+    fn page_functions(page: &str) -> Vec<String> {
+        let keyword = "function";
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = page[from..].find(keyword).map(|n| n + from) {
+            from = at + keyword.len();
+            let before = page[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                continue;
+            }
+            let mut rest = page[from..].trim_start();
+            if let Some(generator) = rest.strip_prefix('*') {
+                rest = generator.trim_start();
+            }
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            // An anonymous `function (` is not a declaration of a name at all.
+            if name.is_empty() {
+                continue;
+            }
+            if rest[name.len()..].trim_start().starts_with('(') {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     /// `#1485`: the page draws the settled memory write on the status line, and it is the last word
     /// a turn leaves there — a run's `done` now frees the composer without clearing a line the bank
     /// wrote after it.
