@@ -148,6 +148,25 @@ fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
     );
 }
 
+/// `#1709`: the honest-state paragraph names no tag it cannot keep current.
+///
+/// It said release binaries stopped at `v0.30.0` while every tag up to `v0.33.0` had one. A number
+/// with a `v` in front of it in prose is a promise somebody has to remember to edit; the tag list
+/// is one command, and the paragraph now says that instead.
+#[test]
+fn the_honest_state_names_no_release_tag_it_cannot_keep() {
+    let user = read("docs/USER.md");
+    let honest = section(&user, "Honest state of the project");
+    assert!(
+        honest.contains("release binaries exist for every"),
+        "the release-binary sentence is gone: {honest}"
+    );
+    assert!(
+        !honest.contains("through `v"),
+        "the sentence caps the binaries at a tag again: {honest}"
+    );
+}
+
 /// `#1708`: what is next names this release, and does not re-list work that shipped.
 ///
 /// The section still said `0.31.5 is released` and described `#1620`, `#1621` and `#1619` as

@@ -6934,6 +6934,6 @@ beyond Telegram, non-OpenAI provider protocols, any plugin runtime other than "r
 WASM, no in-process scripting), a security boundary around `shell` (`shell_isolate` bounds what a
 call can touch; it is namespaces and cgroups, not seccomp), TLS and multi-user auth on the
 dashboard, and a browser. All four crates are on crates.io, and release binaries exist for every
-tag through `v0.30.0`. The authoritative list is [what it does not
-do](../README.md#what-it-does-not-do); this guide describes the code as it is and should be
-updated together with it.
+tag, up to and including the newest — `git tag --sort=-v:refname | head -1` names it. The
+authoritative list is [what it does not do](../README.md#what-it-does-not-do); this guide describes
+the code as it is and should be updated together with it.
