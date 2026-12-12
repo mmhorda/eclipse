@@ -37,7 +37,8 @@ tool calls, compaction — behind three front ends over one command table (REPL,
 loopback dashboard). Sessions in SQLite with search and cross-session recall; approvals in and out
 of process plus a third `smart` mode; providers as routes with fallback, an `aux` route and typed
 provider options; skills, plugins (command, and MCP over stdio and Streamable HTTP), profiles,
-scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares; shell
+scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares, and a `docs`
+tool that answers questions about Eclipse itself with `path:line` citations it then checks; shell
 isolation through bubblewrap; both write tools formatting what they wrote, and an `eclipse verify`
 gate that runs after a run writes files.
 
@@ -75,10 +76,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 **0.34.0 is released**, and with it the whole audit of `0.30.0..0.33.0`: 66 findings, nine batches,
 every one closed and named in the changelog. Since it, the formatter table, the rest of
-`session_search` and the setup record have landed on `develop` — 0.35.0's work, not yet cut. What is
-next is what is left of the roadmap under [Later](#later--asked-for-not-scheduled) — the browser and
-Eclipse's own docs — and the open list on GitHub, which this file does not duplicate. The next
-release is cut once that list is empty, and the number it carries is Max's call.
+`session_search`, the setup record and the `docs` tool have landed on `develop` — 0.35.0's work, not
+yet cut. What is next is what is left of the roadmap under
+[Later](#later--asked-for-not-scheduled) — the browser — and the open list on GitHub, which this
+file does not duplicate. The next release is cut once that list is empty, and the number it carries
+is Max's call.
 
 Nothing in the audit changed the config shape: it still ships **26**, the number `0.33.0` ended on,
 so an upgrade from 0.33.0 needs no migration step. The design record of everything before this is
@@ -93,9 +95,6 @@ Nothing here has a design yet; each is a request kept so it is not lost in a cha
   are in, and what is left means no clicking, no logging in and no reading a page that is not served
   as text. The shape is a client for something a self-hoster
   already runs (a browser container), so it is a tool plus a connection, not a new dependency.
-- **Eclipse knows how to use and extend Eclipse.** A `docs` tool, or an index over the docs tree,
-  that answers "how does X work here" against the shipped tree — and checks the answer against the
-  tree rather than trusting prose. Needs a shape decision (tool vs skill index) first.
 
 ### The tails
 
@@ -272,6 +271,16 @@ which is what the workflow's ancestor check exists to refuse.
     fixture and a migration step, for a value with no legitimate human author. The file records
     *setup time* and says which day it is from; it never claims to know a machine's present state,
     and neither `config check` nor `doctor` re-probes to find one.
+
+22. **`docs` is a tool with a citation check, and no config key.** Decided for `#1729`. A tool, not a
+    skill index, because the issue's own done-when asks for an answer *checked against the tree* and
+    an index is prose nothing can check; the mechanism is `check`, which resolves a `path:line` and
+    its quoted words and flags the citation the tree does not hold instead of serving it. No key,
+    because it reads two fixed places — `<config>/docs` and the checkout `install.json` records —
+    the same shape as `session_search` and `skill_view`: a `Policy` here would have an `ask` with no
+    useful answer, so the config shape stays **26** and this release's one shape move belongs to the
+    browser alone. What `check` does not do is judge the inference: a citation that holds is a
+    sentence the tree does not contradict, not a proof of the mechanism it was cited for.
 
 ## If this session is dead
 

@@ -3415,6 +3415,41 @@ to the home's state directory):
   its own — so "probing vision" would mean sending a picture somewhere. `doctor`'s `check_vision`
   owns that row, and `setup` records the route it points at as a route like any other.
 
+## The program's own documentation, as a tool (`#1729`)
+
+`crates/eclipse-core/src/tools_docs.rs`, registered unconditionally with no `Policy` key. The shape
+decision is D1 in `docs/TODO.md`: a **tool**, because an index is prose about prose and nothing can
+check it, while a tool can resolve a citation and refuse a claim the line does not support.
+
+- **`search`** scans the prose halves for the query's terms (lowercased, stop-words dropped, at
+  least half the terms required, a heading that carries a term scoring double) and prints
+  `path:line · heading` with the line under it. Ranking happens **before** the page is cut, for the
+  reason `#1728` records about a ranking done inside a page: a page chosen by file order means the
+  answer is whatever `USER.md` happens to say.
+- **`check`** is the half that makes this a tool. Each citation is `{path, line, quote}`, and the
+  quote is compared against the cited lines with whitespace squeezed per line — so a quote copied
+  out of a wrapped paragraph still matches — after which: `holds`; or the words are somewhere else,
+  reported as `those words are at line N`; or the file does not have them at all, or has no such
+  line, or the path is not in the tree. Any of the last four is a **flag**, and the answer's first
+  line says how many citations do not hold. `end_line` covers a quote that spans a sentence. A
+  citation with no `quote` is read aloud and counted as unchecked, never as a pass.
+- **`index`** names the two halves the way `doctor` does, from one function: `sources(env)`.
+- **What `check` is not.** It checks the citation, not the inference. A quote that holds is a
+  sentence the tree does not contradict; whether the mechanism the answer asserts follows from it
+  is the reader's judgement. Describing this as a fact-checker would be the mistake `#1710` names.
+- **The prose is not compiled in.** An `include_str!` of `../../../docs/USER.md` would be a second
+  and un-editable copy of 1.1 MB of prose, and it would fail `cargo package` rather than the gate:
+  cargo refuses a file above the package root, so `eclipse-core` would not publish. The two halves
+  are therefore read from disk — `<config>/docs/` (written by `config docs`, plus the markdown when
+  an install or a person puts it there) and the checkout `install.json` records — and a release
+  install, which has no checkout, answers from the manual alone and says so.
+- **Confinement.** This is the one reader rooted outside the workspace's read roots, so the only
+  thing keeping it to the tree is `resolve`: a citation with `..`, an absolute path or a drive
+  prefix is refused before a path is joined, and a path is only served when it resolves inside one
+  of the roots. A `docs/NAME` citation resolves against the install's docs first and the checkout's
+  second, and a later root's identically-named file is skipped — otherwise a search could print a
+  citation that `check` then resolves against another file.
+
 ## `doctor`: probes, findings, and the repairs that are safe
 
 `eclipse_core::doctor::check` returns `Vec<Finding>`, each with a level (`ok`, `note`, `warn`,

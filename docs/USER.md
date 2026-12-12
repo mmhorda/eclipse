@@ -3813,12 +3813,13 @@ The model can call:
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
 | `plan` | always | The steps of the job in hand: what is left, in what order, and which one is being done. Omit `items` to read the list back. It writes one row in the session's own store — no file, no network, no process — so it has no key in `[tools]` and never asks (see [A plan the session keeps](#a-plan-the-session-keeps)). |
+| `docs` | always | Answer "how does X work here" from Eclipse's own documentation and source, with a `path:line` citation, and check a citation before the answer is stated (see [The program's own docs](#the-programs-own-docs-docs)). Same two facts as `plan` — it reads, it writes nothing — so no key, no approval. |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking. `plan` is the one
-built-in with no key at all: it writes a row in the store the session already owns, so a gate
-would have nothing to refuse — and a preset that forgot to allow it would silently break the
-list the model keeps.
+only if the front-end approver says yes; `allow` runs it without asking. `plan` and `docs` are the
+built-ins with no key at all: `plan` writes a row in the store the session already owns and `docs`
+reads the manual that ships beside the config, so a gate would have nothing to refuse — and a
+preset that forgot to allow either would silently break a list or a citation the model relies on.
 
 ### A plan the session keeps
 
@@ -3937,6 +3938,47 @@ crates/eclipse-cli/Cargo.toml
 - **It does not walk `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`** and it
   does not follow symlinks. Files over 2 MiB and files that look binary are skipped, and the
   answer says how many were, so "no match" never means "no match in what I happened to read".
+
+### The program's own docs: `docs`
+
+Questions about Eclipse itself — how compaction divides the budget, where the formatter table lives,
+what `install.json` records — used to be answered from the model's memory of a document it may have
+read in another session, or invented. `docs` answers them from the tree, and hands back the citation
+so the answer can be checked:
+
+```
+docs {"query": "handoff budget 40%"}
+
+docs search "handoff budget 40%": 3 line(s) of 5 file(s) answer it
+
+docs/TECHNICAL.md:1204 · ## What a compaction writes
+  the log keeps 40% of the budget, and the prose the rest
+docs/USER.md:3312 · ### Compaction
+  the log gets 40% of the handoff, decided 2026-11-29
+```
+
+- **Three actions.** `search` (the default) finds the lines that carry the question's words and
+  prints each as `path:line` with the heading it sits under. `check` takes the citations an answer
+  will rest on and reads them. `index` says what this install can answer from at all.
+- **An answer the tree contradicts is flagged, not served.** `check` is given `{path, line, quote}`
+  rows — the words the answer relies on, copied from the tree — and answers `ok: 3 citation(s) hold
+  against the tree`, or `flagged: 1 of 3 citation(s) do not hold … do not state the part they
+  carry`. A quote that has moved is reported at the line that holds it (`those words are at line
+  141`), so a citation off by a rewrite is a correction rather than a dead end. `end_line` covers a
+  quote that spans a wrapped sentence. A citation given with no `quote` is read back (the line is
+  printed) and counted as `unchecked`, never as a pass.
+- **What it does not check.** The citation, not the conclusion. A quote that holds at its line is a
+  sentence the tree does not contradict; whether the mechanism you were told about follows from it
+  is still the reader's judgement. Nothing here is a second opinion about the code.
+- **Two halves, from two places.** The prose is what this install ships: `~/.eclipse/docs/` — the
+  settings manual `config docs` writes, and the markdown when it is there — plus the checkout's
+  `docs/`. The source is `crates/**/*.rs` under the checkout `install.json` records. A release
+  install has no checkout, so the source half is empty and `index` says so in one sentence rather
+  than answering from a tree it does not have. `eclipse doctor` prints the same two halves in one
+  row, and warns when a recorded checkout has moved away.
+- **No key.** It reads two fixed places, one of them named by a file the installer writes, so there
+  is no `[tools] docs` to set: a gate with no answer worth asking for is the same argument `plan`
+  rests on.
 
 ### Searching the web
 

@@ -191,6 +191,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
     check_setup_record(cfg, env, &mut found);
+    check_docs(env, &mut found);
     check_context_rail(cfg, &mut found);
     check_judge(cfg, env, &mut found);
     check_formatters(cfg, &mut found);
@@ -217,6 +218,54 @@ fn check_setup_record(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             finding = finding.fix(fix);
         }
         found.push(finding);
+    }
+}
+
+/// What the `docs` tool can answer from (`#1729`).
+///
+/// The tool has two halves and an install has one or both: the prose that ships beside the config
+/// is always there (`configuration.txt` at the least), while the source is `crates/` under the
+/// checkout `install.json` records. A checkout that was recorded and has since moved is the row
+/// worth printing — the tool keeps working and quietly stops answering half the questions it
+/// answered before, which is the kind of drift nobody sees from the outside.
+fn check_docs(env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let sources = crate::tools_docs::sources(env);
+    let prose = match &sources.install_docs {
+        Some(dir) => format!("{}", dir.display()),
+        None => "no `docs` directory".to_string(),
+    };
+    match (sources.checkout_dir(), &sources.checkout) {
+        (Some(dir), _) => found.push(Finding::new(
+            Level::Note,
+            "docs",
+            format!(
+                "docs: prose from {prose}, source from {} (`crates/`, recorded by `install.json`)",
+                dir.display()
+            ),
+        )),
+        (None, Some(recorded)) => found.push(
+            Finding::new(
+                Level::Warn,
+                "docs",
+                format!(
+                    "docs: `install.json` records the checkout {} and it is not there, so the \
+                     `docs` tool answers from {prose} only and cannot search the source",
+                    recorded.display()
+                ),
+            )
+            .fix(
+                "re-run `install.sh` from the checkout that should serve, or drop `workspace` \
+                 from `<state>/install.json`",
+            ),
+        ),
+        (None, None) => found.push(Finding::new(
+            Level::Note,
+            "docs",
+            format!(
+                "docs: prose from {prose}; no checkout is recorded, which is what a release \
+                 install looks like, so the `docs` tool cannot search the source"
+            ),
+        )),
     }
 }
 

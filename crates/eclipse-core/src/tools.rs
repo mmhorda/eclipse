@@ -3368,6 +3368,10 @@ pub fn icon(name: &str) -> &'static str {
         "speak" => "🔊",
         "transcribe" => "🎤",
         "skill" | "skills" | "skill_view" => "📚",
+        // `#1729`: the program's own manual and source, answered with a citation. `📖` (U+1F4D6) is
+        // *Wide*, the rule `💻` above paid for; a book rather than `📚`, which already means the
+        // skills index and is a shelf, not a page.
+        "docs" => "📖",
         "question" => "❓",
         "plan" => "🗺",
         // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
