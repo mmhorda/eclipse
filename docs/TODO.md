@@ -17,7 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.1**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.3**, dated **2026-12-12** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
@@ -74,21 +74,19 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.2 is released**, and it repairs what 0.35.0 shipped: the five `browser_*` tools spoke Chrome's
-DevTools protocol only, so camoufox — a Firefox build with `-juggler-pipe` and no DevTools port,
-which is the browser this install actually runs — answered `404 Cannot GET /json/version` and the
-model was handed the body. The transport is discovered now (`/json/version` naming a debugging
-socket is CDP, `/health` answering `engine: camoufox` is the container), the reads run the same
-scripts on both, and an endpoint that speaks neither gets one sentence naming both (`#1749`). What
-is next is the open issues on GitHub, which this file does not duplicate; the roadmap list under
-[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
-and the number it carries is Max's call.
+**0.35.3 is released**, and it closes three defects the audit found in 0.35.2: a language server that
+exited stayed cached for the rest of the session, so the write verdict stopped answering (`#1798`);
+camoufox states a refusal as a 200 carrying `ok: false`, and `click` and `type` reported a press the
+container had refused (`#1759`); and a percent-encoded or folded `Authorization` header carried its
+credential out in the clear (`#1786`). What is next is the open issues on GitHub, which this file
+does not duplicate; the roadmap list under [Later](#later--asked-for-not-scheduled) is empty. The
+next release is cut once that list is empty, and the number it carries is Max's call.
 
-This release **keeps the config shape at 27**: `#1749` adds no key, because the backend is
-discovered by probing the address a person already configured — a `backend` setting would be a
-second way to say which browser, and a second way to be wrong. The design record of everything
-before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are
-under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
+This release **keeps the config shape at 27**: none of the three repairs adds a key — a dead server
+is noticed by asking the client that is already there, a refusal is read out of the answer the
+container already sends, and a header is found where it already stood. The design record of
+everything before this is [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left
+open are under [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
 ### Later — asked for, not scheduled
 
