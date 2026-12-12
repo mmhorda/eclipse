@@ -3513,7 +3513,10 @@ note: this session only — `--global high` writes config.toml and starts the ne
   byte-for-byte what every surface drew before the key existed — the call row with its phrase and
   its preview — because the tool-call display is wanted; the key exists so it can be *quieted*, not
   replaced. `full` adds the arguments (the JSON the model actually wrote, under the row, or in the
-  card, or in the block's `<pre>`), and `hidden` draws no call at all. Hiding a call is a display
+  card, or in the block's `<pre>`), and `hidden` draws no call at all. In a group chat `full` stops
+  at the row: a bot's DM is the only chat that gets the arguments, because those are a `write_file`
+  call's file and every path the model touched, and a group has readers who are not the person whose
+  workspace they came from. Hiding a call is a display
   choice, never a deletion: every call is still in the session, `eclipse sessions show` prints it,
   and a lane that hides the call keeps the model's commentary and the answer — and drops the
   verdict with the call, because a `✔ 12 lines` under nothing is a sentence about something you

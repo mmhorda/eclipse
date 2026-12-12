@@ -787,6 +787,8 @@ fn run_lane_thread(
                         thread,
                         timeout: send_timeout,
                         gate: Duration::from_secs(GATE_SECS),
+                        // `#1670`: what the progress block may draw is decided by the chat.
+                        dm: message.chat.is_dm(),
                     };
                     // `#1487`: ⚡ before anything else, and before `ingest` in particular — a
                     // 300 s download is exactly the wait this answers. A reaction costs no
@@ -1222,6 +1224,21 @@ struct TelegramChat {
     /// person can act on (`#1095`).
     #[serde(default)]
     title: Option<String>,
+    /// What kind of chat this is — `private`, `group`, `supergroup`, `channel` (`#1670`). Bot API
+    /// 7 sends it with every `Chat`; it was left unread until something had to know whether a
+    /// group could see what the block was about to draw.
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+impl TelegramChat {
+    /// Whether this is the bot's own private conversation with the person (`#1670`).
+    ///
+    /// Absent or unrecognised is *not* private: the only caller draws a tool's raw arguments, and
+    /// a group has more readers than the person whose workspace they came from. Fail closed.
+    fn is_dm(&self) -> bool {
+        self.kind.as_deref() == Some("private")
+    }
 }
 
 /// One side of a membership change (`#1095`): `member`, `administrator`, `left`, `kicked`, …
@@ -4658,6 +4675,11 @@ struct Progress {
     /// the commentary and the answer and draws no call at all. The verdict line goes with the call:
     /// a `✔ 14 lines` with nothing above it is a sentence about a call the reader cannot see.
     display: eclipse_core::config::ToolDisplay,
+    /// `#1670`: whether this chat is the bot's own private conversation with the person. `full`
+    /// draws a tool's raw arguments — a file's contents, the paths the model typed — and a group
+    /// has more readers than the person whose workspace they came from. `false` is the default,
+    /// so a block built without asking draws the phrase and nothing more.
+    dm: bool,
 }
 
 impl Progress {
@@ -4670,6 +4692,13 @@ impl Progress {
     /// `#1626`: `[gateway] tool_display` — how much of a call the block draws.
     fn with_display(mut self, display: eclipse_core::config::ToolDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    /// `#1670`: whether the chat is the bot's own DM, which is the only place `full` draws a
+    /// tool's raw arguments.
+    fn with_dm(mut self, dm: bool) -> Self {
+        self.dm = dm;
         self
     }
 
@@ -4729,7 +4758,13 @@ impl Progress {
                 // `#1626`: `full` is the call **plus its arguments**. A call that already draws
                 // them — a command, a program — keeps its own block: the same content twice is
                 // noise, which is the rule the page and the terminal follow for this key.
+                //
+                // `#1670`: and only in the bot's own DM. The arguments are the JSON the model
+                // wrote — a file's contents for `write_file`, every path it touched — and a group
+                // chat is not the place for either. A group keeps the call row; it just does not
+                // get what the call was handed.
                 if self.display == eclipse_core::config::ToolDisplay::Full
+                    && self.dm
                     && call.block.is_none()
                     && arguments.trim() != "{}"
                     && !arguments.trim().is_empty()
@@ -5246,7 +5281,8 @@ async fn progress_block(
         Some(registry) => Progress::default().with_registry(registry),
         None => Progress::default(),
     }
-    .with_display(display);
+    .with_display(display)
+    .with_dm(lane.dm);
     let mut message_id: Option<i64> = None;
     let mut flavour = Flavour::Html;
     // What the chat is currently showing: an edit that repeats it is a Bot API call for nothing.
@@ -5487,6 +5523,12 @@ struct Lane {
     /// How long a gate card waits for a press (`#1095`). A field rather than a constant so a
     /// test can spend a second on the deadline instead of five minutes of wall clock.
     gate: Duration,
+    /// Whether this chat is the bot's own private conversation with the person (`#1670`).
+    ///
+    /// The only reader is the progress block, which draws a tool's raw arguments under `full`. A
+    /// group has more readers than the person whose workspace they came from, so the block asks
+    /// this before it draws them.
+    dm: bool,
 }
 
 /// A gate card a run is waiting on (`#1140`).
@@ -6640,6 +6682,7 @@ mod tests {
             thread: None,
             timeout: Duration::from_secs(2),
             gate: Duration::from_secs(1),
+            dm: true,
         }
     }
 
@@ -8184,6 +8227,7 @@ mod tests {
                 thread: None,
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
+                dm: true,
             },
             last: std::sync::Mutex::new(None),
         })
@@ -10284,8 +10328,10 @@ allowed_chats = []
         );
 
         let full = {
-            let mut block =
-                Progress::default().with_display(eclipse_core::config::ToolDisplay::Full);
+            // `#1670`: a bot's DM, which is the only chat `full` draws arguments in.
+            let mut block = Progress::default()
+                .with_display(eclipse_core::config::ToolDisplay::Full)
+                .with_dm(true);
             block.apply(call_event("c1", "read_file", args));
             block.render(Flavour::Html)
         };
@@ -10305,6 +10351,61 @@ allowed_chats = []
         // the JSON, and they stay off the phone until the file asks for `full`.
         assert!(folded.contains("Reading"), "{folded}");
         assert!(!folded.contains("\"path\""), "{folded}");
+    }
+
+    /// `#1670`: `full` draws a tool's raw arguments only in the bot's own DM. A group has more
+    /// readers than the person whose workspace they came from, and for `write_file` those
+    /// arguments are the file.
+    #[test]
+    fn a_group_chat_gets_the_call_but_not_its_arguments() {
+        let args = r#"{"path":"/w/notes.txt","content":"the whole file"}"#;
+        let render = |dm: bool| {
+            let mut block = Progress::default()
+                .with_display(eclipse_core::config::ToolDisplay::Full)
+                .with_dm(dm);
+            block.apply(call_event("c1", "write_file", args));
+            block.render(Flavour::Html)
+        };
+
+        let dm = render(true);
+        assert!(dm.contains("the whole file"), "the DM lost `full`: {dm}");
+
+        let group = render(false);
+        assert!(
+            group.contains("Writing"),
+            "the call row is still drawn — the group loses the arguments, not the call: {group}"
+        );
+        assert!(
+            !group.contains("the whole file") && !group.contains("\"path\""),
+            "a group chat was handed a tool's raw arguments: {group}"
+        );
+    }
+
+    /// `#1670`: the chat kind is Telegram's own `Chat.type`, and anything that is not `private` —
+    /// a group, a channel, a field this build did not receive — is not a DM. A block that was
+    /// never told defaults to the closed answer, which is the same answer as not knowing.
+    #[test]
+    fn only_a_private_chat_is_a_dm() {
+        let chat = |json: serde_json::Value| -> TelegramChat {
+            serde_json::from_value(json).expect("a chat")
+        };
+        assert!(chat(serde_json::json!({ "id": 7, "type": "private" })).is_dm());
+        for kind in ["group", "supergroup", "channel"] {
+            assert!(
+                !chat(serde_json::json!({ "id": -1001, "type": kind })).is_dm(),
+                "`{kind}` was read as the bot's DM"
+            );
+        }
+        assert!(
+            !chat(serde_json::json!({ "id": 7 })).is_dm(),
+            "a chat with no `type` was read as the bot's DM, so the arguments would have been drawn"
+        );
+        assert!(
+            !Progress::default()
+                .with_display(eclipse_core::config::ToolDisplay::Full)
+                .dm,
+            "a block nobody told about its chat defaults to drawing the arguments"
+        );
     }
 
     /// The rule the block is written to: a call is a phrase, never its arguments as JSON.
