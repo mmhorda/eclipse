@@ -317,6 +317,13 @@ impl EventPrinter {
             }
             // The status line owns this: printing here would fight with the prompt.
             AgentEvent::TurnStats { .. } => {}
+            // `#1693`: `hidden` hides the result with the call it belongs to. The call line is
+            // already suppressed above, so printing the row under it would be an orphan — a diff
+            // with nothing saying what wrote the file, or `✔ 12 lines` about a call the person
+            // never saw. The result is in the session like the call is, and `eclipse sessions show`
+            // is where both are read back.
+            AgentEvent::ToolResult { .. }
+                if self.tool_display == eclipse_core::config::ToolDisplay::Hidden => {}
             AgentEvent::ToolResult {
                 name,
                 output,
@@ -507,6 +514,10 @@ mod tests {
     /// always written (clipped to one row); `full` is the same line with the arguments whole;
     /// `hidden` writes no line at all — the call is in the session, which is `eclipse sessions
     /// show`, so nothing is lost by not drawing it.
+    ///
+    /// `#1693`: the events include a `ToolResult`, because the dial has to cover the *result* too.
+    /// The test used to drive only `ToolCall`, which is exactly why `hidden` still printed the
+    /// output — an orphan line under a header that was never drawn.
     #[test]
     fn the_tool_call_display_has_three_words_and_folded_is_the_default() {
         let call = AgentEvent::ToolCall {
@@ -514,11 +525,24 @@ mod tests {
             name: "read_file".into(),
             arguments: format!("{{\"path\":\"{}\"}}", "x".repeat(300)),
         };
-        let events = [call];
+        let summary = AgentEvent::ToolResult {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            output: "line one\nline two".into(),
+            is_error: false,
+        };
+        let diff = patch_event(PATCH);
+        let events = [call, summary, diff];
 
         let folded = render_as(eclipse_core::config::ToolDisplay::Folded, &events);
         assert!(folded.contains("→ read_file("), "{folded}");
         assert!(folded.contains('…'), "folded clips to a row: {folded}");
+
+        assert!(folded.contains("line one"), "a result is a row: {folded}");
+        assert!(
+            folded.contains("  one"),
+            "a patch is a diff, not a summary: {folded}"
+        );
 
         let full = render_as(eclipse_core::config::ToolDisplay::Full, &events);
         assert!(
@@ -530,7 +554,7 @@ mod tests {
         assert_eq!(
             render_as(eclipse_core::config::ToolDisplay::Hidden, &events),
             "",
-            "hidden writes no call line at all"
+            "hidden writes neither the call nor its result — a diff under no header is an orphan"
         );
         // And the default is folded: a printer built without a word draws what it always drew.
         assert_eq!(render_as(Default::default(), &events), folded);

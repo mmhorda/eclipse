@@ -257,6 +257,9 @@ const NOT_SETTINGS: &[&str] = &[
     "profile",
     "route_pin",
     "no_mcp",
+    // `#1703`: `[[lsp.server]]` is an array of tables that ships empty, so the by-value test above
+    // cannot tell it from a list of scalars. It is a structure, and the catalogue says so.
+    "lsp.server",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
@@ -306,6 +309,16 @@ impl Config {
                     .as_array()
                     .is_some_and(|items| items.iter().any(toml::Value::is_table))
                 {
+                    continue;
+                }
+                // `#1703`: an array of tables that ships **empty** serialises as `[]`, which is
+                // indistinguishable from a list of scalars by value alone — so `[[lsp.server]]`
+                // walked into the catalogue as a `Kind::List` setting, and the web settings page
+                // offered a list input for it. No scalar write can ever set it: `set_in_text`
+                // proves the edit through `parse_text`, and `["foo"]` does not deserialise into
+                // `Vec<ServerSpec>`. The file's shape is unchanged (the starter still writes the
+                // key); only the claim that it is a setting goes away.
+                if matches!((section.as_str(), key.as_str()), ("lsp", "server")) {
                     continue;
                 }
                 let value = loaded.and_then(|t| t.get(key)).cloned();
@@ -1765,6 +1778,36 @@ mod tests {
         assert!(
             aux.contains("fallback") && aux.contains("falls back") && aux.contains("run's route"),
             "provider.aux must name its own fallback and the roles that fall back to it: {aux}"
+        );
+    }
+
+    /// `#1703`: `[[lsp.server]]` ships empty, so it serialises as `[]` — the same value a list of
+    /// scalars has. The by-value skip above therefore read it as a `Kind::List` setting, and the
+    /// catalogue (and the dashboard's settings page) offered a list input for an array of tables.
+    /// No scalar write can set it: `set_in_text` proves an edit by parsing the result, and
+    /// `["foo"]` does not deserialise into `Vec<ServerSpec>`.
+    #[test]
+    fn an_empty_array_of_tables_is_a_structure_not_a_setting() {
+        let settings = Config::default().settings();
+        assert!(
+            !settings.iter().any(|s| s.path() == "lsp.server"),
+            "`lsp.server` is a `[[table]]` array; offering it as a scalar list offers a write that \
+             can never be made"
+        );
+        assert!(
+            settings.iter().any(|s| s.path() == "tools.compose"),
+            "a list of scalars is still a setting: the skip must not swallow every list"
+        );
+        assert!(
+            crate::config::starter_config()
+                .expect("the shipped starter")
+                .contains("server = []"),
+            "the file's shape is unchanged: `[lsp] server = []` is still written, so a person can \
+             declare a `[[lsp.server]]` by hand"
+        );
+        assert!(
+            crate::config::settings::NOT_SETTINGS.contains(&"lsp.server"),
+            "the walk over `Config`'s fields needs the exemption, or it will demand a setting"
         );
     }
 }

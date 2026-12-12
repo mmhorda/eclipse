@@ -6741,12 +6741,15 @@ add form ready and its preset picker focused). Everything in the view is backed 
   | `error` | `{message}` |
   | `done` | `{}`: last event |
 
-- **Approvals.** For an `ask` tool the page shows an approve/deny prompt (the
-  `approval_request` event). Answering sends `POST /api/approvals/<id>` with
-  `{"approved": true|false}`. If nobody answers within **120 seconds** the tool is
-  declined (`timeout`). Anything other than an explicit approve declines. If you close
-  or reload the page while a prompt is pending, the pending approval is cancelled and
-  the tool is declined.
+- **Approvals.** For an `ask` tool the page shows a card with three answers — **Allow once**,
+  **Allow `<tool>` for this run**, and **Deny** (the `approval_request` event). Answering sends
+  `POST /api/approvals/<id>` with `{"approved": true|false, "allow_for_run": true|false}`: the
+  middle answer is `approved: true, allow_for_run: true` and stands for that tool for the rest of
+  the run, so twelve edits to one file are one decision. If nobody answers within **120 seconds**
+  the tool is declined (`timeout`). Anything other than an explicit approve declines. Closing or
+  reloading the page does **not** cancel a pending approval: the run stays live and the card is
+  drawn again when the page reattaches, so it waits until somebody answers it, the timeout runs
+  out, or the run is stopped.
 - **Send is Stop.** One control beside the composer, not two: while nothing is running it says
   **Send**; from the moment a turn starts it says **Starting…** until the run's id arrives in the
   first stream event, then **Stop** — a press in that gap says so rather than doing nothing. Stop
@@ -6931,6 +6934,6 @@ beyond Telegram, non-OpenAI provider protocols, any plugin runtime other than "r
 WASM, no in-process scripting), a security boundary around `shell` (`shell_isolate` bounds what a
 call can touch; it is namespaces and cgroups, not seccomp), TLS and multi-user auth on the
 dashboard, and a browser. All four crates are on crates.io, and release binaries exist for every
-tag through `v0.30.0`. The authoritative list is [what it does not
-do](../README.md#what-it-does-not-do); this guide describes the code as it is and should be
-updated together with it.
+tag, up to and including the newest — `git tag --sort=-v:refname | head -1` names it. The
+authoritative list is [what it does not do](../README.md#what-it-does-not-do); this guide describes
+the code as it is and should be updated together with it.

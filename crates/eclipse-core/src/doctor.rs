@@ -301,15 +301,42 @@ fn check_formatters(cfg: &Config, found: &mut Vec<Finding>) {
 
 /// `None` = the binary could not be run at all; `Some(None)` = it ran but named no version;
 /// `Some(Some(v))` = the version token it printed.
+///
+/// `#1650`: bounded. `Command::output()` waits for ever on a shim that stalls, and a formatter
+/// waiting on a stdin nobody closed is the ordinary way that happens — so stdin is `/dev/null` and
+/// the wait has a deadline, after which the child is killed and the row says "present, no version
+/// read" rather than `eclipse doctor` never finishing its report.
 fn version_of(bin: &str) -> Option<Option<String>> {
-    let output = std::process::Command::new(bin)
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(bin)
         .arg("--version")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return Some(None);
+    let deadline = std::time::Instant::now() + VERSION_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Still running at the deadline: kill it, reap it, and answer "no version read".
+            // Leaving it would hold the pipe and the report.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(None);
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut text);
+    }
     let line = text.lines().next().unwrap_or("").trim();
     // The first token carrying a digit: `rustfmt 1.8.0-stable (…)` answers `1.8.0-stable`,
     // `prettier 3.3.3` answers `3.3.3`, and `clang-format version 18.1.3` answers `18.1.3`.
@@ -319,6 +346,9 @@ fn version_of(bin: &str) -> Option<Option<String>> {
             .map(str::to_string),
     )
 }
+
+/// How long a formatter gets to answer `--version` before `doctor` gives up on it (`#1650`).
+const VERSION_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// How many of the newest sessions the judge row reads (`#1310`). The count is evidence about a
 /// route, not about a session: one turn's ruling says nothing, and a whole install's history says
@@ -3842,6 +3872,29 @@ for line in sys.stdin:
                 .is_some_and(|fix| fix.contains("eclipse mcp auth")),
             "the row names the verb: {:?}",
             found.fix
+        );
+    }
+
+    /// `#1650`: `doctor` asked six binaries for `--version` with `Command::output()`, no deadline
+    /// and an inherited stdin. A shim that stalls — what a broken formatter install looks like —
+    /// hung the whole report instead of producing the one row that would have explained it.
+    #[test]
+    fn a_formatter_that_never_answers_version_does_not_hang_the_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("stalled-formatter");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let answer = version_of(bin.to_str().unwrap());
+        assert_eq!(answer, Some(None), "it ran and named no version");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the probe is bounded, so the report finishes: {}s",
+            started.elapsed().as_secs_f32()
         );
     }
 }
