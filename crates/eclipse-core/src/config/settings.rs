@@ -1129,6 +1129,27 @@ mod tests {
             .collect()
     }
 
+    /// `#1813`: one `[[lsp.server]]` entry without an `initialization` table used to empty the
+    /// whole catalogue, because the entry's `serde_json::Value::Null` has no TOML spelling and
+    /// `settings()` answers a failed serialisation with no rows at all. The dashboard drew that
+    /// empty list as "the config could not be read", on a config that loaded cleanly everywhere
+    /// else. The catalogue is read off the file, so a server the file names must not cost a key.
+    #[test]
+    fn a_language_server_without_initialization_still_lists_every_key() {
+        let text = "[lsp]\nenabled = true\n\n[[lsp.server]]\nname = \"ra\"\n\
+                    command = [\"rust-analyzer\"]\nextensions = [\".rs\"]\n";
+        let cfg = Config::from_toml_str(text).expect("the file loads");
+        let settings = cfg.settings();
+        assert!(
+            !settings.is_empty(),
+            "a null `initialization` must not empty the catalogue"
+        );
+        assert!(
+            settings.iter().any(|s| s.path() == "provider.model"),
+            "the keys a config leaves at their default are still keys"
+        );
+    }
+
     /// `#545`: three spellings the catalogue documents that `set_in_text` refused with a message
     /// about kinds, because it compared the typed value against the type of the stored one.
     #[test]

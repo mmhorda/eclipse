@@ -242,6 +242,15 @@ pub struct ServerSpec {
     /// `initializationOptions`, passed through **verbatim**: options are server-specific
     /// (`rust-analyzer` wants `cargo.features`, `clangd` wants `compileFlags`) and the client has
     /// no business knowing which. `null` sends none at all.
+    ///
+    /// `#1813`: a null is *skipped* when serialising, not written. TOML has no null, so
+    /// `toml::Value::try_from(Config)` failed for every config that named a server without an
+    /// `initialization` table — and `Config::settings()` answers a failed serialisation with an
+    /// empty catalogue, which the dashboard draws as "the config could not be read". The whole
+    /// settings page of a working install came back with zero rows for one absent key. `#[serde(default)]`
+    /// on the struct restores the null on read, so the file's shape and the wire behaviour are
+    /// unchanged.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub initialization: serde_json::Value,
 }
 
