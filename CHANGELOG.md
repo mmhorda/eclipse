@@ -6,6 +6,63 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.3] — 2026-12-12
+
+Three defects the 0.35.2 audit found by reading the tree back against what its own comments promised:
+a language server that died was never replaced, a masked `click` reported a press the container had
+refused, and two spellings of one `Authorization` header left the credential in the clear. A repair
+only: the config shape does not move, and this build ships **27** — no key is added, renamed or
+removed, so nothing here needs a migration.
+
+### A dead language server is replaced by the next edit (`#1798`)
+
+`Registry::client_for` answered with the cached `Arc<Client>` for a `(server, root)` without asking
+whether the server was still running, while `client.rs` promised the opposite in its own comment
+("the connection ends here and the next edit re-spawns"). After a server exited — a crash, a framing
+error, an OOM kill — every later edit in that root wrote into a closed channel, so `publish_after`
+waited out its budget, answered `None`, and the write verdict silently stopped for the rest of the
+session: a check that reads as clean because it never happened. The cached key is now asked first. A
+client that answers `!is_alive()` is dropped from `clients` and from `last_used` — that order, never
+both locks at once, the order `reap_idle` already keeps — and the call falls through to the spawn
+path. The multi-root lookup skips a dead client too, because attaching to a server that is gone
+hands the new root a key pointing at nothing. The dead client is not shut down there: its reader task
+and child have already ended, and another root may still hold the `Arc`, so `Drop` is what closes it.
+`a_dead_server_is_replaced_by_the_next_edit` starts the fake server through the registry, `SIGKILL`s
+the pid the fixture traced, waits for `is_alive()` to turn false, and asks for the same key again:
+the answer is alive, is not the dead `Arc`, sits alone under that key and came from a second process.
+
+### A refused click is an error, not a click (`#1759`)
+
+`Camofox::post` carried the doc sentence "One `POST` that must answer `ok`, with the container's own
+error kept when it does not" and then handed `post_json`'s answer back unchecked. Camoufox states a
+refusal as HTTP **200** with `{"ok": false, "error": "…"}`, so the status line said nothing and
+`click` and `type` reported work the container had refused — a press nobody made, a field nobody
+filled. `navigate` and `evaluate` looked correct only because they check `ok` themselves, which is
+why the gap was invisible in use. `post` now reads the field: a refusal returns an error naming the
+verb and quoting the container's own `error`, falling back to "the container refused it" when the
+field is absent, while `post_json`'s `{raw} answered {status} — {said}` shape stays for a non-2xx.
+`navigate`'s own `ok == false` arm became unreachable and is gone; its `navigationOk`/`httpStatus`
+check stays, so a navigation the container made that then failed to load still says "did not load:
+HTTP 405". `a_refused_click_is_not_reported_as_a_click` answers both verbs with a 200 refusal — the
+unfixed code reported `clicked <button> "#go" ("Sign in")` — and both now fail with the container's
+sentence.
+
+### An encoded or folded `Authorization` header still carries its credential (`#1786`)
+
+Two spellings of one header went out in the clear. A percent-encoded gap —
+`Authorization:%20Bearer <token>` — was never read at all: `word_edge` looks at the byte before the
+scheme, which there is the `0` of `%20`, and `is_word('0')` is true, so the scheme was never tried,
+while the header walk could not cross the escape from the other side. A folded header —
+`Authorization: \r\n Basic <blob>` — stopped that walk at the `\r\n`, which dropped the floor back to
+sixteen characters and re-required `varied`, so a short token, an all-lowercase key or a
+12-character `Basic` blob passed through. `try_at` now treats a complete `%XX` escape ending
+immediately before the match as a non-word byte by reading back over it — `is_word` is unchanged,
+because an escape is a delimiter rather than a character class — and the gap walk is one function
+that also steps over `\r`, `\n` and the `%20`/`%09`/`%0d`/`%0a` spellings of those bytes, on both
+sides of the colon. The `NAME` walk and its word boundary are untouched, so the gate still has to
+spell `authorization` and `Bearer of this letter` stays a phrase; the exemption for ordinary prose
+is not widened, and the idempotence guard still has the last word.
+
 ## [0.35.2] — 2026-12-12
 
 A repair of what 0.35.0 shipped, and the gap was invisible rather than loud: the five `browser_*`
