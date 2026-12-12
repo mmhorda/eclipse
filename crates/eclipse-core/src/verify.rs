@@ -830,6 +830,15 @@ pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
             continue;
         }
         for command in commands {
+            // `#1676`: a declared but blank command is not evidence of anything. It used to be run
+            // (`/bin/sh -c "   "` exits 0) and counted as a pass for a phase that never did work.
+            if command.trim().is_empty() {
+                phases.push(PhaseOutcome::not_declared(
+                    phase,
+                    &format!("the recipe declares a blank {} command", phase.name()),
+                ));
+                continue;
+            }
             if !selected {
                 phases.push(PhaseOutcome::skipped(phase, command));
                 continue;
@@ -1536,6 +1545,28 @@ mod tests {
         let root = scratch("pass");
         let report = run(&root, &recipe(&["true"], &["true"]), &Options::default());
         assert_eq!(report.verdict, Verdict::Pass);
+    }
+
+    /// `#1676`: `test: ["   "]` ran `/bin/sh -c "   "`, which exits 0 — so a phase nobody wrote
+    /// reported a pass, and the report said the project had been checked.
+    #[test]
+    fn a_blank_command_is_not_a_pass() {
+        let root = scratch("blank-command");
+        let report = run(&root, &recipe(&[], &["   "]), &Options::default());
+        assert_eq!(
+            report.verdict,
+            Verdict::Unverified,
+            "nothing ran, so nothing was proven: {:?}",
+            report.phases
+        );
+        assert!(
+            report
+                .phases
+                .iter()
+                .any(|p| p.note.as_deref().is_some_and(|n| n.contains("blank"))),
+            "and the sentence says why: {:?}",
+            report.phases
+        );
     }
 
     #[test]

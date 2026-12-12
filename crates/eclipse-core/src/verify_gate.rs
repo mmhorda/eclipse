@@ -608,6 +608,12 @@ fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<Strin
     let mut commands = Vec::new();
     for phase in phases {
         for command in recipe.commands(*phase) {
+            // `#1676`: `test: ["   "]` drew a card line with no command on it and then ran
+            // `/bin/sh -c "   "`, which exits 0 and read as a pass. A blank command is not a
+            // command: it is not shown, and `verify::run` reports the phase unverified.
+            if command.trim().is_empty() {
+                continue;
+            }
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
