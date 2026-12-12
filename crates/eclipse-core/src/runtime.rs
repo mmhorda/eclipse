@@ -4456,7 +4456,11 @@ impl Agent {
         let mut gate_budget = crate::verify_gate::Budget::default();
         // Provenance for the verify gate: a recipe file newer than this moment was written by this
         // run, and a run cannot be certified by the recipe it just wrote.
-        let run_started = std::time::SystemTime::now();
+        //
+        // `#1659`: the moment the run's own scope was made, not a second reading of the clock — the
+        // `diagnostics` tool asks the same question of the same ledger, and two clocks meant the two
+        // rungs could disagree about whether the recipe was this run's.
+        let run_started = scope.writes.started();
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
