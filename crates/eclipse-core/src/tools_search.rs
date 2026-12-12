@@ -55,7 +55,9 @@ const TAIL_RESERVE: usize = 256;
 
 /// The smallest room a page gets, whatever `max_bytes` says. `#1532` is that a budget at or below
 /// `TAIL_RESERVE` answered a tree full of hits with nothing but the cap notice; one clipped match
-/// teaches more than "no match", and the notice it costs is bounded by the reserve above.
+/// teaches more than "no match", and the notice it costs is bounded by the reserve above. `#1694`
+/// is the other half: a page may not spend the whole budget *and* the notice, so [`page_room`]
+/// takes this floor back down to what the notice leaves when that is less.
 const MIN_ROOM: usize = 64;
 
 pub struct SearchFiles {
@@ -386,7 +388,17 @@ fn walk(
 
 /// How many bytes of a page are the caller's to spend, once what says what was cut is reserved.
 fn page_room(max_bytes: usize) -> usize {
-    max_bytes.saturating_sub(TAIL_RESERVE).max(MIN_ROOM)
+    let room = max_bytes.saturating_sub(TAIL_RESERVE).max(MIN_ROOM);
+    // `#1694`: the floor above is a floor on what a page *shows*, not a licence to spend the whole
+    // budget and then append the notice that explains the cut on top of it. At `64..=150` the floor
+    // alone was the budget, so the page plus `cap_notice` went over and the registry cut the notice
+    // off the end — a truncated sentence where the cap should be named. Where the notice and the
+    // ellipsis `fit` writes both fit, the page gets what is left. Below that there is no page to
+    // be had at all, so the floor stands and the notice is the part that spills (`#1532`).
+    match max_bytes.checked_sub(cap_notice(max_bytes).len() + 1) {
+        Some(left) if left >= "…\n".len() => room.min(left),
+        _ => room,
+    }
 }
 
 /// What every capped page says, in one place so both targets say it the same way (`#1369`,
@@ -1137,6 +1149,32 @@ mod tests {
         assert!(out.len() <= 1_000, "{} bytes: {out}", out.len());
         assert!(out.contains("needle"), "the match is still named: {out}");
         assert!(out.contains("1000-byte cap"), "and the cap is said: {out}");
+    }
+
+    /// `#1694`: `MIN_ROOM` is a floor on what a page shows, not a licence to spend the whole budget
+    /// and then add the notice that explains the cut on top of it. Below `MIN_ROOM + 256` the floor
+    /// was the entire budget, so the page plus `cap_notice` went over it and the registry cut the
+    /// notice off the end — the caller got a truncated sentence where the cap should be named.
+    #[tokio::test]
+    async fn a_budget_under_the_reserve_still_holds_its_cap_notice() {
+        let dir = tree(&[(
+            "a.txt",
+            "needle one\nneedle two\nneedle three\nneedle four\n",
+        )]);
+        let out = SearchFiles::new(dir.path().to_path_buf(), 120)
+            .call(json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(out.contains("needle"), "a match is still shown: {out:?}");
+        assert!(
+            out.contains("120-byte cap"),
+            "the notice that says what was cut is whole: {out:?}"
+        );
+        assert!(
+            out.len() <= 120,
+            "{} bytes for a 120-byte budget: {out:?}",
+            out.len()
+        );
     }
 }
 
