@@ -13,7 +13,8 @@
 //! instead of being handed a transcript with a silent hole in it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
@@ -60,6 +61,9 @@ pub struct Hub {
     ring: Mutex<Ring>,
     finished: AtomicBool,
     notify: Notify,
+    /// `#1674`: how many pages are reading this run right now. A run nobody is reading still spends
+    /// model requests and holds a chat slot, so the front that started it watches this number.
+    readers: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -79,6 +83,7 @@ impl Hub {
             ring: Mutex::new(Ring::default()),
             finished: AtomicBool::new(false),
             notify: Notify::new(),
+            readers: AtomicUsize::new(0),
         }
     }
 
@@ -149,10 +154,44 @@ impl Hub {
         }
     }
 
-    /// A future that resolves when a frame is pushed or the run finishes. Taken *before* the ring
-    /// is read, so a frame pushed between the read and the wait wakes the reader that read.
+    /// One reader of this run, counted until the guard is dropped — which happens when the page's
+    /// stream is (`#1674`). The count is what tells a reload, which comes back in a second, from a
+    /// tab that was closed for good.
+    pub fn reader(self: &Arc<Self>) -> Reader {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        Reader(self.clone())
+    }
+
+    /// How many pages are attached right now.
+    pub fn readers(&self) -> usize {
+        self.readers.load(Ordering::SeqCst)
+    }
+
+    /// A future that resolves when a frame is pushed or the run finishes.
+    ///
+    /// `#1673`: this returns the *un-polled* `Notified`, and a caller that means to read the ring
+    /// first must `enable()` it before that read. `Notify::notified()` registers its waiter when it
+    /// is first polled, and `notify_waiters` leaves no permit behind — so a reader that awaits after
+    /// the push misses that push entirely, and if the push was `finish` it never wakes at all.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// A future that resolves when a frame is pushed or the run finishes.
+    ///
+    /// Taken *before* the ring is read, so a frame pushed between the read and the wait wakes the
+    /// reader that read — provided the caller polls it, which [`Self::notified`] says more about.
     pub async fn changed(&self) {
         self.notify.notified().await;
+    }
+}
+
+/// One page reading a run's frames, counted while it exists (`#1674`).
+pub struct Reader(Arc<Hub>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -224,5 +263,59 @@ mod tests {
         assert!(read.finished);
         assert_eq!(read.frames.len(), 1);
         assert_eq!(hub.start_seq(), 7);
+    }
+
+    /// `#1673`: the wakeup a reader takes before reading the ring is only a wakeup once it has been
+    /// registered, and `Notify::notified` registers on its first poll. `notify_waiters` stores no
+    /// permit, so a push that lands between the read and the first poll is simply lost — and if it
+    /// was `finish`, the reader waits for a frame that will never come. `enable` registers here.
+    #[tokio::test]
+    async fn a_wakeup_enabled_before_the_push_is_woken_by_it() {
+        let hub = Hub::new("r".into(), "s".into(), 0);
+        let mut waiter = Box::pin(hub.notified());
+        assert!(
+            !waiter.as_mut().enable(),
+            "nothing has happened yet, so the wakeup is armed and not yet fired"
+        );
+        hub.push(frame("a"));
+        tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
+            .await
+            .expect("the push woke the waiter that was registered before it");
+    }
+
+    /// `#1674`: a reader is counted while its page is attached and not a moment longer, which is
+    /// what lets the run tell a reload from a tab that was closed for good.
+    #[test]
+    fn a_reader_is_counted_until_its_page_goes() {
+        let hub = std::sync::Arc::new(Hub::new("r".into(), "s".into(), 0));
+        assert_eq!(hub.readers(), 0);
+        let one = hub.reader();
+        let two = hub.reader();
+        assert_eq!(
+            hub.readers(),
+            2,
+            "two pages, two readers — a second tab reattaches"
+        );
+        drop(one);
+        assert_eq!(
+            hub.readers(),
+            1,
+            "the tab that went is not a reader any more"
+        );
+        drop(two);
+        assert_eq!(hub.readers(), 0);
+    }
+
+    /// And the finish that would otherwise hang a tab is a wakeup too.
+    #[tokio::test]
+    async fn a_finish_enabled_before_it_is_a_wakeup() {
+        let hub = Hub::new("r".into(), "s".into(), 0);
+        let mut waiter = Box::pin(hub.notified());
+        waiter.as_mut().enable();
+        hub.finish();
+        tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
+            .await
+            .expect("the finish woke the waiter");
+        assert!(hub.is_finished());
     }
 }
