@@ -5294,12 +5294,17 @@ impl Agent {
 /// it costs one string parse where guessing costs a wrong verdict.
 fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
     let path = match tool {
-        // `#1619`: the sentence now carries a formatter note after the path
-        // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what the
-        // ledger needs — not the note. Cut at the note rather than at the end of the line.
         "write_file" => {
             let rest = output.strip_prefix("wrote ")?.split_once(" to ")?.1;
-            rest.split(" (").next().unwrap_or(rest)
+            // `#1619`: the sentence may carry a formatter note after the path
+            // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what
+            // the ledger needs — not the note. `#1687`: only a note that *ends* the sentence is a
+            // note; the path itself may contain `" ("` (`notes (1).md`), so cut from the right
+            // instead of at the first one, which silently truncated those paths to `notes`.
+            match rest.rsplit_once(" (") {
+                Some((path, note)) if note.ends_with(')') => path,
+                _ => rest,
+            }
         }
         "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
         _ => return None,
@@ -11515,6 +11520,28 @@ memory = {memory:?}
         );
         assert_eq!(written_path("write_file", "refused: nope"), None);
         assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
+    }
+
+    /// `#1687`: a path may itself contain `" ("` — a copy suffix is not a formatter note. The
+    /// ledger must keep the whole path, and still drop a note that ends the sentence.
+    #[test]
+    fn a_parenthesis_in_the_path_is_not_a_notes_marker() {
+        assert_eq!(
+            written_path("write_file", "wrote 9 bytes to /w/notes (1).md").as_deref(),
+            Some(std::path::Path::new("/w/notes (1).md"))
+        );
+        assert_eq!(
+            written_path(
+                "write_file",
+                "wrote 9 bytes to /w/notes (1).md (rustfmt: 2 lines changed)"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/w/notes (1).md"))
+        );
+        assert_eq!(
+            written_path("write_file", "wrote 9 bytes to /w/src/foo (copy).rs").as_deref(),
+            Some(std::path::Path::new("/w/src/foo (copy).rs"))
+        );
     }
 
     /// `#1277`: a `block` gate that spends its last turn hands the model a failure and then has no
