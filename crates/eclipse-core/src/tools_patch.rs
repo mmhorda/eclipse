@@ -553,7 +553,7 @@ impl Tool for Patch {
             verdict
                 .map(|verdict| format!(" {verdict}"))
                 .unwrap_or_default(),
-            render_diff(&before, &found, new)
+            render_diff(&before, &found, &replacement)
         ))
     }
 }
@@ -966,6 +966,28 @@ mod tests {
             contents(dir.path(), "a.py").await,
             "def f():\n    return 2\n",
             "the file keeps its own indent, not the quote's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relaxed_match_returns_the_diff_of_what_was_written() {
+        // `#1794`: the diff is the model's evidence of its own edit, and a relaxed match rewrites
+        // the indentation. Rendering the caller's `new_string` showed a file that does not exist.
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.py", "def f():\n    return 1\n").await;
+        let out = tool(dir.path())
+            .call(json!({"path": "a.py",
+                         "old_string": "            return 1",
+                         "new_string": "            return 2"}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("+    return 2"),
+            "the diff is the file's line: {out}"
+        );
+        assert!(
+            !out.contains("+            return 2"),
+            "not the caller's indent: {out}"
         );
     }
 

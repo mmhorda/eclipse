@@ -970,7 +970,8 @@ pub fn choices(path: &str) -> &'static [&'static str] {
             && matches!(
                 p.split_once('.').map(|(_, k)| k),
                 Some(
-                    "delegate"
+                    "browser"
+                        | "delegate"
                         | "diagnostics"
                         | "execute_code"
                         | "fetch"
@@ -1342,6 +1343,9 @@ mod tests {
         );
         assert_eq!(choices("cli.approval"), &["ask", "auto", "smart"]);
         assert_eq!(choices("tools.read_file"), &["deny", "ask", "allow"]);
+        // `#1769`: the browser is one policy like every other tool, and a form that read it as
+        // free text let a person type a word nothing honours.
+        assert_eq!(choices("tools.browser"), &["deny", "ask", "allow"]);
         assert!(choices("provider.model").is_empty());
     }
 

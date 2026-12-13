@@ -76,7 +76,7 @@ const DESCRIBE_ATTEMPTS: usize = 3;
 /// Whether `[browser] url` names an address this build can drive, and what it is — the static half
 /// of [`probe`], for `doctor`, which reports without touching the network.
 pub fn endpoint(cfg: &BrowserConfig) -> Result<String, String> {
-    Endpoint::from_config(cfg).map(|endpoint| endpoint.base)
+    Endpoint::from_config(cfg).map(|endpoint| shown(&endpoint.base))
 }
 
 /// One endpoint, resolved from the config once so every verb reads the same three facts.
@@ -123,17 +123,16 @@ impl Endpoint {
     fn socket(&self, printed: &str) -> String {
         let parsed = reqwest::Url::parse(printed).ok();
         let tail = match &parsed {
-            Some(url) => {
-                let mut tail = url.path().to_string();
-                if let Some(query) = url.query() {
-                    tail.push('?');
-                    tail.push_str(query);
-                }
-                tail
-            }
-            // Not a URL at all: the browser printed something this cannot improve on, so it is
-            // handed back and the socket library gets to say what is wrong with it.
-            None => return printed.to_string(),
+            Some(url) => path_and_query(url),
+            // Not a URL: a container can print a relative reference (`/devtools/browser/abc`),
+            // and handing that to the socket library fails the attach. It is a path, though, and
+            // this endpoint knows the host it must be joined to (`#1757`).
+            None => match reqwest::Url::parse(&self.base).and_then(|base| base.join(printed)) {
+                Ok(url) => path_and_query(&url),
+                // Not even a relative reference: the browser printed something this cannot
+                // improve on, so it is handed back and the socket library says what is wrong.
+                Err(_) => return printed.to_string(),
+            },
         };
         let (scheme, rest) = if let Some(rest) = self.base.strip_prefix("https://") {
             ("wss", rest)
@@ -160,13 +159,13 @@ impl Endpoint {
         if e.timed_out() {
             format!(
                 "{}: no answer within {} s — is the container running and its port published?",
-                self.base,
+                shown(&self.base),
                 self.timeout.as_secs()
             )
         } else {
             format!(
                 "{}: could not be reached ({e}) — is the container running and its port published?",
-                self.base
+                shown(&self.base)
             )
         }
     }
@@ -181,8 +180,12 @@ impl Endpoint {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<(String, reqwest::Response), String> {
+        // What a failure sentence prints is the redacted address (`#1762`); the request itself
+        // still goes to the raw one, because a userinfo there may be how the container
+        // authenticates.
         let raw = self.http(path);
-        let url = reqwest::Url::parse(&raw).map_err(|e| format!("{raw}: {e}"))?;
+        let address = shown(&raw);
+        let url = reqwest::Url::parse(&raw).map_err(|e| format!("{address}: {e}"))?;
         let mut headers: Vec<(&str, String)> = self.auth();
         if let Some(kind) = content_type {
             headers.push(("Content-Type", kind.to_string()));
@@ -201,7 +204,7 @@ impl Endpoint {
         )
         .await
         .map_err(|e| self.unreachable(e))?;
-        Ok((raw, response))
+        Ok((address, response))
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, String> {
@@ -222,7 +225,8 @@ impl Endpoint {
 
     /// One `POST` with a JSON body — camoufox's shape for every verb but a screenshot.
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let payload = serde_json::to_vec(body).map_err(|e| format!("{}: {e}", self.http(path)))?;
+        let payload =
+            serde_json::to_vec(body).map_err(|e| format!("{}: {e}", shown(&self.http(path))))?;
         let (raw, response) = self
             .send(
                 reqwest::Method::POST,
@@ -301,17 +305,17 @@ pub async fn probe(cfg: &BrowserConfig) -> Result<String, String> {
             return Err(format!(
                 "{} answered as {browser} but named no debugging socket, so nothing here can be \
                  driven",
-                endpoint.base
+                shown(&endpoint.base)
             ));
         }
-        return Ok(format!("{browser} at {} over CDP", endpoint.base));
+        return Ok(format!("{browser} at {} over CDP", shown(&endpoint.base)));
     }
     match camofox::health(&endpoint).await {
         Ok(health) if camofox::is_camoufox(&health) => {
             let running = health.get("browserRunning").and_then(Value::as_bool) == Some(true);
             Ok(format!(
                 "camoufox at {} (browser {}; {})",
-                endpoint.base,
+                shown(&endpoint.base),
                 if running { "running" } else { "stopped" },
                 if running {
                     "its HTTP API drives the five browser tools"
@@ -322,10 +326,10 @@ pub async fn probe(cfg: &BrowserConfig) -> Result<String, String> {
         }
         Ok(_) => Err(format!(
             "{} answered `/health` but not as camoufox: there is no `engine: camoufox` in the answer",
-            endpoint.base
+            shown(&endpoint.base)
         )),
         Err(camoufox) => Err(not_a_browser(
-            &endpoint.base,
+            &shown(&endpoint.base),
             cdp.err().unwrap_or_default(),
             &camoufox,
         )),
@@ -378,7 +382,7 @@ impl Session {
                 format!(
                     "{} answered but named no `webSocketDebuggerUrl`, so there is no socket to \
                      drive (is this the DevTools port?)",
-                    endpoint.base
+                    shown(&endpoint.base)
                 )
             })?;
         let url = endpoint.socket(printed);
@@ -480,8 +484,12 @@ impl Session {
             .send(Message::Text(frame))
             .await
             .map_err(|e| format!("{method}: the socket refused the command: {e}"))?;
+        // One deadline for the whole exchange, not one per frame (`#1754`): a page that emits
+        // CDP events or pings faster than `timeout` used to restart the clock on every `continue`
+        // and hang the call for as long as the page kept talking.
+        let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
-            let message = tokio::time::timeout(self.timeout, self.ws.next())
+            let message = tokio::time::timeout_at(deadline, self.ws.next())
                 .await
                 .map_err(|_| format!("{method}: no answer within {} s", self.timeout.as_secs()))?
                 .ok_or_else(|| format!("{method}: the browser closed the socket"))?
@@ -689,8 +697,8 @@ fn typing(selector: &str, text: &str, submit: bool) -> String {
     let mut body = format!(
         "el.focus();
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
-              : HTMLInputElement.prototype;
-  const slot = Object.getOwnPropertyDescriptor(proto, 'value');
+              : el instanceof HTMLInputElement ? HTMLInputElement.prototype : null;
+  const slot = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
   if (slot && slot.set) {{
     slot.set.call(el, {literal});
     el.dispatchEvent(new Event('input', {{bubbles: true}}));
@@ -750,7 +758,7 @@ impl Driver {
         match camofox::Camofox::open(endpoint).await {
             Ok(page) => Ok(Driver::Camofox(page)),
             Err(camoufox) => Err(not_a_browser(
-                &endpoint.base,
+                &shown(&endpoint.base),
                 match cdp {
                     Ok(_) => "answered, but named no `webSocketDebuggerUrl`".to_string(),
                     Err(why) => why,
@@ -1028,7 +1036,7 @@ impl Session {
         max_bytes: usize,
     ) -> Result<String, String> {
         render_read(
-            self.eval(&read_script(selector, html)).await,
+            self.eval(&read_script(selector, html, max_bytes)).await,
             selector,
             max_bytes,
         )
@@ -1084,7 +1092,7 @@ fn describe_text(value: &Value) -> Option<String> {
 
 /// The script `browser_read` evaluates. `selector` narrows the root, `html` picks markup over text,
 /// and nothing else about the caller changes.
-fn read_script(selector: Option<&str>, html: bool) -> String {
+fn read_script(selector: Option<&str>, html: bool, cap: usize) -> String {
     let root = match selector {
         Some(selector) => {
             let quoted = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
@@ -1097,12 +1105,16 @@ fn read_script(selector: Option<&str>, html: bool) -> String {
     } else {
         "root.innerText"
     };
+    // The cap is applied in the page (`#1756`): a 40 MB `outerHTML` used to be serialised over
+    // CDP, copied through a replace loop here, and cut afterwards. Slicing by code unit
+    // under-counts a multi-byte character as one, so the answer is still cut by bytes below.
     format!(
         "(() => {{
   const root = {root};
   if (!root) return {{ok: false, why: 'nothing on the page matches that selector'}};
+  const body = String({pick} ?? '');
   return {{ok: true, url: String(location.href), title: String(document.title),
-          body: String({pick} ?? '')}};
+          body: body.length > {cap} ? body.slice(0, {cap}) : body}};
 }})()"
     )
 }
@@ -1129,15 +1141,22 @@ fn render_read(
     // A rendered page carries runs of blank lines that mean nothing; three or more in a row and
     // the reader is looking at layout, not text. Collapsed by repetition rather than by one
     // split, because a four-newline run splits into two pieces that join back with three.
-    let mut body = value
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    while body.contains("\n\n\n") {
-        body = body.replace("\n\n\n", "\n\n");
+    let raw = value.get("body").and_then(Value::as_str).unwrap_or("");
+    // One pass, not a `replace` loop (`#1756`): at most two newlines in a row survive.
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut run = 0usize;
+    for ch in raw.chars() {
+        if ch == '\n' {
+            run += 1;
+            if run > 2 {
+                continue;
+            }
+        } else {
+            run = 0;
+        }
+        collapsed.push(ch);
     }
-    let body = body.trim();
+    let body = collapsed.trim();
     let mut out = format!(
         "{url}{}\n{}",
         if title.is_empty() {
@@ -1155,13 +1174,20 @@ fn render_read(
         }
     );
     if out.len() > max_bytes {
-        let cut = floor_char(&out, max_bytes);
+        // The notice is part of the answer, so it is measured before the cut is chosen
+        // (`#1756`); reserving against the widest `left` a budget can print keeps the total at or
+        // under `max_bytes`.
+        let notice = |left: usize| {
+            format!(
+                "\n… {left} more byte(s); ask for a selector, or `format: \"html\"` on the \
+                 part you need"
+            )
+        };
+        let reserve = notice(out.len()).len();
+        let cut = floor_char(&out, max_bytes.saturating_sub(reserve));
         let left = out.len() - cut;
         out.truncate(cut);
-        out.push_str(&format!(
-            "\n… {left} more character(s); ask for a selector, or `format: \"html\"` on the \
-             part you need"
-        ));
+        out.push_str(&notice(left));
     }
     Ok(out)
 }
@@ -1185,7 +1211,13 @@ impl Tool for Browser {
             Verb::Navigate => format!("go to {}", args["url"].as_str().unwrap_or("?")),
             Verb::Click => format!("click {}", args["selector"].as_str().unwrap_or("?")),
             Verb::Type => format!(
-                "type into {} ({} character(s){})",
+                "type {} into {} ({} character(s){})",
+                // What is being typed is the whole point of the decision, and a card that says
+                // only how long it is asks the person to approve it blind (`#1758`).
+                match args["text"].as_str() {
+                    Some(text) if !text.is_empty() => format!("{:?}", clip(text, 60)),
+                    _ => "nothing".to_string(),
+                },
                 args["selector"].as_str().unwrap_or("?"),
                 args["text"]
                     .as_str()
@@ -1201,7 +1233,15 @@ impl Tool for Browser {
                 Some(selector) => format!("read {selector}"),
                 None => "read the page".to_string(),
             },
-            Verb::Screenshot => "take a screenshot".to_string(),
+            Verb::Screenshot => format!(
+                "take a screenshot{}{}",
+                if args["full_page"].as_bool() == Some(true) {
+                    " of the whole page"
+                } else {
+                    ""
+                },
+                ", kept in the result"
+            ),
         }
     }
 
@@ -1341,6 +1381,26 @@ fn clip(text: &str, max: usize) -> String {
     out.push('…');
     out
 }
+
+/// The path and query of a parsed URL, as a socket is re-hosted onto.
+fn path_and_query(url: &reqwest::Url) -> String {
+    let mut tail = url.path().to_string();
+    if let Some(query) = url.query() {
+        tail.push('?');
+        tail.push_str(query);
+    }
+    tail
+}
+
+/// An endpoint address as a failure sentence may print it (`#1762`).
+///
+/// `[browser] url` can carry a userinfo (`http://user:pw@browser.internal:9222`) or a token in its
+/// query, and these sentences are read in a terminal, on the dashboard, or in a bug report pasted
+/// from either. The redactor keeps the shape and drops the credential.
+fn shown(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,12 +1715,8 @@ mod tests {
             .call(json!({}))
             .await
             .unwrap();
-        assert!(
-            out.len() <= 4096 + 200,
-            "{} bytes is past the cap",
-            out.len()
-        );
-        assert!(out.contains("more character(s)"), "{out}");
+        assert!(out.len() <= 4096, "{} bytes is past the cap", out.len());
+        assert!(out.contains("more byte(s)"), "{out}");
     }
 
     #[tokio::test]
@@ -1813,5 +1869,103 @@ mod tests {
         assert!(registry.names().is_empty(), "{:?}", registry.names());
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("http(s)"), "{problems:?}");
+    }
+
+    /// A socket printed as a relative reference is joined onto the configured address (`#1757`)
+    /// instead of being handed to the socket library as a schemeless string.
+    #[test]
+    fn a_relative_debugging_socket_is_re_hosted_on_the_configured_address() {
+        let endpoint = endpoint("http://browser.internal:9222");
+        assert_eq!(
+            endpoint.socket("/devtools/browser/abc"),
+            "ws://browser.internal:9222/devtools/browser/abc"
+        );
+        assert_eq!(
+            endpoint.socket("ws://127.0.0.1:9222/devtools/browser/abc?token=t"),
+            "ws://browser.internal:9222/devtools/browser/abc?token=t"
+        );
+    }
+
+    /// The approval card says what would be typed (`#1758`): a length alone asks the person to
+    /// approve a submission blind.
+    #[test]
+    fn the_type_card_shows_the_text_that_would_be_entered() {
+        let card = Browser::new(
+            endpoint("http://browser.internal:9222"),
+            Verb::Type,
+            4096,
+            None,
+        )
+        .describe_call(&json!({"selector": "#q", "text": "hunter2", "submit": true}));
+        assert!(card.contains("hunter2"), "{card}");
+        assert!(card.contains("then submit"), "{card}");
+        let shot = Browser::new(
+            endpoint("http://browser.internal:9222"),
+            Verb::Screenshot,
+            4096,
+            None,
+        )
+        .describe_call(&json!({"full_page": true}));
+        assert!(shot.contains("whole page"), "{shot}");
+    }
+
+    /// A cut read includes its notice inside the budget, never past it (`#1756`).
+    #[test]
+    fn a_cut_read_stays_inside_its_byte_budget() {
+        let ok = json!({"ok": true, "url": "u", "title": "", "body": "x".repeat(5000)});
+        let out = render_read(Ok(ok), None, 200).expect("a body renders");
+        assert!(
+            out.len() <= 200,
+            "{} bytes is past the budget: {out:?}",
+            out.len()
+        );
+        assert!(out.contains("more byte(s)"), "{out}");
+    }
+
+    /// Events do not restart the clock: one deadline covers the whole exchange (`#1754`), so a
+    /// page that only talks back times out instead of hanging the turn.
+    #[tokio::test]
+    async fn a_page_that_only_emits_events_times_out_instead_of_hanging() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(_)) = ws.next().await {
+                // Never answer the command; keep the page "busy" instead.
+                for _ in 0..200 {
+                    let event = json!({"method": "Network.requestWillBeSent", "params": {}});
+                    if ws.send(Message::Text(event.to_string())).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("the fixture is a websocket");
+        let mut session = Session {
+            ws,
+            next: 0,
+            page: "S1".to_string(),
+            timeout: Duration::from_millis(300),
+        };
+        let started = std::time::Instant::now();
+        let err = session
+            .call("Runtime.evaluate", json!({}), true)
+            .await
+            .expect_err("a page that never answers is a timeout");
+        assert!(err.contains("no answer within"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "one deadline, not one per frame: took {:?}",
+            started.elapsed()
+        );
     }
 }
