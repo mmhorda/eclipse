@@ -342,15 +342,23 @@ pub fn ask_argv(verb: Verb, bin: &Path) -> Vec<String> {
 }
 
 /// `systemd-run`'s own arguments, then `--`, then what it runs.
-pub fn detach_argv(verb: Verb, unit: &str, bin: &Path) -> Vec<String> {
+pub fn detach_argv(verb: Verb, unit: &str, bin: &Path, who: &Who, state: &Path) -> Vec<String> {
     let mut argv = vec![
         "--user".to_string(),
         format!("--unit={unit}"),
         // A transient unit that outlives its journal entry is litter; `--collect` removes it on
         // exit, so a finished restart leaves nothing for the next one to trip over.
         "--collect".to_string(),
-        "--".to_string(),
     ];
+    // `--setenv`, not `Command::env` (`#1829`): a transient unit is built from the *manager's*
+    // environment, so a variable put on the `systemd-run` process reaches nothing. Without these
+    // the detached binary saw no verb, wrote no marker, and the chat that asked for a restart or
+    // an upgrade never got its "back on X" line — measured on the lab box, where the same
+    // `systemd-run` shape reported the variable as empty.
+    for (key, value) in detach_env(verb, who, state) {
+        argv.push(format!("--setenv={key}={value}"));
+    }
+    argv.push("--".to_string());
     argv.extend(ask_argv(verb, bin));
     argv
 }
@@ -516,13 +524,12 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
         },
     )?;
     let mut cmd = std::process::Command::new(prog);
-    cmd.args(detach_argv(verb, &unit, bin))
+    // The environment travels in the argv (`--setenv`), never in this process's own environment:
+    // see `detach_argv` for why that distinction cost a whole promise (`#1829`).
+    cmd.args(detach_argv(verb, &unit, bin, who, state))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null());
-    for (key, value) in detach_env(verb, who, state) {
-        cmd.env(key, value);
-    }
     match cmd.output() {
         Ok(out) if out.status.success() => Ok(unit),
         Ok(out) => {
@@ -788,26 +795,38 @@ mod tests {
     #[test]
     fn the_unit_names_the_binary_and_its_own_verb() {
         let bin = Path::new("/opt/eclipse/bin/eclipse");
-        let restart = detach_argv(Verb::Restart, "eclipse-restart-1a2b", bin);
+        let state = Path::new("/home/someone/.eclipse/state");
+        let who = Who::in_chat(Front::Telegram, "eclipse", "-100200");
+        let restart = detach_argv(Verb::Restart, "eclipse-restart-1a2b", bin, &who, state);
         assert_eq!(
             restart,
             vec![
                 "--user",
                 "--unit=eclipse-restart-1a2b",
                 "--collect",
+                "--setenv=ECLIPSE_MAINTENANCE_VERB=restart",
+                "--setenv=ECLIPSE_MAINTENANCE_FRONT=telegram",
+                "--setenv=ECLIPSE_MAINTENANCE_STATE=/home/someone/.eclipse/state",
+                "--setenv=ECLIPSE_MAINTENANCE_CHAT=-100200",
+                "--setenv=ECLIPSE_MAINTENANCE_BOT=eclipse",
                 "--",
                 "/opt/eclipse/bin/eclipse",
                 "gateway",
                 "restart",
             ]
         );
-        let upgrade = detach_argv(Verb::Upgrade, "eclipse-upgrade-1a2b", bin);
+        let upgrade = detach_argv(Verb::Upgrade, "eclipse-upgrade-1a2b", bin, &who, state);
         assert_eq!(
             upgrade,
             vec![
                 "--user",
                 "--unit=eclipse-upgrade-1a2b",
                 "--collect",
+                "--setenv=ECLIPSE_MAINTENANCE_VERB=upgrade",
+                "--setenv=ECLIPSE_MAINTENANCE_FRONT=telegram",
+                "--setenv=ECLIPSE_MAINTENANCE_STATE=/home/someone/.eclipse/state",
+                "--setenv=ECLIPSE_MAINTENANCE_CHAT=-100200",
+                "--setenv=ECLIPSE_MAINTENANCE_BOT=eclipse",
                 "--",
                 "/opt/eclipse/bin/eclipse",
                 "upgrade",
@@ -815,6 +834,37 @@ mod tests {
                 "300",
             ]
         );
+    }
+
+    /// `#1829`: the reader (`note_before_restart`) and the argv must name the *same* variables, and
+    /// they must sit before `--` — a `--setenv` after it would be an argument to the binary. This
+    /// is the seam that failed live while every test above it was green.
+    #[test]
+    fn the_unit_carries_every_variable_the_marker_reader_asks_for() {
+        let state = Path::new("/s");
+        let who = Who::in_chat(Front::Telegram, "eclipse", "7");
+        let argv = detach_argv(
+            Verb::Upgrade,
+            "eclipse-upgrade-1a2b",
+            Path::new("/bin/eclipse"),
+            &who,
+            state,
+        );
+        let sep = argv.iter().position(|a| a == "--").expect("a separator");
+        for name in [ENV_VERB, ENV_FRONT, ENV_STATE, ENV_CHAT, ENV_BOT] {
+            let at = argv
+                .iter()
+                .position(|a| a.starts_with(&format!("--setenv={name}=")))
+                .unwrap_or_else(|| panic!("{name} is not carried: {argv:?}"));
+            assert!(at < sep, "{name} must precede `--`: {argv:?}");
+        }
+        for (key, _) in detach_env(Verb::Upgrade, &who, state) {
+            assert!(
+                argv.iter()
+                    .any(|a| a.starts_with(&format!("--setenv={key}="))),
+                "{key} came from detach_env and is not in the unit: {argv:?}"
+            );
+        }
     }
 
     /// The unit name is one family with the verb in it, so `systemctl --user status
