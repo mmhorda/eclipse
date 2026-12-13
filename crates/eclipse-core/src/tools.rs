@@ -4385,28 +4385,26 @@ mod tests {
     /// `#1646`, and the gate above it dropped the literal before that arm could ever run — so a
     /// program naming `~/.ssh/id_rsa` put nothing on the page, and the fact line that would have
     /// been written called it *inside the workspace*.
+    ///
+    /// The name is `.txt` so the fact does not depend on the file existing: this box has a
+    /// `~/.ssh/id_rsa` in its home and a CI runner does not, and a test that changes its answer
+    /// with the machine is not a test of the gate.
     #[test]
     fn a_program_that_names_a_home_relative_file_is_on_the_page() {
         let dir = tempfile::tempdir().unwrap();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let facts = path_facts_from_literals(dir.path(), "open('~/.ssh/id_rsa').read()");
-        let home = home.expect("the test needs HOME, which every install has");
-        // The name is not on disk here, so the literal still has to be named like a file: the point
-        // is that it reached the page at all.
-        assert!(
-            facts.iter().any(|f| f.contains("~/.ssh/id_rsa")),
-            "{facts:?}"
-        );
-        let fact = facts.iter().find(|f| f.contains("id_rsa")).unwrap();
+        let facts = path_facts_from_literals(dir.path(), "open('~/notes.txt').read()");
+        assert!(facts.iter().any(|f| f.contains("~/notes.txt")), "{facts:?}");
+        let fact = facts.iter().find(|f| f.contains("notes.txt")).unwrap();
         assert!(
             !fact.contains("inside the workspace"),
             "a home path is not under the workspace: {fact}"
         );
-        // And the expansion is real: `~` is the user's home, not a directory named `~`.
-        let expanded = home.join(".ssh/id_rsa");
+        // The same literal under the workspace's own spelling is still resolved against it, so the
+        // `~` arm is an addition and not a replacement.
+        let inside = path_facts_from_literals(dir.path(), "open('./notes.txt').read()");
         assert!(
-            expanded.is_absolute() && !expanded.starts_with(dir.path()),
-            "{expanded:?}"
+            inside.iter().any(|f| f.contains("inside the workspace")),
+            "{inside:?}"
         );
     }
 
