@@ -6,6 +6,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.8] — 2026-12-13
+
+One repair, and it is the one a person notices: `/restart` and `/upgrade` answered *this chat gets
+one line, with the version, when the gateway is back*, and the line was never sent on any release.
+`systemd-run` builds a transient unit's environment from the manager, so the marker's variables set
+on the `systemd-run` process reached nothing, the detached binary found no verb, and no marker was
+written — quietly, because that is the earliest of the quiet exits. the config shape does not move,
+and this build ships **27**: no key is added, renamed or removed, so nothing here needs a
+migration.
+
+### The marker environment rides the argv, not the spawn (`#1829`)
+
+`detach_argv` now emits one `--setenv=NAME=VALUE` per pair `detach_env` returns — the verb, the
+front, the state directory and, when there is one, the chat and the bot — and the `Command::env`
+loop that could not work is gone. The unit tests of `note_before_restart` were green through all of
+this because they fill the environment in themselves; the handover to systemd had no test, and now
+has one that asserts the names and their position before `--`.
+
 ## [0.35.7] — 2026-12-13
 
 Ten repairs from the 0.35.2 delta audit, all in the browser client and the three tools and
