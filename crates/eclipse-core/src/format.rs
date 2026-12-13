@@ -341,10 +341,20 @@ fn edition_of(root: &Path, path: &Path) -> Option<String> {
         if let Some(edition) = declared {
             return Some(edition.to_string());
         }
-        // The nearest manifest is the answer even when it declares none: a member crate that
-        // inherits `edition.workspace = true` is the ordinary shape, and its own file is where the
-        // search stops.
-        if manifest.get("package").is_some() {
+        // A member crate can say `edition.workspace = true` instead of naming one (`#1799`): the
+        // answer is in an ancestor's `[workspace.package]`, so the walk goes on. The nearest
+        // manifest stays the answer for everything else — a `[package]` with no edition at all
+        // means 2015, and that is not the workspace's business.
+        let inherits = manifest
+            .get("package")
+            .and_then(|package| package.get("edition"))
+            .and_then(|edition| edition.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        // Otherwise the nearest `[package]` manifest is where the search stops, even when it names
+        // no edition: a crate that declares none is 2015, and that is not a manifest above it to
+        // answer for.
+        if manifest.get("package").is_some() && !inherits {
             break;
         }
     }
@@ -1599,6 +1609,43 @@ mod tests {
         assert!(
             !argv.iter().any(|arg| arg == "--edition"),
             "no edition was declared, so none is claimed: {argv:?}"
+        );
+    }
+
+    /// `#1799`: a workspace member that says `edition.workspace = true` has not answered, so the
+    /// walk has to reach the root's `[workspace.package] edition` instead of stopping on the member.
+    #[test]
+    fn a_member_that_inherits_the_workspace_edition_is_told_the_workspaces_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("member");
+        let src = member.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+        )
+        .unwrap();
+        let file = src.join("lib.rs");
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        let candidate = resolve(dir.path(), &recipe(None), &file).expect("a Cargo.toml above it");
+        let argv: Vec<String> = candidate
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--edition".to_string(),
+                "2024".to_string(),
+                file.to_string_lossy().into_owned(),
+            ],
+            "the workspace's edition, reached through the member that inherits it"
         );
     }
 
