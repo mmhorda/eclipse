@@ -336,6 +336,14 @@ impl Check {
         // `#1658`: a note about a file that is gone is not news — "lsp: 1 new error in x.rs" for a
         // path the model cannot open reads as a regression in a file that no longer exists.
         let exists = tokio::fs::metadata(&self.path).await.is_ok();
+        if !exists {
+            // `#1802`: the caller recorded `pending_baseline` before asking whether the file is
+            // still there, so a note dropped here would leave that baseline behind — and the next
+            // edit of a recreated file would diff against the pre-delete text instead of
+            // `Before::Missing`.
+            self.store.clear_note(&self.path);
+            return;
+        }
         match self.tx {
             Some(tx) => {
                 // `#1655`: a note handed to a waiting write *is* delivered, so the supersede window
@@ -346,12 +354,12 @@ impl Check {
                     return;
                 }
                 // A closed receiver means the write already returned: the note is still owed.
-                if let (Some(note), true) = (note, exists) {
+                if let Some(note) = note {
                     self.store.note(&self.path, note);
                 }
             }
             None => {
-                if let (Some(note), true) = (note, exists) {
+                if let Some(note) = note {
                     self.store.note(&self.path, note);
                 }
             }
@@ -525,6 +533,58 @@ mod tests {
             store.baseline(&path),
             Some(after),
             "the next edit must diff against this verdict, not against the text it replaced"
+        );
+    }
+
+    /// `#1802`: a note for a file that vanished before the check finished is dropped, and the
+    /// `pending_baseline` recorded for it goes with it — otherwise an edit of a recreated file is
+    /// diffed against the pre-delete text instead of `Before::Missing`.
+    #[tokio::test]
+    async fn a_note_dropped_for_a_deleted_file_does_not_keep_its_pending_baseline() {
+        use crate::lsp::Diagnostic;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.rs");
+        let store = Arc::new(Store::new(8));
+        let diagnostic = |message: &str| Diagnostic {
+            message: message.into(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            severity: Some(1),
+            code: None,
+            source: None,
+        };
+        let before = vec![diagnostic("was already there")];
+        let after = vec![diagnostic("boom")];
+        // `Check::run` records the verdict and the baseline it was diffed against before `deliver`
+        // looks at the disk; the file is deleted in that window.
+        std::fs::write(&path, "fn a() {}\n").unwrap();
+        store.record(&path, after.clone(), Some(before.clone()));
+        std::fs::remove_file(&path).unwrap();
+
+        let check = Check {
+            cfg: LspConfig::default(),
+            store: Arc::clone(&store),
+            workspace: dir.path().to_path_buf(),
+            client: None,
+            path: path.clone(),
+            before: Before::Text("fn a() {}\n".into()),
+            after: String::new(),
+            tx: None,
+        };
+        check
+            .deliver(Some("lsp: 1 new error in gone.rs".into()))
+            .await;
+
+        assert!(
+            !store.has_notes(),
+            "a note about a path that is gone is not news"
+        );
+        assert_eq!(
+            store.baseline(&path),
+            Some(after),
+            "the next check diffs against this verdict, not the baseline the dropped note carried"
         );
     }
 
