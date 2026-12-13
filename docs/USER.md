@@ -4077,12 +4077,14 @@ browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
   A selector that matches nothing is an error naming the selector *and* what the page is showing, so
   "the button is called something else" is a one-call discovery rather than a silent no-op.
 - **`browser_type`** fills a field the way a person does: focus, set the value through the element's
-  own setter, then fire `input` and `change`. That last part is why it works on a page built with a
+  own setter, then fire `input` and `change`. The approval card quotes the text it would enter, so a
+  submission is never approved blind. That last part is why it works on a page built with a
   framework — the handlers that make the form submittable actually run. `submit: true` presses the
   form's own submit button, or sends Enter when there is no form.
 - **`browser_read`** gives the text the page renders, with the address and title above it —
   `selector` narrows it to one element, `format: "html"` gives that element's markup instead. This
-  is what `fetch` cannot do: read a page that exists only after JavaScript has run.
+  is what `fetch` cannot do: read a page that exists only after JavaScript has run. A page longer than
+  the output budget is cut, and the answer says how many bytes are left.
 - **`browser_screenshot`** takes a PNG, of the viewport or (with `full_page`) the whole scrollable
   page. It rides the same path as every other picture: kept in the attachments store under the
   session, attached to the result, under the same 2 MiB ceiling `view_image` enforces. A later turn

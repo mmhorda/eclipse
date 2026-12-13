@@ -3514,9 +3514,21 @@ an empty `[browser] url` registers no tool at all — the model is never told a 
   `Runtime.evaluate` is the protocol, not a shortcut.
 - **`input` and `change`, through the element's own setter.** Setting `.value` directly leaves a
   framework's state untouched and the form unsubmittable; going through
-  `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set` and then dispatching
-  both events is what makes a React/Vue form really filled in. `submit` calls `form.requestSubmit()`
-  and falls back to Enter key events.
+  `Object.getOwnPropertyDescriptor(<the element's own prototype>, 'value').set` and then dispatching
+  both events is what makes a React/Vue form really filled in. The prototype is chosen only for an
+  `<input>` or a `<textarea>` (`#1755`): reaching for `HTMLInputElement.prototype` on anything else
+  made `slot.set` always truthy, so a `contenteditable` div threw `Illegal invocation` instead of
+  falling through to `textContent`. `submit` calls `form.requestSubmit()` and falls back to Enter
+  key events.
+- **One deadline per exchange, not per frame.** `Session::call` reads frames in a loop that drops
+  events until its own answer arrives; timing each `next()` separately let a page that emits CDP
+  events or pings faster than `timeout_secs` restart the clock forever and hang the turn (`#1754`).
+  The deadline is taken before the loop and every read is measured against it, like `wait_event`.
+- **A read is capped in the page, and its notice is inside the budget.** `browser_read` slices
+  `outerHTML`/`innerText` inside the evaluated script at the tool's own byte budget, so a 40 MB DOM
+  is never serialised over the socket (`#1756`); blank runs are collapsed in one pass, and the
+  truncation notice is measured before the cut is chosen so the answer never exceeds
+  `tools.max_output_bytes` — the leftover count is bytes, and says so.
 - **A navigation is detected by the *failure* of an evaluate, not by a promise.** A click that
   navigates destroys the execution context that would have answered `document.readyState`, so
   `after_action` treats a refused evaluate and a `readyState !== "complete"` as the same signal: wait

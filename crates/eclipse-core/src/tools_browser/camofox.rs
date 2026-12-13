@@ -73,7 +73,7 @@ impl Camofox {
         if !is_camoufox(&answer) {
             return Err(format!(
                 "`/health` at {} answered without `engine: camoufox`",
-                endpoint.base
+                super::shown(&endpoint.base)
             ));
         }
         if answer.get("browserRunning").and_then(Value::as_bool) != Some(true) {
@@ -92,7 +92,7 @@ impl Camofox {
                     return Err(format!(
                         "camoufox at {} accepted `/start` but its browser was still not running \
                          after {} s",
-                        endpoint.base,
+                        super::shown(&endpoint.base),
                         START_BUDGET.as_secs()
                     ));
                 }
@@ -108,19 +108,20 @@ impl Camofox {
 
     /// The tab this install drives, opening one when the container has none.
     async fn find_or_open(endpoint: &Endpoint) -> Result<String, String> {
-        let list = endpoint
-            .get_json(&format!("/tabs?userId={USER}"))
-            .await
-            .unwrap_or(Value::Null);
+        // A failed list is *said*, not read as "no tabs" (`#1760`): swallowing it made every
+        // transient error look like an empty container and open a duplicate tab on top of the
+        // context the caller was already holding.
+        let list = endpoint.get_json(&format!("/tabs?userId={USER}")).await?;
         let tabs = list
             .get("tabs")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // Only a tab this install owns (`#1761`): falling back to `tabs.first()` attached to
+        // whatever another user or session left open and drove their page.
         let mine = tabs
             .iter()
-            .find(|tab| tab.get("listItemId").and_then(Value::as_str) == Some(SESSION))
-            .or_else(|| tabs.first());
+            .find(|tab| tab.get("listItemId").and_then(Value::as_str) == Some(SESSION));
         if let Some(tab) = mine {
             if let Some(id) = tab.get("tabId").and_then(Value::as_str) {
                 return Ok(id.to_string());
@@ -293,7 +294,7 @@ impl Camofox {
         html: bool,
         max_bytes: usize,
     ) -> Result<String, String> {
-        let value = self.evaluate(&read_script(selector, html)).await;
+        let value = self.evaluate(&read_script(selector, html, max_bytes)).await;
         render_read(value, selector, max_bytes)
     }
 
