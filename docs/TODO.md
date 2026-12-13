@@ -17,7 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.5**, dated **2026-12-13** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.6**, dated **2026-12-13** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
@@ -74,20 +74,23 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.5 is released**, and it is four repairs from one pass over the audit backlog: the dashboard's
-stats row had been painting the rail's function since `#1595`, so it kept the last stored turn's
-numbers until a reload (`#1817`); a group's approval card printed the call's arguments, which `#1670`
-had kept for DMs (`#1771`); a docs citation could follow a symlink out of the tree (`#1763`); and two
-provider failure messages plus `OpenAiProvider`'s `Debug` named the endpoint with its credential still
-in it (`#1789`). What is next is the open issues on GitHub, which this file does not duplicate; the
-roadmap list under [Later](#later--asked-for-not-scheduled) is empty. The next release is cut once
-that list is empty, and the number it carries is Max's call.
+**0.35.6 is released**, and it is seven repairs from one pass over the delta audit: `docs/TECHNICAL.md`
+promised half a query where `docs`' `search` asks for every term (`#1803`); the module table had no
+row for `tools_docs` (`#1809`); the tails paragraph called write-capable flares, `shell_isolate`
+cgroups and a chat-bot adapter "never scheduled" after all three shipped (`#1805`); `rustfmt` was run
+without `--edition` for a member crate that says `edition.workspace = true` (`#1799`); a note dropped
+for a deleted file kept the baseline it had been diffed against (`#1802`); `docs` read prose out of a
+recorded checkout that is not this tree (`#1765`); and `config check` pointed every browser failure at
+a DevTools port, including the camoufox container that has none (`#1808`). What is next is the open
+issues on GitHub, which this file does not duplicate; the roadmap list under
+[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
+and the number it carries is Max's call.
 
-This release **keeps the config shape at 27**: none of the four adds a key — a renamed function, a
-card that prints less, a canonicalised path check and two redacted messages move nothing a config
-file holds. The design record of everything before this is [HISTORY.md](HISTORY.md), not a plan; the
-questions the milestones left open are under [Later](#later--asked-for-not-scheduled) and in each
-milestone's own `state` section.
+This release **keeps the config shape at 27**: none of the seven adds a key — a sentence, a table row,
+a walk that continues past a member manifest, a baseline cleared, a prose root skipped and a hint
+rewritten move nothing a config file holds. The design record of everything before this is
+[HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
+[Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
 ### Later — asked for, not scheduled
 
