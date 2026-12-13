@@ -17,7 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.7**, dated **2026-12-13** — **beta**; tagged on `main`, with the crates published from the
+- **0.35.8**, dated **2026-12-13** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
@@ -74,31 +74,20 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.7 is released**, and it is ten repairs from the 0.35.2 delta audit, all of them in the
-browser client: a CDP call timed each frame read separately, so a page that kept emitting events
-or pings held the call open for as long as it talked (`#1754`); `browser_type` took the value
-setter from `HTMLInputElement.prototype` for every element that was not a textarea, so a
-`contenteditable` field threw instead of being filled (`#1755`); `browser_read` serialised the
-whole DOM before cutting it and put its truncation notice past the budget (`#1756`); a relative
-`webSocketDebuggerUrl` was handed to the socket library as a schemeless string (`#1757`); the
-approval card said how long the text was and not what it was (`#1758`); a failed tab list read as
-an empty container and opened a duplicate tab (`#1760`); the `tabs.first()` fallback drove another
-session's tab (`#1761`); endpoint addresses in failure sentences carried their credential
-(`#1762`); `settings::choices` left `tools.browser` as free text (`#1769`); and a relaxed `patch`
-returned the diff of the caller's indentation rather than the file's (`#1794`). What is next is
-the open issues on GitHub, which this file does not duplicate; the roadmap list under
-[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
-and the number it carries is Max's call.
+**0.35.8 is released**, and it is one repair: `/restart` and `/upgrade` promised the chat that asked
+one line when the gateway came back, and it was never sent — `systemd-run` builds a transient unit's
+environment from the manager, so the marker's variables never reached the detached binary, which
+therefore wrote no marker at all (`#1829`). What is next is the open issues on GitHub, which this
+file does not duplicate; the roadmap list under [Later](#later--asked-for-not-scheduled) is empty.
+The next release is cut once that list is empty, and the number it carries is Max's call.
 
-One issue in that audit is deliberately not in this release: `#1753` (browser egress vetting).
-`netguard` refuses private ranges, so vetting `browser_navigate` would refuse the LAN dashboards
-the browser exists for — it needs a key of its own (`[browser] allow_local`) and a decision, not a
+One issue in the delta audit is still deliberately unscheduled: `#1753` (browser egress vetting).
+`netguard` refuses private ranges, so vetting `browser_navigate` would refuse the LAN dashboards the
+browser exists for — it needs a key of its own (`[browser] allow_local`) and a decision, not a
 silent flip.
 
-This release **keeps the config shape at 27**: none of the ten adds a key — a deadline, a prototype
-test, a slice in a page, a join on the configured host, a quoted string on a card, a propagated
-error, a dropped fallback, a redacted address, a word in a closed set and a diff argument move
-nothing a config file holds. The design record of everything before this is
+This release **keeps the config shape at 27**: the fix is one argument to `systemd-run` and nothing
+else, so no key is added, renamed or removed. The design record of everything before this is
 [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
 [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 

@@ -3233,6 +3233,15 @@ would answer them, and that fact decides their whole shape. Four pieces, each wi
   `queue` writes `maintenance.pending` before the spawn and removes it if the spawn fails, so a
   request that never became a unit does not look queued; `queued_already` refuses a second request
   while that unit is `active`/`activating` (one unit, one version).
+- **The environment rides the argv, never the spawn** (`#1829`): `systemd-run` builds a transient
+  unit's environment from the *manager*, so `Command::env` on the `systemd-run` process reaches
+  nothing. `detach_argv` therefore emits one `--setenv=NAME=VALUE` per pair `detach_env` returns —
+  the verb, the front, the state directory and, when there is one, the chat and the bot. Put them
+  after `--` and they are arguments to the binary instead. This is worth its own paragraph because
+  the failure was silent and total: the detached binary found no verb, wrote no marker, and the
+  chat that asked for a `/restart` or an `/upgrade` never got the line it was promised — while every
+  unit test of `note_before_restart` stayed green, because they fill in the environment themselves
+  and the handover to systemd is the seam no test crossed.
 - **The ordering**, which is the feature. Nothing queues while a person is being asked:
   - *Dashboard*: `verb::serve` mints a token and returns it in the `notice` frame
     (`{"confirm": {"token", "verb"}}`). Only `POST /api/maintenance/:token` queues, and it spends the
