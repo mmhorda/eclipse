@@ -3455,8 +3455,8 @@ to the home's state directory):
 decision is D1 in `docs/TODO.md`: a **tool**, because an index is prose about prose and nothing can
 check it, while a tool can resolve a citation and refuse a claim the line does not support.
 
-- **`search`** scans the prose halves for the query's terms (lowercased, stop-words dropped, at
-  least half the terms required, a heading that carries a term scoring double) and prints
+- **`search`** scans the prose halves for the query's terms (lowercased, stop-words dropped, every
+  term required, a heading that carries a term scoring double) and prints
   `path:line · heading` with the line under it. Ranking happens **before** the page is cut, for the
   reason `#1728` records about a ranking done inside a page: a page chosen by file order means the
   answer is whatever `USER.md` happens to say.
