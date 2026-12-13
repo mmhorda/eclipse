@@ -1492,9 +1492,43 @@ pub fn truncate(mut s: String, max: usize) -> String {
 }
 
 pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field `{key}`")))
+    match args.get(key) {
+        Some(Value::String(text)) => Ok(text.as_str()),
+        // `#1833`: absent and present-but-not-a-string used to collapse into one sentence, so a
+        // model that had sent a number, a list or a transport-mangled value was told the field was
+        // *missing* — and retried the same call forever, or fell back to rewriting the whole file.
+        // The refusal names what arrived.
+        None | Some(Value::Null) => Err(ToolError::InvalidArgs(format!(
+            "missing string field `{key}` — pass it as a JSON string"
+        ))),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`{key}` must be a string, not {} — got {}",
+            json_kind(other),
+            clip_value(other)
+        ))),
+    }
+}
+
+/// A JSON value's kind, spelled for a sentence (`#1833`).
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// The value itself, short enough to quote inside a refusal (`#1833`).
+fn clip_value(value: &Value) -> String {
+    let text = value.to_string();
+    if text.chars().count() <= 80 {
+        text
+    } else {
+        format!("{}…", text.chars().take(80).collect::<String>())
+    }
 }
 
 /// One lock per file, so two edits of the same path cannot interleave (#779).
@@ -1533,6 +1567,11 @@ pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<(
 /// could interleave. The deepest ancestor that exists is the part with an identity; the missing
 /// tail is appended to it.
 fn edit_lock_key(path: &Path) -> PathBuf {
+    // `#1792`: `file_name()` answers `None` for `..`, so a path whose missing tail carried one
+    // (`existing/missing/../new.rs`) locked under `existing/missing/new.rs` — a key for a file
+    // nobody was editing. Normalising lexically first makes the key the path the write addresses.
+    let path = normalize(path);
+    let path = path.as_path();
     if let Ok(real) = std::fs::canonicalize(path) {
         return real;
     }
@@ -1544,14 +1583,29 @@ fn edit_lock_key(path: &Path) -> PathBuf {
             for part in tail.iter().rev() {
                 key.push(part);
             }
-            return key;
+            return folded(key);
         }
         if let Some(name) = dir.file_name() {
             tail.push(name.to_os_string());
         }
         at = dir.parent();
     }
-    path.to_path_buf()
+    folded(path.to_path_buf())
+}
+
+/// The same key on a case-insensitive filesystem (`#1792`).
+///
+/// Two paths that differ only in case are one file on macOS and Windows, so two mutexes for them
+/// would let two edits of one file interleave. The fold is ASCII and only where the platform needs
+/// it: a case-sensitive filesystem keeps the distinction the filesystem itself keeps.
+fn folded(key: PathBuf) -> PathBuf {
+    if !cfg!(any(target_os = "windows", target_os = "macos")) {
+        return key;
+    }
+    match key.to_str() {
+        Some(text) => PathBuf::from(text.to_ascii_lowercase()),
+        None => key,
+    }
 }
 
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
@@ -2155,7 +2209,14 @@ fn path_fact(roots: &[PathBuf], raw: &str) -> String {
         raw.to_string()
     };
     let first = roots.first().cloned().unwrap_or_default();
-    let target = if Path::new(raw).is_absolute() {
+    let target = if let Some(rest) = raw.strip_prefix("~/") {
+        // `#1791`: a `~` literal is a place on this disk, and joining it to the workspace made the
+        // fact line claim `~/.ssh/id_rsa` was *inside* the workspace.
+        match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => first.join(raw),
+        }
+    } else if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
         first.join(raw)
@@ -4318,6 +4379,73 @@ mod tests {
         // page at all.
         assert!(path_facts_from_literals(dir.path(), "fetch('/v1/models')").is_empty());
         assert!(path_facts_from_literals(dir.path(), "print(len(items))").is_empty());
+    }
+
+    /// `#1791`: a `~` literal is a place on this disk. `literal_on_disk` has expanded it since
+    /// `#1646`, and the gate above it dropped the literal before that arm could ever run — so a
+    /// program naming `~/.ssh/id_rsa` put nothing on the page, and the fact line that would have
+    /// been written called it *inside the workspace*.
+    #[test]
+    fn a_program_that_names_a_home_relative_file_is_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let facts = path_facts_from_literals(dir.path(), "open('~/.ssh/id_rsa').read()");
+        let home = home.expect("the test needs HOME, which every install has");
+        // The name is not on disk here, so the literal still has to be named like a file: the point
+        // is that it reached the page at all.
+        assert!(
+            facts.iter().any(|f| f.contains("~/.ssh/id_rsa")),
+            "{facts:?}"
+        );
+        let fact = facts.iter().find(|f| f.contains("id_rsa")).unwrap();
+        assert!(
+            !fact.contains("inside the workspace"),
+            "a home path is not under the workspace: {fact}"
+        );
+        // And the expansion is real: `~` is the user's home, not a directory named `~`.
+        let expanded = home.join(".ssh/id_rsa");
+        assert!(
+            expanded.is_absolute() && !expanded.starts_with(dir.path()),
+            "{expanded:?}"
+        );
+    }
+
+    /// `#1792`: `..` in a missing tail is a place a lock must not lose. `file_name()` answers
+    /// `None` for it, so `existing/missing/../new.rs` used to take a mutex for
+    /// `existing/missing/new.rs` — a file nobody was editing — and two edits of one file could
+    /// interleave.
+    #[test]
+    fn a_parent_component_in_a_missing_tail_is_not_dropped_from_the_edit_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("existing")).unwrap();
+        let roundabout = dir.path().join("existing/missing/../new.rs");
+        let direct = dir.path().join("existing/new.rs");
+        assert_eq!(
+            edit_lock_key(&roundabout),
+            edit_lock_key(&direct),
+            "one file is one mutex, however the path spells it"
+        );
+        // A path that does exist is still the canonical one.
+        let real = dir.path().join("existing/real.rs");
+        std::fs::write(&real, "x").unwrap();
+        assert_eq!(edit_lock_key(&real), real);
+    }
+
+    /// `#1833`: the refusal names what arrived, so a model can tell a wrong type from a wrong
+    /// spelling instead of retrying the same call.
+    #[test]
+    fn a_string_argument_that_arrived_as_something_else_says_which() {
+        let args = serde_json::json!({"old": 5});
+        let err = str_arg(&args, "old").unwrap_err().to_string();
+        assert!(
+            err.contains("`old` must be a string, not a number"),
+            "{err}"
+        );
+        assert!(err.contains('5'), "the value is quoted: {err}");
+        let err = str_arg(&args, "missing").unwrap_err().to_string();
+        assert!(err.contains("missing string field `missing`"), "{err}");
+        assert!(err.contains("JSON string"), "{err}");
+        assert_eq!(str_arg(&serde_json::json!({"x": "y"}), "x").unwrap(), "y");
     }
 
     /// `#1646`: an extension is not what makes a path a place. The extension test was there to drop

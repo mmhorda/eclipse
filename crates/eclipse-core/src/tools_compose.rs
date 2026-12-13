@@ -41,6 +41,14 @@ use serde_json::Value;
 /// `Allow` — the same boundary `delegate` sits behind, and the `#1639` decision names "anything else
 /// that writes outside the workspace or outlives the run".
 pub const DURABLE: &[&str] = &[
+    // `#1790`: the five browser verbs are missing from this list and are not missing in the
+    // reason for it — they drive a container outside this process and write screenshots into the
+    // attachment store, which is exactly "state that outlives the run".
+    "browser_click",
+    "browser_navigate",
+    "browser_read",
+    "browser_screenshot",
+    "browser_type",
     "cronjob_manage",
     "delegate",
     "flares",
@@ -306,6 +314,26 @@ mod tests {
         assert!(names(&compose).is_empty(), "{:?}", names(&compose));
         assert_eq!(dropped.len(), 1);
         assert!(dropped[0].why.contains("durable state"), "{:?}", dropped[0]);
+    }
+
+    /// `#1790`: the browser verbs drive a container outside this process and write screenshots into
+    /// the attachment store, so they are durable state — absent from this list, a script was told to
+    /// "add browser_navigate to `[tools] compose`" and then refused for asking.
+    #[test]
+    fn the_browser_verbs_are_durable_state() {
+        for name in [
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_read",
+            "browser_screenshot",
+        ] {
+            assert!(DURABLE.contains(&name), "{name} outlives the run");
+            assert!(
+                !COMPOSABLE.contains(&name),
+                "{name} must not be grantable through the composable vocabulary"
+            );
+        }
     }
 
     /// `#1639` decision 2: a durable name in the config is dropped, reported, and the rest of the
