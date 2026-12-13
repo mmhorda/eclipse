@@ -303,8 +303,9 @@ fn check_browser(cfg: &Config, found: &mut Vec<Finding>) {
                 format!("browser: {why}, so no browser tool is offered"),
             )
             .fix(
-                "point `[browser] url` at the DevTools port (`http://host:9222`, the one a \
-                 `browserless` container publishes), or empty it to remove the tools",
+                "point `[browser] url` at a container this build can drive — the DevTools port \
+                 (`http://host:9222`, the one a `browserless` container publishes) or a camoufox \
+                 container's HTTP API — or empty it to remove the tools",
             ),
         ),
     }
