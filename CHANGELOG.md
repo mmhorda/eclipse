@@ -6,6 +6,63 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.6] — 2026-12-13
+
+Seven repairs from one pass over the delta audit, and none of them moves a key: a manual sentence
+that promised half a query where the tool asks for all of it, a module table missing the row for a
+tool a release already shipped, a tails paragraph that called three shipped features unscheduled,
+a workspace edition that a member crate's `edition.workspace = true` hid from `rustfmt`, a note
+about a file that no longer exists that kept the baseline it was diffed against, a prose root read
+out of a checkout the machine no longer has, and a fix hint that named one of the two browser
+transports this build drives; the config shape does not move — six of the seven are a sentence, a
+table row, a walk that continues, a baseline cleared, a root skipped and a hint rewritten — and this
+build ships **27**: no key is added, renamed or removed, so nothing here needs a migration.
+
+### `docs` search asks for every term, and the manual says so (`#1803`)
+
+`docs`' `search` has always required every query term (`covered < terms.len()`), and
+`docs/TECHNICAL.md` described "at least half the terms required" — a person tuning a query against
+the manual dropped terms that only made the hit disappear.
+
+### The module table names `tools_docs` (`#1809`)
+
+`tools_docs` shipped with `#1729` and never reached the `eclipse-core` module table, which listed
+`tools_web_search` and `tools_browser` beside it and read as if the docs tool did not exist.
+
+### The tails paragraph names three asks that shipped (`#1805`)
+
+`docs/TODO.md` still said write-capable flares, `shell_isolate` cgroups and a chat-bot adapter were
+"filed and never scheduled"; all three shipped, so the paragraph now says so and points at what each
+left open instead of inviting the work again.
+
+### A workspace edition is reached through the member that inherits it (`#1799`)
+
+`edition_of` stopped at the nearest manifest that had a `[package]`, so a member declaring
+`edition.workspace = true` answered nothing and `rustfmt` was run without `--edition` — for a 2024
+workspace, the wrong edition for every file. A `[package]` that names no edition at all still stops
+the walk: 2015 is that crate's answer, not its workspace's.
+
+### A note dropped for a deleted file takes its baseline with it (`#1802`)
+
+`Check::run` records the baseline a verdict was diffed against *before* `deliver` looks at the disk,
+and a note for a path that is gone is dropped (`#1658`) — which left that baseline behind, so the
+next edit of a recreated file was diffed against the pre-delete text instead of `Before::Missing`
+and reported nothing.
+
+### A recorded checkout that is not this tree is not read (`#1765`)
+
+`prose_roots` added `<checkout>/docs` from the `install.json` marker without asking `checkout_dir()`,
+so a marker pointing at a tree that no longer exists — or was never this project — answered `docs`
+searches out of a stale copy the person cannot see. The code half already went through that check;
+`doctor` still reports the missing checkout, and the prose now says nothing rather than quoting it.
+
+### The browser hint names both transports (`#1808`)
+
+`config check` printed "point `[browser] url` at a reachable DevTools port" for every failure,
+including the camoufox container that answers its own HTTP API and publishes no DevTools port at
+all — the hint sent a person to a port that would never answer. Both hints (`config check` and
+`doctor`) now name the two transports this build drives.
+
 ## [0.35.5] — 2026-12-13
 
 Four repairs in one run, and none of them moves a key: a dashboard row that had been painting the
