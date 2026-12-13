@@ -104,8 +104,9 @@ deliver. Those lists are the real backlog: a milestone that left something
 open still left it open when nothing later claimed it. Read the section that matches the subsystem
 before deciding a tail is done.
 
-Three roadmap asks were filed and never scheduled — write-capable flares, `shell_isolate` cgroups,
-a chat-bot adapter. They are in [HISTORY.md](HISTORY.md) with the rest of the sweep.
+Three roadmap asks were filed and never scheduled at the time — write-capable flares,
+`shell_isolate` cgroups and a chat-bot adapter — and all three have since shipped; what each left
+open is in [HISTORY.md](HISTORY.md) with the rest of the sweep.
 
 ## How a round is done
 

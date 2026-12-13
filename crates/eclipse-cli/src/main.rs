@@ -3887,8 +3887,10 @@ async fn check_config(
                 Err(why) => {
                     println!("{} browser: {why}", style.yellow("warn:"));
                     println!(
-                        "  {} point `[browser] url` at a reachable DevTools port, or empty it to \
-                         remove the five browser tools",
+                        "  {} point `[browser] url` at a container that speaks one of the two \
+                         protocols this build drives — a Chrome-family DevTools port, or a \
+                         camoufox container's HTTP API — or empty it to remove the five browser \
+                         tools",
                         style.dim("fix:")
                     );
                 }
