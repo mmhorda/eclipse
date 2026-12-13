@@ -454,18 +454,40 @@ Use `patch` to change it, or choose another name",
 
     fn patch(&self, args: &Value) -> Result<String, ToolError> {
         let name = str_arg(args, "name")?;
-        let old = str_arg(args, "old")?;
+        // `#1833`: the same two spellings `memory` accepts, because one harness that asks for
+        // `old_string` on one surface and `old` on the other is how a model learns to retry a
+        // refused call forever. `old` wins when both are present.
+        let old =
+            match args.get("old").or_else(|| args.get("old_string")) {
+                Some(Value::String(old)) => old.as_str(),
+                None | Some(Value::Null) => return Err(invalid(
+                    "patch needs the text to replace: `old` (also read as `old_string`); copy it \
+                     exactly out of `skill_view`"
+                        .into(),
+                )),
+                Some(_) => {
+                    return Err(invalid(
+                        "`old` must be a string (also read as `old_string`); copy the text from \
+                     `skill_view`"
+                            .into(),
+                    ))
+                }
+            };
         // An argument that is present but of the wrong type is an error: reading it as "absent"
         // would turn a malformed `new` into a silent deletion.
-        let new = match args.get("new").filter(|v| !v.is_null()) {
-            None => "",
-            Some(Value::String(new)) => new.as_str(),
-            Some(_) => {
-                return Err(invalid(
-                    "`new` must be a string; omit it to delete `old`".into(),
-                ))
-            }
-        };
+        let new =
+            match args
+                .get("new")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("new_string").filter(|v| !v.is_null()))
+            {
+                None => "",
+                Some(Value::String(new)) => new.as_str(),
+                Some(_) => return Err(invalid(
+                    "`new` must be a string (also read as `new_string`); omit it to delete `old`"
+                        .into(),
+                )),
+            };
         let rel = match args.get("path").filter(|v| !v.is_null()) {
             None => SKILL_FILE,
             Some(Value::String(rel)) => rel.as_str(),
@@ -662,6 +684,16 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
                 "new": {
                     "type": "string",
                     "description": "For patch: the replacement (omit to delete `old`)"
+                },
+                // `#1833`: advertised because they are read — a model that reached for the harness
+                // spelling should not have to be told by a refusal that this surface takes it.
+                "old_string": {
+                    "type": "string",
+                    "description": "For patch: the same thing as `old`, under the name the harness uses"
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "For patch: the same thing as `new`, under the name the harness uses"
                 },
                 "path": {
                     "type": "string",
@@ -1095,6 +1127,39 @@ mod tests {
             .await;
         assert!(result.is_err(), "an empty body would be a broken skill");
         assert!(!tmp.path().join("skills").exists() || !tmp.path().join("skills/ok").exists());
+    }
+
+    /// `#1833`: the harness spellings are read here too, and a value of the wrong type is named
+    /// for what it is — the refusal that used to say "missing string field `old`" for a field that
+    /// was present sent a model round the same call again and again.
+    #[tokio::test]
+    async fn a_patch_reads_both_spellings_and_names_a_wrong_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let out = manage
+            .call(json!({"action": "patch", "name": "backup",
+                         "old_string": "Run the script.", "new_string": "Run it twice."}))
+            .await
+            .unwrap();
+        assert!(out.contains("skills/backup/SKILL.md"), "{out}");
+        let text = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert!(text.contains("Run it twice."), "{text}");
+
+        let said = err(manage
+            .call(json!({"action": "patch", "name": "backup", "old": 5, "new": "x"}))
+            .await);
+        assert!(said.contains("`old` must be a string"), "{said}");
+        assert!(
+            said.contains("old_string"),
+            "the other spelling is named: {said}"
+        );
+
+        let said = err(manage
+            .call(json!({"action": "patch", "name": "backup", "new": "x"}))
+            .await);
+        assert!(said.contains("`old` (also read as `old_string`)"), "{said}");
     }
 
     #[tokio::test]

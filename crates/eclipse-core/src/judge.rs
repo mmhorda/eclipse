@@ -472,7 +472,9 @@ fn path_literal(body: &str) -> Option<String> {
     if path.is_empty()
         || path.contains(char::is_whitespace)
         || path.contains(['(', ')', ',', '=', ';', '>', '<', '*', '|', '\\', '\''])
-        || !(path.starts_with('/') || path.starts_with("./"))
+        // `#1791`: `~/` is a place as much as `/` or `./` is, and `literal_on_disk` already
+        // expands it — which it could never be asked to do while this gate dropped the literal.
+        || !(path.starts_with('/') || path.starts_with("./") || path.starts_with("~/"))
     {
         return None;
     }

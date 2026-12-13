@@ -4684,7 +4684,12 @@ Three rules, in `tools_patch.rs`:
   old file.
 
 `skill_manage patch` calls the same `hits()` and `splice()`: two tools that edit text must not
-end up forgiving different things.
+end up forgiving different things. It also reads the harness spellings (`old_string`/`new_string`)
+beside its own (`#1833`), because one harness that asks for a different name on each patch surface
+teaches a model to retry a refused call forever — and `str_arg` now says *which* field and *which*
+kind it wanted, so a number where a string belonged is not reported as a field that is missing.
+An error that names the wrong problem is worse than a bare one: it sends the model to the place
+that is already right.
 
 ### Workspace confinement (`read_file`, `search_files`, `write_file`, `patch`)
 
