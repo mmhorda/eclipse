@@ -123,7 +123,10 @@ impl Sources {
         if let Some(dir) = &self.install_docs {
             roots.push(dir.clone());
         }
-        if let Some(ws) = &self.checkout {
+        // `#1765`: a checkout `install.json` recorded but that no longer looks like this tree is
+        // not a place to read prose from — `doctor` reports it as gone, and a search answers
+        // "nothing" rather than quoting a stale copy.
+        if let Some(ws) = self.checkout_dir() {
             roots.push(ws.join("docs"));
         }
         roots
@@ -1121,6 +1124,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(index.matches("docs/USER.md").count(), 1, "{index}");
+    }
+
+    /// `#1765`: a checkout that no longer looks like this tree is not a prose root — the index says
+    /// there is nothing to read rather than quoting a stale copy the person no longer has.
+    #[tokio::test]
+    async fn a_recorded_checkout_that_is_not_this_tree_is_not_read() {
+        let dir = tree(&[("checkout/docs/USER.md", MANUAL)]);
+        let out = with_checkout(dir.path())
+            .call(json!({"action": "index"}))
+            .await
+            .unwrap();
+        assert!(out.contains("nothing: no `.md`"), "{out}");
+        assert!(
+            !out.contains("checkout/docs"),
+            "the stale root must not be named as one this install reads: {out}"
+        );
     }
 
     #[test]
