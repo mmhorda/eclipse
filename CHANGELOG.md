@@ -6,6 +6,46 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.9] — 2026-12-13
+
+Four repairs to the argument surface and the path facts, and the first of them is the one a
+person feels: `skill_manage patch` refused arguments it had been given. `str_arg` read "absent"
+and "present but not a string" as the same thing, so a `patch` call whose `old` was a number, a
+list or a mangled value was answered *missing string field `old`* — a sentence that sends a model
+round the same call again, or to rewriting a whole `SKILL.md`. It now names the field and the
+kind and quotes what arrived, and `skill_manage patch` reads the harness spellings beside its own.
+The other three keep meaning on paths: a `~/` literal reaches the approval page at last, a `..` in
+a missing tail no longer falls out of the edit lock, and the browser verbs are durable state.
+the config shape does not move, and this build ships **27**: no key is added, renamed or removed,
+so nothing here needs a migration.
+
+### A refusal names the field and the type it wanted (`#1833`)
+
+`str_arg` collapsed absent and wrong-type into one sentence. Absent now says which field and that
+it takes a JSON string; present-but-wrong says what kind arrived and quotes it. `skill_manage`
+`patch` also reads `old_string`/`new_string` beside `old`/`new`, as `memory` has since `#1584`,
+and its schema advertises both — two patch surfaces in one harness should not disagree on
+vocabulary.
+
+### A `~` literal is a place on the page (`#1791`)
+
+`judge::path_literal` refused any literal that did not start with `/` or `./`, so the `~/`
+expansion inside `literal_on_disk` could never run: a program naming `~/.ssh/id_rsa` put nothing
+on the approval page. `~` is accepted, and the fact line expands it rather than joining it to the
+workspace, which had called a home path "inside the workspace".
+
+### `..` in a missing tail is not dropped from the edit lock (`#1792`)
+
+`Path::file_name()` answers `None` for `..`, so `existing/missing/../new.rs` locked under
+`existing/missing/new.rs` — a key for a file nobody was editing, and two edits of one file could
+interleave. The key is normalised lexically first, and folds ASCII case where the filesystem does.
+
+### The browser verbs are durable state (`#1790`)
+
+They drive a container outside this process and write screenshots into the attachment store, which
+is what `DURABLE` exists to name. Absent from it, a script composing `browser_navigate` was told to
+add it to `[tools] compose` and then refused for asking.
+
 ## [0.35.8] — 2026-12-13
 
 One repair, and it is the one a person notices: `/restart` and `/upgrade` answered *this chat gets
