@@ -6,6 +6,79 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.7] — 2026-12-13
+
+Ten repairs from the 0.35.2 delta audit, all in the browser client and the three tools and
+settings rows beside it: a CDP call that could hang for as long as the page kept talking, a
+`contenteditable` field that threw instead of being filled, a read that serialised the whole DOM
+before cutting it, a relative debugging socket handed to the socket library as a schemeless
+string, an approval card that said how long the text was but not what it was, a tab list whose
+failure read as an empty container, a tab that belonged to someone else, an endpoint address
+printed with its credential, a policy key that was free text where every other tool is a closed
+set, and a `patch` diff that showed the caller's indentation rather than the file's. Only
+`browser_read`'s answer changes shape for a person — the rest are what a failure says and what a
+card shows; the config shape does not move, and this build ships **27**: no key is added, renamed
+or removed, so nothing here needs a migration.
+
+### One deadline per CDP exchange (`#1754`)
+
+`Session::call` timed each frame read separately, so a page that emitted CDP events or websocket
+pings faster than `timeout_secs` restarted the clock on every `continue` and blocked the call for
+as long as it kept talking. The deadline is taken before the loop and every read is measured
+against it, like `wait_event`.
+
+### The value setter comes from the element's own prototype (`#1755`)
+
+`browser_type` reached for `HTMLInputElement.prototype` on every element that was not a
+`<textarea>`, and `HTMLInputElement.prototype` always defines a `value` setter — so on a
+`contenteditable` div the branch was taken, the setter threw `Illegal invocation`, and the
+`textContent` fallback below it was unreachable.
+
+### `browser_read` is capped in the page, and its notice fits the budget (`#1756`)
+
+The read serialised the whole `outerHTML`/`innerText` over CDP, collapsed blank runs with a
+`replace` loop and only then cut at `max_output_bytes` — appending the truncation notice past the
+budget and counting bytes as characters. The slice now happens inside the evaluated script, the
+collapse is one pass, and the notice is measured before the cut is chosen.
+
+### A relative debugging socket is joined onto the configured address (`#1757`)
+
+A container that prints `webSocketDebuggerUrl` as a path (`/devtools/browser/abc`) got it handed
+back verbatim, so the attach failed on a schemeless string instead of connecting to
+`ws://<configured-host>/…`.
+
+### The approval card quotes the text it would type (`#1758`)
+
+`browser_type`'s card said `type into #q (12 character(s), then submit)` — a person approving a
+submission could not see what was being submitted. The card now quotes the text (clipped), and a
+whole-page screenshot says so.
+
+### A failed tab list is said, not read as an empty container (`#1760`)
+
+`find_or_open` swallowed `GET /tabs` with `unwrap_or(Value::Null)`, so a transient error looked
+like a container with no tabs and opened a duplicate one over the page the caller was holding.
+
+### A tab is only reused when this install owns it (`#1761`)
+
+The `tabs.first()` fallback attached to whatever another user or session had left open and then
+drove, read and screenshotted their page.
+
+### Endpoint addresses are redacted in failure sentences (`#1762`)
+
+A `[browser] url` may carry a userinfo or a token in its query; the error sentences printed it
+verbatim into a tool result. They now go through `config::redact_url`, which keeps the shape and
+drops the credential.
+
+### `tools.browser` is a closed set (`#1769`)
+
+`settings::choices` omitted `browser` from the `tools.*` arm, so settings forms and completion
+treated the one browser policy as free text.
+
+### A relaxed `patch` returns the diff of what was written (`#1794`)
+
+`render_diff` was handed the caller's `new_string`, so an edit `reindent` adjusted at a different
+indentation was reported at an indentation that never reached the file.
+
 ## [0.35.6] — 2026-12-13
 
 Seven repairs from one pass over the delta audit, and none of them moves a key: a manual sentence
