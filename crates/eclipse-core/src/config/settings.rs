@@ -260,6 +260,11 @@ const NOT_SETTINGS: &[&str] = &[
     // `#1703`: `[[lsp.server]]` is an array of tables that ships empty, so the by-value test above
     // cannot tell it from a list of scalars. It is a structure, and the catalogue says so.
     "lsp.server",
+    // `#1850`: `[generation.image]` is the image lane's knob table. The catalogue walks one level
+    // (a key's path is `section.key`), so the lane is written in the file and explained in
+    // `docs/USER.md` — the same posture `[[lsp.server]]` has, and the reason a structure is not a
+    // setting: `config set` writes one line under one header.
+    "generation.image",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
@@ -743,6 +748,15 @@ pub fn about(path: &str) -> &'static str {
         ("audio.speak", "Route for text-to-speech (`/audio/speech`); empty = off; unknown route refused at load"),
         ("audio.allow_cloud", "Let audio leave this machine to a route that is not local; off by default"),
         ("audio.max_seconds", "Max duration in seconds of one audio file accepted for transcription (minimum 1; 0 refused)"),
+        // [generation]
+        (
+            "generation.comfyui",
+            "Route whose base_url is the ComfyUI root (not an OpenAI /v1 base); empty = no generation, unknown route refused at load",
+        ),
+        ("generation.allow_cloud", "Let a render leave this machine to a route that is not local; off by default"),
+        ("generation.max_bytes", "Byte ceiling on one generated artifact, host copy and download alike; 0 is refused while the route is set"),
+        ("generation.template_dir", "Directory holding the workflow templates (<lane>/<model>.json); empty = <config dir>/generation-templates"),
+        ("generation.output_dir", "Host path of ComfyUI's output directory when it is a bind mount; empty = always fetch through /view"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
@@ -916,6 +930,10 @@ pub fn section_about(section: &str) -> Option<&'static str> {
             "Speech-to-text and text-to-speech route assignments, cloud egress gate and clip \
              duration cap; declare the routes before naming them here.",
         ),
+        "generation" => Some(
+            "Native image generation over a local ComfyUI: the route, the cloud egress gate, the \
+             artifact ceiling and the template directory; an empty `comfyui` adds no tool.",
+        ),
         _ => None,
     }
 }
@@ -1047,6 +1065,7 @@ fn names_a_route_path(path: &str) -> bool {
                 | "vision.route"
                 | "audio.transcribe"
                 | "audio.speak"
+                | "generation.comfyui"
                 | "flares.routes"
         )
 }

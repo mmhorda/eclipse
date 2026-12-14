@@ -6,7 +6,57 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-<<<<<<< HEAD
+## [0.35.13] — 2026-12-14
+
+The generation foundation (`#1850`): a `[generation]` section, a ComfyUI client that submits a
+template graph and collects the artifact, and the `generate_image` tool. Video and music (`#1851`,
+`#1852`) and the GPU hand-off (`#1853`) build on it and are not in this release.
+the config shape goes to **29**: `[generation]` and its `[generation.image]` table ship sixteen
+keys — the route, the cloud gate, the artifact ceiling, the template and output directories, and the
+image lane's knobs — and every one of them is off or inert by default, so a file that never mentions
+the section gains no behaviour and no tool.
+
+### A graph is a template file, not Rust (`#1850`)
+
+`[generation] comfyui` names a route whose `base_url` is a ComfyUI root; an unknown name is refused
+**at load**, and a non-local endpoint needs `[generation] allow_cloud = true` first — the rule
+`[audio]` and `[vision]` already keep. The workflow a model runs lives in
+`<template_dir>/<lane>/<model>.json` in ComfyUI's API format: `{{name}}` placeholders for the
+prompt, seed, canvas, model filenames and sampler knobs, and a `_meta` block declaring the slots,
+the buckets and an optional upscale tail. The shipped `image/qwen-image-2.1.json` is embedded in the
+binary and used whenever the template directory has no file of that name. Adding a model is
+dropping a file and changing `model`; `generate_image`'s `model` enum is the stems in that
+directory, and the Rust holds no node structure of any model.
+
+`Template::fill` fails, naming the file and the slot, on a missing template, a document with no
+`_meta` or no save node, and any `{{placeholder}}` left after substitution — all before a single
+HTTP call. `Renderer::render_image` then fetches `/object_info` and refuses a graph the server
+cannot run (unknown class, missing required input, a value outside a COMBO list), naming node and
+input, so a typo no longer costs an evict-queue-interrupt cycle (`#1852` explains that cost).
+`POST /prompt` carries ComfyUI's own refusal body verbatim; the `/history` poll treats a failed
+request as transient, checks `/queue` after repeated misses so a restarted server is a named
+failure rather than a hang, and on the deadline interrupts and dequeues the job. One process-wide
+lock means one render at a time for every lane, and `RenderHook` is the before/after seam the GPU
+hand-off plugs into instead of client code.
+
+Output is collected from the host-side `output_dir` when the operator named one (a `stat`, a stale
+guard and a copy) and otherwise from `GET /view`; the `max_bytes` ceiling applies to both, because a
+host copy that skipped it would make the ceiling advisory. A `filename` or `subfolder` ComfyUI
+returns is hostile input — one leaf name, and the resolved path must stay inside `output_dir`.
+
+`generate_image` is registered only when the route is named — an empty key adds no tool and `doctor`
+says nothing — and sits under `[tools] write_file` because it writes, which is the `#780` rule.
+`path` is confined the way `speak` confines it and an existing file is never overwritten; the
+default name carries a prompt slug and a short id, so two renders in one session do not collide. The
+result names the file, the size, the prompt id and the `MEDIA:` line, and never inlines the bytes —
+a 4K PNG is 10+ MiB, and a model that wants to look can `view_image` what it drew.
+
+`[generation]`'s keys are in the settings catalogue (`generation.image` itself is a structure, its
+scalars are settings one level down), each with an `ABOUT` row, and `[generation.image]
+aspect_buckets` stays config-file-only because it is a map. `eclipse setup` asks for the ComfyUI URL
+after the audio questions and probes `/system_stats`; `doctor` checks the route shape, the cloud
+gate, the ceiling, `output_dir`, the template file and every bucket spelling.
+
 ## [0.35.12] — 2026-12-14
 
 The last seven findings of the `0.35.2` delta audit (`audit-0350`), one commit each and a test per fix that was watched failing against the unfixed tree: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a sentence's full stop could switch off, and a browser that was a second, ungated way out.
@@ -52,8 +102,6 @@ The `Gate`, `Models` and `NewSession` cards acted before the message was rewritt
 
 A slash command was marked done when the table answered it, before the answer was sent, so a reply the Bot API refused still left 🔥 on a message nobody answered — and nothing painted a failure at all. The mark is now painted after delivery: done when the answer reached the chat, failed when it reached none of its destinations.
 
-=======
->>>>>>> origin/main
 ## [0.35.11] — 2026-12-14
 
 Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.
