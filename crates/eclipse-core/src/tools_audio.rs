@@ -93,6 +93,13 @@ impl Tool for TranscribeTool {
         format!("transcribe {path}")
     }
 
+    /// `#1888`: the smart approver is told which paths a call touches, as the file tools already
+    /// do — a `transcribe` call reads a file and sends its bytes off the machine, which is exactly
+    /// the decision that needs a fact line rather than a description.
+    fn facts(&self, args: &Value) -> Vec<String> {
+        crate::tools::path_facts_in(self.roots.as_slice(), args.get("path"))
+    }
+
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let requested = args
             .get("path")
@@ -139,13 +146,34 @@ impl Tool for TranscribeTool {
         // `#871`: the tool result is the file's words, but the upload is network egress to a
         // third-party endpoint — and the tool runs under the `read_file` policy, so a
         // prompt-injected model could post `.env` or a key to the transcription route and read it
-        // back as a "transcript". Only a file the sniffer or the extension names as audio is sent;
-        // `mime_for`'s `application/octet-stream` fallback is exactly the case that must not be.
-        let mime = crate::audio::mime_for(filename, &bytes);
-        if mime == "application/octet-stream" {
-            return Err(ToolError::Failed(format!(
-                "`{requested}` is not a recognisable audio file (wav, mp3, m4a, ogg, opus, flac,                  webm): transcribing uploads the bytes to the configured endpoint, so nothing that                  is not audio is sent there"
-            )));
+        // back as a "transcript".
+        //
+        // `#1887`: the gate used to be `mime_for`, which sniffs the bytes and *falls back to the
+        // extension* — so it read "the bytes are audio, or you called it `.wav`", and a PNG or a
+        // plain-text file named `notes.wav` was uploaded. It is `sniff_media` that must answer an
+        // audio container now, and a headerless body is acceptable only when the extension is
+        // `pcm` (the one format with no header to sniff).
+        let ext_is_pcm = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pcm"));
+        match crate::audio::sniff_media(&bytes) {
+            Some(media) if media.mime.starts_with("audio/") || media.mime == "video/webm" => {}
+            Some(media) => {
+                return Err(ToolError::Failed(format!(
+                    "`{requested}` is {}, not audio: transcribing uploads the bytes to the \
+                     configured endpoint, so nothing that is not audio is sent there",
+                    media.name
+                )));
+            }
+            None if ext_is_pcm => {}
+            None => {
+                return Err(ToolError::Failed(format!(
+                    "`{requested}` has neither an audio header nor a `.pcm` name: transcribing \
+                     uploads the bytes to the configured endpoint, so nothing that is not audio \
+                     is sent there"
+                )));
+            }
         }
 
         let transcript = transcribe_bytes(
@@ -180,8 +208,10 @@ impl SpeakTool {
     pub fn new(route: AudioRoute, workspace: PathBuf) -> Self {
         let root = std::fs::canonicalize(&workspace).unwrap_or(workspace);
         let description = format!(
-            "Synthesise speech via route `{}` (model `{}`) and write a playable audio file inside \
-             the workspace. Returns the written path, byte size and duration.",
+            "Synthesise speech via route `{}` (model `{}`), write a playable audio file inside the \
+             workspace, and deliver it to the person. The answer ends with a `MEDIA:<absolute path>` \
+             line, which is what attaches the file to the chat or the dashboard — do not drop it. \
+             Says the written path, byte size and duration.",
             route.route_name, route.model
         );
         Self {
@@ -189,6 +219,18 @@ impl SpeakTool {
             root,
             description,
         }
+    }
+
+    /// Refuse a destination that already exists (`#1884`: this runs before the request, and again
+    /// under the path lock when the bytes arrive).
+    async fn refuse_existing(&self, dest: &Path, display: &str) -> Result<(), ToolError> {
+        if tokio::fs::symlink_metadata(dest).await.is_ok() {
+            return Err(ToolError::Failed(format!(
+                "`{display}` already exists: `speak` does not overwrite a file. Pick another \
+                 name, or delete it first"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -204,20 +246,33 @@ fn infer_format(requested_format: Option<&str>, path: Option<&str>) -> Result<St
             ALLOWED.join(", ")
         )));
     }
+    // `#1886`: every unrecognised extension used to become mp3, so `reply.txt` was written with
+    // mp3 bytes — the tool's contract is that the extension names what the bytes are, and a silent
+    // guess widens the gap instead of closing it. `.m4a` also mapped to `aac`, which is raw ADTS
+    // rather than an MP4 container, under a name that promises ISO BMFF. Both are refused now.
     if let Some(p) = path {
         let ext = Path::new(p)
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
-        match ext.as_deref() {
-            Some("wav") => return Ok("wav".into()),
-            Some("mp3") => return Ok("mp3".into()),
-            Some("opus" | "ogg") => return Ok("opus".into()),
-            Some("flac") => return Ok("flac".into()),
-            Some("aac" | "m4a") => return Ok("aac".into()),
-            Some("pcm") => return Ok("pcm".into()),
-            _ => {}
-        }
+        return match ext.as_deref() {
+            Some("wav") => Ok("wav".into()),
+            Some("mp3") => Ok("mp3".into()),
+            Some("opus" | "ogg") => Ok("opus".into()),
+            Some("flac") => Ok("flac".into()),
+            Some("aac") => Ok("aac".into()),
+            Some("pcm") => Ok("pcm".into()),
+            Some(other) => Err(ToolError::InvalidArgs(format!(
+                "`.{other}` is not an audio format Eclipse writes: name the file `.{}`, or pass \
+                 `format`",
+                ALLOWED.join("`, `.`")
+            ))),
+            None => Err(ToolError::InvalidArgs(format!(
+                "`{p}` has no extension, so the format cannot be inferred: pass `format` (one of {}) \
+                 or name the file with one",
+                ALLOWED.join(", ")
+            ))),
+        };
     }
     Ok("mp3".into())
 }
@@ -272,26 +327,37 @@ impl Tool for SpeakTool {
         }
     }
 
+    /// `#1888`: `speak` writes a file, and the approver's card used to name no path at all.
+    fn facts(&self, args: &Value) -> Vec<String> {
+        crate::tools::path_facts(&self.root, args.get("path"))
+    }
+
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let text = args
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ToolError::InvalidArgs("`text` is required and cannot be empty".into())
-            })?;
-        let requested_path = args
-            .get("path")
-            .and_then(Value::as_str)
+        // `#1888`: a field read with `as_str()` treated a number or a list as *omitted*, so
+        // `{"path": 123}` quietly wrote to a generated name. The shared readers refuse it by type.
+        let text = crate::tools::str_arg(&args, "text")?.trim();
+        if text.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "`text` is required and cannot be empty".into(),
+            ));
+        }
+        let requested_path = crate::tools::opt_str_arg(&args, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let voice = args
-            .get("voice")
-            .and_then(Value::as_str)
+        let voice = crate::tools::opt_str_arg(&args, "voice")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let format = infer_format(args.get("format").and_then(Value::as_str), requested_path)?;
+        let format = infer_format(crate::tools::opt_str_arg(&args, "format")?, requested_path)?;
+        if let Some(p) = requested_path {
+            // The answer carries the path on a `MEDIA:` line, so a newline in it would forge one.
+            if p.contains('\n') || p.contains('\r') {
+                return Err(ToolError::InvalidArgs(
+                    "`path` must be a single line — a newline in it would break the `MEDIA:` line \
+                     the answer carries"
+                        .into(),
+                ));
+            }
+        }
 
         // Check workspace confinement BEFORE calling the TTS endpoint so out-of-workspace writes
         // fail immediately without sending text over the network.
@@ -312,38 +378,72 @@ impl Tool for SpeakTool {
                 (confined, rel)
             }
             None => {
-                let suffix = crate::token::random_hex(4).unwrap_or_else(|_| "0001".into());
+                let suffix = unique_suffix();
                 let name = format!("speech-{suffix}.{format}");
                 (self.root.join(&name), name)
             }
         };
 
+        // `#1884`: an existing destination used to be refused *after* the synthesis request had
+        // transmitted the prompt and downloaded up to 25 MiB. The common case — a model reusing a
+        // name — now costs nothing and the endpoint hears nothing.
+        self.refuse_existing(&dest, &display_path).await?;
+
         let audio_bytes = speak_bytes(&self.route, text, voice, &format)
             .await
             .map_err(ToolError::Failed)?;
 
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ToolError::Failed(format!(
-                    "cannot create parent directory for `{display_path}`: {e}"
-                ))
-            })?;
-        }
-        // `#878`: `fs::write` truncated whatever was there — a model-chosen `path` such as
-        // `src/main.rs` replaced a source file with synthesised audio, and a failure mid-write left
-        // it truncated. An existing file is refused (the guard `write_file` already has), and the
-        // bytes land through a temp file and a rename, so a crash leaves the old file whole.
-        if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+        // `#1883`: `write_file` and `patch` both take `lock_for_edit(path)` and hold it across the
+        // stat-then-rename; `speak` took none, so two calls in one turn both passed the existence
+        // check and the second rename silently replaced the first. The lock is taken here, after
+        // the request, because holding it across the network call would serialise the endpoint.
+        let _edit = crate::tools::lock_for_edit(&dest).await;
+        // The first check cannot be trusted by the time the bytes arrive.
+        self.refuse_existing(&dest, &display_path).await?;
+
+        let parent = dest
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone());
+        tokio::fs::create_dir_all(&parent).await.map_err(|e| {
+            ToolError::Failed(format!(
+                "cannot create parent directory for `{display_path}`: {e}"
+            ))
+        })?;
+        // `#1885`: `confine` ran while the arguments were parsed, and the parent directory is
+        // created and the file renamed into place after the network call returns. A symlink swapped
+        // into the path during that call — by a concurrent tool call, or by anything else with write
+        // access to the workspace — used to be followed. The resolved parent is checked again, under
+        // the lock, immediately before the write.
+        let resolved_parent = tokio::fs::canonicalize(&parent).await.map_err(|e| {
+            ToolError::Failed(format!(
+                "cannot resolve parent directory for `{display_path}`: {e}"
+            ))
+        })?;
+        if !resolved_parent.starts_with(&self.root) {
             return Err(ToolError::Failed(format!(
-                "`{display_path}` already exists: `speak` does not overwrite a file. Pick another \
-                 name, or delete it first"
+                "`{display_path}` now resolves outside workspace `{}` (its parent is `{}`); \
+                 `speak` writes inside the workspace only",
+                self.root.display(),
+                resolved_parent.display()
             )));
         }
-        let temp = dest.with_extension(format!(
-            "part{}",
-            crate::token::random_hex(4).unwrap_or_else(|_| "0001".into())
-        ));
-        land_bytes(&temp, &dest, &audio_bytes, &display_path).await?;
+        let landed = match dest.file_name() {
+            Some(name) => resolved_parent.join(name),
+            None => {
+                return Err(ToolError::Failed(format!(
+                    "`{display_path}` has no file name to write"
+                )))
+            }
+        };
+        let temp = landed.with_extension(format!("part{}", unique_suffix()));
+        land_bytes(
+            temp,
+            landed.clone(),
+            audio_bytes.clone(),
+            display_path.clone(),
+        )
+        .await?;
 
         let duration_label = match duration_seconds(&audio_bytes) {
             Some(secs) => format!("{secs:.1}s"),
@@ -362,56 +462,79 @@ impl Tool for SpeakTool {
             None if format == "pcm" => ", pcm (headerless)".to_string(),
             None => ", audio".to_string(),
         };
+        // `#1870`: the answer used to be prose only, and `deliver::files` attaches a file from a
+        // `MEDIA:/absolute/path` line alone — which the model could not write, because it was never
+        // given an absolute path. Every other media tool appends the same marker; a person asking
+        // the agent to say something out loud got text and an unreachable file.
+        let absolute = tokio::fs::canonicalize(&landed).await.unwrap_or(landed);
+        let abs = absolute.display().to_string();
+        if abs.contains('\n') || abs.contains('\r') {
+            return Err(ToolError::Failed(format!(
+                "`{display_path}` resolved to a path that cannot be written on one `MEDIA:` line"
+            )));
+        }
         Ok(format!(
-            "wrote `{display_path}` ({} bytes, {duration_label}{container_note})",
+            "wrote `{display_path}` ({} bytes, {duration_label}{container_note})\nMEDIA:{abs}",
             audio_bytes.len()
         ))
     }
 }
 
+/// A suffix for a generated or temporary name, unique even when the token generator fails
+/// (`#1883`: two calls both picked `0001`).
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    match crate::token::random_hex(4) {
+        Ok(hex) => hex,
+        Err(_) => format!(
+            "{:08x}{:04x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ),
+    }
+}
+
 /// Write `bytes` to `dest` through `temp`, then rename it into place.
 ///
-/// `#1370`: every way out of this removes `temp`, and it is a guard's job rather than an error
-/// arm's. `fs::write` creates the file *before* it can fail — a full disk leaves a truncated
-/// `.part<hex>` beside the answer — and a dropped future never reaches an error arm at all. One
-/// rule covers the write error, the rename error and a cancel, which is why the rename arm no
-/// longer has a removal of its own.
+/// `#1889`: the create-exclusive write, the rename and the failure cleanup all run inside one
+/// `spawn_blocking` closure, as `tools::replace_file` does. `tokio::fs` runs these on the blocking
+/// pool, so a cancelled future reached `PartFile::drop` before the queued write ran — the guard
+/// found nothing, the blocking thread then created the file, and the workspace kept a `.part<hex>`
+/// the tool documents as impossible. `create_new` also means a symlink planted at the temporary path
+/// is not followed.
 async fn land_bytes(
-    temp: &Path,
-    dest: &Path,
-    bytes: &[u8],
-    display: &str,
+    temp: PathBuf,
+    dest: PathBuf,
+    bytes: Vec<u8>,
+    display: String,
 ) -> Result<(), ToolError> {
-    let mut part = PartFile {
-        path: temp,
-        armed: true,
-    };
-    tokio::fs::write(temp, bytes)
-        .await
-        .map_err(|e| ToolError::Failed(format!("cannot write `{display}`: {e}")))?;
-    if let Err(e) = tokio::fs::rename(temp, dest).await {
-        return Err(ToolError::Failed(format!("cannot write `{display}`: {e}")));
-    }
-    part.armed = false;
-    Ok(())
-}
-
-/// A `.part<hex>` sibling that is deleted when dropped, unless the bytes landed.
-///
-/// The unlink is synchronous because a `Drop` cannot await one: it is a single syscall on a file
-/// this task has just written, and the alternative — an async cleanup nobody is guaranteed to
-/// reach — is the bug it exists to fix.
-struct PartFile<'a> {
-    path: &'a Path,
-    armed: bool,
-}
-
-impl Drop for PartFile<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(self.path);
+    use std::io::Write;
+    let label = display.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let cleanup = |temp: &Path| {
+            let _ = std::fs::remove_file(temp);
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("cannot write `{display}`: {e}"))?;
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            cleanup(&temp);
+            return Err(format!("cannot write `{display}`: {e}"));
         }
-    }
+        drop(file);
+        if let Err(e) = std::fs::rename(&temp, &dest) {
+            cleanup(&temp);
+            return Err(format!("cannot write `{display}`: {e}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("cannot write `{label}`: {e}")))?
+    .map_err(ToolError::Failed)
 }
 
 /// Register `transcribe` and/or `speak` when their `[audio]` keys name routes.
@@ -772,26 +895,68 @@ mod tests {
     /// `write`, which is what a full disk does — and a symlink at the temp path is how this test
     /// reaches it: the name is a random `.part<hex>`, so a caller cannot pre-create the file the
     /// tool is about to pick.
+    /// `#1889`: the write is `create_new`, so a symlink planted at the temporary path is refused
+    /// rather than followed — and it is refused by the same blocking call that owns the cleanup, so
+    /// there is no window in which a cancelled future can leave a `.part` behind.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_failed_write_leaves_no_part_file_behind() {
+    async fn a_symlink_at_the_temp_path_is_not_followed_and_nothing_lands() {
         let ws = tempfile::tempdir().unwrap();
         let temp = ws.path().join("reply.partdeadbeef");
         let dest = ws.path().join("reply.wav");
         std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
 
-        let err = land_bytes(&temp, &dest, b"RIFF....WAVE", "reply.wav")
-            .await
-            .expect_err("a write to /dev/full does not land");
+        let err = land_bytes(
+            temp.clone(),
+            dest.clone(),
+            b"RIFF....WAVE".to_vec(),
+            "reply.wav".to_string(),
+        )
+        .await
+        .expect_err("`create_new` refuses a path that already exists, symlink or not");
         assert!(
             err.to_string().contains("cannot write `reply.wav`"),
             "the sentence names the file the caller asked for: {err}"
         );
         assert!(
-            std::fs::symlink_metadata(&temp).is_err(),
-            "the .part file is gone, not left in the workspace"
+            std::fs::symlink_metadata(&temp).is_ok(),
+            "the caller's symlink was left where it was, unread and unwritten"
         );
         assert!(!dest.exists(), "and nothing was renamed into place");
+    }
+
+    /// `#1889`: a rename that fails removes the temporary file inside the same blocking call, so a
+    /// failure cannot leave a `.part<hex>` beside the answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_rename_removes_the_part_file_in_the_same_blocking_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let locked = ws.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let temp = ws.path().join("reply.partdeadbeef");
+        let dest = locked.join("reply.wav");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let err = land_bytes(
+            temp.clone(),
+            dest.clone(),
+            b"RIFF....WAVE".to_vec(),
+            "reply.wav".to_string(),
+        )
+        .await
+        .expect_err("a read-only directory refuses the rename");
+        assert!(
+            err.to_string().contains("cannot write `reply.wav`"),
+            "{err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&temp).is_err(),
+            "the .part file was removed by the failing call itself"
+        );
+        assert!(!dest.exists(), "and nothing was renamed into place");
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[tokio::test]
@@ -976,5 +1141,167 @@ mod tests {
         assert!(registry.names().iter().any(|n| n == "transcribe"));
         assert!(registry.names().iter().any(|n| n == "speak"));
         assert!(problems.is_empty());
+    }
+
+    // ---- tools-audio audit batch (`#1870`, `#1884`–`#1889`) -----------------------------------
+
+    /// A server that answers nothing and counts connections, so a test can prove a tool did *not*
+    /// reach the network (`#1884`, `#1887`).
+    async fn counting_http() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        (base, hits)
+    }
+
+    fn route_at(base: String) -> AudioRoute {
+        AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "tts-1".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// `#1870`: `deliver::files` attaches a file from a `MEDIA:/absolute/path` line alone, and the
+    /// answer used to carry no marker and no absolute path at all.
+    #[tokio::test]
+    async fn speak_answers_with_a_media_line_naming_an_absolute_path_inside_the_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let (base, _rx) = mock_http("200 OK", "audio/wav", silent_wav_one_second()).await;
+        let tool = Arc::new(SpeakTool::new(route_at(base), ws.path().to_path_buf()));
+
+        let out = dispatch(
+            tool,
+            "speak",
+            json!({"text": "hello", "path": "out/reply.wav"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        let line = out
+            .output
+            .lines()
+            .find(|line| line.starts_with("MEDIA:"))
+            .unwrap_or_else(|| panic!("the answer carries no delivery marker: {}", out.output));
+        let path = Path::new(line.trim_start_matches("MEDIA:"));
+        assert!(path.is_absolute(), "{} is not absolute", path.display());
+        assert!(
+            path.starts_with(std::fs::canonicalize(ws.path()).unwrap()),
+            "{} is outside the workspace",
+            path.display()
+        );
+        assert!(path.exists(), "{} was not written", path.display());
+    }
+
+    /// `#1884`: the refusal of an existing destination used to arrive after the synthesis request
+    /// had transmitted the prompt.
+    #[tokio::test]
+    async fn speak_to_an_existing_path_makes_no_request() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("reply.wav"), b"old").unwrap();
+        let (base, hits) = counting_http().await;
+        let tool = Arc::new(SpeakTool::new(route_at(base), ws.path().to_path_buf()));
+
+        let out = dispatch(
+            tool,
+            "speak",
+            json!({"text": "say this", "path": "reply.wav"}),
+        )
+        .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("already exists"), "{}", out.output);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the prompt was sent before the refusal"
+        );
+    }
+
+    /// `#1886`: an unrecognised extension used to become mp3 silently, and `.m4a` asked the server
+    /// for raw ADTS under a name that promises an MP4 container.
+    #[tokio::test]
+    async fn speak_refuses_an_extension_it_cannot_write_and_no_longer_maps_m4a_to_adts() {
+        let ws = tempfile::tempdir().unwrap();
+        let tool = Arc::new(SpeakTool::new(
+            route_at("http://127.0.0.1:1/v1".into()),
+            ws.path().to_path_buf(),
+        ));
+
+        let out = dispatch(
+            tool.clone(),
+            "speak",
+            json!({"text": "hello", "path": "reply.txt"}),
+        )
+        .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("`.txt` is not an audio format"),
+            "{}",
+            out.output
+        );
+
+        let out = dispatch(tool, "speak", json!({"text": "hello", "path": "reply.m4a"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("`.m4a` is not an audio format"),
+            "{}",
+            out.output
+        );
+    }
+
+    /// `#1887`: the egress gate was `mime_for`, which falls back to the extension — so a text file
+    /// named `.wav` was uploaded to the transcription endpoint.
+    #[tokio::test]
+    async fn a_text_file_named_wav_is_refused_before_the_request() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("notes.wav"), b"just words, no header").unwrap();
+        let (base, hits) = counting_http().await;
+        let tool = Arc::new(TranscribeTool::new(
+            route_at(base),
+            ReadRoots::new(ws.path(), []),
+            600,
+            32 * 1024,
+        ));
+
+        let out = dispatch(tool, "transcribe", json!({"path": "notes.wav"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("neither an audio header"),
+            "{}",
+            out.output
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the bytes were sent anyway");
+    }
+
+    /// `#1888`: arguments read with `as_str()` treated a wrong type as omitted, and the approver's
+    /// card for `speak` named no path at all.
+    #[tokio::test]
+    async fn speak_refuses_a_non_string_path_and_the_approver_sees_the_file() {
+        let ws = tempfile::tempdir().unwrap();
+        let tool = Arc::new(SpeakTool::new(
+            route_at("http://127.0.0.1:1/v1".into()),
+            ws.path().to_path_buf(),
+        ));
+
+        let out = dispatch(tool.clone(), "speak", json!({"text": "hello", "path": 123})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("`path` must be a string"),
+            "{}",
+            out.output
+        );
+
+        let facts = tool.facts(&json!({"text": "hello", "path": "out/reply.wav"}));
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert!(facts[0].contains("reply.wav"), "{facts:?}");
     }
 }
