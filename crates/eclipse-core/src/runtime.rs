@@ -5318,6 +5318,11 @@ impl Agent {
                 }
                 if self.max_identical_calls > 0 {
                     if let Some((period, laps)) = trailing_cycle(&cycle_history) {
+                        // `#1776`: `trailing_cycle` cannot see a cycle before its second lap, so
+                        // at `max_identical_tool_calls = 1` the stop threshold (`2 * max`) was
+                        // reached on the first lap reported — the run ended "after a warning" that
+                        // had never been appended. One repeat warns at lap two; the stop waits for
+                        // the lap after that.
                         if laps >= self.max_identical_calls.saturating_mul(2) {
                             cycle_stop = Some((period, laps, name.clone()));
                         } else if laps >= self.max_identical_calls && !cycle_warned {
@@ -5440,18 +5445,38 @@ fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
             let rest = output.strip_prefix("wrote ")?.split_once(" to ")?.1;
             // `#1619`: the sentence may carry a formatter note after the path
             // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what
-            // the ledger needs — not the note. `#1687`: only a note that *ends* the sentence is a
-            // note; the path itself may contain `" ("` (`notes (1).md`), so cut from the right
-            // instead of at the first one, which silently truncated those paths to `notes`.
-            match rest.rsplit_once(" (") {
-                Some((path, note)) if note.ends_with(')') => path,
-                _ => rest,
-            }
+            // the ledger needs — not the note. `#1775`: only the shapes
+            // [`format::Outcome::note`] writes are notes. Cutting at any trailing `(...)` and
+            // trimming spaces turned `notes (1).md` into `notes` and `/w/foo ` into `/w/foo` —
+            // paths that do not exist, so the verify gate and `diagnostics` looked at nothing.
+            strip_formatter_note(rest)
         }
         "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
         _ => return None,
     };
-    Some(std::path::PathBuf::from(path.trim()))
+    Some(std::path::PathBuf::from(path))
+}
+
+/// `rest` without the write tool's own parenthesis, and nothing else (`#1775`).
+///
+/// Recognised by the four shapes [`format::Outcome::note`] writes: a counted formatter note, its
+/// two failure sentences, and the unsupported-type row. A file name that happens to end in
+/// parentheses is part of the name.
+fn strip_formatter_note(rest: &str) -> &str {
+    let Some(at) = rest.rfind(" (") else {
+        return rest;
+    };
+    let note = &rest[at + 1..];
+    let counted = (note.ends_with(" line changed)") || note.ends_with(" lines changed)"))
+        && note.contains(": ");
+    let failed = note.ends_with("file left as written)")
+        && (note.contains(" exited ") || note.contains(" could not be run;"));
+    let unsupported = note.starts_with("(no formatter for ") && note.ends_with(')');
+    if counted || failed || unsupported {
+        &rest[..at]
+    } else {
+        rest
+    }
 }
 
 /// What makes two tool calls "the same call" for the repeat guard (`#1632`): the tool's name and
@@ -12147,4 +12172,38 @@ memory = {memory:?}
             "the reader is told nothing was checked: {events:?}"
         );
     }
-}
+
+    /// `#1775`: the ledger takes the path the write tool named, and only the four note shapes
+    /// `format::Outcome::note` writes come off. A trailing `(...)` that is part of the name, and
+    /// a trailing space, are the path.
+    #[test]
+    fn the_ledger_takes_the_path_and_leaves_the_note_and_the_spaces_alone() {
+        let path = |out: &str| written_path("write_file", out);
+        assert_eq!(
+            path("wrote 12 bytes to src/lib.rs (rustfmt: 3 lines changed)"),
+            Some(std::path::PathBuf::from("src/lib.rs"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to notes (1).md"),
+            Some(std::path::PathBuf::from("notes (1).md")),
+            "a parenthesised name is the name"
+        );
+        assert_eq!(
+            path("wrote 3 bytes to notes (a draft)"),
+            Some(std::path::PathBuf::from("notes (a draft)"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to /w/foo "),
+            Some(std::path::PathBuf::from("/w/foo ")),
+            "a path ending in a space is the path the tool wrote"
+        );
+        assert_eq!(
+            path("wrote 3 bytes to a.js (prettier exited 2: bad input; file left as written)"),
+            Some(std::path::PathBuf::from("a.js"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to a.bin (no formatter for .bin)"),
+            Some(std::path::PathBuf::from("a.bin"))
+        );
+    }
+
