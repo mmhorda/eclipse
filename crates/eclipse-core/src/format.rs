@@ -48,6 +48,11 @@ use std::time::{Duration, SystemTime};
 /// edit of that file for the life of the process.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How much of a formatter's stderr is held (`#1800`). The note quotes one line; the cap is what
+/// keeps a formatter that floods the pipe from growing this process by the megabyte, and the read
+/// keeps draining past it so the child never blocks on a full pipe.
+const STDERR_CAP: usize = 64 * 1024;
+
 /// `[tools] format`: whether the write tools format what they wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -544,7 +549,12 @@ pub async fn run(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let spawned = match cmd.spawn() {
+        // `#1800`: a formatter is often a wrapper — `npm`, a shell script, a gradle task — and
+        // `kill_on_drop` signals one pid, not the tree it started. A group of its own makes the
+        // whole tree ours to stop.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut spawned = match cmd.spawn() {
             Ok(child) => child,
             Err(_) => {
                 // Not installed, not executable, not on the scrubbed PATH: this entry did not
@@ -557,8 +567,23 @@ pub async fn run(
                 continue;
             }
         };
-        match tokio::time::timeout(TIMEOUT, spawned.wait_with_output()).await {
-            Ok(Ok(status)) if status.status.success() => {
+        let pid = spawned.id();
+        // `#1800`: stderr is drained into a bounded buffer rather than `wait_with_output`'s
+        // unbounded one, and it is drained *while* the child runs: a wrapper that prints a
+        // megabyte before exiting fills the pipe and then hangs, which is the same defect wearing
+        // the other face.
+        let stderr = spawned.stderr.take();
+        let wait = async move {
+            let err = match stderr {
+                Some(pipe) => drain_into(pipe, STDERR_CAP).await,
+                None => String::new(),
+            };
+            let mut spawned = spawned;
+            (err, spawned.wait().await)
+        };
+        tokio::pin!(wait);
+        match tokio::time::timeout(TIMEOUT, &mut wait).await {
+            Ok((_, Ok(status))) if status.success() => {
                 let after = tokio::fs::read(path).await.unwrap_or_default();
                 let lines_changed = lines_changed(
                     &String::from_utf8_lossy(&before),
@@ -569,18 +594,32 @@ pub async fn run(
                     lines_changed,
                 };
             }
-            Ok(Ok(status)) => {
+            Ok((err, Ok(status))) => {
                 // The bytes it may have half-written are the model's again.
                 let _ = tokio::fs::write(path, &before).await;
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
-                    code: status.status.code(),
-                    why: stderr_reason(&status.stderr),
+                    code: status.code(),
+                    why: stderr_reason(err.as_bytes()),
                 });
             }
-            // The timeout drops the child, and `kill_on_drop` is what makes that a kill. It ran and
-            // ran too long, which is a different sentence from "it never started".
-            _ => {
+            Ok((_, Err(e))) => {
+                // `#1800`: waiting failed, and the group is still the child's to lead — a wrapper
+                // that lost its leader can leave the tree writing to the file this just restored.
+                stop_group(pid);
+                let _ = tokio::fs::write(path, &before).await;
+                failed = Some(Outcome::Failed {
+                    name: candidate.name.clone(),
+                    code: None,
+                    why: Some(format!("could not be waited on ({e})")),
+                });
+            }
+            // The timeout leaves `wait` alive, so the child is unreaped and this pid still names its
+            // group: killing the group kills what the wrapper started, which `kill_on_drop` alone
+            // never did. It ran and ran too long, which is a different sentence from "it never
+            // started".
+            Err(_) => {
+                stop_group(pid);
                 let _ = tokio::fs::write(path, &before).await;
                 failed = Some(Outcome::Failed {
                     name: candidate.name.clone(),
@@ -593,6 +632,46 @@ pub async fn run(
     failed.unwrap_or(Outcome::Unsupported {
         ext: extension(path),
     })
+}
+
+/// Read a formatter's stderr to its end, keeping the first `cap` bytes (`#1800`).
+///
+/// `wait_with_output` held all of it, which is a formatter's whole output in this process's memory
+/// for a line the note truncates to 200 characters. The rest is *discarded*, not left in the pipe:
+/// a child that floods has to reach its own exit, or the note loses the exit code that says what it
+/// thought was wrong.
+async fn drain_into(mut pipe: tokio::process::ChildStderr, cap: usize) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// Kill a formatter's process group (`#1800`).
+///
+/// `kill_on_drop` on the `Command` is the direct child only, which is useless for a wrapper's
+/// grandchildren: they outlive the timeout and can still write to the file whose bytes were just
+/// restored. Called only while the child is unreaped, so the pid still names the group it leads.
+fn stop_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: a negative pid names a process *group*, and this is the group the child leads
+        // (`process_group(0)` at the spawn). Nothing else of ours is in it.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// The reason a formatter gave, in one bounded line (`#1652`).
@@ -1703,6 +1782,76 @@ mod tests {
         assert_eq!(
             absent.note().as_deref(),
             Some("(rustfmt could not be run; file left as written)")
+        );
+    }
+
+    /// `#1800`: stderr is drained while the child runs and only its first 64 KiB is kept, so a
+    /// wrapper that prints a megabyte is read rather than buffered — and the line that explains the
+    /// failure is still the one the note carries.
+    #[tokio::test]
+    async fn a_formatter_that_floods_stderr_is_read_bounded_and_still_explains_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let formatter = fake(
+            dir.path(),
+            "loud.sh",
+            "echo 'x.rs:1: unexpected token' >&2\n\
+             i=0\n\
+             while [ $i -lt 20000 ]; do echo 'noise noise noise noise noise noise' >&2; i=$((i+1)); done\n\
+             exit 1",
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        let note = outcome.note().expect("said");
+        assert!(note.contains("unexpected token"), "{note}");
+        assert!(note.contains("exited 1"), "{note}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the model's bytes\n",
+            "and the bytes are still the model's"
+        );
+    }
+
+    /// `#1800`, the other half: `kill_on_drop` signals one pid, so a wrapper's child outlived the
+    /// timeout and could still write to the file after `run` had restored it. The group goes with
+    /// the deadline now.
+    #[tokio::test]
+    async fn a_timed_out_formatter_takes_the_children_of_its_wrapper_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The child writes the file well after the deadline. Before the fix the parent died at
+        // 10 s and the child wrote at 12 s, over the bytes `run` had already put back.
+        let formatter = fake(
+            dir.path(),
+            "slow.sh",
+            "( sleep 12; echo 'late' > \"$1\" ) &\nsleep 30",
+        );
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "the model's bytes\n").unwrap();
+
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+        let note = outcome.note().expect("said");
+        assert!(
+            note.contains("did not finish within 10s"),
+            "the deadline is what the note says: {note}"
+        );
+        // Past the moment the child would have written: it was in the group the deadline killed,
+        // so the restored bytes are still the bytes on disk.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the model's bytes\n",
+            "a child of the wrapper wrote over the file after the timeout"
         );
     }
 
