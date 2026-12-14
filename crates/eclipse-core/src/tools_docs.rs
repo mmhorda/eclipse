@@ -304,7 +304,17 @@ impl Docs {
                  cannot be answered here; the documentation above is what this build ships\n",
             ),
         }
-        out
+        // `#1764`: the index described every file the install reads and grew with the tree. It ends
+        // on a line now, saying so, instead of being cut by the registry.
+        cap_lines(
+            &out,
+            self.max_bytes,
+            &format!(
+                "\n… more than {}-bytes of index; ask a narrower question, or read one file with \
+                 `search`\n",
+                self.max_bytes
+            ),
+        )
     }
 
     fn search(&self, query: &str, scope: Scope, limit: usize) -> String {
@@ -408,6 +418,10 @@ impl Docs {
             chosen.push(hit);
         }
         let mut used = out.len();
+        // `#1764`: the sentence that says how many lines answer the query and did not fit is part of
+        // the page, so its widest form is reserved before the first row is measured — appended after
+        // the rows, it was the bytes that took a `max_bytes` answer over its budget.
+        let widest = format!("\n… {} more line(s) answer it; narrow the query.\n", found);
         for (index, hit) in chosen.iter().enumerate() {
             // A heading is already the breadcrumb of the rows under it, so a heading that is the hit
             // does not print itself twice.
@@ -434,7 +448,7 @@ impl Docs {
             };
             // The first row is always shown (`#1532`): a notice that says "40 more" and nothing
             // else teaches less than one clipped row.
-            if used + row.len() > self.max_bytes && index > 0 {
+            if used + row.len() + widest.len() > self.max_bytes && index > 0 {
                 out.push_str(&format!(
                     "\n… {} more line(s) answer it; narrow the query.\n",
                     found - index
@@ -445,6 +459,8 @@ impl Docs {
             out.push_str(&row);
         }
         if found > chosen.len() {
+            // Reserved above, so this fits: a notice the budget cannot carry is not written on top
+            // of the page (`#1764`).
             out.push_str(&format!(
                 "\n… {} more line(s) answer it; raise `limit` or narrow the query.\n",
                 found - chosen.len()
@@ -556,7 +572,14 @@ impl Docs {
             out.push_str(&row);
             out.push('\n');
         }
-        Ok(out)
+        Ok(cap_lines(
+            &out,
+            self.max_bytes,
+            &format!(
+                "\n… more citations than fit a {}-byte answer; check them in smaller batches\n",
+                self.max_bytes
+            ),
+        ))
     }
 }
 
@@ -844,6 +867,28 @@ fn read_text(path: &Path) -> Option<String> {
 ///
 /// A row is a sentence out of a document, so its own indentation and line breaks are noise: the
 /// squeeze makes a wrapped mechanism one row and a code line readable at the left margin.
+/// `text` cut to `max_bytes` on a line boundary, with `notice` saying what was left out.
+///
+/// `#1764`: `index` and `check` answered with every file or every citation the tree had — thousands
+/// of rows — and it was the registry that cut them, mid-line and without saying why. The notice is
+/// measured first, so the answer plus the sentence that ends it stays inside the budget.
+fn cap_lines(text: &str, max_bytes: usize, notice: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let room = max_bytes.saturating_sub(notice.len() + 1);
+    let mut out = String::new();
+    for line in text.lines() {
+        if out.len() + line.len() + 1 > room {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(notice);
+    out
+}
+
 fn clip(text: &str, max: usize) -> String {
     let flat = squeeze(text);
     if flat.chars().count() <= max {
@@ -940,6 +985,56 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("flagged:"), "{out}");
         assert!(out.contains("do not state"), "{out}");
+    }
+
+    /// `#1764`: `index` and `check` answered with every file and every citation the tree had — the
+    /// budget went unread by both, and it was the registry that cut the answer mid-line. Both end
+    /// inside `max_bytes` now, on a line, saying they were cut.
+    #[tokio::test]
+    async fn index_and_check_end_inside_the_byte_budget() {
+        let mut files: Vec<(String, String)> = Vec::new();
+        for i in 0..80 {
+            files.push((
+                format!("docs/file{i:02}.md"),
+                format!("# Doc {i}\n\nbody {i}\n"),
+            ));
+        }
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let dir = tree(&refs);
+        let small = Docs::new(
+            Sources {
+                install_docs: Some(dir.path().join("docs")),
+                checkout: None,
+            },
+            "0.0.0-test",
+            700,
+        );
+        let out = small.call(json!({"action": "index"})).await.unwrap();
+        assert!(
+            out.len() <= 700,
+            "{} bytes for a 700-byte index: {out}",
+            out.len()
+        );
+        assert!(out.contains("of index"), "the cut is named: {out}");
+
+        let cites: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({"path": format!("docs/file{i:02}.md"), "line": 3, "quote": format!("body {i}")})
+            })
+            .collect();
+        let out = small
+            .call(json!({"action": "check", "citations": cites}))
+            .await
+            .unwrap();
+        assert!(
+            out.len() <= 700,
+            "{} bytes for a 700-byte check: {out}",
+            out.len()
+        );
+        assert!(out.contains("smaller batches"), "the cut is named: {out}");
     }
 
     /// A citation that is off by a few lines still tells the person where the words are, rather

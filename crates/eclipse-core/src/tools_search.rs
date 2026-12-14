@@ -49,15 +49,11 @@ const MAX_ENTRIES: usize = 50_000;
 /// text floods the answer with replacement characters.
 const SNIFF_BYTES: usize = 8 * 1024;
 
-/// What a page keeps back for the lines that say what was cut. The reserve is only spent when
-/// something is actually reported, so a page that fits keeps all of `max_bytes`.
-const TAIL_RESERVE: usize = 256;
-
-/// The smallest room a page gets, whatever `max_bytes` says. `#1532` is that a budget at or below
-/// `TAIL_RESERVE` answered a tree full of hits with nothing but the cap notice; one clipped match
-/// teaches more than "no match", and the notice it costs is bounded by the reserve above. `#1694`
-/// is the other half: a page may not spend the whole budget *and* the notice, so [`page_room`]
-/// takes this floor back down to what the notice leaves when that is less.
+/// The smallest room a page gets when nothing has been reserved for it. `#1532` is that a budget
+/// at the reserve size answered a tree full of hits with nothing but the cap notice; one clipped
+/// match teaches more than "no match". `#1694`/`#1782` are the other half: a page may not spend the
+/// whole budget *and* the notices, so [`page_room`] subtracts what the page must say about itself
+/// first and this floor only applies to a page with nothing reserved.
 const MIN_ROOM: usize = 64;
 
 pub struct SearchFiles {
@@ -386,25 +382,64 @@ fn walk(
     Ok((out, false))
 }
 
-/// How many bytes of a page are the caller's to spend, once what says what was cut is reserved.
-fn page_room(max_bytes: usize) -> usize {
-    let room = max_bytes.saturating_sub(TAIL_RESERVE).max(MIN_ROOM);
-    // `#1694`: the floor above is a floor on what a page *shows*, not a licence to spend the whole
-    // budget and then append the notice that explains the cut on top of it. At `64..=150` the floor
-    // alone was the budget, so the page plus `cap_notice` went over and the registry cut the notice
-    // off the end — a truncated sentence where the cap should be named. Where the notice and the
-    // ellipsis `fit` writes both fit, the page gets what is left. Below that there is no page to
-    // be had at all, so the floor stands and the notice is the part that spills (`#1532`).
-    match max_bytes.checked_sub(cap_notice(max_bytes).len() + 1) {
-        Some(left) if left >= "…\n".len() => room.min(left),
-        _ => room,
+/// How many bytes of a page are the caller's to spend, once the sentences that explain a cut are
+/// reserved.
+///
+/// `#1694`: the floor is a floor on what a page *shows*, not a licence to spend the whole budget
+/// and then append the notice that explains the cut on top of it. `#1781`/`#1782`: the room was
+/// computed from the budget alone, so a 150-byte cap left 64 bytes for the page and then added
+/// ~140 bytes of notices after it — an answer at ~200 bytes that the registry cut mid-sentence.
+/// The notices a page cannot do without are measured first and subtracted here; the ones it can
+/// drop are added afterwards only while they fit ([`with_notices`]).
+fn page_room(max_bytes: usize, essential: &[String]) -> usize {
+    let reserved: usize = essential.iter().map(|notice| notice.len() + 1).sum();
+    let left = max_bytes.saturating_sub(reserved);
+    if essential.is_empty() {
+        // Nothing is reserved: a page that fits keeps all of `max_bytes`.
+        left.max(MIN_ROOM.min(max_bytes))
+    } else {
+        left.max(1)
     }
+}
+
+/// Append the notices that still fit, in the order they were written.
+///
+/// A line the budget cannot carry is dropped rather than written on top of the page: the cap
+/// sentence comes first in every caller's list because it is the one that explains the cut.
+fn with_notices(mut page: String, notices: Vec<String>, max_bytes: usize) -> String {
+    for notice in notices {
+        if page.len() + notice.len() + 1 > max_bytes {
+            continue;
+        }
+        page.push('\n');
+        page.push_str(&notice);
+    }
+    page
 }
 
 /// What every capped page says, in one place so both targets say it the same way (`#1369`,
 /// `#1531`).
 fn cap_notice(max_bytes: usize) -> String {
     format!("[output reached the {max_bytes}-byte cap — narrow the pattern, or page with `offset`]")
+}
+
+/// Why a walk stopped before it was done (`#1532`).
+fn stopped_notice(entry_cap: usize) -> String {
+    format!("[search stopped after {entry_cap} entries — narrow `path`]")
+}
+
+/// A path that does not fit the room, cut on a character boundary and marked, so the answer stays
+/// inside its budget without handing back half a name that looks whole (`#1781`).
+fn clip_path(path: &str, room: usize) -> String {
+    if path.len() <= room {
+        return path.to_string();
+    }
+    let mark = "…";
+    let mut cut = room.saturating_sub(mark.len());
+    while cut > 0 && !path.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{mark}", &path[..cut])
 }
 
 /// A block that does not fit the room, cut on a character boundary and marked, so nothing the
@@ -453,23 +488,45 @@ fn list_files(
             }
         );
         if truncated {
-            said.push_str(&format!(
-                "\n[search stopped after {entry_cap} entries — narrow `path`]"
-            ));
+            said.push_str(&format!("\n{}", stopped_notice(entry_cap)));
         }
         return said;
     }
     // `#1531`: this branch never received `max_bytes`, so a wide listing grew past the cap and the
     // registry cut it mid-path with `[output truncated]` — a page nobody can paste from. Stop on a
     // whole path and name the cap, the way the content branch does.
-    let room = page_room(max_bytes);
+    //
+    // `#1781`: the cap sentence is paid for before a path is measured, so the page and the line
+    // that explains it cannot together exceed the budget; the file counter is added afterwards
+    // only if it fits.
+    //
+    // The counter that says where the page ended in the tree is what makes the next page
+    // reachable, so it is reserved beside the cap sentence, measured at its widest — every path the
+    // page could hold. Without it a capped listing names the cap and forgets how much is left.
+    let widest_counter = format!(
+        "[{} of {total} files — raise `limit` or narrow the pattern]",
+        query.offset + page.len()
+    );
+    let mut essential: Vec<String> = vec![cap_notice(max_bytes), widest_counter];
+    if truncated {
+        essential.push(stopped_notice(entry_cap));
+    }
+    let room = page_room(max_bytes, &essential);
     let mut out: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut capped = false;
     for f in &page {
         let cost = f.shown.len() + 1; // the newline that joins it to the next
-                                      // The first path is kept whatever it costs: a path is the answer, and half of one is not.
-        if !out.is_empty() && used + cost > room {
+                                      // A path is the answer, so the first one is kept whatever it costs — clipped and marked
+                                      // when it alone is over the room, so the page still fits (`#1781`).
+        if out.is_empty() {
+            capped |= cost > room;
+            let line = clip_path(&f.shown, room.saturating_sub(1));
+            used += line.len() + 1;
+            out.push(line);
+            continue;
+        }
+        if used + cost > room {
             capped = true;
             break;
         }
@@ -477,21 +534,20 @@ fn list_files(
         out.push(f.shown.clone());
     }
     let shown = out.len();
+    let mut optional: Vec<String> = Vec::new();
+    if capped {
+        optional.push(cap_notice(max_bytes));
+    }
     if total > query.offset + shown {
-        out.push(format!(
+        optional.push(format!(
             "[{} of {total} files — raise `limit` or narrow the pattern]",
             query.offset + shown
         ));
     }
-    if capped {
-        out.push(cap_notice(max_bytes));
-    }
     if truncated {
-        out.push(format!(
-            "[search stopped after {entry_cap} entries — narrow `path`]"
-        ));
+        optional.push(stopped_notice(entry_cap));
     }
-    out.join("\n")
+    with_notices(out.join("\n"), optional, max_bytes)
 }
 
 fn search_content(
@@ -505,7 +561,15 @@ fn search_content(
     // The registry would cut a long answer mid-line and say `[output truncated]`. Stopping here
     // instead keeps the answer a set of whole matches and says which cap it hit, which is the
     // difference between a page someone can use and a page someone has to re-run.
-    let room = page_room(max_bytes);
+    //
+    // `#1782`: the cap sentence is part of the answer, so it comes out of the budget before the
+    // first match is measured. The rest — "more may remain", the skip counts — are added after
+    // the walk, and only while they fit, instead of being appended on top of a full page.
+    let mut essential: Vec<String> = vec![cap_notice(max_bytes)];
+    if truncated {
+        essential.push(stopped_notice(entry_cap));
+    }
+    let room = page_room(max_bytes, &essential);
     let mut out = String::new();
     let mut capped = false;
     // Set when a match was seen that the page did not print, which is the only thing that makes
@@ -628,14 +692,14 @@ fn search_content(
         }
     }
 
-    let mut tail = Vec::new();
-    if truncated {
-        tail.push(format!(
-            "[search stopped after {entry_cap} entries — narrow `path`]"
-        ));
-    }
+    let mut tail: Vec<String> = Vec::new();
+    // The cap sentence first: it is the line the budget was measured for, and the one that explains
+    // every other notice below (`#1782`).
     if capped {
         tail.push(cap_notice(max_bytes));
+    }
+    if truncated {
+        tail.push(stopped_notice(entry_cap));
     }
     if printed == 0 && !capped {
         let mut said = format!(
@@ -658,9 +722,7 @@ fn search_content(
             ));
         }
         if truncated {
-            said.push_str(&format!(
-                "\n[search stopped after {entry_cap} entries — narrow `path`]"
-            ));
+            said.push_str(&format!("\n{}", stopped_notice(entry_cap)));
         }
         return said;
     }
@@ -680,10 +742,7 @@ fn search_content(
         tail.push(format!("[{binary} binary file(s) skipped]"));
     }
     let body = out.trim_end().to_string();
-    if tail.is_empty() {
-        return body;
-    }
-    format!("{body}\n{}", tail.join("\n"))
+    with_notices(body, tail, max_bytes)
 }
 
 /// `*` and `?` against one file name, plus the substring reading a pattern without either gets.
@@ -1149,6 +1208,78 @@ mod tests {
         assert!(out.len() <= 1_000, "{} bytes: {out}", out.len());
         assert!(out.contains("needle"), "the match is still named: {out}");
         assert!(out.contains("1000-byte cap"), "and the cap is said: {out}");
+    }
+
+    /// `#1781`: `target: "files"` kept the first path whatever it cost and appended its footer
+    /// notices after the page had spent the room, so a 150-byte cap answered at ~200 bytes and an
+    /// oversized first path came back whole. The cap sentence is reserved now and a path that does
+    /// not fit is cut and marked.
+    #[tokio::test]
+    async fn a_file_listing_fits_its_cap_with_its_notices() {
+        let names: Vec<String> = (0..6)
+            .map(|i| format!("component-{i}-a-rather-long-file-name.txt"))
+            .collect();
+        let tree_files: Vec<(&str, &str)> =
+            names.iter().map(|name| (name.as_str(), "x\n")).collect();
+        let dir = tree(&tree_files);
+        let out = SearchFiles::new(dir.path().to_path_buf(), 150)
+            .call(json!({"pattern": "component", "target": "files"}))
+            .await
+            .unwrap();
+        assert!(
+            out.len() <= 150,
+            "{} bytes for a 150-byte listing: {out:?}",
+            out.len()
+        );
+        assert!(
+            out.contains("150-byte cap"),
+            "the cut is named, not left to the registry: {out:?}"
+        );
+
+        let long = format!("{}.txt", "n".repeat(200));
+        let dir = tree(&[(long.as_str(), "x\n")]);
+        let out = SearchFiles::new(dir.path().to_path_buf(), 150)
+            .call(json!({"pattern": "nnnn", "target": "files"}))
+            .await
+            .unwrap();
+        assert!(
+            out.len() <= 150,
+            "{} bytes for one oversized path: {out:?}",
+            out.len()
+        );
+        assert!(
+            out.contains('…'),
+            "the path is cut and marked rather than returned whole: {out:?}"
+        );
+    }
+
+    /// `#1782`: `search_content` budgeted the page with `page_room` and then appended the notices
+    /// that say what was cut on top of it — a 150-byte cap answered at ~229 bytes. The cap sentence
+    /// is reserved before the first match is measured; the rest are added only while they fit.
+    #[tokio::test]
+    async fn a_content_page_and_its_notices_fit_the_cap() {
+        let bin = "0binary.bin";
+        let big = "1big.txt";
+        let body = format!("{}{}", "x".repeat(2 * 1024 * 1024 + 1), "\n");
+        let dir = tree(&[
+            (bin, "needle\0\0\0\n"),
+            (big, body.as_str()),
+            ("2a.txt", "needle one\nneedle two\nneedle three\n"),
+        ]);
+        let out = SearchFiles::new(dir.path().to_path_buf(), 150)
+            .call(json!({"pattern": "needle", "limit": 1}))
+            .await
+            .unwrap();
+        assert!(
+            out.len() <= 150,
+            "{} bytes for a 150-byte page: {out:?}",
+            out.len()
+        );
+        assert!(out.contains("needle"), "the match is still shown: {out:?}");
+        assert!(
+            out.contains("more may remain"),
+            "the page says why it stopped: {out:?}"
+        );
     }
 
     /// `#1694`: `MIN_ROOM` is a floor on what a page shows, not a licence to spend the whole budget
