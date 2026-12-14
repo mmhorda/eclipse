@@ -599,7 +599,7 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // of a sentence arrived here carrying its stop, the dotted rule below then read the key as a
     // reference, and the secret went out in the clear. Trim only a stop that ends the text or is
     // followed by whitespace: `v1.abcdef` still keeps its inside dot.
-    while end > j && b[end - 1] == b'.' && b.get(end).map_or(true, u8::is_ascii_whitespace) {
+    while end > j && b[end - 1] == b'.' && b.get(end).is_none_or(u8::is_ascii_whitespace) {
         end -= 1;
     }
     // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
