@@ -263,7 +263,10 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
         .sum();
     let room = width.saturating_sub(used + 1);
-    if room > 8 {
+    // The workspace is the one field that says *where* the run is, so it is the last thing the row
+    // gives up: a version string one character longer (0.35.9 → 0.35.10) used to leave exactly eight
+    // cells and drop it whole. Two cells is a `…` and a letter, and `short_path` keeps the tail.
+    if room >= 2 {
         spans.push(Span::styled(
             super::app::short_path(&app.workspace, room),
             Style::default().fg(FAINT),

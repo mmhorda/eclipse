@@ -15,7 +15,9 @@ cap and it was the registry that trimmed the tail — usually the notice, which 
 reader needed. `search_files` at a 150-byte cap answered at ~200. A page now pays for its explanation
 before it spends a row, a message bigger than the whole read is cut to fit instead of being replaced
 by a notice, and the page behind a `[#N]` is sized from the anchor backwards, so its heading names
-the rows it printed.
+the rows it printed. A version string one character longer (0.35.9 → 0.35.10) also left the TUI header
+exactly eight cells for the workspace and dropped it; the row keeps the workspace whenever two cells
+are left for it, cut to the tail.
 the config shape does not move, and this build ships **27**: no key is added, renamed or removed,
 so nothing here needs a migration.
 
