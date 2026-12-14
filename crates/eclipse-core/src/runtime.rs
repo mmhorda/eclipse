@@ -12219,51 +12219,51 @@ memory = {memory:?}
             Some(std::path::PathBuf::from("a.bin"))
         );
         /// `#1776`: with `max_identical_tool_calls = 1` a cycle used to stop on the first lap the
-    /// detector could see, saying "after a warning" when none had been sent. The warning comes at
-    /// lap two and the stop at lap three, and the model sees the sentence in its next request.
-    #[tokio::test]
-    async fn a_cycle_with_one_repeat_warns_before_it_stops() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("a.txt"), "A").unwrap();
-        std::fs::write(ws.join("b.txt"), "B").unwrap();
-        let read = |n: usize, file: &str| crate::message::ToolCall {
-            id: format!("c{n}"),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: "read_file".into(),
-                arguments: format!(r#"{{"path":"{file}"}}"#),
-            },
-        };
-        let mut replies = Vec::new();
-        for lap in 0..4 {
-            let mut reply = Message::assistant(format!("lap {lap}"));
-            reply.tool_calls = vec![read(lap * 2 + 1, "a.txt"), read(lap * 2 + 2, "b.txt")];
-            replies.push(reply);
+        /// detector could see, saying "after a warning" when none had been sent. The warning comes at
+        /// lap two and the stop at lap three, and the model sees the sentence in its next request.
+        #[tokio::test]
+        async fn a_cycle_with_one_repeat_warns_before_it_stops() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(ws.join("a.txt"), "A").unwrap();
+            std::fs::write(ws.join("b.txt"), "B").unwrap();
+            let read = |n: usize, file: &str| crate::message::ToolCall {
+                id: format!("c{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path":"{file}"}}"#),
+                },
+            };
+            let mut replies = Vec::new();
+            for lap in 0..4 {
+                let mut reply = Message::assistant(format!("lap {lap}"));
+                reply.tool_calls = vec![read(lap * 2 + 1, "a.txt"), read(lap * 2 + 2, "b.txt")];
+                replies.push(reply);
+            }
+            replies.push(Message::assistant("done"));
+            let p = Scripted::new(replies);
+            let a = agent(p.clone(), dir.path(), 10).with_max_identical_calls(1);
+            let err = a
+                .run(None, "read them", &DenyAll, &|_| {})
+                .await
+                .unwrap_err();
+            match err {
+                Error::Stopped(reason) => assert!(reason.contains("after a warning"), "{reason}"),
+                other => panic!("expected the cycle guard, got {other:?}"),
+            }
+            let warned = p.seen.lock().unwrap().iter().any(|messages| {
+                messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("calls") && c.contains("times over"))
+                })
+            });
+            assert!(
+                warned,
+                "the sentence the stop names was never sent to the model"
+            );
         }
-        replies.push(Message::assistant("done"));
-        let p = Scripted::new(replies);
-        let a = agent(p.clone(), dir.path(), 10).with_max_identical_calls(1);
-        let err = a
-            .run(None, "read them", &DenyAll, &|_| {})
-            .await
-            .unwrap_err();
-        match err {
-            Error::Stopped(reason) => assert!(reason.contains("after a warning"), "{reason}"),
-            other => panic!("expected the cycle guard, got {other:?}"),
-        }
-        let warned = p.seen.lock().unwrap().iter().any(|messages| {
-            messages.iter().any(|m| {
-                m.content
-                    .as_deref()
-                    .is_some_and(|c| c.contains("calls") && c.contains("times over"))
-            })
-        });
-        assert!(
-            warned,
-            "the sentence the stop names was never sent to the model"
-        );
     }
-}
 }
