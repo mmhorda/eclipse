@@ -3248,6 +3248,10 @@ would answer them, and that fact decides their whole shape. Four pieces, each wi
     token first, so the request that asks can never act and a card cannot be pressed twice.
   - *Telegram*: the card is `CardKind::Maintenance`, the press is the consent, and the queue rides
     `Pressed::after` — a future `serve_press` awaits *after* `editMessageText`, never before it.
+    This is not the maintenance card's own rule but the lane's (`#1770`): every card's side effect
+    — a gate's answer, a model switch, a filing — is `after` work, and `deliver_press` runs it only
+    when the message took the sentence reporting it. A card is a claim about what happened, and a
+    claim that outlives the thing it describes is worse than no card: it invites a second press.
   - *Terminals*: the typed line is the consent and the process doing the asking is not the one being
     replaced, so the answer cannot be lost; the TUI hands both verbs to `spawn_report` (a
     `systemd-run` fork, or `upgrade --check` over the network) rather than blocking the loop.
@@ -3541,6 +3545,15 @@ an empty `[browser] url` registers no tool at all — the model is never told a 
   is never serialised over the socket (`#1756`); blank runs are collapsed in one pass, and the
   truncation notice is measured before the cut is chosen so the answer never exceeds
   `tools.max_output_bytes` — the leftover count is bytes, and says so.
+- **A navigation is vetted before the transport is opened (`#1753`).** The browser is a second way
+  out of this process, and it used to take any address: `file:` read the container's own files,
+  `data:` took a document nothing vetted, and a link-local address reached what `fetch` refuses.
+  `Browser::vet` runs before `Driver::open`, refuses every scheme but `http(s)`, and then applies
+  `fetch`'s policy — `netguard::check_url_host` and `resolve_public`, so a host resolving to any
+  private address is refused and an IP literal is refused by spelling. `[browser] allow_local`
+  (`false` by default) lifts the *host* half and nothing else, because the operator who turns it on
+  did so for the LAN dashboards this browser exists for. Redirects and subresources inside the page
+  are still the browser's to follow; this is a policy for the address the model names.
 - **A navigation is detected by the *failure* of an evaluate, not by a promise.** A click that
   navigates destroys the execution context that would have answered `document.readyState`, so
   `after_action` treats a refused evaluate and a `readyState !== "complete"` as the same signal: wait

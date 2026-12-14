@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 27;
+pub const CONFIG_VERSION: u32 = 28;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1810,6 +1810,15 @@ pub struct BrowserConfig {
     /// load. A LAN container answers in milliseconds; this is for the one that does not, and every
     /// timeout names the number and the address it gave up on.
     pub timeout_secs: u64,
+    /// `#1753`: whether a navigation may leave the public web.
+    ///
+    /// `false` vets the address the way `fetch` does — http(s) only, and a host that resolves to
+    /// public addresses and nothing else — so the browser is not a second, ungated way out of this
+    /// process and cannot read the container's own files through a `file:` address. `true` is the
+    /// operator saying this browser exists to reach *their* network: LAN addresses, loopback and
+    /// `localhost` names are then allowed, and only the scheme is still checked. The default is the
+    /// strict one, because a browsing container is a thing a page can drive.
+    pub allow_local: bool,
 }
 
 impl Default for BrowserConfig {
@@ -1818,6 +1827,7 @@ impl Default for BrowserConfig {
             url: String::new(),
             token: String::new(),
             timeout_secs: 30,
+            allow_local: false,
         }
     }
 }

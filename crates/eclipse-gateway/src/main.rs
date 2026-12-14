@@ -105,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         &format!("eclipse gateway on http://{addr} — dashboard, /v1/chat/completions, health"),
     )
     .await;
-    telegram_adapters.shutdown();
+    telegram_adapters.shutdown().await;
     served
 }
 
