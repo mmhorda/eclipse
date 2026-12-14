@@ -7409,8 +7409,6 @@ struct SteerRequest {
 /// the model's own `read_file` is what confines a path to the workspace; `url` is a link, spelled
 /// out the same way, because `fetch` is the tool that knows what to do with one.
 ///
-/// `image` travels as the message's own part (`#346`); `audio` and anything else are refused rather
-/// than accepted and quietly dropped, because the wire has no part for them yet (`docs/TODO.md`,
 /// `image` travels as the message's own part (`#346`); `audio` is transcribed via
 /// `[audio] transcribe` (`#648`) into a labelled block so the model reads a transcript rather than
 /// pretending it listened, and any unconfigured or unknown kind is refused honestly by name.
@@ -7537,11 +7535,12 @@ fn compose_attachments(
                 format!("--- attached picture: {label} ({}) ---", part.mime)
             }
             "audio" => {
-                return Err(
-                    "cannot attach audio: `[audio] transcribe` is not set — configure a \
-                     transcription route first"
-                        .to_string(),
-                );
+                // `#1907`: this used to blame the config whatever it said, but `compose_turn`
+                // handles audio before it reaches here — the fact is about routing, not settings.
+                return Err(format!(
+                    "{name} is transcribed before the turn is composed: an audio attachment \
+                     arrives as a transcript block, never as a wire part"
+                ));
             }
             // A `file` is written into the store and named by its path, which needs the config and
             // the session id — [`compose_turn`] is the door that has both (`#1349`).
@@ -7643,8 +7642,11 @@ async fn compose_turn(
         match item.kind.as_str() {
             "audio" => {
                 let route = audio_route.as_ref().expect("checked above");
-                let (clean_name, _mime, bytes) =
-                    eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
+                let (clean_name, _mime, bytes) = eclipse_core::audio::decode_audio_data_url(
+                    &item.name,
+                    &item.value,
+                    eclipse_core::audio::MAX_AUDIO_BYTES,
+                )?;
                 let transcript = eclipse_core::audio::transcribe_bytes(
                     route,
                     &clean_name,
@@ -7655,11 +7657,23 @@ async fn compose_turn(
                     max_output_bytes,
                 )
                 .await?;
-                blocks.push(eclipse_core::audio::transcript_block(
+                let block = eclipse_core::audio::transcript_block(
                     &transcript.filename,
                     &transcript.model,
                     &transcript.text,
-                ));
+                );
+                // `#1893`: the cap is per turn, not per item (`#775`), and a transcript is bounded
+                // only by `max_output_bytes` — eight maximal chips walked past the 192 KiB ceiling
+                // the other kinds respect.
+                added = added.saturating_add(block.chars().count());
+                if added > MAX_ATTACHED_CHARS {
+                    return Err(format!(
+                        "the attachments add {added} characters and the limit is \
+                         {MAX_ATTACHED_CHARS}: attach a file as a path and let the agent read the \
+                         part it needs"
+                    ));
+                }
+                blocks.push(block);
             }
             "file" => {
                 let store = store.as_ref().ok_or_else(|| {
@@ -23587,5 +23601,98 @@ model = \"small\"
                 && INDEX_HTML.contains("const LOG_KEEP_ROWS = 500;"),
             "the window is a number, not a literal in the loop"
         );
+    }
+
+    /// A transcription endpoint that answers every request with `text` (`#1893`).
+    async fn stt_answering_every_turn(text: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let text = text.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut need: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if need.is_none() {
+                            if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers =
+                                    String::from_utf8_lossy(&raw[..idx]).to_ascii_lowercase();
+                                let len = headers
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("content-length:"))
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                need = Some(idx + 4 + len);
+                            }
+                        }
+                        if need.is_some_and(|need| raw.len() >= need) {
+                            break;
+                        }
+                    }
+                    let body = serde_json::json!({ "text": text }).to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// `#1893`: a transcript is bounded only by `max_output_bytes`, and the cap is per turn
+    /// (`#775`) — eight audio chips in one turn used to walk past the 192 KiB ceiling the other
+    /// kinds respect. One transcript still composes normally.
+    #[tokio::test]
+    async fn transcripts_in_one_turn_share_the_turn_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let stt = stt_answering_every_turn("x".repeat(40 * 1024)).await;
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"stt\"\nbase_url = \"{stt}\"\nmodel = \"whisper\"\n\n\
+                 [audio]\ntranscribe = \"stt\"\n\n[tools]\nmax_output_bytes = 32768\n"
+            ),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+
+        // A 44-byte WAV: the transcript is what this ceiling is about, not the audio.
+        let clip =
+            "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
+        let one: Vec<Attachment> = vec![Attachment {
+            kind: "audio".into(),
+            name: "memo.wav".into(),
+            value: clip.into(),
+        }];
+        let (said, _) = compose_turn(&st, "", &one, "s1")
+            .await
+            .expect("one transcript composes normally");
+        assert!(said.contains("[transcript of memo.wav"), "{said}");
+
+        let many: Vec<Attachment> = (0..8)
+            .map(|n| Attachment {
+                kind: "audio".into(),
+                name: format!("memo{n}.wav"),
+                value: clip.into(),
+            })
+            .collect();
+        let why = compose_turn(&st, "", &many, "s1")
+            .await
+            .expect_err("eight maximal transcripts are over the turn's attachment budget");
+        assert!(why.contains("the attachments add"), "{why}");
+        assert!(why.contains("limit is"), "{why}");
     }
 }

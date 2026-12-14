@@ -17,10 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.17**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). It carries the whole generation epic — the
-  foundation (0.35.13), the GPU hand-off (0.35.14), the lane tables as settings (0.35.15), video
-  (0.35.16) and music (0.35.17) — plus the audit pass over it and two Telegram ordering fixes.
+- **0.36.0**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). It adds the two reference modes to the
+  generation epic 0.35.17 built: `generate_image` edits an existing picture (`image`),
+  `generate_video` keeps a subject's identity from one (`ref_image`), and
+  `eclipse generation templates` says which graph each lane runs and exports the shipped ones. No
+  config key moved.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v32** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -76,12 +78,14 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.17 is released**, and it is the generation epic: Eclipse draws pictures, renders clips and
-writes songs on a local ComfyUI, behind one render lock and one `[generation.gpu]` hand-off that
-frees the cards a resident model is holding. The config shape is **32**, reached in four steps —
-`[generation]` and `[generation.image]` (29), the hook pair (30), the lane tables as settings (30,
-no move), video (31) and music (32) — and every lane is off or inert by default, so a file that never
-mentions the section gains no tool.
+**0.36.0 is released**, and it is the two reference modes the generation epic was missing plus the
+verb that makes the epic legible: a picture can now be edited rather than only drawn
+(`generate_image` with `image`, on the source's own canvas), a clip can keep a subject's identity
+from one reference picture (`generate_video` with `ref_image` on the ref2va checkpoint), and
+`eclipse generation templates` resolves each lane the way the loader will — `file` or `built in` —
+and `--export` writes the shipped graphs out to be edited. The config shape stays **32**: both modes
+ride keys that already existed, `[generation.video] unet_ref2v` stops being a surface nobody filled,
+and a new verb moves no key at all.
 
 The epic's own audit found the defects that mattered and they are fixed in the same release: a
 `[generation.gpu]` table that omitted `timeout_secs` loaded as zero and was then refused by
@@ -95,11 +99,11 @@ What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse -
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
 already shipped.
 
-Reference-to-video is the one video mode that does not exist in this build: the request carries a
-first frame and a last frame and nothing else, the refusal says exactly that, and no template would
-make it work. The weekly Joomla blog job's `render.py` stopgap is the migration target now that the
-image lane has run on the live box, and the music lane's remaining tail is a vocal-forward prompt
-recipe, which is a template concern rather than a code one.
+The generation lanes now have no missing mode: text, image, first-and-last frame and reference all
+render, and the graphs behind them are files a user can read, replace and export. The weekly Joomla
+blog job's `render.py` stopgap is the migration target now that the image lane has run on the live
+box, and the music lane's remaining tail is a vocal-forward prompt recipe — a template concern
+rather than a code one, and `generation templates --export` is where it now starts.
 
 ### Later — asked for, not scheduled
 

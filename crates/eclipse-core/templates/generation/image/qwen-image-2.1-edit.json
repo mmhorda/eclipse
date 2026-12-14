@@ -1,0 +1,100 @@
+{
+  "_meta": {
+    "lane": "image",
+    "model": "qwen-image-2.1-edit",
+    "about": "Qwen-Image 2.1 instruction edit: the source picture rides as reference tokens through the text encoder and is spliced into the sequence as VAE latents, and the sampler starts from the encoder's own latent so the source grid is the canvas. No buckets and no upscale tail on purpose: an edit that is re-cropped to a bucket loses the composition (measured: 25% of the width on a 3:4 photo), and one that is upscaled to a bucket is a different picture. Extracted from the verified qwen21-edit graph.",
+    "slots": {
+      "prompt": "string",
+      "seed": "integer",
+      "steps": "integer",
+      "cfg": "float",
+      "sampler": "string",
+      "scheduler": "string",
+      "unet": "string",
+      "clip": "string",
+      "vae": "string",
+      "image_1": "string"
+    }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "{{unet}}",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "{{clip}}",
+      "type": "qwen_image",
+      "device": "default"
+    }
+  },
+  "2b": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+      "model": ["1", 0],
+      "device": "auto",
+      "dtype": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "{{vae}}"
+    }
+  },
+  "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "{{image_1}}"
+    }
+  },
+  "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": ["2", 0],
+      "prompt": "{{prompt}}",
+      "negative_prompt": "",
+      "vae": ["3", 0],
+      "resolution": 1024,
+      "images.image_1": ["10", 0]
+    }
+  },
+  "6": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["2b", 0],
+      "seed": "{{seed}}",
+      "steps": "{{steps}}",
+      "cfg": "{{cfg}}",
+      "sampler_name": "{{sampler}}",
+      "scheduler": "{{scheduler}}",
+      "positive": ["4", 0],
+      "negative": ["4", 1],
+      "latent_image": ["4", 2],
+      "denoise": 1.0
+    }
+  },
+  "7": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["6", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "80": {
+    "class_type": "SplitImageWithAlpha",
+    "inputs": {
+      "image": ["7", 0]
+    }
+  },
+  "99": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["80", 0],
+      "filename_prefix": "eclipse_image_edit"
+    }
+  }
+}

@@ -176,6 +176,46 @@ fn config_check_names_a_key_nothing_reads_and_strict_makes_it_fail() {
     );
 }
 
+/// `#1899`: `--strict` counted the audio route warnings while the JSON body carried `[]`, so a
+/// script got exit 1 with no diagnostic at all.
+#[test]
+fn config_check_json_carries_the_audio_route_warnings_strict_counts() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let cfg = home.path().join(".eclipse").join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\n\
+         [[provider.route]]\nname = \"voice\"\n\
+         base_url = \"http://127.0.0.1:1/v1/chat/completions\"\nmodel = \"m\"\n\n\
+         [audio]\ntranscribe = \"voice\"\n",
+    )
+    .unwrap();
+
+    let json = run(home.path(), &["config", "check", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "audio-route"
+                && row["key"] == "audio.transcribe"
+                && row["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("chat endpoint"))),
+        "{rows}"
+    );
+
+    // The exit code and the body agree.
+    let strict = run(home.path(), &["config", "check", "--json", "--strict"]);
+    assert_eq!(strict.status.code(), Some(1), "{strict:?}");
+    assert!(
+        stdout(&strict).contains("audio-route"),
+        "a red exit with no diagnostic is the bug: {:?}",
+        stdout(&strict)
+    );
+}
+
 /// `#1639`: a `[tools] compose` line naming something that is never granted is reported, and the
 /// file still loads — the whole point of drop-and-report is that one bad entry cannot brick a
 /// config, and a person who wrote the line is told why it did nothing.
@@ -2569,7 +2609,8 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small", "big"], "hello from the model", 2);
 
-    // provider preset, url, key (none), model by its number, profile, tools, search (none), audio (none), dashboard
+    // provider preset, url, key (none), model by its number, wire profile, tools, search (none),
+    // audio (none), comfyui (none), dashboard
     let answers = format!("1\n{base}\n\n2\n1\n1\n\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     assert!(out.status.success(), "{out:?}");
@@ -2616,7 +2657,8 @@ fn setup_offers_ollama_cloud_and_writes_only_the_token() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
 
-    // preset 3 (Ollama Cloud), the token, the model typed by hand, tools, search, dashboard.
+    // preset 3 (Ollama Cloud), the token, the model typed by hand, tools, search, audio (none),
+    // comfyui (none), dashboard.
     // `ECLIPSE_BASE_URL` stands in for the cloud's address so the probe has somewhere to answer;
     // the preset is what decides the profile and the key variable.
     let answers = "3\ntok-cloud\ngpt-oss:120b\n\n\n\n\nn\n";
@@ -2693,8 +2735,8 @@ fn setup_records_what_each_probe_answered_and_config_check_names_the_drift() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "hello", 1);
 
-    // provider preset, url, key (none), model 1, profile 1, tools 1, search (none), audio (none),
-    // dashboard n; the second endpoint is EOF.
+    // provider preset, url, key (none), model 1, wire profile 1, tools 1, search (none),
+    // audio (none), comfyui (none), dashboard n; the second endpoint is EOF.
     let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\nn\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
@@ -2819,8 +2861,8 @@ fn setup_adds_a_second_endpoint_as_a_named_route() {
     let (main, main_server) = serve_models_and_replies(&["main-model"], "from the main", 1);
     let (aux, aux_server) = serve_models_and_replies(&["aux-model"], "from the aux route", 2);
 
-    // preset 1, main url, no key, model 1, profile 1, tools, search, dashboard n,
-    // second endpoint y, name aux, aux url, key, model 1, profile 1.
+    // preset 1, main url, no key, model 1, wire profile 1, tools, search, audio (none),
+    // comfyui (none), dashboard n, second endpoint y, name aux, aux url, key, model 1, profile 1.
     let answers = format!("1\n{main}\n\n1\n1\n\n\n\n\nn\ny\naux\n{aux}\nsk-aux\n1\n1\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     main_server.join().unwrap();
@@ -2909,7 +2951,8 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (search, searx) = serve_searxng("200 OK", ANSWER, 1);
-    // provider preset, url, key, model, profile, tools, search, audio (none), dashboard
+    // provider preset, url, key, model, wire profile, tools, search, audio (none), comfyui (none),
+    // dashboard
     let answers = format!("1\n{base}\n\n1\n1\n1\n{search}\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
@@ -3003,7 +3046,8 @@ fn setup_writes_the_audio_section_only_when_the_silent_clip_probe_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (stt, stt_handle) = serve_stt("200 OK", r#"{"text":""}"#);
-    // url, key, model, profile, tools, search (none), audio url, audio model, dashboard
+    // url, key, model, wire profile, tools, search (none), audio url, audio model,
+    // comfyui (none), dashboard
     let answers = format!("1\n{base}\n\n1\n1\n1\n\n{stt}\nwhisper-large-v3\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
@@ -3043,9 +3087,9 @@ fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["work-model"], "hello from the profile", 2);
 
-    // provider preset, url, key (none), model by its number, wire profile, tools, search (none), audio (none).
-    // No dashboard question: the dashboard reads the base config, so a profile has nothing to say
-    // about it.
+    // provider preset, url, key (none), model by its number, wire profile, tools, search (none),
+    // audio (none), comfyui (none). No dashboard question: the dashboard reads the base config, so
+    // a profile has nothing to say about it.
     let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\n");
     let out = run_with_stdin(home.path(), &["--profile", "work", "setup"], &answers);
     assert!(out.status.success(), "{out:?}");
@@ -3203,7 +3247,8 @@ fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
 fn the_first_run_question_can_set_everything_up_in_one_go() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["only-model"], "hi", 1);
-    // provider preset, "y" answers the first-run question, then the wizard's eight answers.
+    // provider preset, "y" answers the first-run question, then the wizard's nine answers
+    // (search, audio and comfyui are one each, and the dashboard is the last).
     let answers = format!("y\n1\n{base}\n\n1\n1\n1\n\n\n\nn\n");
     let out = run_with_stdin(home.path(), &[], &answers);
     server.join().unwrap();
@@ -9778,5 +9823,104 @@ fn the_opening_pane_starts_no_second_registry() {
         1,
         "the stub was spawned {last} times; one registry is one process (pane seen: {})",
         text.contains("counting")
+    );
+}
+
+/// `#1868`, `#1869`: the graphs are files, and the copies compiled in are the fallback — which is
+/// easy to say and invisible from the outside. The verb resolves each lane the way the loader
+/// will, `--export` writes the shipped ones out, and neither can quietly overwrite an edit.
+#[test]
+fn generation_templates_resolves_each_lane_and_exports_what_ships() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+
+    // A fresh home has no template directory at all: every graph is the compiled-in copy.
+    let text = stdout(&run(home.path(), &["generation", "templates"]));
+    assert!(
+        text.contains("absent: every lane is using the graph compiled into this binary"),
+        "{text}"
+    );
+    for name in [
+        "qwen-image-2.1",
+        "qwen-image-2.1-edit",
+        "minimax-h3-ref2v",
+        "yue2",
+    ] {
+        assert!(text.contains(name), "{name} missing:\n{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.contains(name) && l.contains("built in")),
+            "{name} is not marked built in:\n{text}"
+        );
+    }
+    assert!(text.contains("built in"), "{text}");
+
+    // `--export` writes them, byte for byte what the tree ships.
+    let out = run(home.path(), &["generation", "templates", "--export"]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = home.path().join(".eclipse/generation-templates");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("video/minimax-h3-ref2v.json")).unwrap(),
+        include_str!("../../eclipse-core/templates/generation/video/minimax-h3-ref2v.json")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("image/qwen-image-2.1-edit.json")).unwrap(),
+        include_str!("../../eclipse-core/templates/generation/image/qwen-image-2.1-edit.json")
+    );
+
+    // Resolved again, every graph is now a file — and the fallback is not consulted.
+    let text = stdout(&run(home.path(), &["generation", "templates"]));
+    assert!(text.contains("exists"), "{text}");
+    for name in [
+        "qwen-image-2.1",
+        "qwen-image-2.1-edit",
+        "minimax-h3-ref2v",
+        "yue2",
+    ] {
+        assert!(
+            text.lines().any(|l| l.contains(name) && l.contains("file")),
+            "{name} is not a file after export:\n{text}"
+        );
+    }
+
+    // A second export keeps the files: one of them may be the graph being edited.
+    let second = stdout(&run(home.path(), &["generation", "templates", "--export"]));
+    assert!(second.contains("kept"), "{second}");
+    // Unless it is asked to replace them.
+    let forced = stdout(&run(
+        home.path(),
+        &["generation", "templates", "--export", "--force"],
+    ));
+    assert!(forced.contains("wrote"), "{forced}");
+
+    // An edit survives a resolve, and `--dir` moves both the report and the writing.
+    let elsewhere = home.path().join("graphs");
+    assert!(run(
+        home.path(),
+        &[
+            "generation",
+            "templates",
+            "--export",
+            "--dir",
+            elsewhere.to_str().unwrap()
+        ]
+    )
+    .status
+    .success());
+    std::fs::write(elsewhere.join("image/qwen-image-2.1.json"), "{}").unwrap();
+    let text = stdout(&run(
+        home.path(),
+        &[
+            "generation",
+            "templates",
+            "--dir",
+            elsewhere.to_str().unwrap(),
+        ],
+    ));
+    assert!(text.contains(&elsewhere.display().to_string()), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("qwen-image-2.1 ") && l.contains("file")),
+        "{text}"
     );
 }

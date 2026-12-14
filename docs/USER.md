@@ -3818,9 +3818,9 @@ The model can call:
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
-| `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
-| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration. Absent when `[audio] speak` is empty. |
-| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
+| `speak` | `ask` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -4165,9 +4165,13 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   itself.
 - **Half two — output through a file.** The `speak {text, path?, voice?, format?}` tool posts JSON
   (`model`, `input`, `voice`, `response_format`) to `<route>/audio/speech` and writes a playable
-  audio file inside the workspace, reporting bytes and duration. Any `path` outside the workspace
-  (including symlinks pointing outside) is refused before any network request, naming both the
-  requested path and the workspace root: `speak` writes, so it is confined to the one write root.
+  audio file inside the workspace, reporting bytes and duration on an answer that ends with a
+  `MEDIA:<absolute path>` line — the same marker the generation tools use, which is what attaches
+  the file to a chat or the dashboard. Any `path` outside the workspace (including symlinks
+  pointing outside) is refused before any network request, naming both the requested path and the
+  workspace root: `speak` writes, so it is confined to the one write root. The extension names the
+  bytes, so `.wav`, `.mp3`, `.opus`/`.ogg`, `.flac`, `.aac` and `.pcm` are the only names it fills,
+  and `.txt` or an extensionless path is refused rather than written with mp3 bytes.
 - **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
   `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
   whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
@@ -4178,14 +4182,26 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   config load** with a sentence naming `[audio] allow_cloud = true`, not at request time. A local
   or LAN route (`127.0.0.1`, `localhost`, `[::1]`, RFC1918, `.local`, `.lan`) needs no flag.
 - **Bounded everywhere.** File size (25 MiB) and duration (`[audio] max_seconds`, default 600 s)
-  are checked before any byte is uploaded. Each call runs once against the route's `timeout_secs`
-  with no retry storm — an unreachable or slow endpoint returns a tool error naming `[audio]
-  transcribe` (or `[audio] speak`) and the URL within the timeout, never a hang or an empty
-  transcript. Transcripts pass through `redact-secrets` and `[tools] max_output_bytes`.
+  are checked before any byte is uploaded, and the byte ceiling that bounds duration from above is
+  always applied — a container whose header claims one second cannot upload 25 MiB. A voice note
+  arriving in a Telegram chat is held to the **tighter of `[audio] max_seconds` and 300 s**: a chat
+  message that takes five minutes to understand is a message somebody sent by mistake. Each call
+  runs once against the route's `timeout_secs` with no retry storm — an unreachable or slow endpoint
+  returns a tool error naming `[audio] transcribe` (or `[audio] speak`) and the URL within the
+  timeout, never a hang or an empty transcript. Transcripts pass through `redact-secrets` and
+  `[tools] max_output_bytes`, and eight transcripts in one turn share the turn's attachment budget
+  rather than each getting its own.
 - **Setup and doctor.** `eclipse setup` offers to configure `[audio] transcribe` by probing the
   endpoint with a one-second silent WAV clip and writes the section only when it answers; when it
-  does not, setup says so plainly and leaves the file untouched. `eclipse doctor` checks the route
-  shapes offline and re-probes `/audio/transcriptions` when online.
+  does not, setup says so plainly, leaves the `[audio]` section and the route alone — every other
+  answer in that run is still written — and re-running it against a new endpoint rewrites
+  `aux-audio`'s `base_url`, `model` and `allow_cloud` instead of keeping the old server. Answering
+  `-` removes both the key and the route setup wrote, unless something else still names it. In a
+  chat, a voice note past that ceiling, or one the endpoint refuses, is reported in the message's
+  notes with the reason — `(a voice note arrived but could not be transcribed: …)` — rather than
+  the same line an install with no route prints. `eclipse doctor` checks the route shapes offline,
+  warns when a remote route resolves no credential, and re-probes `/audio/transcriptions` when
+  online.
 
 ### Generation: making pictures on a local ComfyUI
 
@@ -4226,11 +4242,27 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   upscale tail. **Adding a model is dropping a template file and changing `model`** — no rebuild,
   no PR. `image/qwen-image-2.1.json` ships inside the binary and is used whenever the template
   directory has no file of that name.
-- **The tool.** `generate_image {prompt, aspect?, seed?, model?, path?}` appears only when
+- **Seeing which graph would run: `eclipse generation templates`.** It resolves every lane exactly
+  as the loader will and marks each graph `file` (a file with that name is in the template directory)
+  or `built in` (the copy compiled into the binary is what would run), then names the stem each lane
+  is configured to use. `--export` writes the shipped graphs out — `--dir` puts them somewhere else
+  — and a file already there is kept unless `--force`, because it may be the one you are editing.
+  This is the answer to "where does this graph come from" without reading an error message.
+- **The tool.** `generate_image {prompt, aspect?, image?, seed?, model?, path?}` appears only when
   `[generation] comfyui` names a route; an empty key is a build with no generation, and `doctor`
   stays silent about it. The `model` enum is every template stem in `<template_dir>/image/`, so a
   dropped file shows up in the schema with no code change. `aspect` defaults to `landscape`;
   `seed` defaults to the clock (`time_ms % 2^31`), and a seed you pass reproduces the picture.
+- **An edit is the same tool with `image`.** Pass a source picture (a workspace path, or an
+  attachment the install can read — PNG, JPEG or WebP) and `prompt` becomes an instruction:
+  *"replace the red mug with a glass of orange juice, keep everything else"*. The lane picks the
+  `-edit` template beside the configured stem (`image/qwen-image-2.1-edit.json` ships inside the
+  binary) and samples from the encoder's own latent, so **the canvas is the source's**: its aspect
+  at about a megapixel, snapped to 32 — never an aspect bucket, which would centre-crop the
+  composition. Asking for `aspect` and `image` together is refused rather than quietly ignored, and
+  denoise stays 1.0 because anything lower discards the reference instead of editing it (measured:
+  correlation with the source 0.076 at 0.45, 0.945 at 1.0). An edit template named through `model`
+  without an `image` is refused too: an edit needs the picture it edits.
 - **What it writes.** A PNG inside `[tools] workspace_root` — `path` is confined to it exactly as
   `speak` is, and an existing file is never overwritten — named from the prompt plus a short id so
   two renders in one session do not collide. The result names the relative path, the size, the
@@ -4286,9 +4318,15 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   outside it is refused **before** anything is queued. The canvas is config, not an argument:
   `width`/`height`/`fps` in `[generation.video]`, default 1344x768 at 24 fps. Modes are exclusive:
   no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
-  clip is the motion between them. Two modes at once is a refusal, not a quiet pick. There is no
-  reference-to-video in this build: the request carries a first frame and a last frame and nothing
-  else, so `ref_image` is refused saying exactly that — no template would make it work.
+  clip is the motion between them, `ref_image` = **reference-to-video**, which keeps a subject's
+  identity instead of conditioning the motion. Two modes at once is a refusal, not a quiet pick.
+
+  Reference-to-video is a different checkpoint, not an edit of the frames: the template
+  `minimax-h3-ref2v` names `[generation.video] unet_ref2v` and carries the reference picture as
+  reference tokens through every sampling step, which is what holds the face, hair and wardrobe
+  across the clip. Name the picture in the prompt as `<Picture 1>` and describe the shot — the
+  model is looking at it, and the reference is sized at its own 2048-short-edge fidelity, so a clip
+  with a reference costs noticeably more time than the same clip without one.
 
   One clip renders at a time (the same process-wide lock as pictures: a second H3 render OOMs the
   first). H3 is joint audio **+ video**, so the clip carries sound it invented unless you say what
@@ -4893,7 +4931,10 @@ and one past 50 MB is refused with a line instead of a download — the inbox is
 filesystem, so its bytes are RAM. That inbox keeps itself bounded too: past 128 MB or 32 files
 in one chat, the oldest go first. A voice note is transcribed too when this install
 has an `[audio] transcribe` route (`eclipse doctor` says); with no route the file is kept
-and its path is named, which is still an answer. What it heard comes back in the chat before
+and its path is named, which is still an answer. A note over 25 MB is refused from its
+declared size before anything is fetched, and one past the ceiling the chat applies — the
+tighter of `[audio] max_seconds` and 300 s — says so in the message's notes rather than
+arriving as "not transcribed". What it heard comes back in the chat before
 the answer does — `🎙️ "check the gateway on PC1" (0:11)` — so a clip the model mis-heard is
 visible in the same breath rather than only in the answer it produced; with no route the line
 says `🎙️ voice note (0:11) — not transcribed` instead of staying silent. A photo with no caption is a turn — the

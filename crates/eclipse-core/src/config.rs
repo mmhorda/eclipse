@@ -4512,7 +4512,13 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;
     }
-    k == "api_key"
+    // `#1905`: a bare `key`, `apikey` and `api-key` are the three spellings most gateways use in a
+    // query string, and none of them matched `api_key` or a `*_key` suffix — so
+    // `https://gw/v1?key=SECRET` printed unchanged and read as a URL with nothing to hide.
+    matches!(
+        k.as_str(),
+        "key" | "apikey" | "api-key" | "x-api-key" | "x-apikey"
+    ) || k == "api_key"
         || k.ends_with("_key")
         || k.contains("token")
         || k.contains("secret")
@@ -4538,7 +4544,9 @@ fn is_url_key(key: &str) -> bool {
 /// (`https://user:pw@gw.internal/v1`) and a token in the query
 /// (`https://mirror/releases?access_token=…`). The URL keeps its shape — scheme, host, path and the
 /// *names* of its parameters — because that is what makes the printout useful.
-pub(crate) fn redact_url(text: &str) -> Option<String> {
+/// `#1418`, `#1702`, `#1898`: shared by `config check --json`, `doctor`, the audio lane's refusal
+/// sentences and the CLI's online probe, so it is public.
+pub fn redact_url(text: &str) -> Option<String> {
     let (body, fragment) = match text.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (text, None),
@@ -4897,6 +4905,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_SCRIPTS_DIR", "The scripts directory, given to a child process; set by this tool"),
     ("ECLIPSE_SEARCH_URL", "The SearXNG the ignored live `web_search` test asks; the tool itself reads `[search] url` from the config"),
     ("ECLIPSE_LIVE_BROWSER", "The camoufox container the ignored live `browser_*` test drives; the tools themselves read `[browser] url` from the config"),
+    ("ECLIPSE_FFMPEG", "The converter a Telegram voice bubble is made with; the test suite puts a script here, nothing else sets it"),
 ];
 
 /// What one variable is for, or `""` — the same lookup shape as [`settings::about`].
@@ -4925,6 +4934,9 @@ pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_SCRIPTS_DIR",
     "ECLIPSE_SEARCH_URL",
     "ECLIPSE_LIVE_BROWSER",
+    // `#1901`: the converter a voice bubble is made with, so the suite can put a script there and
+    // assert that a WAV really is converted before `sendVoice`. Never set by a person.
+    "ECLIPSE_FFMPEG",
     // `#1612`, `#1613`: what a detached maintenance unit carries to the binary it runs, so the
     // gateway that comes up knows who asked. Set by `maintenance::queue`, read by
     // `maintenance::note_before_restart`, never by a person.
@@ -6963,6 +6975,30 @@ model = "qwen-3.6-35b-a3b"
         .memory
         .validate()
         .unwrap();
+    }
+
+    /// `#1905`: `key`, `apikey` and `api-key` are the three spellings most gateways use in a query
+    /// string, and none of them matched `api_key` or a `*_key` suffix.
+    #[test]
+    fn a_url_carrying_a_bare_key_parameter_is_redacted() {
+        for raw in [
+            "https://gw.example/v1?key=SECRETVALUE",
+            "https://gw.example/v1?apikey=SECRETVALUE",
+            "https://gw.example/v1?api-key=SECRETVALUE",
+            "https://gw.example/v1?x-api-key=SECRETVALUE",
+        ] {
+            let shown = redact_url(raw).unwrap_or_else(|| panic!("{raw} was not redacted"));
+            assert!(!shown.contains("SECRETVALUE"), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(
+                shown.contains("gw.example/v1"),
+                "the address keeps its shape: {shown}"
+            );
+        }
+        // The exemptions still hold: a count and a `*_env` name are not secrets.
+        assert!(redact_url("https://gw/v1?window_tokens=1000").is_none());
+        assert!(redact_url("https://gw/v1?OPENAI_API_KEY_env=1").is_none());
+        assert!(redact_url("https://gw/v1?token_budget_tokens=5").is_none());
     }
 
     /// `#1418`: a load error is the one place a URL is printed with nothing scrubbing it, and
