@@ -7123,31 +7123,32 @@ mod tests {
         }
     }
 
-    /// Wait until a session holds a message with exactly this text.
+    /// Wait until a session holds an **assistant** message whose text contains `text`.
     ///
-    /// The reply to a turn is *sent* before the turn is *filed*: the store write is the last thing
-    /// the lane does, so a test that waits on the stub's sends and then reads the store is racing
-    /// the very write it means to prove. `#1852`'s CI run lost that race on a loaded runner —
-    /// `a_resumed_conversation_takes_the_next_message` failed on "the turn landed in that row"
-    /// against a tree where the turn had landed, a few microseconds later. The ceiling is a hang
-    /// guard, not the assertion: a turn that never lands still fails, and the message says what is
-    /// in the row instead.
+    /// It used to wait for any record: the user's own prompt is filed first, so a turn that then
+    /// failed or was cancelled still passed the wait — the test proved that the lane had read the
+    /// message, not that it had answered. Matching the assistant side is what the assertion was
+    /// ever about.
     async fn wait_for_stored(st: &Shared, session: &str, text: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let stored = st.store.load_records(session).unwrap_or_default();
-            if stored
-                .iter()
-                .any(|r| r.message.content.as_deref() == Some(text))
-            {
+            if stored.iter().any(|r| {
+                r.message.role == eclipse_core::message::Role::Assistant
+                    && r.message
+                        .content
+                        .as_deref()
+                        .is_some_and(|body| body.contains(text))
+            }) {
                 return;
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!(
-                    "timed out waiting for `{text}` in `{session}`; the row holds {:?}",
+                    "timed out waiting for an assistant message containing `{text}` in \
+                     `{session}`; the row holds {:?}",
                     stored
                         .iter()
-                        .map(|r| r.message.content.clone())
+                        .map(|r| (r.message.role, r.message.content.clone()))
                         .collect::<Vec<_>>()
                 );
             }
@@ -8971,6 +8972,10 @@ mod tests {
             .unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 3).await;
+        // The row is waited for *before* the shutdown: the reply is sent first, the turn is filed
+        // after it, and a shutdown at the send count cuts the write. That was the CI flake — the
+        // wait belongs here, on the effect, not after the lane was already gone.
+        wait_for_stored(&st, mine, "hello from the lane").await;
         adapters.shutdown().await;
 
         assert!(
@@ -8990,14 +8995,17 @@ mod tests {
             Some(mine),
             "the chat is pointed at the conversation the list offered"
         );
-        // The send above lands before the turn is filed, so the row is waited for, not assumed.
-        wait_for_stored(&st, mine, "hello from the lane").await;
+        // The wait already held the assistant reply, so this is the record the resumed turn filed.
         let stored = st.store.load_records(mine).unwrap();
         assert!(
             stored
                 .iter()
-                .any(|r| r.message.content.as_deref() == Some("hello from the lane")),
-            "the turn landed in that row: {stored:?}"
+                .any(|r| r.message.role == eclipse_core::message::Role::Assistant
+                    && r.message
+                        .content
+                        .as_deref()
+                        .is_some_and(|body| body.contains("hello from the lane"))),
+            "the reply landed in that row: {stored:?}"
         );
     }
 

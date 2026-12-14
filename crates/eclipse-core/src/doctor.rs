@@ -2040,6 +2040,27 @@ fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Findi
 fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let route_name = cfg.generation.comfyui.trim();
     if route_name.is_empty() {
+        // An enabled lane with no endpoint registers nothing at all — the operator turned a switch
+        // on and got silence, which is the one thing `doctor` must never do. (`register` returns
+        // before building any tool when `comfyui` is empty, so this is the only place it is said.)
+        for (lane, enabled) in [
+            ("video", cfg.generation.video.enabled),
+            ("music", cfg.generation.music.enabled),
+        ] {
+            if enabled {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "generation",
+                        format!(
+                            "`[generation.{lane}] enabled = true` but `[generation] comfyui` is \
+                             empty, so the lane registers no tool"
+                        ),
+                    )
+                    .fix("point `[generation] comfyui` at a declared route, or set `enabled = false`"),
+                );
+            }
+        }
         return;
     }
     let Some(route) = crate::comfy::GenerationRoute::from_config(cfg) else {

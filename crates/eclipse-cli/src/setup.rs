@@ -904,10 +904,16 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // 8. A second endpoint as a named route (#641). Last on purpose: an install with one server
     // presses Enter here and is done, a script whose answers ended above is not cancelled by a
     // question it never knew about, and nothing already collected shifts by a line.
-    let route_names: Vec<String> = effective
+    let mut route_names: Vec<String> = effective
         .as_ref()
         .map(|c| c.declared_routes().into_iter().map(|r| r.name).collect())
         .unwrap_or_default();
+    // The generation and audio steps above may already have claimed `comfy` / `aux-audio`; the
+    // second endpoint has to refuse those names here, because two routes with one name is a file
+    // `validate_routes` rejects — after the wizard has printed what it was about to write.
+    if comfy_setup.is_some() && !route_names.iter().any(|n| n == "comfy") {
+        route_names.push("comfy".to_string());
+    }
     let second = ask_second_endpoint(&dotenv, &route_names).await?;
     if let Some(route) = &second {
         probes.push(Probe::route(

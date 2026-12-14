@@ -3526,6 +3526,8 @@ const SETTINGS_SECTION_ORDER: &[&str] = &[
     "audio",
     "generation",
     "generation.image",
+    "generation.video",
+    "generation.music",
     "generation.gpu",
 ];
 

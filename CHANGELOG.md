@@ -6,6 +6,26 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+An audit pass over the generation epic (`#1850`–`#1854`) found real defects, fixed here rather than
+left for a release to discover. The two that would have bitten a user: a `[generation.gpu]` table
+that set the hook pair but not `timeout_secs` loaded as zero and was then refused by `validate`, so
+the file stopped loading entirely; and `String::truncate(600)` on a song's style string panicked
+mid-render whenever a multi-byte character sat on the boundary — every language the music lane
+accepts puts one there.
+
+Also fixed: the artifact is collected from the node the template named (the `@save` marker was
+written and then stripped unread, so a preview node with a lower id won); a slot value is
+substituted literally, once, so a prompt containing `{{…}}` can no longer pull another slot's value
+into itself; an oversized first frame is refused from `metadata` before it is read; a symlink in
+the output directory is not an artifact; a failed hand-back is reported even when the render failed;
+the migrator walks nested `generation.*` paths instead of looking up `image.model` as a key name;
+`config set` refuses a `[generation.*]` value the loader would reject; every optional argument is
+type-checked instead of silently ignored; and `ref_image` is gone from the video schema rather than
+advertised and always refused.
+
+`generate_music` now takes its `language` and `quality` defaults from the config and lets
+`default_tags` stand in for `prompt`, which is what that key was for.
+
 Two test-harness races that reddened unrelated pull requests, both fixed in the code rather than
 retried in CI. The gate-card edit registry is now scoped to the runtime that filed each edit, so a
 shutdown waits for its own and leaves a neighbour's alone — a process hosting two runtimes (one per

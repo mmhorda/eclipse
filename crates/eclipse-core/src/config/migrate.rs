@@ -168,8 +168,14 @@ pub fn plan_with(
         .map_err(|e| format!("the shipped template is not valid TOML: {e}"))?;
 
     let lookup = |doc: &toml::Value, path: &str| -> Option<toml::Value> {
-        let (section, key) = path.split_once('.')?;
-        doc.get(section)?.get(key).cloned()
+        // Every segment, not the first two: `Config::settings()` emits `generation.image.model`
+        // and `generation.gpu.timeout_secs`, and splitting once looked up `image.model` as a key
+        // name, found nothing, and wrote the shipped default over a value that was already right.
+        let mut node = doc;
+        for segment in path.split('.') {
+            node = node.get(segment)?;
+        }
+        Some(node.clone())
     };
 
     let mut text = ours.to_string();
@@ -187,7 +193,7 @@ pub fn plan_with(
         };
         text = settings::set_in_text(&text, new, &value)?;
         renamed_to.push(new);
-        if let Some((section, key)) = old.split_once('.') {
+        if let Some((section, key)) = old.rsplit_once('.') {
             text = super::toml_comment_out(&text, section, key);
         }
         changes.push(Change::Renamed {
