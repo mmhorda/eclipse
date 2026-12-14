@@ -6,6 +6,56 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.36.0] — 2026-12-14
+
+Two reference modes on the lanes 0.35.17 built — `generate_image` edits a picture instead of drawing
+one, and `generate_video` keeps a subject's identity from a reference frame — plus the verb that
+says where the graph behind either one comes from. No config key moves: the config shape does not move, and this build ships **32**.
+
+### The image edit lane (`#1868`)
+
+`generate_image` takes an optional `image`: a picture inside the workspace or an attachment the
+install can read, PNG, JPEG or WebP. With it the prompt is an instruction — *replace the red mug
+with a glass of orange juice, keep everything else* — and the lane renders the `-edit` stem beside
+the configured model, which ships inside the binary as `qwen-image-2.1-edit.json`. The graph is the
+proven Qwen-Image 2.1 edit recipe: the source goes through `LoadImage` into
+`TextEncodeQwenImage21`'s `images.image_1`, reference tokens ride the text encoder, and the sampler
+starts from the encoder's third output — the source's own latent grid — at denoise 1.0. That last
+number is the whole point: at 0.45 the output is a different picture that merely shares a palette
+(correlation with the source 0.076), while 1.0 edits the one you handed it (0.945).
+
+The canvas follows the source and never an aspect bucket: `reference_grid` sizes it to the source's
+aspect at about a megapixel, snapped to 32, which is the rule the encoder itself applies. Asking for
+`aspect` and `image` together is refused by name, because a bucket would centre-crop the composition
+(measured: a quarter of a 3:4 photo); naming an edit template without an `image` is refused too. The
+source's pixel size is read from its header by `image_dims` (PNG, JPEG, WebP) **before** the upload,
+so a file that is not a picture costs no transfer and no GPU minute, and an edit whose canvas cannot
+be read is refused rather than guessed. Without `image`, the call is byte-identical to 0.35.17.
+
+### The video reference mode (`#1869`)
+
+`generate_video` takes an optional `ref_image`, and it is a different mode rather than an edit of
+the frames: reference-to-video conditions identity, not motion. The lane renders the `ref2v` stem
+(`minimax-h3-ref2v.json`, compiled in) whose diffusion model is the existing
+`[generation.video] unet_ref2v` key — the surface was there and dead, now filled — onto
+`MiniMaxH3ReferenceToVideo` with `ref_images.ref_image_0`, so the reference tokens ride every
+sampling step. Everything else is the variant family the other three modes use: the turbo LoRA at
+four steps, the chunked low-VRAM chain, the learned two-pass upscale with one 0.2-denoise refine.
+`ref_image` with `image` or `last_image` is still refused — that refusal was already right, only its
+reason changed from "this build cannot" to "pass one". The prompt names the picture as
+`<Picture 1>`; the tool description says so.
+
+### The graphs are files, and now you can see it (`#1909`)
+
+`eclipse generation templates` resolves every lane the way `Template::load` will and prints what it
+finds: the template directory, then each graph marked `file` when a file of that name is there and
+`built in` when the copy compiled into the binary is what would run, then the stem each lane is
+configured to use. `--export` writes the shipped graphs out — `--dir` somewhere else — creating the
+lane directories; a file already there is kept unless `--force`, because the file may be the graph
+being edited. `builtin_templates()` becomes the single list the `model` enum, the report and the
+export read, and `Template::models_in` gains the image lane's shipped graphs, which it was missing:
+on a fresh install the enum named neither the default nor the edit.
+
 ## [0.35.17] — 2026-12-14
 
 The generation epic: Eclipse draws pictures, renders clips and writes songs on a local ComfyUI, and
