@@ -981,6 +981,13 @@ pub fn validate_graph(graph: &Value, object_info: &Value) -> Result<(), String> 
         if let Some(required) = required {
             for (name, spec) in required {
                 let Some(value) = inputs.and_then(|i| i.get(name)) else {
+                    // `#1850`: a `COMFY_AUTOGROW_V3` input with `min: 0` is a list that may be
+                    // empty — `TextEncodeQwenImage21.images` is one, and a text-to-image graph
+                    // legitimately omits it. "Required" for the server means "declared", not
+                    // "must carry a value", when the minimum is zero.
+                    if optional_autogrow(spec) {
+                        continue;
+                    }
                     return Err(format!(
                         "node `{id}` (`{class}`) is missing required input `{name}`"
                     ));
@@ -1008,6 +1015,24 @@ pub fn validate_graph(graph: &Value, object_info: &Value) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Whether a required input may legitimately be absent: an autogrow container whose own minimum is
+/// zero. The `min` lives inside the spec's `template`, which is where ComfyUI puts it.
+fn optional_autogrow(spec: &Value) -> bool {
+    let autogrow = spec
+        .get(0)
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("COMFY_AUTOGROW"));
+    if !autogrow {
+        return false;
+    }
+    let min = spec
+        .get(1)
+        .and_then(|options| options.get("template"))
+        .and_then(|template| template.get("min"))
+        .and_then(Value::as_u64);
+    min == Some(0)
 }
 
 /// Read the output file from the host side of the container's bind mount, with the stale-file
@@ -1266,6 +1291,33 @@ mod tests {
         let unknown = serde_json::json!({"1": {"class_type": "NoSuchNode", "inputs": {}}});
         let err = validate_graph(&unknown, &info).unwrap_err();
         assert!(err.contains("NoSuchNode"), "{err}");
+    }
+
+    /// The live ComfyUI's `TextEncodeQwenImage21.images` is an autogrow input with `min: 0`, and a
+    /// text-to-image graph omits it. Treating every `required` entry as mandatory refused the
+    /// shipped template on the real server (`#1850`).
+    #[test]
+    fn an_autogrow_input_with_a_zero_minimum_may_be_absent() {
+        let graph = serde_json::json!({
+            "4": {"class_type": "TextEncodeQwenImage21", "inputs": {"prompt": "x"}},
+        });
+        let info = serde_json::json!({
+            "TextEncodeQwenImage21": {"input": {"required": {
+                "prompt": ["STRING", {}],
+                "images": ["COMFY_AUTOGROW_V3", {"template": {"input": {"required": {}}, "min": 0}}],
+            }}},
+        });
+        validate_graph(&graph, &info).expect("an empty autogrow list is legal");
+
+        // One that demands at least one entry is still refused.
+        let strict = serde_json::json!({
+            "TextEncodeQwenImage21": {"input": {"required": {
+                "prompt": ["STRING", {}],
+                "images": ["COMFY_AUTOGROW_V3", {"template": {"input": {"required": {}}, "min": 1}}],
+            }}},
+        });
+        let err = validate_graph(&graph, &strict).unwrap_err();
+        assert!(err.contains("images"), "{err}");
     }
 
     #[test]
