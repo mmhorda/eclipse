@@ -6,6 +6,44 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.16] — 2026-12-14
+
+The video lane (`#1851`): `generate_video` renders a MiniMax H3 clip — joint audio and video — on
+the same local ComfyUI, from the same client, behind the same one-render-at-a-time lock.
+the config shape goes to **31**: `[generation.video]` ships twelve keys and `enabled = false`, so
+an install that never asked for video registers nothing and gains no tool that can hold the cards
+for an hour.
+
+### The lane, and why it is a switch
+
+Every other generation lane is opt-in through the route it names. Video needs a switch on top:
+`enabled = false` means no tool at all, because a clip is the longest job on the box (a 15 s
+two-pass render runs into hours) and the failure mode of shipping it by default is a tool that
+quietly occupies the cards a resident model needs.
+
+**The graph is a file, three of them.** `minimax-h3` (text-to-video), `-i2v` (first frame) and
+`-firstlast` (motion between two frames) are extracted from the verified plugin graph and compiled
+in, so a fresh install renders without copying anything. Three near-identical files is the honest
+arrangement: the modes differ by wiring — a `LoadImage` node and a conditioning input — and a
+static graph cannot drop a node, while an empty filename is not an absent one. The turbo LoRA, the
+author's chunked low-VRAM chain and the learned two-pass upscale are **template** wiring, not
+settings: no config key turns them on, and the measured recipe is what ships.
+
+**The arithmetic is the model's.** `frames` snaps the asked duration to H3's `17n + 5` (1 s at
+24 fps is 22 frames, not 24) rather than refusing arithmetic the caller cannot see, and the
+duration range is checked before anything is staged, evicted or dialled — the lesson from the music
+plugin's unbounded duration holding a shared card until the timeout expired.
+
+**The lane's deadline is its own.** `wait_for` takes it explicitly: 5400 s measured against the
+image lane's minutes, and an expiry says the clip was still rendering rather than that it failed.
+A `SaveVideo` output is collected by shape rather than by the picture lane's `images` key, and
+conditioning frames are staged through `POST /upload/image` with a name Eclipse chooses.
+
+Reference-to-video (`ref_image`) is refused by name: it needs a `<model>-ref2v` template with the
+ref2va checkpoint and the reference conditioning node, and this build ships none. The refusal names
+the file to drop in, which is the `#1850` template contract doing its job instead of rendering with
+the wrong weights and calling it the same thing.
+
 ## [0.35.15] — 2026-12-14
 
 The generation surfaces (`#1854`): every key in `[generation]`, `[generation.image]` and

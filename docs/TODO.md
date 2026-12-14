@@ -103,11 +103,15 @@ and the `generate_image` tool — proven with a real 3840x2160 render on the liv
 the GPU hand-off (`#1853`): `[generation.gpu] pre_render`/`post_render` as an argv pair, proven
 end-to-end with `pool_llm.py evict|handback`. **0.35.15** makes the lane tables settable (`#1854`):
 the settings catalogue walks them one level, so `generation.image.model` and
-`generation.gpu.pre_render` are ordinary settings. The shape is **30**.
+`generation.gpu.pre_render` are ordinary settings. **0.35.16** adds the video lane (`#1851`):
+`generate_video` over MiniMax H3, three compiled-in templates, the lane's own 5400 s deadline and
+its own on/off switch. The shape is **31**.
 
-Video (`#1851`) and music (`#1852`) are the next lanes and build on the same client and templates —
+The music lane (`#1852`, YuE 2) is the next one and builds on the same client and templates —
 `comfy::Template` and `Renderer` already take a `lane`, and the render lock and hook pair are
-section-wide, so a lane is a template directory, a tool and its docs. The weekly Joomla blog job's
+section-wide, so a lane is a template directory, a tool and its docs. Reference-to-video is the one
+mode the video lane names but does not ship: it needs a `<model>-ref2v` template with the ref2va
+checkpoint, and the refusal names the file. The weekly Joomla blog job's
 `render.py` stopgap is the migration target now that the image lane has run on the live box.
 
 ### Later — asked for, not scheduled

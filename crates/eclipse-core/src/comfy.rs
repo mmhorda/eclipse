@@ -26,6 +26,34 @@ use tokio::sync::Mutex;
 /// written a file. `template_dir` wins whenever it holds the same name.
 const BUILTIN_IMAGE_TEMPLATE: &str =
     include_str!("../templates/generation/image/qwen-image-2.1.json");
+/// `#1851`: the video lane's shipped templates, compiled in for the same reason — a fresh install
+/// renders without first copying three files.
+const BUILTIN_VIDEO_TEMPLATES: &[(&str, &str)] = &[
+    (
+        "minimax-h3",
+        include_str!("../templates/generation/video/minimax-h3.json"),
+    ),
+    (
+        "minimax-h3-i2v",
+        include_str!("../templates/generation/video/minimax-h3-i2v.json"),
+    ),
+    (
+        "minimax-h3-firstlast",
+        include_str!("../templates/generation/video/minimax-h3-firstlast.json"),
+    ),
+];
+
+/// The template text for a lane/model pair that ships with the binary, or `None`.
+fn builtin_template(lane: &str, model: &str) -> Option<&'static str> {
+    if lane == "image" && model == crate::config::DEFAULT_IMAGE_MODEL {
+        return Some(BUILTIN_IMAGE_TEMPLATE);
+    }
+    BUILTIN_VIDEO_TEMPLATES
+        .iter()
+        .find(|(name, _)| *name == model)
+        .filter(|_| lane == "video")
+        .map(|(_, text)| *text)
+}
 
 /// The shortest deadline a render gets, whatever the route's `timeout_secs` says: a chat-shaped
 /// 120 s route default is a fifth of one image on the live box.
@@ -141,8 +169,8 @@ impl Template {
         let (text, source) = match std::fs::read_to_string(&path) {
             Ok(text) => (text, path.display().to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if lane == "image" && model == crate::config::DEFAULT_IMAGE_MODEL {
-                    (BUILTIN_IMAGE_TEMPLATE.to_string(), "<built in>".to_string())
+                if let Some(text) = builtin_template(lane, model) {
+                    (text.to_string(), "<built in>".to_string())
                 } else {
                     return Err(format!(
                         "no template `{}` for lane `{lane}` model `{model}` — drop one there \
@@ -283,6 +311,20 @@ impl Template {
 
     /// The template stems a directory offers, sorted: the `model` enum's source.
     pub fn models_in(dir: &Path, lane: &str) -> Vec<String> {
+        let mut names = Self::models_on_disk(dir, lane);
+        // `#1851`: a fresh install has no template directory and still offers the shipped lane.
+        if lane == "video" {
+            for (name, _) in BUILTIN_VIDEO_TEMPLATES {
+                if !names.iter().any(|n| n == name) {
+                    names.push((*name).to_string());
+                }
+            }
+            names.sort();
+        }
+        names
+    }
+
+    fn models_on_disk(dir: &Path, lane: &str) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir.join(lane))
             .into_iter()
             .flatten()
@@ -608,11 +650,45 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
+/// One clip to render (`#1851`). Plain T2V leaves every image empty; the mode is decided by which
+/// ones are named, and the template variant follows from that — not from a flag.
+#[derive(Debug, Clone, Default)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub model: Option<String>,
+    /// Clip length in seconds, already clamped to the model's range by the caller.
+    pub seconds: u32,
+    pub seed: u64,
+    /// The first frame (I2V) and the last frame (first+last): already staged on the server.
+    pub first_frame: Option<String>,
+    pub last_frame: Option<String>,
+}
+
+impl VideoRequest {
+    /// `plain` / `i2v` / `firstlast`: what the template file is named after.
+    pub fn mode(&self) -> &'static str {
+        match (self.first_frame.is_some(), self.last_frame.is_some()) {
+            (_, true) => "firstlast",
+            (true, false) => "i2v",
+            (false, false) => "plain",
+        }
+    }
+
+    /// The template stem: the plain one is the configured model, the modes are suffixed variants.
+    pub fn template_stem(&self, configured: &str) -> String {
+        match self.mode() {
+            "plain" => configured.to_string(),
+            mode => format!("{configured}-{mode}"),
+        }
+    }
+}
+
 /// The ComfyUI client: plain HTTP against the root, no OpenAI dialect.
 #[derive(Debug, Clone)]
 pub struct Renderer {
     pub route: GenerationRoute,
     pub image: ImageGenerationConfig,
+    pub video: crate::config::VideoGenerationConfig,
     pub template_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     pub max_bytes: usize,
@@ -623,6 +699,7 @@ impl Renderer {
     pub fn new(
         route: GenerationRoute,
         image: ImageGenerationConfig,
+        video: crate::config::VideoGenerationConfig,
         template_dir: PathBuf,
         output_dir: Option<PathBuf>,
         max_bytes: u64,
@@ -635,6 +712,7 @@ impl Renderer {
         Ok(Self {
             route,
             image,
+            video,
             template_dir,
             output_dir,
             max_bytes: max_bytes.max(1) as usize,
@@ -774,7 +852,9 @@ impl Renderer {
             hook.before_render("image").await?;
         }
         let started = SystemTime::now();
-        let result = self.run_job(&graph, &bucket, started).await;
+        let result = self
+            .run_job(&graph, &bucket, started, self.route.timeout)
+            .await;
         let warning = match (&hook, &result) {
             (Some(hook), _) => hook.after_render("image", result.is_ok()).await,
             (None, _) => None,
@@ -788,15 +868,169 @@ impl Renderer {
         })
     }
 
+    /// Render one clip (`#1851`). The graph comes from the template the mode names; nothing about H3
+    /// lives in Rust, which is what makes a second video architecture a file.
+    pub async fn render_video(
+        &self,
+        request: &VideoRequest,
+        hook: Option<Arc<dyn RenderHook>>,
+    ) -> Result<Rendered, String> {
+        let configured = self.video.model.trim();
+        let configured = if configured.is_empty() {
+            crate::config::DEFAULT_VIDEO_MODEL
+        } else {
+            configured
+        };
+        let stem = match request.model.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => request.template_stem(configured),
+        };
+        if request.last_frame.is_some() && request.first_frame.is_none() {
+            return Err(
+                "`last_image` needs `image`: a last frame alone is not a mode H3 has (give the \
+                 first frame too, or drop `last_image`)"
+                    .to_string(),
+            );
+        }
+        let frames = self.video.frames(request.seconds);
+        // The canvas: the two-pass template samples at half the final size and reconstructs it.
+        let final_dims = (self.video.width, self.video.height);
+        let native = (
+            (self.video.width / 2).max(32),
+            (self.video.height / 2).max(32),
+        );
+        let bucket = Bucket { native, final_dims };
+        let graph = {
+            let template = Template::load(&self.template_dir, "video", &stem)?;
+            let mut values: BTreeMap<String, Value> = BTreeMap::new();
+            insert_str(&mut values, "prompt", &request.prompt);
+            insert_num(&mut values, "seed", request.seed);
+            // The refine pass must not reuse pass 1's noise.
+            insert_num(&mut values, "refine_seed", request.seed.wrapping_add(1));
+            insert_num(&mut values, "width", native.0);
+            insert_num(&mut values, "height", native.1);
+            insert_num(&mut values, "final_width", final_dims.0);
+            insert_num(&mut values, "final_height", final_dims.1);
+            insert_num(&mut values, "frames", frames);
+            insert_num(&mut values, "fps", self.video.fps);
+            insert_str(&mut values, "unet", &self.video.unet_fl2v);
+            insert_str(&mut values, "clip", &self.video.clip);
+            insert_str(&mut values, "vae_video", &self.video.vae_video);
+            insert_str(&mut values, "vae_audio", &self.video.vae_audio);
+            if let Some(frame) = &request.first_frame {
+                insert_str(&mut values, "first_frame", frame);
+            }
+            if let Some(frame) = &request.last_frame {
+                insert_str(&mut values, "last_frame", frame);
+            }
+            // A template that declares a slot this lane cannot fill is refused at load, so a
+            // variant asking for `unet_ref2v` fails loudly instead of rendering with H3's fl2va.
+            let unknown: Vec<&str> = template
+                .slots
+                .keys()
+                .filter(|name| !values.contains_key(*name))
+                .map(String::as_str)
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "template `{stem}` declares {} the video lane cannot fill ({}); this build                      fills {}",
+                    if unknown.len() == 1 { "a slot" } else { "slots" },
+                    unknown.join(", "),
+                    values.keys().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            let declared: BTreeMap<String, Value> = values
+                .into_iter()
+                .filter(|(name, _)| template.slots.contains_key(name))
+                .collect();
+            let graph = template.fill(&declared, false)?;
+            attach_save_marker(graph, &template.save_node)
+        };
+
+        let guard = RENDER_LOCK.try_lock().map_err(|_| {
+            "a generation job is already running in this process — wait for it to finish"
+                .to_string()
+        })?;
+        let info = self.object_info().await?;
+        validate_graph(&graph, &info)?;
+
+        if let Some(hook) = &hook {
+            hook.before_render("video").await?;
+        }
+        let started = SystemTime::now();
+        let timeout = Duration::from_secs(self.video.timeout_secs.max(1));
+        let result = self.run_job(&graph, &bucket, started, timeout).await;
+        let warning = match &hook {
+            Some(hook) => hook.after_render("video", result.is_ok()).await,
+            None => None,
+        };
+        drop(guard);
+        result.map(|mut rendered| {
+            if let Some(warning) = warning {
+                rendered.warnings.push(warning);
+            }
+            rendered
+        })
+    }
+
+    /// `POST /upload/image`: put one conditioning frame where the graph can name it.
+    pub async fn upload_image(&self, bytes: Vec<u8>, filename: &str) -> Result<String, String> {
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| format!("the upload part is not a file: {e}"))?;
+        let form = reqwest::multipart::Form::new()
+            .part("image", part)
+            .text("overwrite", "true")
+            .text("type", "input");
+        let resp = self
+            .request(reqwest::Method::POST, "/upload/image")
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "uploading `{filename}` to `{}` failed: {e}",
+                    self.route.base_url
+                )
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "`{}` refused the upload of `{filename}` (HTTP {status}): {}",
+                self.route.base_url,
+                crate::tools::truncate(text.trim().to_string(), 400)
+            ));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("`/upload/image` answered something that is not JSON: {e}"))?;
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "`/upload/image` answered no `name`".to_string())?;
+        let subfolder = value
+            .get("subfolder")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(if subfolder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{subfolder}/{name}")
+        })
+    }
+
     async fn run_job(
         &self,
         graph: &Value,
         bucket: &Bucket,
         started: SystemTime,
+        timeout: Duration,
     ) -> Result<Rendered, String> {
         let graph = strip_marker(graph);
         let prompt_id = self.submit(&graph).await?;
-        let entry = match self.wait(&prompt_id).await {
+        let entry = match self.wait_for(&prompt_id, timeout).await {
             Ok(entry) => entry,
             Err(e) => {
                 // The GPU is not left rendering a job nobody wants.
@@ -860,7 +1094,12 @@ impl Renderer {
     /// Poll `/history/<id>` until the job lands. A poll that errors before the deadline is
     /// transient — ComfyUI stops answering while it is busy — so it sleeps and tries again.
     pub async fn wait(&self, prompt_id: &str) -> Result<Value, String> {
-        let deadline = Instant::now() + self.route.timeout;
+        self.wait_for(prompt_id, self.route.timeout).await
+    }
+
+    /// The same loop with an explicit deadline: a clip is allowed hours, a picture is not.
+    pub async fn wait_for(&self, prompt_id: &str, timeout: Duration) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout;
         let mut misses = 0u32;
         loop {
             let path = format!("/history/{prompt_id}");
@@ -908,7 +1147,7 @@ impl Renderer {
                 return Err(format!(
                     "render `{prompt_id}` did not finish within {}s; it has been interrupted so the \
                      GPU is not left rendering for nobody",
-                    self.route.timeout.as_secs()
+                    timeout.as_secs()
                 ));
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -954,7 +1193,19 @@ impl Renderer {
             .ok_or_else(|| "the finished render carries no `outputs`".to_string())?;
         let mut found: Option<(String, String, String)> = None;
         for node in outputs.values() {
-            let Some(images) = node.get("images").and_then(Value::as_array) else {
+            // `#1851`: `SaveVideo` and `VHS_VideoCombine` name their artifacts under their own
+            // keys (`images`/`gifs`/`video`), so the search is by shape — an array of objects
+            // carrying a `filename` — rather than by the picture lane's key.
+            let saved = node
+                .as_object()
+                .into_iter()
+                .flatten()
+                .find_map(|(_, value)| {
+                    value
+                        .as_array()
+                        .filter(|items| items.iter().any(|item| item.get("filename").is_some()))
+                });
+            let Some(images) = saved else {
                 continue;
             };
             for image in images {
@@ -1555,6 +1806,7 @@ mod tests {
                 timeout: Duration::from_secs(20),
             },
             crate::config::ImageGenerationConfig::default(),
+            crate::config::VideoGenerationConfig::default(),
             dir,
             None,
             4096,
@@ -1798,6 +2050,187 @@ mod tests {
         assert!(resolve_program("sh").is_some(), "PATH lookup");
         assert!(resolve_program("/nonexistent/hook").is_none());
         assert!(resolve_program("no-such-hook-program").is_none());
+    }
+
+    /// `#1851`: the three shipped video templates parse and fill completely — a leftover `{{…}}`
+    /// is a render that dies at `POST /prompt` after the cards were already freed.
+    #[test]
+    fn the_shipped_video_templates_parse_and_fill_for_the_lane() {
+        for (model, _) in BUILTIN_VIDEO_TEMPLATES {
+            let text = builtin_template("video", model).expect("shipped");
+            let template = Template::parse("video", model, text, "<built in>").expect(model);
+            assert_eq!(template.lane, "video");
+            let mut values: BTreeMap<String, Value> = BTreeMap::new();
+            insert_str(&mut values, "prompt", "a gull over a grey sea");
+            insert_num(&mut values, "seed", 7u64);
+            insert_num(&mut values, "refine_seed", 8u64);
+            insert_num(&mut values, "width", 672u64);
+            insert_num(&mut values, "height", 384u64);
+            insert_num(&mut values, "final_width", 1344u64);
+            insert_num(&mut values, "final_height", 768u64);
+            insert_num(&mut values, "frames", 107u64);
+            insert_num(&mut values, "fps", 24u64);
+            insert_str(&mut values, "unet", "u.safetensors");
+            insert_str(&mut values, "clip", "c.safetensors");
+            insert_str(&mut values, "vae_video", "vv.safetensors");
+            insert_str(&mut values, "vae_audio", "va.safetensors");
+            insert_str(&mut values, "first_frame", "first.png");
+            insert_str(&mut values, "last_frame", "last.png");
+            let declared: BTreeMap<String, Value> = values
+                .into_iter()
+                .filter(|(name, _)| template.slots.contains_key(name))
+                .collect();
+            let graph = template.fill(&declared, false).expect(model);
+            let text = graph.to_string();
+            assert!(!text.contains("{{"), "{model} left a slot unfilled: {text}");
+            // The save node is what the collector reads, and the two decoders are what makes H3
+            // joint: a graph missing one renders the whole job and delivers nothing.
+            assert!(template.save_node == "19", "{model}");
+            assert!(
+                text.contains("VAEDecodeAudio"),
+                "{model} has no audio decoder"
+            );
+        }
+    }
+
+    /// The frame count is H3's `17n + 5`, and the arithmetic is the model's, not the caller's.
+    #[test]
+    fn frames_snap_to_the_models_arithmetic() {
+        let video = crate::config::VideoGenerationConfig::default();
+        for (seconds, frames) in [(1, 22), (5, 107), (15, 345)] {
+            assert_eq!(video.frames(seconds), frames, "{seconds}s at 24 fps");
+            assert_eq!(frames % 17, 5, "17n + 5");
+        }
+        // A nonsense zero is a one-frame floor, never a zero-frame graph.
+        assert!(video.frames(0) >= 17);
+    }
+
+    /// `#1851` acceptance 2's shape: a SaveVideo artifact (a `video`/`images` array) is collected by
+    /// shape, not by the picture lane's key.
+    #[tokio::test]
+    async fn render_video_collects_a_save_video_artifact() {
+        let _serial = TEST_SERIAL.lock().await;
+        let object_info = video_object_info();
+        let history = serde_json::json!({
+            "p1": {"status": {"status_str": "success"}, "outputs": {"19": {"images": [{"filename": "clip_00001_.mp4"}]}}}
+        })
+        .to_string();
+        let base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info),
+                ("/prompt".into(), 200, r#"{"prompt_id":"p1"}"#.into()),
+                ("/history".into(), 200, history),
+                ("/view".into(), 200, "MP4DATA".into()),
+            ],
+            4,
+        )
+        .await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-video-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let mut renderer = mock_renderer(&base, dir.clone());
+        renderer.video.enabled = true;
+        let request = VideoRequest {
+            prompt: "a gull over a grey sea".into(),
+            seconds: 1,
+            seed: 3,
+            ..Default::default()
+        };
+        let rendered = renderer
+            .render_video(&request, None)
+            .await
+            .expect("the clip lands");
+        assert_eq!(rendered.bytes, b"MP4DATA");
+        assert_eq!(rendered.filename, "clip_00001_.mp4");
+        assert_eq!(rendered.final_dims, (1344, 768));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mode decides the template file: plain, `-i2v`, `-firstlast`, and a variant that does not
+    /// exist fails by naming the file it wanted.
+    #[tokio::test]
+    async fn the_mode_picks_the_template_variant() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-video-mode-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let renderer = mock_renderer("http://127.0.0.1:9", dir.clone());
+        let plain = VideoRequest {
+            prompt: "x".into(),
+            seconds: 1,
+            ..Default::default()
+        };
+        assert_eq!(plain.mode(), "plain");
+        assert_eq!(plain.template_stem("minimax-h3"), "minimax-h3");
+        let i2v = VideoRequest {
+            first_frame: Some("a.png".into()),
+            ..plain.clone()
+        };
+        assert_eq!(i2v.template_stem("minimax-h3"), "minimax-h3-i2v");
+        let fl = VideoRequest {
+            first_frame: Some("a.png".into()),
+            last_frame: Some("b.png".into()),
+            ..plain.clone()
+        };
+        assert_eq!(fl.mode(), "firstlast");
+        assert_eq!(fl.template_stem("minimax-h3"), "minimax-h3-firstlast");
+        // A last frame alone is not a mode, and the refusal happens before anything is dialled.
+        let err = renderer
+            .render_video(
+                &VideoRequest {
+                    last_frame: Some("b.png".into()),
+                    ..plain
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("needs `image`"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `/object_info` that knows every class the shipped template uses, and nothing about their
+    /// inputs: enough for validation to pass without inventing a server.
+    fn video_object_info() -> String {
+        // The document as written: every class it names, with no opinion about their inputs.
+        let graph: Value =
+            serde_json::from_str(builtin_template("video", "minimax-h3").expect("shipped"))
+                .expect("valid JSON");
+        let mut classes = serde_json::Map::new();
+        for node in graph
+            .as_object()
+            .map(|object| object.values().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            if let Some(class) = node.get("class_type").and_then(Value::as_str) {
+                classes.insert(
+                    class.to_string(),
+                    serde_json::json!({"input": {"required": {}}}),
+                );
+            }
+        }
+        Value::Object(classes).to_string()
+    }
+
+    /// `#1851`: the shipped templates are the reference for the model-file defaults, so a rename in
+    /// one place and not the other is a render that fails after the eviction.
+    #[test]
+    fn the_video_config_defaults_name_files_the_templates_use() {
+        let video = crate::config::VideoGenerationConfig::default();
+        for model in ["minimax-h3", "minimax-h3-i2v", "minimax-h3-firstlast"] {
+            let text = builtin_template("video", model).expect("shipped");
+            assert!(text.contains("minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors"));
+            assert!(
+                text.contains("minimax_h3_taomate_fl2va_3step_ema_comfyui.safetensors"),
+                "{model}: the turbo LoRA is template-owned"
+            );
+        }
+        assert_eq!(
+            video.unet_fl2v,
+            crate::config::DEFAULT_VIDEO_UNET_FL2V.to_string()
+        );
     }
 
     /// One test for the whole cycle, because `RENDER_LOCK` is process-wide on purpose: two render

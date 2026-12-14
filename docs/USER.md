@@ -4268,6 +4268,33 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   the render** — the file is still written and the tool result carries a warning that nothing was
   handed back. The hand-back command owns its own verification: "the container started" is not "the
   model is serving", which is why the Hermes script ends with a one-token completion.
+- **Video is a lane with a switch.** `[generation.video] enabled = true` registers
+  `generate_video`; nothing is offered until you do, because a clip can hold the render cards for
+  the better part of an hour and an install that never wanted video should not gain a tool that
+  can. The route is the same `[generation] comfyui` — there is no second endpoint key.
+
+  ```
+  generate_video(prompt, duration_s?, image?, last_image?, ref_image?, seed?, model?, path?)
+  ```
+
+  `duration_s` is 1..15 (the model's own range; a longer piece is several clips) and a value
+  outside it is refused **before** anything is queued. The canvas is config, not an argument:
+  `width`/`height`/`fps` in `[generation.video]`, default 1344x768 at 24 fps. Modes are exclusive:
+  no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
+  clip is the motion between them, `ref_image` = reference-to-video. Two modes at once is a
+  refusal, not a quiet pick, and reference-to-video needs a `<model>-ref2v` template this build
+  does not ship — the error names the file to add.
+
+  One clip renders at a time (the same process-wide lock as pictures: a second H3 render OOMs the
+  first). H3 is joint audio **+ video**, so the clip carries sound it invented unless you say what
+  you want in the prompt. The deadline is `timeout_secs` (default 5400) and a timeout says the clip
+  was still rendering — not that it failed.
+
+  Two things worth knowing before you run one unattended: with `[tools] write_file = "ask"` the
+  render stops on an approval nobody is there to answer (the cron case wants `"allow"`), and
+  progress goes to stderr — which a human at a TUI sees and a cron report does not, since it
+  captures the final answer. The dashboard adds no server-side request timeout, so a long render
+  survives the HTTP call; a browser reload loses the card, not the run.
 - **Every key is a setting, including the lane's own table.** `[generation.image]` and
   `[generation.gpu]` are walked one level by the settings catalogue, so `eclipse config keys` lists
   `generation.image.model`, `generation.gpu.pre_render` and the rest, `config set

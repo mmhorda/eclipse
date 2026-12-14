@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 30;
+pub const CONFIG_VERSION: u32 = 31;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2571,6 +2571,26 @@ pub const DEFAULT_GENERATION_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// `[generation] template_dir` is empty.
 pub const DEFAULT_GENERATION_TEMPLATE_DIR: &str = "generation-templates";
 
+/// The video lane's shipped template: MiniMax H3 plain T2V, extracted from the verified graph.
+pub const DEFAULT_VIDEO_MODEL: &str = "minimax-h3";
+pub const DEFAULT_VIDEO_SECONDS: u32 = 5;
+pub const DEFAULT_VIDEO_FPS: u32 = 24;
+pub const DEFAULT_VIDEO_WIDTH: u32 = 1344;
+pub const DEFAULT_VIDEO_HEIGHT: u32 = 768;
+/// The longest clip one render makes: H3's own range, and the reason this lane has a switch.
+pub const MAX_VIDEO_SECONDS: u32 = 15;
+/// H3's frame arithmetic: `17n + 5`, measured on the live box.
+pub const VIDEO_FRAME_STRIDE: u32 = 17;
+pub const VIDEO_FRAME_BASE: u32 = 5;
+/// The measured worst case on mmNUC for a 15 s two-pass clip, plus the hand-back.
+pub const DEFAULT_VIDEO_TIMEOUT_SECS: u64 = 5400;
+pub const DEFAULT_VIDEO_UNET_FL2V: &str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+pub const DEFAULT_VIDEO_UNET_REF2V: &str =
+    "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+pub const DEFAULT_VIDEO_CLIP: &str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+pub const DEFAULT_VIDEO_VAE_VIDEO: &str = "minimax_h3_video_vae_int8_convrot.safetensors";
+pub const DEFAULT_VIDEO_VAE_AUDIO: &str = "minimax_h3_audio_vae_fp32.safetensors";
+
 /// Default deadline for one `[generation.gpu]` hook command, in seconds: the hand-back waits for
 /// VRAM, starts a container and proves it answers, which is minutes rather than seconds.
 pub const DEFAULT_GPU_HOOK_TIMEOUT_SECS: u64 = 300;
@@ -2643,6 +2663,8 @@ pub struct GenerationConfig {
     pub image: ImageGenerationConfig,
     /// The evict/hand-back pair around a render (`#1853`); both commands empty = off.
     pub gpu: GenerationGpuConfig,
+    /// The video lane (`#1851`). Off unless `enabled` — a clip can hold the cards for hours.
+    pub video: VideoGenerationConfig,
 }
 
 impl Default for GenerationConfig {
@@ -2659,6 +2681,7 @@ impl Default for GenerationConfig {
                 post_render: Vec::new(),
                 timeout_secs: DEFAULT_GPU_HOOK_TIMEOUT_SECS,
             },
+            video: VideoGenerationConfig::default(),
         }
     }
 }
@@ -2678,6 +2701,7 @@ impl GenerationConfig {
             ));
         }
         self.gpu.validate()?;
+        self.video.validate()?;
         Ok(())
     }
 }
@@ -2729,6 +2753,111 @@ impl Default for ImageGenerationConfig {
             clip: "qwen3vl_8b_int8_convrot_heretic.safetensors".to_string(),
             vae: "qwen_image_2.1_vae_bf16.safetensors".to_string(),
         }
+    }
+}
+
+/// `[generation.video]`: the video lane's knobs (`#1851`).
+///
+/// A lane with a switch, unlike `[generation.image]`: a clip is the longest job on the box (a 15 s
+/// two-pass render runs into hours), so an install that never asked for video must not gain a tool
+/// that can hold the cards for an hour. `enabled = false` registers nothing at all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoGenerationConfig {
+    /// Register `generate_video`. Off by default.
+    pub enabled: bool,
+    /// Template stem under `<template_dir>/video/` for a plain T2V render.
+    pub model: String,
+    /// Clip length in seconds, clamped to the model's own range.
+    pub duration: u32,
+    pub fps: u32,
+    /// Final width; the two-pass template samples at half of it.
+    pub width: u32,
+    /// Final height; the two-pass template samples at half of it.
+    pub height: u32,
+    /// Deadlime for one clip, in seconds. Video is the long pole, so this is not the image lane's.
+    pub timeout_secs: u64,
+    pub unet_fl2v: String,
+    pub unet_ref2v: String,
+    pub clip: String,
+    pub vae_video: String,
+    pub vae_audio: String,
+}
+
+// The turbo LoRA, the chunked low-VRAM chain and the learned two-pass upscale are **template**
+// wiring, not settings: a variant template carries them and no config key turns them on or off.
+
+impl Default for VideoGenerationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: DEFAULT_VIDEO_MODEL.to_string(),
+            duration: DEFAULT_VIDEO_SECONDS,
+            fps: DEFAULT_VIDEO_FPS,
+            width: DEFAULT_VIDEO_WIDTH,
+            height: DEFAULT_VIDEO_HEIGHT,
+            timeout_secs: DEFAULT_VIDEO_TIMEOUT_SECS,
+            unet_fl2v: DEFAULT_VIDEO_UNET_FL2V.to_string(),
+            unet_ref2v: DEFAULT_VIDEO_UNET_REF2V.to_string(),
+            clip: DEFAULT_VIDEO_CLIP.to_string(),
+            vae_video: DEFAULT_VIDEO_VAE_VIDEO.to_string(),
+            vae_audio: DEFAULT_VIDEO_VAE_AUDIO.to_string(),
+        }
+    }
+}
+
+impl VideoGenerationConfig {
+    /// MiniMax H3's own range: a template's `_meta` can narrow it, never widen it.
+    pub fn clamp_seconds(&self, asked: Option<u32>) -> u32 {
+        asked.unwrap_or(self.duration).clamp(1, MAX_VIDEO_SECONDS)
+    }
+
+    /// The frames a clip of `seconds` is sampled at: H3 wants `17n + 5`, so the ask is snapped
+    /// down to the nearest legal count rather than refused — a 1 s clip at 24 fps is 22 frames, not
+    /// an error about arithmetic the caller cannot see.
+    pub fn frames(&self, seconds: u32) -> u32 {
+        let raw = seconds.max(1).saturating_mul(self.fps.max(1));
+        let steps = raw.saturating_sub(VIDEO_FRAME_BASE) / VIDEO_FRAME_STRIDE;
+        VIDEO_FRAME_BASE
+            + steps
+                .saturating_mul(VIDEO_FRAME_STRIDE)
+                .max(VIDEO_FRAME_STRIDE)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=MAX_VIDEO_SECONDS).contains(&self.duration) {
+            return Err(Error::Config(format!(
+                "generation.video.duration: {}s is outside the model's own 1..{MAX_VIDEO_SECONDS}s \
+                 range; a longer clip is several renders",
+                self.duration
+            )));
+        }
+        if self.fps == 0 || self.fps > 60 {
+            return Err(Error::Config(format!(
+                "generation.video.fps: {} is not a frame rate; H3's own default is \
+                 {DEFAULT_VIDEO_FPS}",
+                self.fps
+            )));
+        }
+        for (key, value) in [("width", self.width), ("height", self.height)] {
+            if value < 256 || value % 32 != 0 {
+                return Err(Error::Config(format!(
+                    "generation.video.{key}: {value} is not a canvas H3 can sample; use a multiple \
+                     of 32 at least 256 (default {DEFAULT_VIDEO_WIDTH}x{DEFAULT_VIDEO_HEIGHT})"
+                )));
+            }
+        }
+        if self.timeout_secs == 0 {
+            return Err(Error::Config(
+                "generation.video.timeout_secs: 0 kills every clip the moment it is queued; the \
+                 measured default is 5400"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 

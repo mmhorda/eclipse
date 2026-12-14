@@ -265,6 +265,7 @@ const NOT_SETTINGS: &[&str] = &[
     // this list names, exactly as `provider.route` is.
     "generation.image",
     "generation.gpu",
+    "generation.video",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
@@ -808,6 +809,18 @@ pub fn about(path: &str) -> &'static str {
         ("generation.gpu.pre_render", "argv run before a render, without a shell; empty = no eviction, so a shared card is never freed"),
         ("generation.gpu.post_render", "argv run after a render, without a shell; a failure warns but never loses the render"),
         ("generation.gpu.timeout_secs", "Deadline for one hook command in seconds; the hook's process group is killed after it (0 refused)"),
+        ("generation.video.enabled", "Register `generate_video`. Off by default: a clip can hold the render cards for the better part of an hour"),
+        ("generation.video.model", "Template stem under <template_dir>/video/ for a plain T2V clip; `-i2v` and `-firstlast` variants are picked by the arguments"),
+        ("generation.video.duration", "Clip length in seconds, 1..15 — the model's own range; a longer piece is several clips"),
+        ("generation.video.fps", "Frames per second of the delivered clip"),
+        ("generation.video.width", "Final width; the two-pass template samples at half of it and reconstructs the rest"),
+        ("generation.video.height", "Final height; the two-pass template samples at half of it"),
+        ("generation.video.timeout_secs", "Deadline for one clip in seconds; the measured worst case on this box is 5400, not the image lane's 900"),
+        ("generation.video.unet_fl2v", "Diffusion model for plain T2V / I2V / first+last (the fl2va checkpoint), by name"),
+        ("generation.video.unet_ref2v", "Diffusion model for reference-to-video (the ref2va checkpoint), by name"),
+        ("generation.video.clip", "Text encoder for the video lane, by name"),
+        ("generation.video.vae_video", "Video VAE, by name"),
+        ("generation.video.vae_audio", "Audio VAE: H3 is joint audio+video, so both decoders must be declared"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
@@ -984,6 +997,11 @@ pub fn section_about(section: &str) -> Option<&'static str> {
         "generation.image" => Some(
             "The image lane's knobs: which template defines the graph, the canvas buckets, the \
              sampler settings and the model files — a new architecture is a new template file.",
+        ),
+        "generation.video" => Some(
+            "The video lane: MiniMax H3 clips on the same ComfyUI, off unless `enabled`. A clip \
+             renders its own audio, takes minutes to an hour, and needs the turbo LoRA and the \
+             chunked low-VRAM chain the shipped templates already carry.",
         ),
         "generation.gpu" => Some(
             "The evict/hand-back pair around a render: an argv run before it and one after, for a \

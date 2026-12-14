@@ -2144,6 +2144,54 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         ));
     }
 
+    // `#1851`: the video lane is off by default and long-running, so both halves of "will this
+    // work when the operator turns it on" are said in advance rather than after an hour.
+    if cfg.generation.video.enabled {
+        if cfg.generation.comfyui.trim().is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    "`[generation.video] enabled` is on but `[generation] comfyui` is empty: the \
+                     video lane has no endpoint",
+                )
+                .fix("set `[generation] comfyui` to the route whose base_url is ComfyUI"),
+            );
+        } else {
+            let dir = cfg.generation_template_dir(env);
+            let model = cfg.generation.video.model.trim();
+            let model = if model.is_empty() {
+                crate::config::DEFAULT_VIDEO_MODEL
+            } else {
+                model
+            };
+            match crate::comfy::Template::load(&dir, "video", model) {
+                Ok(template) => {
+                    found.push(Finding::ok(
+                        "generation",
+                        format!(
+                            "video via `{model}` ({}): {}x{} at {} fps, 1..{}s per clip, {}s deadline",
+                            template.source,
+                            cfg.generation.video.width,
+                            cfg.generation.video.height,
+                            cfg.generation.video.fps,
+                            crate::config::MAX_VIDEO_SECONDS,
+                            cfg.generation.video.timeout_secs
+                        ),
+                    ));
+                }
+                Err(e) => found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "generation",
+                        format!("`[generation.video] model = {model:?}` cannot be loaded: {e}"),
+                    )
+                    .fix(format!("drop the template into `{}/video/`", dir.display())),
+                ),
+            }
+        }
+    }
+
     // The template contract, checked before a render can find it: the file the config names, the
     // slots it declares, and the buckets it ships.
     let template_dir = cfg.generation_template_dir(env);
