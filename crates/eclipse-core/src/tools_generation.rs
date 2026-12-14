@@ -1,4 +1,5 @@
-//! Built-in generation tool: `generate_image` (`#1850`).
+//! Built-in generation tools: `generate_image` (`#1850`), `generate_video` (`#1851`) and
+//! `generate_music` (`#1852`).
 //!
 //! Registered only when `[generation] comfyui` names a route — an empty key is a build with no
 //! generation, never a tool whose every call fails, the same rule `[audio]` follows (`#648`).
@@ -133,16 +134,12 @@ impl Tool for GenerateImageTool {
                 "`prompt` is required and cannot be empty".into(),
             ));
         }
-        let aspect = args
-            .get("aspect")
-            .and_then(Value::as_str)
+        let aspect = crate::tools::opt_str_arg(&args, "aspect")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("landscape")
             .to_string();
-        let model = args
-            .get("model")
-            .and_then(Value::as_str)
+        let model = crate::tools::opt_str_arg(&args, "model")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -160,9 +157,7 @@ impl Tool for GenerateImageTool {
 
         // Confinement happens before the render: a path outside the workspace is refused without
         // spending four minutes of GPU time to find out.
-        let requested = args
-            .get("path")
-            .and_then(Value::as_str)
+        let requested = crate::tools::opt_str_arg(&args, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (dest, display) = match requested {
@@ -243,13 +238,7 @@ async fn land(dest: &Path, bytes: &[u8], display: &str) -> Result<(), ToolError>
     Ok(())
 }
 
-/// Register `generate_image` when `[generation] comfyui` names a route.
-///
-/// A configured route with an unresolvable name is a `problems` entry — the runtime says so once
-/// rather than advertising a tool that cannot work. A missing template does **not** unregister the
-/// tool: the operator asked for generation, so the call fails naming the file, and `doctor`
-/// warns about it in advance.
-/// `generate_video` (`#1851`): one clip per call, on the same cards as the pictures.
+/// The `generate_video` tool (`#1851`): one clip per call, on the same cards as the pictures.
 pub struct GenerateVideoTool {
     renderer: Arc<Renderer>,
     root: PathBuf,
@@ -269,8 +258,8 @@ impl GenerateVideoTool {
             "Render a short video clip on the local ComfyUI (MiniMax H3, joint audio+video). \
              {width}x{height} at {} fps; `duration_s` is 1..15 and a clip takes minutes — a long \
              one takes the better part of an hour. Optionally condition on a first frame \
-             (`image`), a first and last frame (`image` + `last_image`), or a reference image \
-             (`ref_image`). The file is written into the workspace and handed back as a MEDIA line.",
+             (`image`), or a first and last frame (`image` + `last_image`). The file is written \
+             into the workspace and handed back as a MEDIA line.",
             renderer.video.fps
         );
         Self {
@@ -291,10 +280,12 @@ impl GenerateVideoTool {
 
     /// The frames argument is a path read through the read roots, so an attachment outside the
     /// workspace can be used but `..` cannot.
+    ///
+    /// The size is checked from `metadata` *before* the read: the read roots include the inbox and
+    /// the workspace, so the file is not necessarily a picture — a mistaken multi-gigabyte path
+    /// used to be pulled into memory whole and only then uploaded.
     async fn stage(&self, args: &Value, key: &str) -> Result<Option<String>, ToolError> {
-        let Some(raw) = args
-            .get(key)
-            .and_then(Value::as_str)
+        let Some(raw) = crate::tools::opt_str_arg(args, key)?
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
@@ -302,6 +293,23 @@ impl GenerateVideoTool {
         };
         let path = crate::tools::confine_read(self.roots.as_slice(), raw)
             .map_err(|e| ToolError::Failed(format!("`{key}`: {e}")))?;
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
+        })?;
+        if !meta.is_file() {
+            return Err(ToolError::Failed(format!(
+                "`{key}` at `{}` is not a file",
+                path.display()
+            )));
+        }
+        if meta.len() > self.renderer.max_bytes as u64 {
+            return Err(ToolError::Failed(format!(
+                "`{key}` is {} bytes, over the {}-byte `[generation] max_bytes` ceiling — pass a \
+                 picture, not the file you meant",
+                meta.len(),
+                self.renderer.max_bytes
+            )));
+        }
         let bytes = tokio::fs::read(&path).await.map_err(|e| {
             ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
         })?;
@@ -350,15 +358,11 @@ impl Tool for GenerateVideoTool {
             },
             "image": {
                 "type": "string",
-                "description": "Optional path (inside the workspace) to a first frame: the clip starts from it."
+                "description": "Optional path to a first frame (workspace or an attachment the install can read): the clip starts from it."
             },
             "last_image": {
                 "type": "string",
                 "description": "Optional path to a last frame; requires `image`. The clip is the motion between the two."
-            },
-            "ref_image": {
-                "type": "string",
-                "description": "Optional path to a reference image for identity (reference-to-video); cannot be combined with `image`."
             },
             "seed": {
                 "type": "integer",
@@ -431,25 +435,17 @@ impl Tool for GenerateVideoTool {
                 )))
             }
         };
-        let model = args
-            .get("model")
-            .and_then(Value::as_str)
+        let model = crate::tools::opt_str_arg(&args, "model")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         // Modes are exclusive: two at once is a caller mistake, not a pick to make silently.
-        let wants_image = args
-            .get("image")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty());
-        let wants_last = args
-            .get("last_image")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty());
-        let wants_ref = args
-            .get("ref_image")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty());
+        let wants_image =
+            crate::tools::opt_str_arg(&args, "image")?.is_some_and(|v| !v.trim().is_empty());
+        let wants_last =
+            crate::tools::opt_str_arg(&args, "last_image")?.is_some_and(|v| !v.trim().is_empty());
+        let wants_ref =
+            crate::tools::opt_str_arg(&args, "ref_image")?.is_some_and(|v| !v.trim().is_empty());
         if wants_ref && (wants_image || wants_last) {
             return Err(ToolError::InvalidArgs(
                 "`ref_image` and `image` are two different modes: reference-to-video keeps the \
@@ -474,9 +470,7 @@ impl Tool for GenerateVideoTool {
             }
         };
 
-        let requested = args
-            .get("path")
-            .and_then(Value::as_str)
+        let requested = crate::tools::opt_str_arg(&args, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (dest, display) = match requested {
@@ -519,19 +513,24 @@ impl Tool for GenerateVideoTool {
             last_frame,
         };
         if wants_ref {
-            // A reference variant is a template (`<model>-ref2v`), and this build ships none: the
-            // load fails by naming the file, which is the #1850 contract doing its job.
-            return Err(ToolError::Failed(format!(
-                "`ref_image` needs a reference-to-video template: this build ships none — add \
-                 `<template dir>/video/{}-ref2v.json` and it appears here with no code change",
-                self.renderer.video.model
-            )));
+            // `ref_image` was advertised here and refused unconditionally: `VideoRequest` carries a
+            // first and a last frame and no reference, so no template can make it work. The honest
+            // answer is that this build does not have the mode — not a filename to add.
+            return Err(ToolError::Failed(
+                "`ref_image` (reference-to-video) is not supported in this build: the video request \
+                 carries a first frame and a last frame, and no reference. Use `image` to start the \
+                 clip from a picture."
+                    .into(),
+            ));
         }
         // Progress on stderr: a 90-minute render must not look like a hang at a TUI. A cron report
         // captures the answer, not stderr, and that is said in docs/USER.md.
         eprintln!(
             "[generate_video] {} ({:?}), {}s, {} frames at {}x{} — waiting up to {}s",
-            request.template_stem(&self.renderer.video.model),
+            request
+                .model
+                .as_deref()
+                .unwrap_or(&request.template_stem(&self.renderer.video.model)),
             request.mode(),
             seconds,
             self.renderer.video.frames(seconds),
@@ -657,7 +656,7 @@ impl Tool for GenerateMusicTool {
         let mut properties = json!({
             "prompt": {
                 "type": "string",
-                "description": "The style, in YuE 2's official order: language, genre, vocal character, tempo, instruments, e.g. 'Czech, warm female vocal, synthpop, 100 BPM, analog synths'."
+                "description": "The style, in YuE 2's official order: language, genre, vocal character, tempo, instruments, e.g. 'Czech, warm female vocal, synthpop, 100 BPM, analog synths'. Optional — `[generation.music] default_tags` is used when it is absent."
             },
             "lyrics": {
                 "type": "string",
@@ -673,7 +672,7 @@ impl Tool for GenerateMusicTool {
             },
             "language": {
                 "type": "string",
-                "description": "Lyrics language code: en, cs, sk, ru, uk, de, fr, es, it, pt, pl, nl, ja, ko, zh. Rendered as the first style tag."
+                "description": "Lyrics language code: en, cs, sk, ru, uk, de, fr, es, it, pt, pl, nl, ja, ko, zh, or `auto` for none. Rendered as the first style tag; defaults to `[generation.music] language`."
             },
             "duration_s": {
                 "type": "integer",
@@ -706,10 +705,12 @@ impl Tool for GenerateMusicTool {
                 "enum": self.models,
             });
         }
+        // `prompt` is not required: `[generation.music] default_tags` can supply the style, and a
+        // schema that demanded it made that config key unreachable.
         json!({
             "type": "object",
             "properties": properties,
-            "required": ["prompt"]
+            "required": []
         })
     }
 
@@ -730,13 +731,25 @@ impl Tool for GenerateMusicTool {
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let prompt = crate::tools::str_arg(&args, "prompt")?;
-        let prompt = prompt.trim().to_string();
-        if prompt.is_empty() {
-            return Err(ToolError::InvalidArgs(
-                "`prompt` is required and cannot be empty".into(),
-            ));
-        }
+        // `prompt` is optional on purpose: `[generation.music] default_tags` exists to make a bare
+        // call produce a song, and while `prompt` was mandatory that key could never apply.
+        let prompt = match crate::tools::opt_str_arg(&args, "prompt")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(prompt) => prompt.to_string(),
+            None => {
+                let fallback = self.renderer.music.default_tags.trim();
+                if fallback.is_empty() {
+                    return Err(ToolError::InvalidArgs(
+                        "`prompt` is required: pass the style tags, or set \
+                         `[generation.music] default_tags` on the install"
+                            .into(),
+                    ));
+                }
+                fallback.to_string()
+            }
+        };
         // Every value is checked BEFORE anything is dialled: a rejection after the eviction would
         // cost the resident model its place for nothing (`#1852` acceptance 3).
         let bpm = match args.get("bpm") {
@@ -758,9 +771,7 @@ impl Tool for GenerateMusicTool {
                 )))
             }
         };
-        let key = match args
-            .get("key")
-            .and_then(Value::as_str)
+        let key = match crate::tools::opt_str_arg(&args, "key")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -774,12 +785,17 @@ impl Tool for GenerateMusicTool {
             }
             None => None,
         };
-        let language = match args
-            .get("language")
-            .and_then(Value::as_str)
+        // Omitted means the install's own `[generation.music] language`, or no tag when that is
+        // empty or `auto` — the config key exists to be the default, not to be dead weight.
+        let configured_language = self.renderer.music.language.trim().to_ascii_lowercase();
+        let language = match crate::tools::opt_str_arg(&args, "language")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .map(str::to_string)
+            .or_else(|| {
+                (!configured_language.is_empty() && configured_language != "auto")
+                    .then(|| configured_language.clone())
+            }) {
             Some(code) => {
                 let code = code.to_ascii_lowercase();
                 if code == "auto" {
@@ -827,9 +843,7 @@ impl Tool for GenerateMusicTool {
                 )))
             }
         };
-        let format = args
-            .get("format")
-            .and_then(Value::as_str)
+        let format = crate::tools::opt_str_arg(&args, "format")?
             .map(|f| f.trim().to_ascii_lowercase())
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| self.renderer.music.format.clone());
@@ -838,17 +852,24 @@ impl Tool for GenerateMusicTool {
                 "`format` is `{format}`: use flac, mp3 or opus"
             )));
         }
+        // Read once, before the format decides anything: a wrong type has to be refused even when
+        // the format ignores it, or `"quality": true` with FLAC would pass unnoticed.
+        let quality_arg = crate::tools::opt_str_arg(&args, "quality")?
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string);
         // A quality the node's COMBO does not list is refused server-side, after the eviction —
         // which is exactly the cost this check exists to avoid.
         let quality = match format.as_str() {
             "mp3" => {
-                let asked = args
-                    .get("quality")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|q| !q.is_empty())
-                    .unwrap_or("320k")
-                    .to_string();
+                let asked = quality_arg.clone().unwrap_or_else(|| {
+                    let configured = self.renderer.music.quality.trim();
+                    if MP3_QUALITIES.contains(&configured) {
+                        configured.to_string()
+                    } else {
+                        "320k".to_string()
+                    }
+                });
                 if !MP3_QUALITIES.contains(&asked.as_str()) {
                     return Err(ToolError::InvalidArgs(format!(
                         "`quality` is `{asked}`: this server's mp3 saver offers {}",
@@ -858,13 +879,14 @@ impl Tool for GenerateMusicTool {
                 asked
             }
             "opus" => {
-                let asked = args
-                    .get("quality")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|q| !q.is_empty())
-                    .unwrap_or("192k")
-                    .to_string();
+                let asked = quality_arg.clone().unwrap_or_else(|| {
+                    let configured = self.renderer.music.quality.trim();
+                    if OPUS_QUALITIES.contains(&configured) {
+                        configured.to_string()
+                    } else {
+                        "192k".to_string()
+                    }
+                });
                 if !OPUS_QUALITIES.contains(&asked.as_str()) {
                     return Err(ToolError::InvalidArgs(format!(
                         "`quality` is `{asked}`: this server's opus saver offers {}",
@@ -886,18 +908,9 @@ impl Tool for GenerateMusicTool {
                 )))
             }
         };
-        // The style string: language first, then the caller's tags (or the config's), then tempo
-        // and key. This is the whole of how YuE 2 is steered — there is no BPM node input.
-        let mut style = args
-            .get("tags")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| prompt.clone());
-        if style.is_empty() {
-            style = self.renderer.music.default_tags.clone();
-        }
+        // The style string: language first, then the caller's tags, then tempo and key. This is the
+        // whole of how YuE 2 is steered — there is no BPM node input.
+        let mut style = prompt.clone();
         if let Some(name) = language {
             if !style.to_lowercase().starts_with(&name.to_lowercase()) {
                 style = format!("{name}, {style}");
@@ -910,11 +923,19 @@ impl Tool for GenerateMusicTool {
             style = format!("{style}, {key}");
         }
         style = style.split_whitespace().collect::<Vec<_>>().join(" ");
-        style.truncate(600);
+        // `String::truncate` panics when the byte index is not a char boundary, and every language
+        // this lane accepts puts multi-byte characters in the style: cut at the last boundary at or
+        // below 600 instead.
+        if style.len() > 600 {
+            let mut cut = 600;
+            while !style.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            style.truncate(cut);
+            style = style.trim_end().to_string();
+        }
 
-        let mut lyrics = args
-            .get("lyrics")
-            .and_then(Value::as_str)
+        let mut lyrics = crate::tools::opt_str_arg(&args, "lyrics")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -932,9 +953,7 @@ impl Tool for GenerateMusicTool {
             lyrics = String::new();
         }
 
-        let requested = args
-            .get("path")
-            .and_then(Value::as_str)
+        let requested = crate::tools::opt_str_arg(&args, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (dest, display) = match requested {
@@ -965,9 +984,7 @@ impl Tool for GenerateMusicTool {
                  another name, or delete it first"
             )));
         }
-        let model = args
-            .get("model")
-            .and_then(Value::as_str)
+        let model = crate::tools::opt_str_arg(&args, "model")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -1021,6 +1038,12 @@ impl Tool for GenerateMusicTool {
     }
 }
 
+/// Register the generation tools when `[generation] comfyui` names a route.
+///
+/// A configured route with an unresolvable name is a `problems` entry — the runtime says so once
+/// rather than advertising a tool that cannot work. A missing template does **not** unregister the
+/// tool: the operator asked for generation, so the call fails naming the file, and `doctor`
+/// warns about it in advance.
 pub fn register(
     registry: &mut ToolRegistry,
     cfg: &Config,
@@ -1198,14 +1221,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("two different modes"), "{err}");
-        // `ref_image` alone is refused before the read, and names the template that would make it
-        // real: this build ships no reference-to-video variant, and saying so beats rendering with
-        // the fl2va weights and calling it the same thing.
+        // `ref_image` alone is refused before the read, and says the mode does not exist here:
+        // `VideoRequest` has a first and a last frame and no reference, so there is no template an
+        // operator could add — the old message promised one, which was a lie in a tool schema.
         let err = tool
             .call(json!({"prompt": "a gull", "ref_image": "missing.png"}))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("ref2v"), "{err}");
+        assert!(
+            err.to_string().contains("not supported in this build"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("ref2v"),
+            "the refusal must not promise a template that would not work: {err}"
+        );
     }
 
     #[test]
@@ -1488,5 +1518,111 @@ mod tests {
         let err = music_error(&tool, json!({"prompt": "synthwave", "format": "opus"}));
         assert!(err.contains("cannot save `opus`"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A style long enough to be cut, with the cut landing inside a multi-byte character: the old
+    /// `String::truncate(600)` panicked there, which on an unattended box is the process dying
+    /// mid-request. Every language this lane accepts puts such characters in the style.
+    #[test]
+    fn a_style_over_the_cap_is_cut_on_a_character_boundary_not_through_one() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        // 3-byte characters, so the byte at index 600 is the middle of one.
+        let prompt = "č".repeat(400);
+        let err = music_error(&tool, json!({ "prompt": prompt }));
+        // Reaching the dial is the pass: a panic would have unwound before this line.
+        assert!(
+            !err.contains("boundary") && !err.contains("panicked"),
+            "the style should have been cut cleanly, got: {err}"
+        );
+    }
+
+    /// The read roots include the inbox and the workspace, so the path may not be a picture at all:
+    /// the size is checked from metadata before the file is pulled into memory.
+    #[test]
+    fn an_oversized_first_frame_is_refused_before_it_is_read() {
+        let cfg = config_with("comfy");
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-stage-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("huge.png"), vec![0u8; 8192]).unwrap();
+
+        let mut video = cfg.generation.video.clone();
+        video.enabled = true;
+        let renderer = std::sync::Arc::new(
+            Renderer::new(
+                crate::comfy::GenerationRoute {
+                    route_name: "comfy".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    api_key: None,
+                    timeout: std::time::Duration::from_secs(2),
+                },
+                cfg.generation.image.clone(),
+                video,
+                cfg.generation.music.clone(),
+                dir.join("no-templates"),
+                None,
+                4096,
+            )
+            .expect("the renderer builds"),
+        );
+        let roots = ReadRoots::new(&dir, Vec::new());
+        let tool = GenerateVideoTool::new(renderer, dir.join("workspace"), roots);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let err = rt
+            .block_on(tool.call(json!({ "prompt": "a gull", "image": "huge.png" })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_bytes"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#1833`'s rule, applied to the optional fields: a wrong type is a refusal that names the
+    /// field, not a field treated as omitted with a render then run on defaults.
+    #[test]
+    fn a_wrongly_typed_optional_field_is_refused_instead_of_ignored() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        for (args, field) in [
+            (json!({ "prompt": "synthwave", "format": 123 }), "format"),
+            (json!({ "prompt": "synthwave", "quality": true }), "quality"),
+            (
+                json!({ "prompt": "synthwave", "language": ["cs"] }),
+                "language",
+            ),
+            (json!({ "prompt": "synthwave", "lyrics": 7 }), "lyrics"),
+            (json!({ "prompt": "synthwave", "path": 1 }), "path"),
+            (json!({ "prompt": "synthwave", "key": 5 }), "key"),
+        ] {
+            let err = music_error(&tool, args);
+            assert!(
+                err.contains(&format!("`{field}` must be a string")),
+                "for `{field}`: {err}"
+            );
+        }
+    }
+
+    /// `[generation.music] default_tags` was unreachable while `prompt` was mandatory: the key an
+    /// operator sets has to be the style of a bare call, and an empty one has to say so.
+    #[test]
+    fn a_bare_music_call_uses_the_configured_tags_or_says_the_key_is_empty() {
+        let mut cfg = config_with("comfy");
+        cfg.generation.music.default_tags = String::new();
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        let err = music_error(&tool, json!({}));
+        assert!(err.contains("default_tags"), "{err}");
+
+        cfg.generation.music.default_tags = "Czech, warm female vocal, synthpop".into();
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        let err = music_error(&tool, json!({}));
+        assert!(
+            !err.contains("default_tags"),
+            "with tags configured the call should reach the lane: {err}"
+        );
     }
 }

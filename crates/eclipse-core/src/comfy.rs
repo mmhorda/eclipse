@@ -437,14 +437,18 @@ impl Template {
                 save.insert("images".to_string(), tail.bypass_to.clone());
             }
         }
-        substitute(&mut graph, values);
-        if let Some(left) = first_placeholder(&graph) {
+        // The graph is checked *before* it is filled: a placeholder the template names but no value
+        // covers is the template's mistake and gets a sentence about that. Scanning after filling
+        // instead was wrong in the other direction — a prompt or a lyric containing `{{…}}` (a
+        // literal brace pair in someone's words) failed as if the template were broken.
+        if let Some(missing) = unfilled_placeholder(&graph, values) {
             return Err(format!(
-                "template `{}` still holds `{{{{{left}}}}}` after filling — `_meta.slots` has to \
-                 declare every input the graph parameterises",
+                "template `{}` uses `{{{{{missing}}}}}` and `_meta.slots` declares no such slot — \
+                 declare it, or drop it from the graph",
                 self.source
             ));
         }
+        substitute(&mut graph, values);
         Ok(graph)
     }
 
@@ -470,13 +474,14 @@ impl Template {
             ));
         };
         let mut saver = saver.clone();
-        substitute(&mut saver, values);
-        if let Some(left) = first_placeholder(&saver) {
+        if let Some(missing) = unfilled_placeholder(&saver, values) {
             return Err(format!(
-                "template `{}`: saver `{format}` still holds `{{{{{left}}}}}` after filling",
+                "template `{}`: saver `{format}` uses `{{{{{missing}}}}}` and the lane fills no \
+                 such value",
                 self.source
             ));
         }
+        substitute(&mut saver, values);
         let nodes = graph
             .as_object_mut()
             .ok_or_else(|| format!("template `{}` is not an object of nodes", self.source))?;
@@ -568,16 +573,63 @@ fn substitute(value: &mut Value, values: &BTreeMap<String, Value>) {
                     return;
                 }
             }
-            let mut out = text.clone();
-            for (name, replacement) in values {
-                let needle = format!("{{{{{name}}}}}");
-                if out.contains(&needle) {
-                    out = out.replace(&needle, &scalar_text(replacement));
-                }
-            }
-            *text = out;
+            *text = substitute_text(text, values);
         }
         _ => {}
+    }
+}
+
+/// One left-to-right pass over a template string.
+///
+/// It used to `replace` each name in turn over the whole string, which meant a *value* containing
+/// `{{another_slot}}` was expanded by a later iteration — a prompt with a literal brace pair could
+/// pull a checkpoint filename into itself. Here each token is looked up once and a replacement's
+/// text is never rescanned.
+fn substitute_text(text: &str, values: &BTreeMap<String, Value>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            // An unclosed `{{` is a template typo; leave it as written so it reads like one.
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        match values.get(name) {
+            Some(replacement) => out.push_str(&scalar_text(replacement)),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first placeholder in `value` that `values` cannot fill — the template's own mistake.
+fn unfilled_placeholder(value: &Value, values: &BTreeMap<String, Value>) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("{{") {
+                let after = &rest[start + 2..];
+                let end = after.find("}}")?;
+                let name = after[..end].trim();
+                if !name.is_empty() && !values.contains_key(name) {
+                    return Some(name.to_string());
+                }
+                rest = &after[end + 2..];
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| unfilled_placeholder(item, values)),
+        Value::Object(map) => map
+            .values()
+            .find_map(|inner| unfilled_placeholder(inner, values)),
+        _ => None,
     }
 }
 
@@ -586,21 +638,6 @@ fn whole_placeholder(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?;
     (!inner.contains(['{', '}'])).then_some(inner.trim())
-}
-
-/// The first `{{name}}` still in the document, for a sentence that names it.
-fn first_placeholder(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => {
-            let start = text.find("{{")?;
-            let rest = &text[start + 2..];
-            let end = rest.find("}}")?;
-            Some(rest[..end].trim().to_string())
-        }
-        Value::Array(items) => items.iter().find_map(first_placeholder),
-        Value::Object(map) => map.values().find_map(first_placeholder),
-        _ => None,
-    }
 }
 
 /// A fill value as text, for a placeholder embedded in a longer string.
@@ -664,7 +701,8 @@ impl RenderHook for CommandHook {
             .err()
             .map(|e| {
                 format!(
-                    "{e} — the render stands, but nothing was handed back; the next run may find                      the cards still held"
+                    "{e} — the render stands, but nothing was handed back; the next run may find \
+                     the cards still held"
                 )
             })
     }
@@ -945,6 +983,25 @@ impl Renderer {
             insert_str(&mut values, "clip", &self.image.clip);
             insert_str(&mut values, "vae", &self.image.vae);
             insert_str(&mut values, "upscale_model", &self.image.upscale_model);
+            // The same contract the video and music lanes keep: a template that declares a slot
+            // this lane cannot fill is refused here, before the card. Without it an image template
+            // asking for `negative_prompt` reached the queue and failed as an unfilled placeholder,
+            // which blamed `_meta.slots` for something it had declared.
+            let unknown: Vec<&str> = template
+                .slots
+                .keys()
+                .filter(|name| !values.contains_key(*name))
+                .map(String::as_str)
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "template `{}` declares {} the image lane cannot fill ({}); this build fills {}",
+                    model,
+                    if unknown.len() == 1 { "a slot" } else { "slots" },
+                    unknown.join(", "),
+                    values.keys().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
             // Only the slots the template declares reach the graph; an undeclared one is dropped
             // here and would otherwise be a leftover `{{…}}`, which `fill` refuses by name.
             let declared: BTreeMap<String, Value> = values
@@ -978,12 +1035,23 @@ impl Renderer {
             (None, _) => None,
         };
         drop(guard);
-        result.map(|mut rendered| {
-            if let Some(warning) = warning {
-                rendered.warnings.push(warning);
+        match result {
+            Ok(mut rendered) => {
+                if let Some(warning) = warning {
+                    rendered.warnings.push(warning);
+                }
+                Ok(rendered)
             }
-            rendered
-        })
+            // A failed hand-back on a failed render used to be dropped with the `warnings` field:
+            // the caller heard only the render error and nothing about the resident model still
+            // being away from its cards.
+            Err(e) => Err(match warning {
+                Some(warning) => {
+                    format!("{e} — and the hand-back after it did not finish: {warning}")
+                }
+                None => e,
+            }),
+        }
     }
 
     /// Render one clip (`#1851`). The graph comes from the template the mode names; nothing about H3
@@ -1018,52 +1086,54 @@ impl Renderer {
             (self.video.height / 2).max(32),
         );
         let bucket = Bucket { native, final_dims };
-        let graph = {
-            let template = Template::load(&self.template_dir, "video", &stem)?;
-            let mut values: BTreeMap<String, Value> = BTreeMap::new();
-            insert_str(&mut values, "prompt", &request.prompt);
-            insert_num(&mut values, "seed", request.seed);
-            // The refine pass must not reuse pass 1's noise.
-            insert_num(&mut values, "refine_seed", request.seed.wrapping_add(1));
-            insert_num(&mut values, "width", native.0);
-            insert_num(&mut values, "height", native.1);
-            insert_num(&mut values, "final_width", final_dims.0);
-            insert_num(&mut values, "final_height", final_dims.1);
-            insert_num(&mut values, "frames", frames);
-            insert_num(&mut values, "fps", self.video.fps);
-            insert_str(&mut values, "unet", &self.video.unet_fl2v);
-            insert_str(&mut values, "clip", &self.video.clip);
-            insert_str(&mut values, "vae_video", &self.video.vae_video);
-            insert_str(&mut values, "vae_audio", &self.video.vae_audio);
-            if let Some(frame) = &request.first_frame {
-                insert_str(&mut values, "first_frame", frame);
-            }
-            if let Some(frame) = &request.last_frame {
-                insert_str(&mut values, "last_frame", frame);
-            }
-            // A template that declares a slot this lane cannot fill is refused at load, so a
-            // variant asking for `unet_ref2v` fails loudly instead of rendering with H3's fl2va.
-            let unknown: Vec<&str> = template
-                .slots
-                .keys()
-                .filter(|name| !values.contains_key(*name))
-                .map(String::as_str)
-                .collect();
-            if !unknown.is_empty() {
-                return Err(format!(
-                    "template `{stem}` declares {} the video lane cannot fill ({}); this build                      fills {}",
+        let graph =
+            {
+                let template = Template::load(&self.template_dir, "video", &stem)?;
+                let mut values: BTreeMap<String, Value> = BTreeMap::new();
+                insert_str(&mut values, "prompt", &request.prompt);
+                insert_num(&mut values, "seed", request.seed);
+                // The refine pass must not reuse pass 1's noise.
+                insert_num(&mut values, "refine_seed", request.seed.wrapping_add(1));
+                insert_num(&mut values, "width", native.0);
+                insert_num(&mut values, "height", native.1);
+                insert_num(&mut values, "final_width", final_dims.0);
+                insert_num(&mut values, "final_height", final_dims.1);
+                insert_num(&mut values, "frames", frames);
+                insert_num(&mut values, "fps", self.video.fps);
+                insert_str(&mut values, "unet", &self.video.unet_fl2v);
+                insert_str(&mut values, "clip", &self.video.clip);
+                insert_str(&mut values, "vae_video", &self.video.vae_video);
+                insert_str(&mut values, "vae_audio", &self.video.vae_audio);
+                if let Some(frame) = &request.first_frame {
+                    insert_str(&mut values, "first_frame", frame);
+                }
+                if let Some(frame) = &request.last_frame {
+                    insert_str(&mut values, "last_frame", frame);
+                }
+                // A template that declares a slot this lane cannot fill is refused at load, so a
+                // variant asking for `unet_ref2v` fails loudly instead of rendering with H3's fl2va.
+                let unknown: Vec<&str> = template
+                    .slots
+                    .keys()
+                    .filter(|name| !values.contains_key(*name))
+                    .map(String::as_str)
+                    .collect();
+                if !unknown.is_empty() {
+                    return Err(format!(
+                    "template `{stem}` declares {} the video lane cannot fill ({}); this build \
+                     fills {}",
                     if unknown.len() == 1 { "a slot" } else { "slots" },
                     unknown.join(", "),
                     values.keys().cloned().collect::<Vec<_>>().join(", ")
                 ));
-            }
-            let declared: BTreeMap<String, Value> = values
-                .into_iter()
-                .filter(|(name, _)| template.slots.contains_key(name))
-                .collect();
-            let graph = template.fill(&declared, false)?;
-            attach_save_marker(graph, &template.save_node)
-        };
+                }
+                let declared: BTreeMap<String, Value> = values
+                    .into_iter()
+                    .filter(|(name, _)| template.slots.contains_key(name))
+                    .collect();
+                let graph = template.fill(&declared, false)?;
+                attach_save_marker(graph, &template.save_node)
+            };
 
         let guard = RENDER_LOCK.try_lock().map_err(|_| {
             "a generation job is already running in this process — wait for it to finish"
@@ -1083,12 +1153,20 @@ impl Renderer {
             None => None,
         };
         drop(guard);
-        result.map(|mut rendered| {
-            if let Some(warning) = warning {
-                rendered.warnings.push(warning);
+        match result {
+            Ok(mut rendered) => {
+                if let Some(warning) = warning {
+                    rendered.warnings.push(warning);
+                }
+                Ok(rendered)
             }
-            rendered
-        })
+            Err(e) => Err(match warning {
+                Some(warning) => {
+                    format!("{e} — and the hand-back after it did not finish: {warning}")
+                }
+                None => e,
+            }),
+        }
     }
 
     /// `#1852`: render one song. Everything is clamped and the saver chosen before the queue, so a
@@ -1180,12 +1258,20 @@ impl Renderer {
             None => None,
         };
         drop(guard);
-        result.map(|mut rendered| {
-            if let Some(warning) = warning {
-                rendered.warnings.push(warning);
+        match result {
+            Ok(mut rendered) => {
+                if let Some(warning) = warning {
+                    rendered.warnings.push(warning);
+                }
+                Ok(rendered)
             }
-            rendered
-        })
+            Err(e) => Err(match warning {
+                Some(warning) => {
+                    format!("{e} — and the hand-back after it did not finish: {warning}")
+                }
+                None => e,
+            }),
+        }
     }
 
     /// `POST /upload/image`: put one conditioning frame where the graph can name it.
@@ -1243,6 +1329,13 @@ impl Renderer {
         started: SystemTime,
         timeout: Duration,
     ) -> Result<Rendered, String> {
+        // The marker says which node is the artifact; it has to be read *before* the graph is
+        // stripped, or `collect` falls back to guessing and takes whichever `Save*` node sorts
+        // first — a preview node with a lower id would win.
+        let save = graph
+            .get("@save")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let graph = strip_marker(graph);
         let prompt_id = self.submit(&graph).await?;
         let entry = match self.wait_for(&prompt_id, timeout).await {
@@ -1253,7 +1346,7 @@ impl Renderer {
                 return Err(e);
             }
         };
-        let (filename, bytes) = self.collect(&entry, started).await?;
+        let (filename, bytes) = self.collect(&entry, started, save.as_deref()).await?;
         Ok(Rendered {
             bytes,
             prompt_id,
@@ -1401,24 +1494,37 @@ impl Renderer {
         &self,
         entry: &Value,
         started: SystemTime,
+        save_node: Option<&str>,
     ) -> Result<(String, Vec<u8>), String> {
         let outputs = entry
             .get("outputs")
             .and_then(Value::as_object)
             .ok_or_else(|| "the finished render carries no `outputs`".to_string())?;
+        // The template's own save node wins; the shape scan is the fallback for a template that
+        // named none. Without the preference, the first `Save*` node in id order won — and a
+        // `PreviewImage` or a `SaveLatent` with a lower id would have been collected instead.
+        let preferred = save_node.and_then(|id| outputs.get(id));
+        let nodes: Vec<&Value> = match preferred {
+            Some(node) => vec![node],
+            None => outputs.values().collect(),
+        };
         let mut found: Option<(String, String, String)> = None;
-        for node in outputs.values() {
+        for node in nodes {
             // `#1851`: `SaveVideo` and `VHS_VideoCombine` name their artifacts under their own
             // keys (`images`/`gifs`/`video`), so the search is by shape — an array of objects
-            // carrying a `filename` — rather than by the picture lane's key.
+            // carrying a non-empty `filename` — rather than by the picture lane's key.
             let saved = node
                 .as_object()
                 .into_iter()
                 .flatten()
                 .find_map(|(_, value)| {
-                    value
-                        .as_array()
-                        .filter(|items| items.iter().any(|item| item.get("filename").is_some()))
+                    value.as_array().filter(|items| {
+                        items.iter().any(|item| {
+                            item.get("filename")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| !name.is_empty())
+                        })
+                    })
                 });
             let Some(images) = saved else {
                 continue;
@@ -1649,8 +1755,13 @@ fn read_host_output(
     if !path.starts_with(dir) {
         return None;
     }
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+    // A symlink inside the output directory is not an artifact: `metadata` follows it, so a link to
+    // a large host file outside `dir` passed the lexical `starts_with` check and was read.
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if meta.len() == 0 || meta.len() as usize > max_bytes {
         return None;
     }
     let modified = meta.modified().ok()?;
@@ -2033,6 +2144,136 @@ mod tests {
     /// `RENDER_LOCK` is process-wide on purpose, so two render tests in one binary have to take
     /// turns — cargo runs them on separate threads of the same process.
     static TEST_SERIAL: Mutex<()> = Mutex::const_new(());
+    /// A slot's value is text, never a template: a prompt or a lyric holding `{{seed}}` used to be
+    /// expanded by the sequential replace (pulling another slot's value into the words) and then
+    /// failed the after-the-fact scan as if the template were broken.
+    #[test]
+    fn a_slot_value_that_contains_a_placeholder_is_written_literally() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-literal-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        let template = Template::parse(
+            "image",
+            "probe",
+            r#"{
+                "_meta": {"slots": {"prompt": "string", "seed": "integer"}},
+                "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+                "2": {"class_type": "KSampler", "inputs": {"seed": "{{seed}}"}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}}
+            }"#,
+            "<inline>",
+        )
+        .expect("parses");
+        let mut values = BTreeMap::new();
+        insert_str(&mut values, "prompt", "a gull saying {{seed}}");
+        insert_num(&mut values, "seed", 7u64);
+        let graph = template.fill(&values, false).expect("fills");
+        assert_eq!(
+            graph["1"]["inputs"]["value"],
+            serde_json::json!("a gull saying {{seed}}")
+        );
+        assert_eq!(graph["2"]["inputs"]["seed"], serde_json::json!(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The template's own mistake still gets its own sentence, and it names the slot.
+    #[test]
+    fn a_placeholder_the_template_never_declared_is_named_before_filling() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-undeclared-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        let template = Template::parse(
+            "image",
+            "probe",
+            r#"{
+                "_meta": {"slots": {"prompt": "string"}},
+                "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+                "2": {"class_type": "KSampler", "inputs": {"seed": "{{seed}}"}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}}
+            }"#,
+            "<inline>",
+        )
+        .expect("parses");
+        let mut values = BTreeMap::new();
+        insert_str(&mut values, "prompt", "a gull");
+        let err = template.fill(&values, false).unwrap_err();
+        assert!(err.contains("{{seed}}"), "{err}");
+        assert!(err.contains("_meta.slots"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The artifact is the node the template called its save node, not the lowest `Save*` id: a
+    /// preview node sorting first used to be collected instead of the picture.
+    #[tokio::test]
+    async fn the_artifact_is_the_node_the_template_named_not_the_lowest_save_id() {
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-collect-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("preview.png"), b"PREVIEW").unwrap();
+        std::fs::write(dir.join("artifact.png"), b"ARTIFACT").unwrap();
+        let renderer = Renderer::new(
+            GenerationRoute {
+                route_name: "comfy".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            },
+            crate::config::ImageGenerationConfig::default(),
+            crate::config::VideoGenerationConfig::default(),
+            crate::config::MusicGenerationConfig::default(),
+            dir.clone(),
+            Some(dir.clone()),
+            1 << 20,
+        )
+        .expect("the renderer builds");
+        let entry = serde_json::json!({
+            "outputs": {
+                "10": {"images": [{"filename": "preview.png", "subfolder": "", "type": "output"}]},
+                "99": {"images": [{"filename": "artifact.png", "subfolder": "", "type": "output"}]}
+            }
+        });
+        let (name, bytes) = renderer
+            .collect(&entry, std::time::SystemTime::UNIX_EPOCH, Some("99"))
+            .await
+            .expect("collected");
+        assert_eq!(name, "artifact.png");
+        assert_eq!(bytes, b"ARTIFACT");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink in the output directory is not an artifact, even when it points at a file the
+    /// reader can open: `metadata` follows it and the lexical prefix check does not see where it goes.
+    #[test]
+    fn a_symlink_in_the_output_directory_is_not_an_artifact() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-symlink-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "eclipse-outside-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&outside, b"SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link.png")).unwrap();
+        let read = read_host_output(
+            &dir,
+            "",
+            "link.png",
+            std::time::SystemTime::UNIX_EPOCH,
+            1 << 20,
+        );
+        assert!(read.is_none(), "the symlink was followed");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn script(dir: &Path, name: &str, body: &str) -> Vec<String> {
         let path = dir.join(name);

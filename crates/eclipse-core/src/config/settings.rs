@@ -286,9 +286,14 @@ fn absent_default(section: &str, key: &str) -> Option<toml::Value> {
 }
 
 /// A TOML value as one line: strings quoted and escaped, everything else as TOML writes it.
+///
+/// `toml`'s own `Display` writes a string that holds a newline as a `"""` block, and a block is not
+/// line-parseable — this file's own readers (`place_line`, `toml_value`, `shape_keys`) treat a
+/// `[Chorus]` line as a table header. `toml_string` is the one escaped spelling, so every writer
+/// goes through it.
 fn render(value: &toml::Value) -> String {
     match value {
-        toml::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+        toml::Value::String(s) => super::toml_string(s),
         other => other.to_string(),
     }
 }
@@ -583,6 +588,17 @@ pub fn set_in_text(
             )
         })?;
     }
+    // `[generation]` and its lane tables are checked at load too — a `max_bytes` of zero, a clip
+    // longer than the model renders, an `H major` key. Without this arm `config set` wrote a file
+    // that every later `Config::load` refused.
+    if setting.section == "generation" || setting.section.starts_with("generation.") {
+        checked.generation.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -797,7 +813,6 @@ pub fn about(path: &str) -> &'static str {
         ("generation.template_dir", "Directory holding the workflow templates (<lane>/<model>.json); empty = <config dir>/generation-templates"),
         ("generation.output_dir", "Host path of ComfyUI's output directory when it is a bind mount; empty = always fetch through /view"),
         ("generation.image.model", "Template stem under <template_dir>/image that defines the graph; a new model is a new file"),
-        ("generation.image.aspect_buckets", "Bucket name -> \"WxH->WxH\": sampled natively, then upscaled and cropped to; the template's own buckets are the fallback"),
         ("generation.image.steps", "Sampler steps handed to the template's sampler node"),
         ("generation.image.cfg_scale", "Classifier-free guidance scale handed to the template's sampler node"),
         ("generation.image.sampler", "Sampler name, passed to ComfyUI as-is; must be one the server offers"),
@@ -1029,8 +1044,8 @@ pub fn section_about(section: &str) -> Option<&'static str> {
              `format` picks the saver.",
         ),
         "generation" => Some(
-            "Native image generation over a local ComfyUI: the route, the cloud egress gate, the \
-             artifact ceiling and the template directory; an empty `comfyui` adds no tool.",
+            "Native media generation over a local ComfyUI — pictures, clips and songs. Holds the \
+             route, the cloud egress gate, the byte ceiling, the template and output directories.",
         ),
         _ => None,
     }
@@ -1114,6 +1129,9 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "memory.backend" => &["file", "hindsight"],
         "memory.bank_retain" => &["off", "settled"],
         "vision.mode" => &["native", "text", "auto"],
+        // The music lane's saver choice: three words, and a form that offered free text for a key
+        // that accepts only these three is the `#424` trap again.
+        "generation.music.format" => &["flac", "mp3", "opus"],
         // `smart` shipped in #340 and was missing here, so the dashboard's select could not offer
         // the mode the build supports (#546).
         "agent.verify_gate" => &["off", "warn", "block"],
@@ -1207,7 +1225,7 @@ pub fn unset_in_text(text: &str, path: &str) -> std::result::Result<String, Stri
 /// started `config check` — the table that *does* read a key of that name.
 fn unknown_setting(schema: &Config, path: &str) -> String {
     let path = path.trim();
-    let (section, key) = path.split_once('.').unwrap_or(("", path));
+    let (section, key) = path.rsplit_once('.').unwrap_or(("", path));
     let settings = schema.settings();
     // The shallowest match wins: `model` is `provider.model`, not `generation.image.model`
     // (`#1854`), because a nested table is the less obvious place for a key that also exists flat.

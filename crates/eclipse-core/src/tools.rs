@@ -1509,6 +1509,24 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
     }
 }
 
+/// An optional string argument: absent or `null` is `Ok(None)`, a wrong type is still refused.
+///
+/// The optional fields of the generation tools used to read `.and_then(Value::as_str)`, so a model
+/// that sent `"format": 123` or `"image": ["a.png"]` had the field silently treated as omitted —
+/// and a four-minute render, or a ninety-minute one, ran on defaults instead of hearing about the
+/// mistake. `str_arg`'s refusal is the right shape for an optional field too.
+pub(crate) fn opt_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`{key}` must be a string, not {} — got {}",
+            json_kind(other),
+            clip_value(other)
+        ))),
+    }
+}
+
 /// A JSON value's kind, spelled for a sentence (`#1833`).
 fn json_kind(value: &Value) -> &'static str {
     match value {

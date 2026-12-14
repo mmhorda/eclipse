@@ -4286,9 +4286,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   outside it is refused **before** anything is queued. The canvas is config, not an argument:
   `width`/`height`/`fps` in `[generation.video]`, default 1344x768 at 24 fps. Modes are exclusive:
   no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
-  clip is the motion between them, `ref_image` = reference-to-video. Two modes at once is a
-  refusal, not a quiet pick, and reference-to-video needs a `<model>-ref2v` template this build
-  does not ship — the error names the file to add.
+  clip is the motion between them. Two modes at once is a refusal, not a quiet pick. There is no
+  reference-to-video in this build: the request carries a first frame and a last frame and nothing
+  else, so `ref_image` is refused saying exactly that — no template would make it work.
 
   One clip renders at a time (the same process-wide lock as pictures: a second H3 render OOMs the
   first). H3 is joint audio **+ video**, so the clip carries sound it invented unless you say what
@@ -4307,12 +4307,15 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   never asked for music should not gain a tool that can take it.
 
   ```
-  generate_music(prompt, lyrics?, bpm?, key?, language?, duration_s?, format?, quality?, seed?, model?, path?)
+  generate_music(prompt?, lyrics?, bpm?, key?, language?, duration_s?, format?, quality?, seed?, model?, path?)
   ```
 
   `prompt` is the style, in the order the model actually reads: language first, then genre, vocal
-  character, tempo, instruments (`Czech, warm female vocal, synthpop, 100 BPM, analog synths`). BPM,
-  key and language are *written into that string* — YuE 2 has no separate inputs for them — and
+  character, tempo, instruments (`Czech, warm female vocal, synthpop, 100 BPM, analog synths`). Leave
+  it out and the call uses `[generation.music] default_tags` — with both empty the call is refused
+  rather than rendering something nobody asked for. `language` and `quality` default to the same
+  table's keys, so a configured install answers the same way whether or not the caller repeats it.
+  BPM, key and language are *written into that string* — YuE 2 has no separate inputs for them — and
   `bpm` outside 30..300 or `duration_s` above the smaller of 300 and `duration_cap_s` is refused
   before anything is queued. `duration_s` is a **cap**: the model stops when the song is done, so a
   210 s ask often returns a 90 s song. `lyrics` are section-tagged (`[Verse 1]`, `[Chorus]`);

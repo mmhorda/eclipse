@@ -2962,10 +2962,14 @@ impl Default for MusicGenerationConfig {
 
 impl MusicGenerationConfig {
     /// The length cap a call gets: its own ask, clamped by the config's cap and the model's own
-    /// ceiling. A `0` asks for the config default rather than a zero-second song.
+    /// ceiling. `None` — and an explicit `0`, which no caller means as a zero-second song — asks
+    /// for the config's cap.
     pub fn clamp_seconds(&self, asked: Option<u32>) -> u32 {
         let cap = self.duration_cap_s.clamp(1, MAX_MUSIC_SECONDS);
-        asked.unwrap_or(cap).clamp(1, cap)
+        asked
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(cap)
+            .clamp(1, cap)
     }
 
     /// Tempo in the model's own range.
@@ -3044,7 +3048,7 @@ impl MusicGenerationConfig {
 /// Box-generic on purpose: the thing sharing the cards is a container on one machine, an API on
 /// another, a unit on a third. An argv pair is the honest abstraction, and both empty = off, so an
 /// install with no shared card never has a render stop a model behind the operator's back.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GenerationGpuConfig {
     /// argv run before a render, without a shell. Empty = no eviction.
@@ -3053,6 +3057,19 @@ pub struct GenerationGpuConfig {
     pub post_render: Vec<String>,
     /// Deadline for one hook command; Eclipse kills the hook's process group after it.
     pub timeout_secs: u64,
+}
+
+impl Default for GenerationGpuConfig {
+    /// The timeout is the shipped default, not zero: a file that sets `pre_render` alone takes
+    /// every other field from here, and `validate` refuses `timeout_secs = 0` on a configured hook
+    /// — so a derived `Default` made that config unloadable.
+    fn default() -> Self {
+        Self {
+            pre_render: Vec::new(),
+            post_render: Vec::new(),
+            timeout_secs: DEFAULT_GPU_HOOK_TIMEOUT_SECS,
+        }
+    }
 }
 
 impl GenerationGpuConfig {
@@ -3068,13 +3085,15 @@ impl GenerationGpuConfig {
         ] {
             if argv.iter().any(|part| part.is_empty()) {
                 return Err(Error::Config(format!(
-                    "generation.gpu.{key}: an empty argument names no program; write the argv, e.g.                      [\"python3\", \"/path/pool_llm.py\", \"evict\"]"
+                    "generation.gpu.{key}: an empty argument names no program; write the argv, \
+                     e.g. [\"python3\", \"/path/pool_llm.py\", \"evict\"]"
                 )));
             }
         }
         if self.is_configured() && self.timeout_secs == 0 {
             return Err(Error::Config(
-                "generation.gpu.timeout_secs: 0 would kill every hook immediately; use at least 1                  (default 300)"
+                "generation.gpu.timeout_secs: 0 would kill every hook immediately; use at least 1 \
+                 (default 300)"
                     .into(),
             ));
         }
@@ -3496,7 +3515,12 @@ impl Config {
     /// things, and the second one is a chat route. Filtering here, rather than in a front-end,
     /// is what keeps the dashboard picker and `/model` from disagreeing.
     fn media_only_route(&self, name: &str) -> bool {
-        if self.audio.transcribe.trim() != name && self.audio.speak.trim() != name {
+        // A ComfyUI route is media-only for the same reason the audio lanes are: it answers
+        // `/prompt`, not `/chat/completions`, so offering it in `/model` is a broken picker entry.
+        if self.audio.transcribe.trim() != name
+            && self.audio.speak.trim() != name
+            && self.generation.comfyui.trim() != name
+        {
             return false;
         }
         let others = [
@@ -3544,7 +3568,12 @@ impl Config {
                 self.audio.transcribe.trim()
             },
         ];
-        roles.contains(&name) || self.audio.speak.trim() == name
+        roles.contains(&name)
+            || self.audio.speak.trim() == name
+            // `[generation] comfyui` is a routing role by the same rule (`#1850`): a ComfyUI
+            // server declared as a route and named only here is not a chat route, and doctor
+            // telling the operator to add it to `fallback` would send turns to a render server.
+            || self.generation.comfyui.trim() == name
     }
 
     /// The routes that exist, for a sentence that has to name them.
@@ -4627,7 +4656,7 @@ fn shipped_text(spelling: &str) -> String {
 /// is not line-parseable: the lyrics this build ships contain `[Chorus]`, which every reader that
 /// walks a config file by lines — the migration's key map, the shape fixture — reads as a table
 /// header. Escaping keeps one setting on one line, which is what those readers assume.
-fn toml_string(s: &str) -> String {
+pub(super) fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -4637,7 +4666,7 @@ fn toml_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\x7f' => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -7945,6 +7974,25 @@ timeout_secs = 900
             .unwrap()
             .cli;
         assert_eq!(c.approval_timeout(), None, "0 is no ceiling, not a no");
+    }
+
+    /// A `[generation.gpu]` table that sets only the hook pair takes its timeout from the shipped
+    /// default. A derived `Default` left it at 0, which `validate` refuses — so the file loaded
+    /// fine as written by hand and then refused to load at all once the key existed.
+    #[test]
+    fn a_gpu_hook_table_without_a_timeout_loads_with_the_shipped_default() {
+        let cfg = Config::from_toml_str(
+            "[generation.gpu]\npre_render = [\"true\"]\npost_render = [\"true\"]\n",
+        )
+        .expect("a hook pair with no timeout has to load");
+        assert_eq!(
+            cfg.generation.gpu.timeout_secs, DEFAULT_GPU_HOOK_TIMEOUT_SECS,
+            "the shipped default is what a file that omits the key gets"
+        );
+        assert_eq!(
+            GenerationGpuConfig::default().timeout_secs,
+            DEFAULT_GPU_HOOK_TIMEOUT_SECS
+        );
     }
 
     #[test]
