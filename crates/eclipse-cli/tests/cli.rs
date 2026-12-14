@@ -9825,3 +9825,102 @@ fn the_opening_pane_starts_no_second_registry() {
         text.contains("counting")
     );
 }
+
+/// `#1868`, `#1869`: the graphs are files, and the copies compiled in are the fallback — which is
+/// easy to say and invisible from the outside. The verb resolves each lane the way the loader
+/// will, `--export` writes the shipped ones out, and neither can quietly overwrite an edit.
+#[test]
+fn generation_templates_resolves_each_lane_and_exports_what_ships() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+
+    // A fresh home has no template directory at all: every graph is the compiled-in copy.
+    let text = stdout(&run(home.path(), &["generation", "templates"]));
+    assert!(
+        text.contains("absent: every lane is using the graph compiled into this binary"),
+        "{text}"
+    );
+    for name in [
+        "qwen-image-2.1",
+        "qwen-image-2.1-edit",
+        "minimax-h3-ref2v",
+        "yue2",
+    ] {
+        assert!(text.contains(name), "{name} missing:\n{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.contains(name) && l.contains("built in")),
+            "{name} is not marked built in:\n{text}"
+        );
+    }
+    assert!(text.contains("built in"), "{text}");
+
+    // `--export` writes them, byte for byte what the tree ships.
+    let out = run(home.path(), &["generation", "templates", "--export"]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = home.path().join(".eclipse/generation-templates");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("video/minimax-h3-ref2v.json")).unwrap(),
+        include_str!("../../eclipse-core/templates/generation/video/minimax-h3-ref2v.json")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("image/qwen-image-2.1-edit.json")).unwrap(),
+        include_str!("../../eclipse-core/templates/generation/image/qwen-image-2.1-edit.json")
+    );
+
+    // Resolved again, every graph is now a file — and the fallback is not consulted.
+    let text = stdout(&run(home.path(), &["generation", "templates"]));
+    assert!(text.contains("exists"), "{text}");
+    for name in [
+        "qwen-image-2.1",
+        "qwen-image-2.1-edit",
+        "minimax-h3-ref2v",
+        "yue2",
+    ] {
+        assert!(
+            text.lines().any(|l| l.contains(name) && l.contains("file")),
+            "{name} is not a file after export:\n{text}"
+        );
+    }
+
+    // A second export keeps the files: one of them may be the graph being edited.
+    let second = stdout(&run(home.path(), &["generation", "templates", "--export"]));
+    assert!(second.contains("kept"), "{second}");
+    // Unless it is asked to replace them.
+    let forced = stdout(&run(
+        home.path(),
+        &["generation", "templates", "--export", "--force"],
+    ));
+    assert!(forced.contains("wrote"), "{forced}");
+
+    // An edit survives a resolve, and `--dir` moves both the report and the writing.
+    let elsewhere = home.path().join("graphs");
+    assert!(run(
+        home.path(),
+        &[
+            "generation",
+            "templates",
+            "--export",
+            "--dir",
+            elsewhere.to_str().unwrap()
+        ]
+    )
+    .status
+    .success());
+    std::fs::write(elsewhere.join("image/qwen-image-2.1.json"), "{}").unwrap();
+    let text = stdout(&run(
+        home.path(),
+        &[
+            "generation",
+            "templates",
+            "--dir",
+            elsewhere.to_str().unwrap(),
+        ],
+    ));
+    assert!(text.contains(&elsewhere.display().to_string()), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("qwen-image-2.1 ") && l.contains("file")),
+        "{text}"
+    );
+}

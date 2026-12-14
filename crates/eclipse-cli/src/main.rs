@@ -8,6 +8,7 @@ mod docs_cli;
 mod farewell;
 mod gateway_cli;
 mod gateway_view;
+mod generation_cli;
 mod loops_cli;
 mod markdown;
 mod plugins_cli;
@@ -207,6 +208,14 @@ enum Cmd {
     Flares {
         #[command(subcommand)]
         action: FlaresCmd,
+    },
+    /// The generation lanes: which graph each one runs, and where that graph comes from
+    #[command(after_help = "EXAMPLES:\n  \
+        eclipse generation templates\n  \
+        eclipse generation templates --export   # write the shipped graphs out to be edited")]
+    Generation {
+        #[command(subcommand)]
+        action: GenerationCmd,
     },
     /// Inspect plugins: what is installed, what is enabled, what failed to load
     Plugins {
@@ -516,6 +525,23 @@ enum ToolsCmd {
     },
     /// One JSON Schema document describing every tool call this configuration allows
     Schema,
+}
+
+#[derive(Subcommand)]
+enum GenerationCmd {
+    /// Which graph each lane would run, and whether it is a file or the copy shipped in the binary
+    Templates {
+        /// Write the graphs shipped in this binary into the template directory, so they can be
+        /// edited; a file already there is kept
+        #[arg(long)]
+        export: bool,
+        /// With --export: replace files that are already there
+        #[arg(long, requires = "export")]
+        force: bool,
+        /// Write there instead of `[generation] template_dir`
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4527,6 +4553,31 @@ async fn real_main() -> Result<()> {
             GatewayCmd::Stop => gateway_cli::stop(&style)?,
             GatewayCmd::Uninstall => gateway_cli::uninstall(&style)?,
             GatewayCmd::Status => gateway_cli::status(&style)?,
+        },
+        Some(Cmd::Generation { action }) => match action {
+            GenerationCmd::Templates { export, force, dir } => {
+                let cfg = load_config(&cli)?;
+                let target = dir
+                    .clone()
+                    .unwrap_or_else(|| cfg.generation_template_dir(&process_env));
+                if *export {
+                    for line in
+                        generation_cli::export(&target, *force).map_err(anyhow::Error::msg)?
+                    {
+                        println!("{line}");
+                    }
+                    println!(
+                        "{} the shipped graphs are now in {}: edit one and it wins",
+                        style.dim("eclipse:"),
+                        target.display()
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        generation_cli::listing(&cfg, &process_env, dir.as_deref())
+                    );
+                }
+            }
         },
         Some(Cmd::Profiles { action }) => match action {
             ProfilesCmd::List => {

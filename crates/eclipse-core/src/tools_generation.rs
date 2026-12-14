@@ -17,10 +17,93 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Read one picture argument through the read roots (`#1851`, `#1868`): the path is confined, the
+/// size is checked from `metadata` *before* the read (the read roots include the inbox and the
+/// workspace, so the file is not necessarily a picture — a mistaken multi-gigabyte path used to be
+/// pulled into memory whole), and the bytes come back with the path so a caller can look at them
+/// before spending an upload.
+async fn read_picture(
+    renderer: &Renderer,
+    roots: &crate::tools::ReadRoots,
+    args: &Value,
+    key: &str,
+) -> Result<Option<(PathBuf, Vec<u8>)>, ToolError> {
+    let Some(raw) = crate::tools::opt_str_arg(args, key)?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = crate::tools::confine_read(roots.as_slice(), raw)
+        .map_err(|e| ToolError::Failed(format!("`{key}`: {e}")))?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+        ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(ToolError::Failed(format!(
+            "`{key}` at `{}` is not a file",
+            path.display()
+        )));
+    }
+    if meta.len() > renderer.max_bytes as u64 {
+        return Err(ToolError::Failed(format!(
+            "`{key}` is {} bytes, over the {}-byte `[generation] max_bytes` ceiling — pass a \
+             picture, not the file you meant",
+            meta.len(),
+            renderer.max_bytes
+        )));
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|e| {
+        ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
+    })?;
+    Ok(Some((path, bytes)))
+}
+
+/// Stage one picture on the server and answer the name it is stored under. The server keeps the
+/// name, so it has to be a safe one: the tool's own prefix and a random suffix, never the caller's
+/// string.
+async fn upload_picture(
+    renderer: &Renderer,
+    path: &Path,
+    bytes: &[u8],
+    key: &str,
+) -> Result<String, ToolError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .unwrap_or_else(|| "png".to_string());
+    let name = format!(
+        "eclipse-{key}-{}.{ext}",
+        crate::token::random_hex(6).unwrap_or_else(|_| "000000".into())
+    );
+    renderer
+        .upload_image(bytes.to_vec(), &name)
+        .await
+        .map_err(ToolError::Failed)
+}
+
+/// Read and stage in one step, for a lane that has nothing to look at in the bytes.
+async fn stage_picture(
+    renderer: &Renderer,
+    roots: &crate::tools::ReadRoots,
+    args: &Value,
+    key: &str,
+) -> Result<Option<String>, ToolError> {
+    match read_picture(renderer, roots, args, key).await? {
+        Some((path, bytes)) => Ok(Some(upload_picture(renderer, &path, &bytes, key).await?)),
+        None => Ok(None),
+    }
+}
+
 /// The `generate_image` tool: one picture per call, written inside the workspace.
 pub struct GenerateImageTool {
     renderer: Arc<Renderer>,
     root: PathBuf,
+    /// `#1868`: the source picture of an edit is read through the same read roots as the video
+    /// lane's first frame — the workspace and the attachment inbox, and nothing else.
+    roots: crate::tools::ReadRoots,
     models: Vec<String>,
     aspects: Vec<String>,
 
@@ -30,13 +113,15 @@ pub struct GenerateImageTool {
 }
 
 impl GenerateImageTool {
-    pub fn new(renderer: Arc<Renderer>, root: PathBuf) -> Self {
+    pub fn new(renderer: Arc<Renderer>, root: PathBuf, roots: crate::tools::ReadRoots) -> Self {
         let models = crate::comfy::Template::models_in(&renderer.template_dir, "image");
         let aspects: Vec<String> = renderer.image.aspect_buckets.keys().cloned().collect();
         let description = format!(
-            "Generate a picture from a text prompt on the local ComfyUI (route `{}`). Writes a PNG \
-             inside the workspace and returns its path plus the `MEDIA:` line a chat surface \
-             draws. Renders take minutes, not seconds. Models: {}. Canvases: {}.",
+            "Generate a picture from a text prompt on the local ComfyUI (route `{}`), or edit an \
+             existing one by passing `image`. Writes a PNG inside the workspace and returns its \
+             path plus the `MEDIA:` line a chat surface draws. An edit keeps the source's own \
+             canvas and composition: describe the change, not the whole picture. Renders take \
+             minutes, not seconds. Models: {}. Canvases (text-to-image only): {}.",
             renderer.route.route_name,
             models.join(", "),
             aspects.join(", ")
@@ -44,6 +129,7 @@ impl GenerateImageTool {
         Self {
             renderer,
             root,
+            roots,
             models,
             aspects,
             hook: None,
@@ -82,6 +168,10 @@ impl Tool for GenerateImageTool {
             "seed": {
                 "type": "integer",
                 "description": "Optional seed; the same seed and prompt reproduce the same picture."
+            },
+            "image": {
+                "type": "string",
+                "description": "Optional path to a source picture (workspace or an attachment the install can read, PNG/JPEG/WebP). With it the call is an instruction edit of that picture; without it, text-to-image."
             },
             "path": {
                 "type": "string",
@@ -134,6 +224,10 @@ impl Tool for GenerateImageTool {
                 "`prompt` is required and cannot be empty".into(),
             ));
         }
+        // `#1868`: the two modes are decided by the arguments, before anything is read or dialled.
+        let wants_aspect = args.get("aspect").and_then(Value::as_str).is_some();
+        let wants_image =
+            crate::tools::opt_str_arg(&args, "image")?.is_some_and(|v| !v.trim().is_empty());
         let aspect = crate::tools::opt_str_arg(&args, "aspect")?
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -189,9 +283,47 @@ impl Tool for GenerateImageTool {
             )));
         }
 
+        // `#1868`: with a source picture the call is an edit, and an edit takes its canvas from
+        // that picture — a bucket would centre-crop the composition, so asking for both is a
+        // caller mistake rather than a preference to resolve silently. Both checks come before the
+        // upload: a refusal that has already pushed 20 MB to the server is not a refusal.
+        if wants_aspect && wants_image {
+            return Err(ToolError::InvalidArgs(format!(
+                "`aspect` and `image` are two different modes: an edit keeps the source picture's \
+                 canvas (`{aspect}` would crop it). Drop `aspect`."
+            )));
+        }
+        if !wants_image
+            && model
+                .as_deref()
+                .is_some_and(|name| name.ends_with(crate::comfy::EDIT_SUFFIX))
+        {
+            return Err(ToolError::InvalidArgs(
+                "`model` names an edit template and no `image` was given: an edit needs the \
+                 picture it edits"
+                    .into(),
+            ));
+        }
+        let mut request =
+            crate::comfy::ImageRequest::new(prompt, &aspect, seed).with_model(model.as_deref());
+        if let Some((path, bytes)) =
+            read_picture(&self.renderer, &self.roots, &args, "image").await?
+        {
+            // The canvas is read from the file, before the upload: a file that is not a picture is
+            // refused here rather than after 20 MB went over the wire.
+            let dims = crate::comfy::image_dims(&bytes).ok_or_else(|| {
+                ToolError::Failed(
+                    "`image` is not a PNG, JPEG or WebP this build can size — an edit needs the \
+                     source's canvas before it can build the graph"
+                        .to_string(),
+                )
+            })?;
+            let reference = upload_picture(&self.renderer, &path, &bytes, "image").await?;
+            request = request.with_reference(&reference, dims);
+        }
         let rendered = self
             .renderer
-            .render_image(prompt, &aspect, seed, model.as_deref(), self.hook.clone())
+            .render_image(&request, self.hook.clone())
             .await
             .map_err(ToolError::Failed)?;
 
@@ -258,8 +390,10 @@ impl GenerateVideoTool {
             "Render a short video clip on the local ComfyUI (MiniMax H3, joint audio+video). \
              {width}x{height} at {} fps; `duration_s` is 1..15 and a clip takes minutes — a long \
              one takes the better part of an hour. Optionally condition on a first frame \
-             (`image`), or a first and last frame (`image` + `last_image`). The file is written \
-             into the workspace and handed back as a MEDIA line.",
+             (`image`), a first and last frame (`image` + `last_image`), or keep a subject's \
+             identity from one reference picture (`ref_image`) — name it in the prompt as \
+             `<Picture 1>` and describe the shot. The file is written into the workspace and \
+             handed back as a MEDIA line.",
             renderer.video.fps
         );
         Self {
@@ -285,52 +419,7 @@ impl GenerateVideoTool {
     /// the workspace, so the file is not necessarily a picture — a mistaken multi-gigabyte path
     /// used to be pulled into memory whole and only then uploaded.
     async fn stage(&self, args: &Value, key: &str) -> Result<Option<String>, ToolError> {
-        let Some(raw) = crate::tools::opt_str_arg(args, key)?
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
-        };
-        let path = crate::tools::confine_read(self.roots.as_slice(), raw)
-            .map_err(|e| ToolError::Failed(format!("`{key}`: {e}")))?;
-        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
-            ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
-        })?;
-        if !meta.is_file() {
-            return Err(ToolError::Failed(format!(
-                "`{key}` at `{}` is not a file",
-                path.display()
-            )));
-        }
-        if meta.len() > self.renderer.max_bytes as u64 {
-            return Err(ToolError::Failed(format!(
-                "`{key}` is {} bytes, over the {}-byte `[generation] max_bytes` ceiling — pass a \
-                 picture, not the file you meant",
-                meta.len(),
-                self.renderer.max_bytes
-            )));
-        }
-        let bytes = tokio::fs::read(&path).await.map_err(|e| {
-            ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
-        })?;
-        // The server keeps the name, so the name has to be a safe one: the tool's own prefix and a
-        // random suffix, never the caller's string.
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
-            .unwrap_or_else(|| "png".to_string());
-        let name = format!(
-            "eclipse-{key}-{}.{ext}",
-            crate::token::random_hex(6).unwrap_or_else(|_| "000000".into())
-        );
-        let staged = self
-            .renderer
-            .upload_image(bytes, &name)
-            .await
-            .map_err(ToolError::Failed)?;
-        Ok(Some(staged))
+        stage_picture(&self.renderer, &self.roots, args, key).await
     }
 }
 
@@ -363,6 +452,10 @@ impl Tool for GenerateVideoTool {
             "last_image": {
                 "type": "string",
                 "description": "Optional path to a last frame; requires `image`. The clip is the motion between the two."
+            },
+            "ref_image": {
+                "type": "string",
+                "description": "Optional path to a reference picture: the clip keeps that subject's identity (face, hair, wardrobe) instead of starting from it. Cannot be combined with `image` or `last_image`; name it in the prompt as `<Picture 1>`."
             },
             "seed": {
                 "type": "integer",
@@ -504,6 +597,10 @@ impl Tool for GenerateVideoTool {
 
         let first_frame = self.stage(&args, "image").await?;
         let last_frame = self.stage(&args, "last_image").await?;
+        // `#1869`: a reference is its own mode, not an edit of the frames — the ref2va checkpoint
+        // conditions identity rather than motion, and the template it names carries the reference
+        // tokens through every sampling step.
+        let reference = self.stage(&args, "ref_image").await?;
         let request = crate::comfy::VideoRequest {
             prompt: prompt.clone(),
             model,
@@ -511,18 +608,8 @@ impl Tool for GenerateVideoTool {
             seed,
             first_frame,
             last_frame,
+            reference,
         };
-        if wants_ref {
-            // `ref_image` was advertised here and refused unconditionally: `VideoRequest` carries a
-            // first and a last frame and no reference, so no template can make it work. The honest
-            // answer is that this build does not have the mode — not a filename to add.
-            return Err(ToolError::Failed(
-                "`ref_image` (reference-to-video) is not supported in this build: the video request \
-                 carries a first frame and a last frame, and no reference. Use `image` to start the \
-                 clip from a picture."
-                    .into(),
-            ));
-        }
         // Progress on stderr: a 90-minute render must not look like a hang at a TUI. A cron report
         // captures the answer, not stderr, and that is said in docs/USER.md.
         eprintln!(
@@ -1083,8 +1170,12 @@ pub fn register(
             .map(|hook| Arc::new(hook) as Arc<dyn crate::comfy::RenderHook>);
     registry.register(
         Arc::new(
-            GenerateImageTool::new(renderer.clone(), roots.write_root().to_path_buf())
-                .with_hook(hook.clone()),
+            GenerateImageTool::new(
+                renderer.clone(),
+                roots.write_root().to_path_buf(),
+                roots.clone(),
+            )
+            .with_hook(hook.clone()),
         ),
         // It writes a file into the workspace, so it sits under the policy that guards every other
         // writer — registering it `Allow` would let `[tools] write_file = "deny"` be bypassed
@@ -1221,17 +1312,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("two different modes"), "{err}");
-        // `ref_image` alone is refused before the read, and says the mode does not exist here:
-        // `VideoRequest` has a first and a last frame and no reference, so there is no template an
-        // operator could add — the old message promised one, which was a lie in a tool schema.
+        // `#1869`: `ref_image` alone is a mode of its own, so it is no longer refused as
+        // unsupported — the read is what fails, and it names the key.
         let err = tool
             .call(json!({"prompt": "a gull", "ref_image": "missing.png"}))
             .await
             .unwrap_err();
-        assert!(
-            err.to_string().contains("not supported in this build"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("`ref_image`"), "{err}");
         assert!(
             !err.to_string().contains("ref2v"),
             "the refusal must not promise a template that would not work: {err}"
@@ -1300,6 +1387,87 @@ mod tests {
             .as_array()
             .expect("an aspect enum");
         assert!(aspects.iter().any(|a| a == "landscape"), "{schema}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- `#1868`: the image edit lane ---------------------------------------
+
+    /// A PNG header with the given canvas, which is all `image_dims` needs to size an edit.
+    fn png_of(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes
+    }
+
+    fn image_tool(dir: &std::path::Path) -> GenerateImageTool {
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let renderer = std::sync::Arc::new(
+            Renderer::new(
+                crate::comfy::GenerationRoute {
+                    route_name: "comfy".into(),
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key: None,
+                    timeout: std::time::Duration::from_secs(5),
+                },
+                crate::config::ImageGenerationConfig::default(),
+                crate::config::VideoGenerationConfig::default(),
+                crate::config::MusicGenerationConfig::default(),
+                dir.join("templates"),
+                None,
+                1 << 20,
+            )
+            .expect("the probe renderer builds"),
+        );
+        let roots = ReadRoots::new(&workspace, Vec::new());
+        GenerateImageTool::new(renderer, roots.write_root().to_path_buf(), roots)
+    }
+
+    /// `#1868`: the two modes are exclusive and both refusals arrive before the upload — an edit
+    /// cannot be asked for a bucket, and an edit template cannot be asked for without its source.
+    #[tokio::test]
+    async fn an_edit_refuses_an_aspect_and_an_edit_template_refuses_a_missing_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-image-edit-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let tool = image_tool(&dir);
+        let workspace = dir.join("workspace");
+        let source = workspace.join("mug.png");
+        std::fs::write(&source, png_of(800, 600)).unwrap();
+
+        let err = tool
+            .call(json!({
+                "prompt": "replace the mug",
+                "image": source.display().to_string(),
+                "aspect": "portrait"
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Drop `aspect`"), "{err}");
+
+        let err = tool
+            .call(json!({"prompt": "replace the mug", "model": "qwen-image-2.1-edit"}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("needs the picture it edits"),
+            "{err}"
+        );
+
+        // A file that is not a picture still names the reason rather than guessing a canvas.
+        let not_a_picture = workspace.join("notes.png");
+        std::fs::write(&not_a_picture, b"SECRET").unwrap();
+        let err = tool
+            .call(
+                json!({"prompt": "replace the mug", "image": not_a_picture.display().to_string()}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("canvas"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

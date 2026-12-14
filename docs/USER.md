@@ -3820,7 +3820,7 @@ The model can call:
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
 | `speak` | `ask` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
-| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -4242,11 +4242,27 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   upscale tail. **Adding a model is dropping a template file and changing `model`** — no rebuild,
   no PR. `image/qwen-image-2.1.json` ships inside the binary and is used whenever the template
   directory has no file of that name.
-- **The tool.** `generate_image {prompt, aspect?, seed?, model?, path?}` appears only when
+- **Seeing which graph would run: `eclipse generation templates`.** It resolves every lane exactly
+  as the loader will and marks each graph `file` (a file with that name is in the template directory)
+  or `built in` (the copy compiled into the binary is what would run), then names the stem each lane
+  is configured to use. `--export` writes the shipped graphs out — `--dir` puts them somewhere else
+  — and a file already there is kept unless `--force`, because it may be the one you are editing.
+  This is the answer to "where does this graph come from" without reading an error message.
+- **The tool.** `generate_image {prompt, aspect?, image?, seed?, model?, path?}` appears only when
   `[generation] comfyui` names a route; an empty key is a build with no generation, and `doctor`
   stays silent about it. The `model` enum is every template stem in `<template_dir>/image/`, so a
   dropped file shows up in the schema with no code change. `aspect` defaults to `landscape`;
   `seed` defaults to the clock (`time_ms % 2^31`), and a seed you pass reproduces the picture.
+- **An edit is the same tool with `image`.** Pass a source picture (a workspace path, or an
+  attachment the install can read — PNG, JPEG or WebP) and `prompt` becomes an instruction:
+  *"replace the red mug with a glass of orange juice, keep everything else"*. The lane picks the
+  `-edit` template beside the configured stem (`image/qwen-image-2.1-edit.json` ships inside the
+  binary) and samples from the encoder's own latent, so **the canvas is the source's**: its aspect
+  at about a megapixel, snapped to 32 — never an aspect bucket, which would centre-crop the
+  composition. Asking for `aspect` and `image` together is refused rather than quietly ignored, and
+  denoise stays 1.0 because anything lower discards the reference instead of editing it (measured:
+  correlation with the source 0.076 at 0.45, 0.945 at 1.0). An edit template named through `model`
+  without an `image` is refused too: an edit needs the picture it edits.
 - **What it writes.** A PNG inside `[tools] workspace_root` — `path` is confined to it exactly as
   `speak` is, and an existing file is never overwritten — named from the prompt plus a short id so
   two renders in one session do not collide. The result names the relative path, the size, the
@@ -4302,9 +4318,15 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   outside it is refused **before** anything is queued. The canvas is config, not an argument:
   `width`/`height`/`fps` in `[generation.video]`, default 1344x768 at 24 fps. Modes are exclusive:
   no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
-  clip is the motion between them. Two modes at once is a refusal, not a quiet pick. There is no
-  reference-to-video in this build: the request carries a first frame and a last frame and nothing
-  else, so `ref_image` is refused saying exactly that — no template would make it work.
+  clip is the motion between them, `ref_image` = **reference-to-video**, which keeps a subject's
+  identity instead of conditioning the motion. Two modes at once is a refusal, not a quiet pick.
+
+  Reference-to-video is a different checkpoint, not an edit of the frames: the template
+  `minimax-h3-ref2v` names `[generation.video] unet_ref2v` and carries the reference picture as
+  reference tokens through every sampling step, which is what holds the face, hair and wardrobe
+  across the clip. Name the picture in the prompt as `<Picture 1>` and describe the shot — the
+  model is looking at it, and the reference is sized at its own 2048-short-edge fidelity, so a clip
+  with a reference costs noticeably more time than the same clip without one.
 
   One clip renders at a time (the same process-wide lock as pictures: a second H3 render OOMs the
   first). H3 is joint audio **+ video**, so the clip carries sound it invented unless you say what
