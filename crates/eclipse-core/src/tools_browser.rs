@@ -864,6 +864,11 @@ pub struct Browser {
     /// Where a screenshot is kept: the same store, under the same ceiling, that every other picture
     /// goes through. `None` outside a config that has one (there always is one in practice).
     store: Option<(PathBuf, u64)>,
+    /// `[browser] allow_local`: whether a navigation may leave the public web (`#1753`).
+    allow_local: bool,
+    /// Lets tests point the browser at a loopback stand-in; never compiled into release builds.
+    #[cfg(test)]
+    allow_internal: bool,
 }
 
 impl Browser {
@@ -872,13 +877,54 @@ impl Browser {
         verb: Verb,
         max_bytes: usize,
         store: Option<(PathBuf, u64)>,
+        allow_local: bool,
     ) -> Self {
         Self {
             endpoint,
             verb,
             max_bytes,
             store,
+            allow_local,
+            #[cfg(test)]
+            allow_internal: false,
         }
+    }
+
+    /// Whether this build may point the browser at `url` (`#1753`).
+    ///
+    /// The browser is a second way out of this process, and it used to take any address at all:
+    /// `file:` read the container's own files, `data:` took a document nothing vetted, and
+    /// `http://169.254.169.254/…` reached a metadata endpoint `fetch` refuses. The policy is
+    /// `fetch`'s — http(s) only, and a host that resolves to a public address and nothing else —
+    /// with the same test-only escape hatch, because the stand-in endpoint the tests drive lives on
+    /// loopback.
+    ///
+    /// Redirects and subresources are the browser's to follow, not this function's: they need a
+    /// proxy or browser policy, which is why the refusal here says what it covers.
+    async fn vet(&self, url: &str) -> Result<(), ToolError> {
+        #[cfg(test)]
+        if self.allow_internal {
+            return Ok(());
+        }
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| ToolError::InvalidArgs(format!("{url:?} is not a URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ToolError::InvalidArgs(format!(
+                "{url:?} is not an address the browser may open: only http and https — a `file:`, \
+                 `data:` or `about:` address is not reachable from here"
+            )));
+        }
+        // `[browser] allow_local`: the operator said this browser exists to reach their own
+        // network, so the host is theirs to choose and only the scheme above is checked.
+        if self.allow_local {
+            return Ok(());
+        }
+        let host = crate::netguard::check_url_host(&parsed).map_err(ToolError::InvalidArgs)?;
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        crate::netguard::resolve_public(&host, port, self.endpoint.timeout)
+            .await
+            .map_err(ToolError::InvalidArgs)?;
+        Ok(())
     }
 
     /// The five tools for an install that configured an endpoint. An empty `[browser] url` is a
@@ -902,6 +948,7 @@ impl Browser {
                             verb,
                             cfg.tools.max_output_bytes,
                             store.clone(),
+                            cfg.browser.allow_local,
                         )),
                         cfg.tools.browser,
                     );
@@ -912,21 +959,22 @@ impl Browser {
     }
 
     async fn answer(&self, args: &Value, session: &str) -> Result<ToolOutput, ToolError> {
+        // `#1753`: an address is vetted before the driver is opened, so a refused one costs no
+        // handshake — and the refusal happens before anything the browser holds is involved.
+        let going_to = match self.verb {
+            Verb::Navigate => {
+                let url = str_arg(args, "url")?;
+                self.vet(url).await?;
+                Some(url.to_string())
+            }
+            _ => None,
+        };
         let mut page = Driver::open(&self.endpoint)
             .await
             .map_err(ToolError::Failed)?;
         match self.verb {
             Verb::Navigate => {
-                let url = str_arg(args, "url")?;
-                if !matches!(
-                    reqwest::Url::parse(url).map(|u| u.scheme().to_string()),
-                    Ok(scheme) if scheme == "http" || scheme == "https" || scheme == "file" || scheme == "about" || scheme == "data"
-                ) {
-                    return Err(ToolError::InvalidArgs(format!(
-                        "{url:?} is not an address a browser can be pointed at (http, https, \
-                         file, about or data)"
-                    )));
-                }
+                let url = going_to.as_deref().unwrap_or_default();
                 let where_it_is = page.navigate(url).await.map_err(ToolError::Failed)?;
                 Ok(format!("navigated to {where_it_is}").into())
             }
@@ -1300,11 +1348,13 @@ impl Verb {
     fn description(self) -> &'static str {
         match self {
             Verb::Navigate => {
-                "Go to an address in the browser this install is configured to drive, wait for the \
-                 page to load, and report where it landed (the address and the title). A page that \
-                 has not settled says so rather than waiting forever; `browser_read` then shows \
-                 what has arrived. This is the way to reach a page that needs JavaScript, a login \
-                 or a click — `fetch` reads HTML as text and sees none of that."
+                "Go to an http(s) address in the browser this install is configured to drive, wait \
+                 for the page to load, and report where it landed (the address and the title). A \
+                 page that has not settled says so rather than waiting forever; `browser_read` then \
+                 shows what has arrived. This is the way to reach a page that needs JavaScript, a \
+                 login or a click — `fetch` reads HTML as text and sees none of that. Private, \
+                 loopback and link-local hosts are blocked, and `file:`, `data:` and `about:` \
+                 addresses are not accepted, exactly as `fetch` refuses them."
             }
             Verb::Click => {
                 "Press the element a CSS selector names, scrolling it into view first, and report \
@@ -1527,12 +1577,20 @@ mod tests {
             url: base.to_string(),
             token: String::new(),
             timeout_secs: 5,
+            allow_local: false,
         })
         .unwrap()
     }
 
     async fn tool(base: &str, verb: Verb) -> Browser {
-        Browser::new(endpoint(base), verb, 4096, None)
+        Browser::new(endpoint(base), verb, 4096, None, false)
+    }
+
+    /// The same tool with the test-only hatch open, for the tests that drive a loopback stand-in.
+    async fn internal_tool(base: &str, verb: Verb) -> Browser {
+        let mut browser = tool(base, verb).await;
+        browser.allow_internal = true;
+        browser
     }
 
     /// A `Runtime.evaluate` answer, wrapped the way CDP returns one.
@@ -1568,7 +1626,7 @@ mod tests {
             ],
         )
         .await;
-        let out = tool(&fake.base, Verb::Navigate)
+        let out = internal_tool(&fake.base, Verb::Navigate)
             .await
             .call(json!({"url": "https://example.com"}))
             .await
@@ -1580,6 +1638,60 @@ mod tests {
         assert!(
             seen.contains(&"Target.attachToTarget".to_string()),
             "a page command is sent on the attached session: {seen:?}"
+        );
+    }
+
+    /// `#1753`: the browser was a second, ungated way out of this process — `file:` read the
+    /// container's own files and a loopback or link-local address reached what `fetch` refuses. The
+    /// refusal has to come before the handshake, which is why the endpoint here is a port nothing
+    /// listens on: a refused address never gets that far.
+    #[tokio::test]
+    async fn a_navigation_off_the_public_web_is_refused_before_the_browser_is_opened() {
+        let browser = tool("http://127.0.0.1:9", Verb::Navigate).await;
+        for (url, needle) in [
+            ("file:///etc/passwd", "only http and https"),
+            ("data:text/html,<h1>hi</h1>", "only http and https"),
+            ("about:blank", "only http and https"),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                "is not allowed; use a public host name",
+            ),
+            (
+                "http://127.0.0.1:2375/containers/json",
+                "is not allowed; use a public host name",
+            ),
+            ("http://localhost:8080/", "localhost name"),
+        ] {
+            let err = browser
+                .call(json!({ "url": url }))
+                .await
+                .expect_err("an address the browser may not open");
+            let said = err.to_string();
+            assert!(said.contains(needle), "{url}: {said}");
+        }
+    }
+
+    /// `[browser] allow_local`: the operator's opt-in is what lets the browser reach their own
+    /// network, and it lifts the host policy only — a `file:` address is still refused.
+    #[tokio::test]
+    async fn allow_local_lifts_the_host_policy_and_nothing_else() {
+        let mut browser = tool("http://127.0.0.1:9", Verb::Navigate).await;
+        assert!(
+            browser.vet("http://127.0.0.1:8080/").await.is_err(),
+            "public hosts only by default"
+        );
+        browser.allow_local = true;
+        assert!(
+            browser.vet("http://127.0.0.1:8080/").await.is_ok(),
+            "loopback is the operator's own network"
+        );
+        assert!(
+            browser.vet("http://192.168.1.125:8088/").await.is_ok(),
+            "a LAN dashboard is what the key is for"
+        );
+        assert!(
+            browser.vet("file:///etc/passwd").await.is_err(),
+            "the scheme is checked either way"
         );
     }
 
@@ -1740,6 +1852,7 @@ mod tests {
             Verb::Screenshot,
             4096,
             Some((store.path().to_path_buf(), u64::MAX)),
+            false,
         );
         let registry = crate::tools::ToolRegistry::new(4096);
         let run = crate::tools::RunScope {
@@ -1783,7 +1896,7 @@ mod tests {
             ],
         )
         .await;
-        tool(&fake.base, Verb::Navigate)
+        internal_tool(&fake.base, Verb::Navigate)
             .await
             .call(json!({"url": "about:blank"}))
             .await
@@ -1821,6 +1934,7 @@ mod tests {
             url: base.clone(),
             token: String::new(),
             timeout_secs: 2,
+            allow_local: false,
         })
         .await
         .expect_err("nothing answers there");
@@ -1895,6 +2009,7 @@ mod tests {
             Verb::Type,
             4096,
             None,
+            false,
         )
         .describe_call(&json!({"selector": "#q", "text": "hunter2", "submit": true}));
         assert!(card.contains("hunter2"), "{card}");
@@ -1904,6 +2019,7 @@ mod tests {
             Verb::Screenshot,
             4096,
             None,
+            false,
         )
         .describe_call(&json!({"full_page": true}));
         assert!(shot.contains("whole page"), "{shot}");

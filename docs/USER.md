@@ -4051,6 +4051,7 @@ Firefox/Juggler anti-detection browser, which answers its own HTTP API instead:
 url = "http://192.168.1.120:9222"        # empty = there is no browser tool at all
 token = "${ECLIPSE_BROWSER_TOKEN:-}"    # empty = no Authorization header
 timeout_secs = 30                       # one command, one handshake, one page load
+allow_local = false                     # true = browser_navigate may reach the LAN and loopback
 ```
 
 Nothing is bundled and nothing is installed: this is a client for an endpoint, the same shape
@@ -4076,7 +4077,11 @@ browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
 
 - **`browser_navigate`** goes somewhere, waits for the load, and reports the address and title it
   landed on. A page that has not settled in `timeout_secs` says so instead of waiting forever, and
-  `browser_read` then shows what has arrived.
+  `browser_read` then shows what has arrived. It takes `http(s)` addresses only and vets the host
+  the way `fetch` does — a private, loopback or link-local address is refused, and `file:`, `data:`
+  and `about:` are not addresses it will open — unless `[browser] allow_local = true`, which is the
+  operator saying this browser exists to reach their own network. A redirect or a subresource is
+  still the browser's to follow, so the key is a policy for what the *model* names, not a wall.
 - **`browser_click`** presses the element a CSS selector names, after scrolling it into view, and
   tells you what it pressed — the tag and the element's own text — and where the page is afterwards.
   A selector that matches nothing is an error naming the selector *and* what the page is showing, so

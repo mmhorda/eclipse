@@ -84,13 +84,13 @@ before the edit), `#1772` (gate expiry across a restart), `#1773` (the finish ma
 This file does not duplicate the issue text; the roadmap list under
 [Later](#later--asked-for-not-scheduled) is empty.
 
-One issue in the delta audit is still deliberately unscheduled: `#1753` (browser egress vetting).
-`netguard` refuses private ranges, so vetting `browser_navigate` would refuse the LAN dashboards the
-browser exists for — it needs a key of its own (`[browser] allow_local`) and a decision, not a
-silent flip.
+One of the seven needed a key rather than a repair. `#1753` (browser egress vetting): `netguard`
+refuses private ranges, so vetting `browser_navigate` like `fetch` would refuse the LAN dashboards
+the browser exists for. It ships as `[browser] allow_local = false` — strict by default, and the
+operator's one line when the browser is meant to reach their own network.
 
-This release **keeps the config shape at 27**: sixteen repairs move nothing a config file holds, so
-no key is added, renamed or removed. The design record of everything before this is
+The config shape is **28**: `[browser] allow_local` is the one new key, and it ships `false`, so no
+existing file gains a behaviour it did not ask for. The design record of everything before this is
 [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
 [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 

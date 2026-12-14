@@ -3545,6 +3545,15 @@ an empty `[browser] url` registers no tool at all — the model is never told a 
   is never serialised over the socket (`#1756`); blank runs are collapsed in one pass, and the
   truncation notice is measured before the cut is chosen so the answer never exceeds
   `tools.max_output_bytes` — the leftover count is bytes, and says so.
+- **A navigation is vetted before the transport is opened (`#1753`).** The browser is a second way
+  out of this process, and it used to take any address: `file:` read the container's own files,
+  `data:` took a document nothing vetted, and a link-local address reached what `fetch` refuses.
+  `Browser::vet` runs before `Driver::open`, refuses every scheme but `http(s)`, and then applies
+  `fetch`'s policy — `netguard::check_url_host` and `resolve_public`, so a host resolving to any
+  private address is refused and an IP literal is refused by spelling. `[browser] allow_local`
+  (`false` by default) lifts the *host* half and nothing else, because the operator who turns it on
+  did so for the LAN dashboards this browser exists for. Redirects and subresources inside the page
+  are still the browser's to follow; this is a policy for the address the model names.
 - **A navigation is detected by the *failure* of an evaluate, not by a promise.** A click that
   navigates destroys the execution context that would have answered `document.readyState`, so
   `after_action` treats a refused evaluate and a `readyState !== "complete"` as the same signal: wait
