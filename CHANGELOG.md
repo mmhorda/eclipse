@@ -26,6 +26,11 @@ advertised and always refused.
 `generate_music` now takes its `language` and `quality` defaults from the config and lets
 `default_tags` stand in for `prompt`, which is what that key was for.
 
+Fixed on Telegram: `/resume` and the message that follows it in the same poll were handled by two
+tasks, so the move could run before `/resume` had recorded what it listed, and the next message
+could resolve the old pointer and land in a new session. `/resume` is answered in the poll loop
+now, in arrival order.
+
 Two test-harness races that reddened unrelated pull requests, both fixed in the code rather than
 retried in CI. The gate-card edit registry is now scoped to the runtime that filed each edit, so a
 shutdown waits for its own and leaves a neighbour's alone — a process hosting two runtimes (one per

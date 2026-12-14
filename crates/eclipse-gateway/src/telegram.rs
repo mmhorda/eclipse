@@ -757,6 +757,22 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                // `#1865`: `/resume` is answered here, in the loop, not in the task below. It
+                // reads the numbers this chat was shown and writes the pointer, both in memory and
+                // with no network wait — and Telegram hands several updates to one poll, so a
+                // spawned task left that write racing the update right behind it: the next message
+                // resolved the *old* pointer and landed in a new session (the reply went out, the
+                // resumed row never moved), and `/resume 1` could run before `/resume` had recorded
+                // its list. Arrival order is the whole meaning of the pair. Only the send is spawned.
+                let resumed = if without_target(&line)
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|word| word == "/resume")
+                {
+                    lane_command(state.clone(), &bot_name, message.chat.id, &line).await
+                } else {
+                    None
+                };
                 // `#868`, `#1138`: the turn gets its own task and the poll loop keeps reading.
                 // Awaiting the reply inline froze `getUpdates` for every other chat and every
                 // other bot on this token until the slowest tool run finished, with the offset
@@ -776,6 +792,7 @@ fn run_lane_thread(
                 let turn_base = lane.api_base.clone();
                 let turn_token = lane.token.clone();
                 let turn_label = label.to_string();
+                let turn_resumed = resumed;
                 let send_timeout = timings.send_timeout;
                 let chat_id = message.chat.id;
                 let reply_to = message.message_id;
@@ -845,8 +862,10 @@ fn run_lane_thread(
                     // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
                     // delivered, so the reactor comes back with the answer instead of being painted
                     // here — a reply that never sent used to be marked 🔥 anyway.
-                    let (outcome, command) =
-                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
+                    let (outcome, command) = match turn_resumed {
+                        // The answer `/resume` already gave, in the poll loop's order (`#1865`).
+                        Some(answer) => (Ok(answer), Some(reactor)),
+                        None => match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
                             // `#1487`: a command the table answered is a finished turn too.
                             Some(answer) => (Ok(answer), Some(reactor)),
                             // The turn paints its own outcome: it is the only frame that knows a
@@ -865,7 +884,8 @@ fn run_lane_thread(
                                 .map(LaneAnswer::Text),
                                 None,
                             ),
-                        };
+                        },
+                    };
                     let answer = match outcome {
                         Ok(answer) => answer,
                         // The offset has already moved past this update, so Telegram will not
@@ -9573,7 +9593,9 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // A generous ceiling: this says whether the ack came *before* the delete, and a loaded
+        // runner must not be able to answer that question by being slow.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut acknowledged = false;
         while !acknowledged && tokio::time::Instant::now() < deadline {
             acknowledged = answered();
@@ -9600,26 +9622,22 @@ mod tests {
         tg.throttle_next("deleteMessage", 1);
         tg.throttle_next("editMessageText", 1);
 
+        // The same generous ceiling as the test above: what is under test is the retry, not the
+        // clock. At two seconds a loaded runner reported the platform's 429 as a dead connection.
+        let ceiling = Duration::from_secs(20);
         answer_callback_query(
             &client,
             &tg.base_url,
             "111:test-secret",
             "press-1",
             None,
-            Duration::from_secs(2),
+            ceiling,
         )
         .await
         .expect("a press is acknowledged on the retry");
-        delete_message(
-            &client,
-            &tg.base_url,
-            "111:test-secret",
-            42,
-            99,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("a card is deleted on the retry");
+        delete_message(&client, &tg.base_url, "111:test-secret", 42, 99, ceiling)
+            .await
+            .expect("a card is deleted on the retry");
         let markup = no_keyboard();
         edit_message_text(
             &client,
@@ -9628,7 +9646,7 @@ mod tests {
             42,
             99,
             Reply::redraw("done", &markup),
-            Duration::from_secs(2),
+            ceiling,
         )
         .await
         .expect("a card is rewritten on the retry");
