@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -1927,6 +1928,22 @@ async fn ingest(
         let stored = format!("{}-{name}", message.message_id);
         // `#1139`: a declared size past the ceiling is a note, not a download. Nothing after this
         // point runs for such a message, so it leaves here rather than nesting one more block.
+        //
+        // `#1892`: a voice note over the transcription ceiling is refused *from its declared size*
+        // too. It used to be fetched whole — up to 50 MiB into RAM and again into tmpfs, evicting
+        // other files from the inbox — for a result that was knowable before the request.
+        if message.spoken()
+            && file.file_size.unwrap_or(0) > eclipse_core::audio::MAX_AUDIO_BYTES as u64
+            && transcription_configured(state)
+        {
+            got.notes.push(format!(
+                "(a {what} arrived but is {:.1} MB, past the {} MB a transcription can carry — \
+                 send a shorter note, or the file as a document)",
+                megabytes(file.file_size.unwrap_or(0)),
+                eclipse_core::audio::MAX_AUDIO_BYTES / (1024 * 1024)
+            ));
+            return got;
+        }
         if file.file_size.unwrap_or(0) > MAX_FILE_BYTES {
             got.notes.push(format!(
                 "(a {what} arrived but is {:.1} MB, past the {} MB this lane will download — \
@@ -1954,7 +1971,17 @@ async fn ingest(
                         // Speech is transcribed when a route is configured: a voice note is a
                         // question, and a path is not an answer to it.
                         let said = if message.spoken() {
-                            transcribe(state, &name, &bytes).await
+                            match transcribe(state, &name, &bytes).await {
+                                Ok(words) => words,
+                                Err(why) => {
+                                    // `#1871`: the reason is the person's to read — an over-cap
+                                    // note and an install with no route used to say the same thing.
+                                    got.notes.push(format!(
+                                        "(a {what} arrived but could not be transcribed: {why})"
+                                    ));
+                                    None
+                                }
+                            }
                         } else {
                             None
                         };
@@ -2024,33 +2051,54 @@ fn lane_config(state: &Shared) -> Option<eclipse_core::config::Config> {
 
 /// A voice note, as words — when this install has a transcription route (`#1095`).
 ///
-/// `None` is not a failure of the message: an install with no `[audio] transcribe` keeps the
-/// file and says where it is, and the model can still answer about it.
-async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> {
+/// `Ok(None)` is not a failure of the message: an install with no `[audio] transcribe` keeps the
+/// file and says where it is, and the model can still answer about it. `Err` is a note the caller
+/// puts in the message (`#1871`: the reason used to be printed to stderr and collapsed into the
+/// same "not transcribed" sentence as a missing route).
+///
+/// The ceiling is `[audio] max_seconds`, tightened to [`TELEGRAM_VOICE_CEILING`] — `#1871`: a
+/// literal `300` was passed where the configured value belongs, so `max_seconds = 60` still let a
+/// five-minute note upload and `max_seconds = 600` refused a 301–600 s one with a sentence naming
+/// 300 s. A chat message that takes five minutes to understand is a message somebody sent by
+/// mistake, so the tighter chat ceiling is deliberate and `docs/USER.md` states it.
+async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
     let cfg = match lane_config(state) {
         Some(cfg) => cfg,
-        None => return None,
+        None => return Ok(None),
     };
-    let route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg)?;
+    let route = match eclipse_core::audio::AudioRoute::transcribe_from(&cfg) {
+        Some(route) => route,
+        None => return Ok(None),
+    };
     match eclipse_core::audio::transcribe_bytes(
         &route,
         name,
         bytes,
         None,
         eclipse_core::audio::MAX_AUDIO_BYTES,
-        // The lane's own ceiling: a chat message that takes five minutes to understand is a
-        // message somebody sent by mistake.
-        300,
+        voice_ceiling(&cfg),
         cfg.tools.max_output_bytes,
     )
     .await
     {
-        Ok(heard) => Some(heard.text),
-        Err(why) => {
-            eprintln!("[telegram] could not transcribe {name}: {why}");
-            None
-        }
+        Ok(heard) => Ok(Some(heard.text)),
+        Err(why) => Err(why),
     }
+}
+
+/// The tighter ceiling a voice note arriving in a chat is held to (`#1871`).
+const TELEGRAM_VOICE_CEILING: u64 = 300;
+
+/// `[audio] max_seconds`, but never looser than [`TELEGRAM_VOICE_CEILING`].
+fn voice_ceiling(cfg: &eclipse_core::config::Config) -> u64 {
+    cfg.audio.max_seconds.min(TELEGRAM_VOICE_CEILING)
+}
+
+/// Whether this install would transcribe a voice note at all (`#1892`: a note past the audio
+/// ceiling is refused from its declared size, but only when there is a lane to hand it to).
+fn transcription_configured(state: &Shared) -> bool {
+    lane_config(state)
+        .is_some_and(|cfg| eclipse_core::audio::AudioRoute::transcribe_from(&cfg).is_some())
 }
 
 /// What a file becomes in the chat (`#1174`).
@@ -2240,46 +2288,129 @@ fn duration_field(bytes: &[u8]) -> Vec<(&'static str, String)> {
     }
 }
 
+/// How long one `ffmpeg` conversion may run before it is killed (`#1891`).
+const VOICE_CONVERT_LIMIT: Duration = Duration::from_secs(30);
+
+/// The converter this box runs: `ffmpeg`, or what `ECLIPSE_FFMPEG` names.
+///
+/// The suite puts a script there — the same seam it already uses for `systemctl` — so the
+/// conversion path is exercised by a test rather than assumed (`#1901`).
+fn converter_binary() -> String {
+    std::env::var("ECLIPSE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
+/// A private scratch directory for one conversion (`#1891`).
+///
+/// The old code built both file names from `pid` plus a nanosecond stamp in the shared temp
+/// directory: two sends in the same tick — or after the `duration_since` fallback returned zero —
+/// collided, and a failed write returned through `.ok()?` leaving the half-written `.in` behind.
+/// A directory of its own is unique by construction, and its drop removes whatever is in it.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-voice-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).ok()?;
+        Some(Self(dir))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Wait for `child` at most `limit`, killing it on timeout (`#1891`: `Command::output()` has no
+/// deadline, so a malformed clip that keeps `ffmpeg` spinning blocked the delivery worker for as
+/// long as it ran).
+fn wait_bounded(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Speech as Ogg/Opus, the one container Telegram draws as a voice bubble (`#1174`).
 ///
-/// Best effort and bounded, on a scratch file that is removed either way: this box may have no
+/// Best effort and bounded, on a scratch directory that is removed either way: this box may have no
 /// `ffmpeg`, and a clip that will not convert is still an audio file the chat can play, so the
 /// caller falls back rather than refusing the delivery.
 fn to_voice_container(bytes: &[u8]) -> Option<Vec<u8>> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir();
-    let input = dir.join(format!("eclipse-voice-{}-{stamp}.in", std::process::id()));
-    let output = dir.join(format!("eclipse-voice-{}-{stamp}.ogg", std::process::id()));
+    let scratch = ScratchDir::new()?;
+    let input = scratch.file("input");
+    let output = scratch.file("output.ogg");
     std::fs::write(&input, bytes).ok()?;
-    let ran = std::process::Command::new("ffmpeg")
+    let mut child = match std::process::Command::new(converter_binary())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&input)
         .args([
             "-vn", "-c:a", "libopus", "-b:a", "48k", "-ar", "24000", "-ac", "1",
         ])
         .arg(&output)
-        .output();
-    let _ = std::fs::remove_file(&input);
-    let ogg = match ran {
-        Ok(done) if done.status.success() => std::fs::read(&output).ok(),
-        Ok(done) => {
-            let said = String::from_utf8_lossy(&done.stderr);
-            eprintln!(
-                "[telegram] ffmpeg could not make a voice bubble: {}",
-                said.trim().chars().take(200).collect::<String>()
-            );
-            None
-        }
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(why) => {
             eprintln!("[telegram] no ffmpeg for a voice bubble ({why}); sending audio as a file");
-            None
+            return None;
         }
     };
-    let _ = std::fs::remove_file(&output);
-    ogg.filter(|bytes| !bytes.is_empty())
+    let status = match wait_bounded(&mut child, VOICE_CONVERT_LIMIT) {
+        Some(status) => status,
+        None => {
+            eprintln!(
+                "[telegram] ffmpeg did not finish a voice bubble within {}s; sending audio as a file",
+                VOICE_CONVERT_LIMIT.as_secs()
+            );
+            return None;
+        }
+    };
+    if !status.success() {
+        let mut said = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use std::io::Read as _;
+            let _ = stderr.read_to_string(&mut said);
+        }
+        eprintln!(
+            "[telegram] ffmpeg could not make a voice bubble: {}",
+            said.trim().chars().take(200).collect::<String>()
+        );
+        return None;
+    }
+    std::fs::read(&output)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
 }
 
 /// A file name with the extension a voice bubble needs, for the name the chat shows.
@@ -8561,6 +8692,335 @@ mod tests {
         );
     }
 
+    // ---- voice-note audit batch (`#1871`, `#1891`, `#1892`, `#1901`) -------------------------
+
+    /// A config file with one `[audio] transcribe` route and, optionally, a ceiling.
+    fn write_audio_config(
+        dir: &std::path::Path,
+        stt_base: &str,
+        max_seconds: Option<u64>,
+    ) -> PathBuf {
+        let path = dir.join("config.toml");
+        let ceiling = max_seconds
+            .map(|secs| format!("\nmax_seconds = {secs}"))
+            .unwrap_or_default();
+        std::fs::write(
+            &path,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"lane-stt\"\nbase_url = \"{stt_base}\"\n\
+                 model = \"whisper-from-state\"\n\n\
+                 [audio]\ntranscribe = \"lane-stt\"{ceiling}\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    /// A one-connection STT endpoint that hands back the request it was sent (`#1901`).
+    async fn capturing_stt() -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut need: Option<usize> = None;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if need.is_none() {
+                    if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..idx]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        need = Some(idx + 4 + len);
+                    }
+                }
+                if need.is_some_and(|need| raw.len() >= need) {
+                    break;
+                }
+            }
+            let body = r#"{"text":"heard"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = tx.send(raw);
+        });
+        (base, rx)
+    }
+
+    /// A silent PCM WAV of `seconds` (16 kHz, 16-bit mono). `silent_wav_seconds` in
+    /// `eclipse-core` is `cfg(test)`, so it is not visible from this crate.
+    fn wav_of_seconds(seconds: u32) -> Vec<u8> {
+        let byte_rate: u32 = 16_000 * 2;
+        let data = byte_rate * seconds;
+        let mut out = Vec::with_capacity(44 + data as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data.to_le_bytes());
+        out.resize(44 + data as usize, 0);
+        out
+    }
+
+    /// `#1871`: the number handed to `transcribe_bytes` is the config's, tightened to the chat
+    /// ceiling — it used to be a literal `300`.
+    #[test]
+    fn a_voice_note_ceiling_is_the_config_tightened_to_the_chat_bound() {
+        let mut cfg = eclipse_core::config::Config::default();
+        cfg.audio.max_seconds = 60;
+        assert_eq!(voice_ceiling(&cfg), 60);
+        cfg.audio.max_seconds = 600;
+        assert_eq!(voice_ceiling(&cfg), 300);
+    }
+
+    /// `#1871`: an over-cap note says why, in the message's notes, instead of printing the reason
+    /// to stderr and saying the same "not transcribed" an install with no route says.
+    #[tokio::test]
+    async fn a_voice_note_over_the_configured_ceiling_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = wav_of_seconds(3);
+        let cfg_path = write_audio_config(dir.path(), "http://127.0.0.1:9/v1", Some(1));
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 90,
+            "chat": { "id": 42, "type": "private" },
+            "voice": { "file_id": "v1", "file_name": "memo.wav", "duration": 3 }
+        }))
+        .expect("a voice message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let note = got
+            .notes
+            .iter()
+            .find(|note| note.contains("could not be transcribed"))
+            .unwrap_or_else(|| panic!("the refusal is not in the notes: {:?}", got.notes));
+        assert!(
+            note.contains("max_seconds") && note.contains("(1s)"),
+            "the note names the ceiling that refused it: {note}"
+        );
+    }
+
+    /// `#1892`: a voice note over the audio ceiling is refused from its declared size — no
+    /// download into RAM and again into tmpfs for a result knowable before the request.
+    #[tokio::test]
+    async fn a_voice_note_over_the_audio_ceiling_is_refused_from_its_declared_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let cfg_path = write_audio_config(dir.path(), "http://127.0.0.1:9/v1", None);
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 91,
+            "chat": { "id": 42, "type": "private" },
+            "voice": {
+                "file_id": "v1",
+                "file_name": "long.ogg",
+                "duration": 900,
+                "file_size": eclipse_core::audio::MAX_AUDIO_BYTES + 1
+            }
+        }))
+        .expect("a voice message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            tg.downloads.load(Ordering::SeqCst),
+            0,
+            "the note was fetched to find out what its size already said"
+        );
+        assert!(
+            got.notes
+                .iter()
+                .any(|note| note.contains("past the 25 MB a transcription can carry")),
+            "{:?}",
+            got.notes
+        );
+    }
+
+    /// `#1892`: with no transcription lane, the same note is still kept as a file — the ceiling is
+    /// the lane's, not this lane's opinion about size.
+    #[tokio::test]
+    async fn a_big_voice_note_is_still_kept_when_no_lane_would_transcribe_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = b"OggS\0\x02\0\0".to_vec();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 92,
+            "chat": { "id": 42, "type": "private" },
+            "voice": {
+                "file_id": "v1",
+                "file_name": "long.ogg",
+                "duration": 900,
+                "file_size": eclipse_core::audio::MAX_AUDIO_BYTES + 1
+            }
+        }))
+        .expect("a voice message");
+
+        ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            tg.downloads.load(Ordering::SeqCst),
+            1,
+            "a file no lane would transcribe is still a file the model can be told about"
+        );
+    }
+
+    /// `#1901`: the inbound test used to accept any request body. The uploaded filename, the
+    /// configured model and the audio bytes are now what it asserts.
+    #[tokio::test]
+    async fn a_voice_note_is_uploaded_with_its_name_model_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let wav = eclipse_core::audio::silent_wav_one_second();
+        *tg.served.lock().unwrap() = wav.clone();
+        let (stt_base, heard_rx) = capturing_stt().await;
+        let cfg_path = write_audio_config(dir.path(), &stt_base, None);
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 93,
+            "chat": { "id": 42, "type": "private" },
+            "voice": { "file_id": "v1", "file_name": "memo.wav", "duration": 1 }
+        }))
+        .expect("a voice message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let raw = heard_rx
+            .await
+            .expect("the transcription endpoint was never asked");
+        let head = String::from_utf8_lossy(&raw);
+        assert!(head.contains("filename=\"memo.wav\""), "{head}");
+        assert!(
+            head.contains("whisper-from-state"),
+            "the configured model is the one the lane asks for: {head}"
+        );
+        assert!(
+            raw.windows(wav.len())
+                .any(|window| window == wav.as_slice()),
+            "the bytes uploaded are not the bytes that arrived"
+        );
+        assert!(
+            got.notes.iter().any(|note| note.contains("heard")),
+            "{:?}",
+            got.notes
+        );
+    }
+
+    /// `ECLIPSE_FFMPEG` is process-global, so the two tests that depend on the converter take this
+    /// gate (`#1901`).
+    fn converter_gate() -> &'static tokio::sync::Mutex<()> {
+        static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// `#1901`: `to_voice_container` used to be unreachable from the suite — the outbound test
+    /// wrote an `OggS` stub, so deleting the conversion call left it green. A WAV now goes through
+    /// a fake converter and must leave as `sendVoice` under an `.ogg` name.
+    #[tokio::test]
+    async fn a_wav_is_converted_and_leaves_as_a_voice_bubble() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _gate = converter_gate().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let converter = dir.path().join("ffmpeg");
+        std::fs::write(
+            &converter,
+            "#!/bin/sh\nin=\"\"; out=\"\"; prev=\"\"\nfor arg in \"$@\"; do\n  \
+             if [ \"$prev\" = \"-i\" ]; then in=\"$arg\"; fi\n  out=\"$arg\"; prev=\"$arg\"\ndone\n\
+             cp \"$in\" \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&converter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tg = FakeTelegram::start(vec![]).await;
+        let wav = dir.path().join("speech-1.wav");
+        std::fs::write(&wav, eclipse_core::audio::silent_wav_one_second()).unwrap();
+
+        std::env::set_var("ECLIPSE_FFMPEG", &converter);
+        let sent = send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            wav.to_str().unwrap(),
+        )
+        .await;
+        std::env::remove_var("ECLIPSE_FFMPEG");
+        sent.expect("the upload is answered");
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+        assert_eq!(
+            uploaded[0].0, "sendVoice",
+            "a WAV is converted before it is sent: {uploaded:?}"
+        );
+        assert!(
+            uploaded[0].1.ends_with(".ogg"),
+            "a voice bubble is named `.ogg`: {uploaded:?}"
+        );
+    }
+
     /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
     /// a model that has a file tool can open it, and the transcript keeps where it was.
     #[tokio::test]
@@ -11483,6 +11943,7 @@ allowed_chats = []
     /// takes, and a real converter fails on these bytes too.
     #[tokio::test]
     async fn audio_that_will_not_convert_still_plays_in_the_chat() {
+        let _gate = converter_gate().lock().await;
         let dir = tempfile::tempdir().unwrap();
         let tg = FakeTelegram::start(vec![]).await;
         let mp3 = dir.path().join("speech-1.mp3");

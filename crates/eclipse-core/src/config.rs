@@ -4925,6 +4925,9 @@ pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_SCRIPTS_DIR",
     "ECLIPSE_SEARCH_URL",
     "ECLIPSE_LIVE_BROWSER",
+    // `#1901`: the converter a voice bubble is made with, so the suite can put a script there and
+    // assert that a WAV really is converted before `sendVoice`. Never set by a person.
+    "ECLIPSE_FFMPEG",
     // `#1612`, `#1613`: what a detached maintenance unit carries to the binary it runs, so the
     // gateway that comes up knows who asked. Set by `maintenance::queue`, read by
     // `maintenance::note_before_restart`, never by a person.
