@@ -4512,7 +4512,13 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;
     }
-    k == "api_key"
+    // `#1905`: a bare `key`, `apikey` and `api-key` are the three spellings most gateways use in a
+    // query string, and none of them matched `api_key` or a `*_key` suffix — so
+    // `https://gw/v1?key=SECRET` printed unchanged and read as a URL with nothing to hide.
+    matches!(
+        k.as_str(),
+        "key" | "apikey" | "api-key" | "x-api-key" | "x-apikey"
+    ) || k == "api_key"
         || k.ends_with("_key")
         || k.contains("token")
         || k.contains("secret")
@@ -6966,6 +6972,30 @@ model = "qwen-3.6-35b-a3b"
         .memory
         .validate()
         .unwrap();
+    }
+
+    /// `#1905`: `key`, `apikey` and `api-key` are the three spellings most gateways use in a query
+    /// string, and none of them matched `api_key` or a `*_key` suffix.
+    #[test]
+    fn a_url_carrying_a_bare_key_parameter_is_redacted() {
+        for raw in [
+            "https://gw.example/v1?key=SECRETVALUE",
+            "https://gw.example/v1?apikey=SECRETVALUE",
+            "https://gw.example/v1?api-key=SECRETVALUE",
+            "https://gw.example/v1?x-api-key=SECRETVALUE",
+        ] {
+            let shown = redact_url(raw).unwrap_or_else(|| panic!("{raw} was not redacted"));
+            assert!(!shown.contains("SECRETVALUE"), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(
+                shown.contains("gw.example/v1"),
+                "the address keeps its shape: {shown}"
+            );
+        }
+        // The exemptions still hold: a count and a `*_env` name are not secrets.
+        assert!(redact_url("https://gw/v1?window_tokens=1000").is_none());
+        assert!(redact_url("https://gw/v1?OPENAI_API_KEY_env=1").is_none());
+        assert!(redact_url("https://gw/v1?token_budget_tokens=5").is_none());
     }
 
     /// `#1418`: a load error is the one place a URL is printed with nothing scrubbing it, and

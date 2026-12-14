@@ -3311,7 +3311,11 @@ fn doctor_command(
                         "audio",
                         format!(
                             "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
-                            route.base_url, route.route_name
+                            // `#1898`: the probe line is printed by `doctor`, and a base URL can
+                            // carry a userinfo.
+                            eclipse_core::config::redact_url(&route.base_url)
+                                .unwrap_or_else(|| route.base_url.clone()),
+                            route.route_name
                         ),
                     ),
                     Err(why) => Finding::new(Level::Warn, "audio", why).fix(

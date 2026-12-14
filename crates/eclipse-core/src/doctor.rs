@@ -1979,26 +1979,98 @@ fn check_audio(cfg: &Config, found: &mut Vec<Finding>) {
     }
     if let Some(route) = crate::audio::AudioRoute::transcribe_from(cfg) {
         if !warnings.iter().any(|w| w.key == "audio.transcribe") {
-            found.push(Finding::ok(
-                "audio",
-                format!(
-                    "transcribe via `{}` ({}, model {}, max {}s)",
-                    route.route_name, route.base_url, route.model, cfg.audio.max_seconds
-                ),
-            ));
+            // `#1898`: a `base_url` can carry `https://user:token@gateway/v1`, and `doctor` output
+            // is the text people paste into an issue. The shape stays, the credential does not.
+            let shown = crate::config::redact_url(&route.base_url)
+                .unwrap_or_else(|| route.base_url.clone());
+            // `#1897`: nothing inspected `route.api_key`, so a remote endpoint with an unset
+            // `${VAR}` reported `ok` — and the 401 arrived on the first voice note, after the file
+            // had already left the machine. A local endpoint that needs no key stays green.
+            if route.api_key.is_none() && !crate::vision::is_local_url(&route.base_url) {
+                let named = api_key_env_for(cfg, transcribe);
+                let fix = match &named {
+                    Some(var) => format!(
+                        "export {var}, or set `api_key` on route `{}`; a local endpoint needs neither",
+                        route.route_name
+                    ),
+                    None => format!(
+                        "set `api_key` (or `api_key_env`) on route `{}`; a local endpoint needs neither",
+                        route.route_name
+                    ),
+                };
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "audio",
+                        format!(
+                            "transcribe via `{}` ({shown}, model {}) has no credential: a remote \
+                             transcription endpoint refuses the first voice note",
+                            route.route_name, route.model
+                        ),
+                    )
+                    .fix(fix),
+                );
+            } else {
+                found.push(Finding::ok(
+                    "audio",
+                    format!(
+                        "transcribe via `{}` ({shown}, model {}, max {}s)",
+                        route.route_name, route.model, cfg.audio.max_seconds
+                    ),
+                ));
+            }
         }
     }
     if let Some(route) = crate::audio::AudioRoute::speak_from(cfg) {
         if !warnings.iter().any(|w| w.key == "audio.speak") {
-            found.push(Finding::ok(
-                "audio",
-                format!(
-                    "speak via `{}` ({}, model {})",
-                    route.route_name, route.base_url, route.model
-                ),
-            ));
+            let shown = crate::config::redact_url(&route.base_url)
+                .unwrap_or_else(|| route.base_url.clone());
+            if route.api_key.is_none() && !crate::vision::is_local_url(&route.base_url) {
+                let named = api_key_env_for(cfg, speak);
+                let fix = match &named {
+                    Some(var) => format!(
+                        "export {var}, or set `api_key` on route `{}`; a local endpoint needs neither",
+                        route.route_name
+                    ),
+                    None => format!(
+                        "set `api_key` (or `api_key_env`) on route `{}`; a local endpoint needs neither",
+                        route.route_name
+                    ),
+                };
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "audio",
+                        format!(
+                            "speak via `{}` ({shown}, model {}) has no credential: a remote speech \
+                             endpoint refuses the first call",
+                            route.route_name, route.model
+                        ),
+                    )
+                    .fix(fix),
+                );
+            } else {
+                found.push(Finding::ok(
+                    "audio",
+                    format!(
+                        "speak via `{}` ({shown}, model {})",
+                        route.route_name, route.model
+                    ),
+                ));
+            }
         }
     }
+}
+
+/// The `api_key_env` a lane's route names, so a warning can name the variable to set (`#1897`).
+fn api_key_env_for(cfg: &Config, route_name: &str) -> Option<String> {
+    let declared = cfg.declared_routes();
+    let route = crate::config::find_route(&declared, route_name)?;
+    route
+        .config
+        .api_key_env
+        .clone()
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// The profile manifest the rename left behind (#641).
@@ -4453,6 +4525,56 @@ for line in sys.stdin:
                 .iter()
                 .any(|f| f.area == "docs" && matches!(f.level, Level::Note)),
             "{found:?}"
+        );
+    }
+
+    /// `#1897`: a remote audio route that resolves no credential is a warning, not `ok` — the 401
+    /// used to arrive on the first voice note, after the file had left the machine. A local endpoint
+    /// that needs no key stays green. `#1898`: the URL in the row is redacted either way.
+    #[test]
+    fn an_audio_route_with_no_credential_is_a_warning_and_its_url_is_redacted() {
+        let remote = crate::config::Config::from_toml_str(
+            "[audio]\ntranscribe = \"voice\"\n\
+                [[provider.route]]\nname = \"voice\"\n\
+                base_url = \"https://user:***@audio.example.com/v1\"\n\
+                model = \"whisper\"\napi_key_env = \"STT_KEY\"\n",
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        check_audio(&remote, &mut found);
+        let row = found
+            .iter()
+            .find(|f| f.area == "audio")
+            .unwrap_or_else(|| panic!("no audio row: {found:?}"));
+        assert!(matches!(row.level, Level::Warn), "{found:?}");
+        assert!(row.detail.contains("no credential"), "{}", row.detail);
+        assert!(
+            !row.detail.contains("hunter2"),
+            "the credential is printed: {}",
+            row.detail
+        );
+        assert!(
+            row.detail.contains("<redacted>"),
+            "the address keeps its shape: {}",
+            row.detail
+        );
+        let fix = row.fix.clone().unwrap_or_default();
+        assert!(
+            fix.contains("STT_KEY"),
+            "the fix names the variable to set: {fix}"
+        );
+
+        let local = crate::config::Config::from_toml_str(
+            "[audio]\ntranscribe = \"voice\"\n\
+                [[provider.route]]\nname = \"voice\"\n\
+                base_url = \"http://192.168.1.125:18001/v1\"\nmodel = \"whisper\"\n",
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        check_audio(&local, &mut found);
+        assert!(
+            found.iter().all(|f| matches!(f.level, Level::Ok)),
+            "a local endpoint that needs no key is green: {found:?}"
         );
     }
 }
