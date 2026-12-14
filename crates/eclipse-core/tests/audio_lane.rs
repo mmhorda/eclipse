@@ -302,6 +302,21 @@ workspace_root = "{}"
     assert!(result.reply.contains("0900 sharp"), "{}", result.reply);
     assert!(result.reply.contains("blue cable"), "{}", result.reply);
 
+    // `#1900`: assert what the *model was handed*, not what the stub echoed back — the fixture
+    // wrote `replies[idx]` itself, so the reply assertion would pass even if both transcript blocks
+    // had been dropped or mislabelled before the request. The store assertions below check what was
+    // persisted; this checks what the turn carried.
+    let prompts = seen_prompts.lock().unwrap().clone();
+    for file in ["clip.wav", "memo.m4a"] {
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.contains(&format!("transcript of {file}"))
+                    && prompt.contains("whisper-large-v3")),
+            "no request carried the labelled transcript of {file}: {prompts:?}"
+        );
+    }
+
     // 1. Assert on the stub's recorded raw multipart bodies for both .wav and .m4a.
     let store = SessionStore::new(cfg.sessions_dir(&env).unwrap());
     let reloaded = store.load(session_id).expect("reopen session from store");

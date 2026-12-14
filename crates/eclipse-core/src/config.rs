@@ -4544,7 +4544,9 @@ fn is_url_key(key: &str) -> bool {
 /// (`https://user:pw@gw.internal/v1`) and a token in the query
 /// (`https://mirror/releases?access_token=…`). The URL keeps its shape — scheme, host, path and the
 /// *names* of its parameters — because that is what makes the printout useful.
-pub(crate) fn redact_url(text: &str) -> Option<String> {
+/// `#1418`, `#1702`, `#1898`: shared by `config check --json`, `doctor`, the audio lane's refusal
+/// sentences and the CLI's online probe, so it is public.
+pub fn redact_url(text: &str) -> Option<String> {
     let (body, fragment) = match text.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (text, None),
