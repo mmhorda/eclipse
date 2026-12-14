@@ -55,31 +55,33 @@ impl SessionSearchTool {
                 Some(seq) => format!("[#{seq}]"),
                 None => "[#?]".to_string(),
             };
+            let role = role_name(message);
+            // `#421`: the notice says what was *not* rendered, not the size of the window.
+            let notice = more_notice(messages.len() - index);
+            // `#1779`: the sentence that explains a cut is part of the page, not a receipt stapled
+            // to the end of it, so its bytes come out of the budget before the row is measured. It
+            // used to be appended after `used` had reached `budget` and a capped read answered at
+            // 8,066 bytes on an 8,000-byte budget — the registry then trimmed the notice itself.
+            let room = budget.saturating_sub(used + notice.len());
+            // 1 for the newline, then "[#N]", a space, the role and ": ".
+            let prefix = reference.len() + role.len() + 4;
             // A row is rendered **whole** unless it alone is bigger than the read (`#1728`): a
-            // window sized to the budget has already decided how many rows fit, so cutting the
-            // tail row at whatever happens to be left elides a row that fits, and the elision then
-            // looks like the end of the row rather than the end of the page. The first row is the
-            // exception — one message bigger than the whole budget still has to be readable, cut
-            // to fit, or a read could return a notice and nothing else.
-            let cap = if index == 0 {
-                budget.saturating_sub(16).max(1)
-            } else {
-                budget.max(1)
-            };
-            let body = render_body(message, cap);
-            let line = format!("\n{reference} {}: {body}", role_name(message));
-            if used + line.len() > budget {
-                // `#421`: this said `messages.len()`, the size of the whole window, so a reader
-                // that had already been shown four of six was told six were left and decided
-                // wrongly whether to read on. What is left is what was not rendered.
-                out.push_str(&format!(
-                    "\n… {} more message(s) here; narrow the window or read further.",
-                    messages.len() - index
-                ));
-                break;
+            // window sized to the budget has already decided how many rows fit, so cutting the tail
+            // row at whatever happens to be left elides a row that fits, and the elision then looks
+            // like the end of the row rather than the end of the page. The first row is the
+            // exception — one message bigger than the whole budget still has to be readable, cut to
+            // fit, or a read could return a notice and nothing else (`#1778`).
+            let body = render_body(message, room.saturating_sub(prefix).max(1));
+            let line = format!("\n{reference} {role}: {body}");
+            if index == 0 || line.len() <= room {
+                used += line.len();
+                out.push_str(&line);
+                continue;
             }
-            used += line.len();
-            out.push_str(&line);
+            if used + notice.len() <= budget {
+                out.push_str(&notice);
+            }
+            break;
         }
         out
     }
@@ -366,7 +368,26 @@ fn render_body(message: &crate::message::Message, cap: usize) -> String {
     if parts.is_empty() {
         parts.push("(empty)".to_string());
     }
-    parts.join(" ")
+    let joined = parts.join(" ");
+    // `#1778`: `clean` is a character window on the prose, not a cap on the row — the text was
+    // cleaned to `cap` and then every tool call was appended after it, so a message with a dozen
+    // calls grew far past the `cap` its caller had counted. The row's body is capped once, here
+    // and whole, so the budget that counted it is the budget it spends.
+    if joined.len() <= cap {
+        return joined;
+    }
+    let mark = "…";
+    let mut cut = cap.saturating_sub(mark.len());
+    while cut > 0 && !joined.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{mark}", &joined[..cut])
+}
+
+/// What a page says about the rows it did not show. Its length depends on the count, so it is
+/// measured where it is spent rather than assumed (`#1779`).
+fn more_notice(left: usize) -> String {
+    format!("\n… {left} more message(s) here; narrow the window or read further.")
 }
 
 /// What one row costs a read: the ref, the role, and the body.
@@ -424,6 +445,31 @@ fn window_for_budget(
         }
     }
     (start, end)
+}
+
+/// The newest `limit` rows that fit a page, walked backwards from `end`.
+///
+/// `#1780`: the page behind a ref and the newest-rows read took `end - limit` whatever the rows
+/// weighed, rendered oldest-to-newest, and let `render` stop where the budget ran out — so the page
+/// dropped the rows nearest the anchor (the newest of the slice), while its heading claimed the
+/// whole slice was shown and its link pointed past the rows it had skipped. Sizing backwards means
+/// the range a read names is the range it printed.
+fn page_back(all: &[crate::message::Message], end: usize, limit: usize, budget: usize) -> usize {
+    let rows_budget = budget.saturating_sub(HEADING_ALLOWANCE).max(1);
+    let floor = end.saturating_sub(limit);
+    let mut start = end;
+    let mut used = 0usize;
+    while start > floor {
+        let add = row_len(&all[start - 1], rows_budget);
+        // The row nearest the anchor is always offered: a page of nothing is not a page, and
+        // `render` cuts the first row to fit (`#1778`).
+        if start < end && used + add > rows_budget {
+            break;
+        }
+        used += add;
+        start -= 1;
+    }
+    start
 }
 
 #[async_trait]
@@ -626,7 +672,9 @@ in this session or a previous one — and read the hit with `around_message_id`.
                         total
                     ))
                 })?;
-            let start = end.saturating_sub(limit);
+            // `#1780`: the page is sized backwards from the anchor, so the rows this read names are
+            // the rows it prints and `older` points at the first one it did not.
+            let start = page_back(&all, end, limit, READ_BUDGET);
             if start == end {
                 // The oldest row has nothing older. That is an answer about the transcript, not a
                 // failed read, and saying so stops a pager walking off the end.
@@ -656,7 +704,7 @@ in this session or a previous one — and read the hit with `around_message_id`.
         }
 
         let all = self.store.load(&session).map_err(store_error)?;
-        let start = all.len().saturating_sub(limit);
+        let start = page_back(&all, all.len(), limit, READ_BUDGET);
         // The newest rows are where a session is left, so they are where walking back starts: the
         // page behind them is named rather than described.
         let older = match all.get(start).and_then(|m| m.seq) {
@@ -853,6 +901,105 @@ mod tests {
             rest,
             messages.len() - shown,
             "the notice counts the remainder, not the window's size: {out:?}"
+        );
+    }
+
+    /// `#1778`: one message bigger than the whole read was dropped for a notice and nothing else —
+    /// the opposite of what the comment above `render` promised. The first row is cut to fit now, and
+    /// the row's own bytes are capped once, tool calls included, so the budget that counted it is
+    /// the budget it spends.
+    #[test]
+    fn a_first_row_bigger_than_the_read_is_cut_to_fit_rather_than_dropped() {
+        let tool = SessionSearchTool::new(fixture());
+        let messages = vec![Message::user("z".repeat(2_000))];
+        let out = tool.render(&messages, "window:", 400);
+        assert!(
+            out.contains("[#?] user: z"),
+            "the row itself is shown, cut: {out:?}"
+        );
+        assert!(
+            out.len() <= 400,
+            "{} bytes for a 400-byte read: {out:?}",
+            out.len()
+        );
+        assert!(
+            !out.contains("more message(s)"),
+            "a read of one row cannot be told rows are left: {out:?}"
+        );
+    }
+
+    /// `#1779`: the truncation notice was appended after `used` had reached the budget, so a capped
+    /// read answered over its own ceiling and it was the registry that trimmed the sentence — the
+    /// caller got a cut-off notice where the reason should be.
+    #[test]
+    fn the_truncation_notice_is_counted_in_the_read_it_ends() {
+        let tool = SessionSearchTool::new(fixture());
+        let messages: Vec<Message> = (0..8)
+            .map(|i| Message::user(format!("row {i} {}", "x".repeat(40))))
+            .collect();
+        for budget in [120usize, 137, 200, 300] {
+            let out = tool.render(&messages, "window:", budget);
+            assert!(
+                out.contains("more message(s)"),
+                "a partial read says so at {budget}: {out:?}"
+            );
+            assert!(
+                out.len() <= budget,
+                "{} bytes for a {budget}-byte read: {out:?}",
+                out.len()
+            );
+        }
+    }
+
+    /// `#1780`: the page behind a ref was sliced by row count and rendered oldest first, so a wordy
+    /// page dropped the rows nearest the anchor while its heading claimed the whole slice — and its
+    /// `older` link walked past rows it had never printed. The range a read names is the range it
+    /// printed now.
+    #[tokio::test]
+    async fn a_page_behind_a_row_ends_at_the_rows_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.keep().join("sessions"));
+        for i in 0..30 {
+            store
+                .append(
+                    "wordy",
+                    &Message::user(format!("row {i} {}", "x".repeat(600))),
+                )
+                .unwrap();
+        }
+        let text = call(
+            store,
+            json!({"session": "wordy", "before_message_id": 20, "limit": 30}),
+        )
+        .await
+        .unwrap();
+        let heading = text.lines().next().unwrap().to_string();
+        let rest = heading.split("rows ").nth(1).unwrap();
+        let mut parts = rest.split('–');
+        let start: usize = parts.next().unwrap().trim().parse().unwrap();
+        let end: usize = parts
+            .next()
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            end, 19,
+            "the page ends at the row before the anchor: {heading}"
+        );
+        assert!(
+            text.contains(&format!("[#{end}]")),
+            "the last row the heading names is printed: {text}"
+        );
+        assert!(
+            text.contains(&format!("[#{start}]")),
+            "the first row the heading names is printed: {text}"
+        );
+        assert!(
+            heading.contains(&format!("before_message_id={start}")),
+            "`older` points at the first row this page did not print: {heading}"
         );
     }
 
