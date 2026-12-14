@@ -4905,6 +4905,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_SCRIPTS_DIR", "The scripts directory, given to a child process; set by this tool"),
     ("ECLIPSE_SEARCH_URL", "The SearXNG the ignored live `web_search` test asks; the tool itself reads `[search] url` from the config"),
     ("ECLIPSE_LIVE_BROWSER", "The camoufox container the ignored live `browser_*` test drives; the tools themselves read `[browser] url` from the config"),
+    ("ECLIPSE_FFMPEG", "The converter a Telegram voice bubble is made with; the test suite puts a script here, nothing else sets it"),
 ];
 
 /// What one variable is for, or `""` — the same lookup shape as [`settings::about`].

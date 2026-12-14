@@ -420,15 +420,12 @@ fn put_route(text: &str, route_name: &str, base_url: &str, model: &str) -> Strin
     }
     let mut out = match block {
         Some((start, end)) => {
-            let mut url_at = None;
-            let mut model_at = None;
-            for i in start + 1..end {
-                match lines[i].split('=').next().unwrap_or("").trim() {
-                    "base_url" => url_at = Some(i),
-                    "model" => model_at = Some(i),
-                    _ => {}
-                }
-            }
+            let key_at = |wanted: &str| {
+                (start + 1..end)
+                    .find(|&i| lines[i].split('=').next().unwrap_or("").trim() == wanted)
+            };
+            let url_at = key_at("base_url");
+            let model_at = key_at("model");
             let mut inserts: Vec<(usize, String)> = Vec::new();
             match url_at {
                 Some(i) => lines[i] = format!("base_url = {q_url}"),
