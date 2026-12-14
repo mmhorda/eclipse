@@ -6056,6 +6056,8 @@ The screen is cleared before the banner, so the first thing you read is `eclipse
 rather than the tail of whatever the shell last printed. Only the visible screen is cleared: what you
 scrolled past is still one wheel notch away, because that is your copy/paste history and the program
 does not own it. `[cli] clear_on_exit` is the other end of the same session and does not change this.
+A narrow terminal keeps the head of that row and shrinks the workspace into what is left, cut to its
+tail with `…` — it is the field that says where the run is, so it goes last.
 
 ```
  ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
