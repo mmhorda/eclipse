@@ -3818,8 +3818,8 @@ The model can call:
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
-| `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
-| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration. Absent when `[audio] speak` is empty. |
+| `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
+| `speak` | `ask` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
 | `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
@@ -4165,9 +4165,13 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   itself.
 - **Half two — output through a file.** The `speak {text, path?, voice?, format?}` tool posts JSON
   (`model`, `input`, `voice`, `response_format`) to `<route>/audio/speech` and writes a playable
-  audio file inside the workspace, reporting bytes and duration. Any `path` outside the workspace
-  (including symlinks pointing outside) is refused before any network request, naming both the
-  requested path and the workspace root: `speak` writes, so it is confined to the one write root.
+  audio file inside the workspace, reporting bytes and duration on an answer that ends with a
+  `MEDIA:<absolute path>` line — the same marker the generation tools use, which is what attaches
+  the file to a chat or the dashboard. Any `path` outside the workspace (including symlinks
+  pointing outside) is refused before any network request, naming both the requested path and the
+  workspace root: `speak` writes, so it is confined to the one write root. The extension names the
+  bytes, so `.wav`, `.mp3`, `.opus`/`.ogg`, `.flac`, `.aac` and `.pcm` are the only names it fills,
+  and `.txt` or an extensionless path is refused rather than written with mp3 bytes.
 - **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
   `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
   whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
@@ -4178,14 +4182,26 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   config load** with a sentence naming `[audio] allow_cloud = true`, not at request time. A local
   or LAN route (`127.0.0.1`, `localhost`, `[::1]`, RFC1918, `.local`, `.lan`) needs no flag.
 - **Bounded everywhere.** File size (25 MiB) and duration (`[audio] max_seconds`, default 600 s)
-  are checked before any byte is uploaded. Each call runs once against the route's `timeout_secs`
-  with no retry storm — an unreachable or slow endpoint returns a tool error naming `[audio]
-  transcribe` (or `[audio] speak`) and the URL within the timeout, never a hang or an empty
-  transcript. Transcripts pass through `redact-secrets` and `[tools] max_output_bytes`.
+  are checked before any byte is uploaded, and the byte ceiling that bounds duration from above is
+  always applied — a container whose header claims one second cannot upload 25 MiB. A voice note
+  arriving in a Telegram chat is held to the **tighter of `[audio] max_seconds` and 300 s**: a chat
+  message that takes five minutes to understand is a message somebody sent by mistake. Each call
+  runs once against the route's `timeout_secs` with no retry storm — an unreachable or slow endpoint
+  returns a tool error naming `[audio] transcribe` (or `[audio] speak`) and the URL within the
+  timeout, never a hang or an empty transcript. Transcripts pass through `redact-secrets` and
+  `[tools] max_output_bytes`, and eight transcripts in one turn share the turn's attachment budget
+  rather than each getting its own.
 - **Setup and doctor.** `eclipse setup` offers to configure `[audio] transcribe` by probing the
   endpoint with a one-second silent WAV clip and writes the section only when it answers; when it
-  does not, setup says so plainly and leaves the file untouched. `eclipse doctor` checks the route
-  shapes offline and re-probes `/audio/transcriptions` when online.
+  does not, setup says so plainly, leaves the `[audio]` section and the route alone — every other
+  answer in that run is still written — and re-running it against a new endpoint rewrites
+  `aux-audio`'s `base_url`, `model` and `allow_cloud` instead of keeping the old server. Answering
+  `-` removes both the key and the route setup wrote, unless something else still names it. In a
+  chat, a voice note past that ceiling, or one the endpoint refuses, is reported in the message's
+  notes with the reason — `(a voice note arrived but could not be transcribed: …)` — rather than
+  the same line an install with no route prints. `eclipse doctor` checks the route shapes offline,
+  warns when a remote route resolves no credential, and re-probes `/audio/transcriptions` when
+  online.
 
 ### Generation: making pictures on a local ComfyUI
 
@@ -4893,7 +4909,10 @@ and one past 50 MB is refused with a line instead of a download — the inbox is
 filesystem, so its bytes are RAM. That inbox keeps itself bounded too: past 128 MB or 32 files
 in one chat, the oldest go first. A voice note is transcribed too when this install
 has an `[audio] transcribe` route (`eclipse doctor` says); with no route the file is kept
-and its path is named, which is still an answer. What it heard comes back in the chat before
+and its path is named, which is still an answer. A note over 25 MB is refused from its
+declared size before anything is fetched, and one past the ceiling the chat applies — the
+tighter of `[audio] max_seconds` and 300 s — says so in the message's notes rather than
+arriving as "not transcribed". What it heard comes back in the chat before
 the answer does — `🎙️ "check the gateway on PC1" (0:11)` — so a clip the model mis-heard is
 visible in the same breath rather than only in the answer it produced; with no route the line
 says `🎙️ voice note (0:11) — not transcribed` instead of staying silent. A photo with no caption is a turn — the
