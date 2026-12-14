@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 29;
+pub const CONFIG_VERSION: u32 = 30;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2571,6 +2571,10 @@ pub const DEFAULT_GENERATION_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// `[generation] template_dir` is empty.
 pub const DEFAULT_GENERATION_TEMPLATE_DIR: &str = "generation-templates";
 
+/// Default deadline for one `[generation.gpu]` hook command, in seconds: the hand-back waits for
+/// VRAM, starts a container and proves it answers, which is minutes rather than seconds.
+pub const DEFAULT_GPU_HOOK_TIMEOUT_SECS: u64 = 300;
+
 /// The image template a fresh install names, and the one shipped beside the binary.
 pub const DEFAULT_IMAGE_MODEL: &str = "qwen-image-2.1";
 
@@ -2637,6 +2641,8 @@ pub struct GenerationConfig {
     /// The image lane's knobs. There is deliberately no `enabled` key: the `comfyui` route is the
     /// opt-in, exactly as `[audio] transcribe` is.
     pub image: ImageGenerationConfig,
+    /// The evict/hand-back pair around a render (`#1853`); both commands empty = off.
+    pub gpu: GenerationGpuConfig,
 }
 
 impl Default for GenerationConfig {
@@ -2648,6 +2654,11 @@ impl Default for GenerationConfig {
             template_dir: String::new(),
             output_dir: String::new(),
             image: ImageGenerationConfig::default(),
+            gpu: GenerationGpuConfig {
+                pre_render: Vec::new(),
+                post_render: Vec::new(),
+                timeout_secs: DEFAULT_GPU_HOOK_TIMEOUT_SECS,
+            },
         }
     }
 }
@@ -2666,6 +2677,7 @@ impl GenerationConfig {
                     .into(),
             ));
         }
+        self.gpu.validate()?;
         Ok(())
     }
 }
@@ -2717,6 +2729,49 @@ impl Default for ImageGenerationConfig {
             clip: "qwen3vl_8b_int8_convrot_heretic.safetensors".to_string(),
             vae: "qwen_image_2.1_vae_bf16.safetensors".to_string(),
         }
+    }
+}
+
+/// `[generation.gpu]`: the evict/hand-back pair around a render (`#1853`).
+///
+/// Box-generic on purpose: the thing sharing the cards is a container on one machine, an API on
+/// another, a unit on a third. An argv pair is the honest abstraction, and both empty = off, so an
+/// install with no shared card never has a render stop a model behind the operator's back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenerationGpuConfig {
+    /// argv run before a render, without a shell. Empty = no eviction.
+    pub pre_render: Vec<String>,
+    /// argv run after a render, without a shell. Empty = nothing to hand back.
+    pub post_render: Vec<String>,
+    /// Deadline for one hook command; Eclipse kills the hook's process group after it.
+    pub timeout_secs: u64,
+}
+
+impl GenerationGpuConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.pre_render.is_empty() || !self.post_render.is_empty()
+    }
+
+    /// A hook whose first element is empty names no program: refused at load rather than run.
+    pub fn validate(&self) -> Result<()> {
+        for (key, argv) in [
+            ("pre_render", &self.pre_render),
+            ("post_render", &self.post_render),
+        ] {
+            if argv.iter().any(|part| part.is_empty()) {
+                return Err(Error::Config(format!(
+                    "generation.gpu.{key}: an empty argument names no program; write the argv, e.g.                      [\"python3\", \"/path/pool_llm.py\", \"evict\"]"
+                )));
+            }
+        }
+        if self.is_configured() && self.timeout_secs == 0 {
+            return Err(Error::Config(
+                "generation.gpu.timeout_secs: 0 would kill every hook immediately; use at least 1                  (default 300)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -22,6 +22,8 @@ pub struct GenerateImageTool {
     root: PathBuf,
     models: Vec<String>,
     aspects: Vec<String>,
+    /// The `[generation.gpu]` pair (`#1853`); `None` when neither command is set.
+    hook: Option<Arc<dyn crate::comfy::RenderHook>>,
     description: String,
 }
 
@@ -42,8 +44,15 @@ impl GenerateImageTool {
             root,
             models,
             aspects,
+            hook: None,
             description,
         }
+    }
+
+    /// Attach the evict/hand-back pair, so a render on a shared card frees it first.
+    pub fn with_hook(mut self, hook: Option<Arc<dyn crate::comfy::RenderHook>>) -> Self {
+        self.hook = hook;
+        self
     }
 }
 
@@ -186,7 +195,7 @@ impl Tool for GenerateImageTool {
 
         let rendered = self
             .renderer
-            .render_image(prompt, &aspect, seed, model.as_deref(), None)
+            .render_image(prompt, &aspect, seed, model.as_deref(), self.hook.clone())
             .await
             .map_err(ToolError::Failed)?;
 
@@ -200,8 +209,13 @@ impl Tool for GenerateImageTool {
         let abs = tokio::fs::canonicalize(&dest)
             .await
             .unwrap_or_else(|_| dest.clone());
+        let warning = if rendered.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("\nwarning: {}", rendered.warnings.join("; "))
+        };
         Ok(format!(
-            "wrote `{display}` ({} bytes, {}x{}, prompt `{}`)\nMEDIA:{}",
+            "wrote `{display}` ({} bytes, {}x{}, prompt `{}`){warning}\nMEDIA:{}",
             rendered.bytes.len(),
             rendered.final_dims.0,
             rendered.final_dims.1,
@@ -264,11 +278,15 @@ pub fn register(
             return;
         }
     };
+    // `#1853`: the hand-off is a command pair, so one build serves a box whose cards are shared and
+    // one where they are not. Both empty adds nothing at all.
+    let hook: Option<Arc<dyn crate::comfy::RenderHook>> =
+        crate::comfy::CommandHook::from_config(&cfg.generation.gpu)
+            .map(|hook| Arc::new(hook) as Arc<dyn crate::comfy::RenderHook>);
     registry.register(
-        Arc::new(GenerateImageTool::new(
-            renderer,
-            roots.write_root().to_path_buf(),
-        )),
+        Arc::new(
+            GenerateImageTool::new(renderer, roots.write_root().to_path_buf()).with_hook(hook),
+        ),
         // It writes a file into the workspace, so it sits under the policy that guards every other
         // writer — registering it `Allow` would let `[tools] write_file = "deny"` be bypassed
         // through a render (`#780`).

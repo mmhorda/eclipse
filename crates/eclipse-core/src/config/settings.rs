@@ -265,6 +265,9 @@ const NOT_SETTINGS: &[&str] = &[
     // `docs/USER.md` — the same posture `[[lsp.server]]` has, and the reason a structure is not a
     // setting: `config set` writes one line under one header.
     "generation.image",
+    // `#1853`: `[generation.gpu]` is the hand-off's argv pair — a table of arrays, written in the
+    // file and explained in `docs/USER.md`, for the same reason `generation.image` is.
+    "generation.gpu",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
