@@ -972,6 +972,14 @@ pub async fn remove(
     )
 }
 
+/// One trash slot at a time (`#1784`).
+///
+/// A destination is chosen by looking for a free `<n>-<name>` and then moved into it. Both halves
+/// have to be one critical section: `rename` replaces an existing destination atomically, so two
+/// requests that both found the same slot free ended with the second entry taking the first out of
+/// the trash.
+static TRASH_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn remove_path(
     scope: &Scope,
     asked: &str,
@@ -1077,6 +1085,12 @@ fn remove_path(
     // of same-named dangling links in one second both chose `1-<name>` — the second overwrote the
     // first in the trash, and across filesystems it failed with `AlreadyExists`. The link's own
     // metadata is the question.
+    //
+    // `#1784`: looking for a free slot and then moving into it is two steps, and two requests could
+    // both see the same slot free — `rename` replaces the destination atomically, so the second
+    // removal quietly took the first out of the trash. The choice and the move go together under
+    // one lock; nothing else in this process writes to a trash directory.
+    let _slot = TRASH_SLOT.lock().unwrap_or_else(|e| e.into_inner());
     let mut n = 1;
     while dest.symlink_metadata().is_ok() {
         dest = into.join(format!("{n}-{name}"));
@@ -1786,6 +1800,44 @@ mod tests {
             }
         }
         assert_eq!(kept, 2, "the second link overwrote the first in the trash");
+    }
+
+    /// `#1784`: the slot was chosen by looking and then moved into, so two removals of one name in
+    /// one second could both see `1-<name>` free and the second `rename` replaced the first entry.
+    #[test]
+    fn two_removals_of_one_name_in_one_second_keep_both_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a")).unwrap();
+        std::fs::create_dir_all(root.path().join("b")).unwrap();
+        std::fs::write(root.path().join("a/notes.txt"), "from a").unwrap();
+        std::fs::write(root.path().join("b/notes.txt"), "from b").unwrap();
+
+        let (one, two) = (scope_for(root.path()), scope_for(root.path()));
+        let (first_trash, second_trash) = (trash.path().to_path_buf(), trash.path().to_path_buf());
+        let first = std::thread::spawn(move || {
+            remove_path(&one, "a/notes.txt", &RemoveBody::default(), &first_trash)
+        });
+        // A start line, so both requests pick their slot in the same second as often as possible —
+        // which is the window the defect lived in.
+        let second = std::thread::spawn(move || {
+            remove_path(&two, "b/notes.txt", &RemoveBody::default(), &second_trash)
+        });
+        first.join().unwrap().expect("a");
+        second.join().unwrap().expect("b");
+
+        let mut found: Vec<String> = Vec::new();
+        for stamp in std::fs::read_dir(trash.path()).unwrap() {
+            for entry in std::fs::read_dir(stamp.unwrap().path()).unwrap() {
+                found.push(std::fs::read_to_string(entry.unwrap().path()).unwrap());
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            ["from a".to_string(), "from b".to_string()],
+            "one removal replaced the other in the trash"
+        );
     }
 
     /// `#1527`: the remove resolved the row through `canonicalize`, so a link's *target* went to the
