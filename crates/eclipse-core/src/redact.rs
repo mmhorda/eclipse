@@ -550,7 +550,7 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // base64url run (the `$` and `!` ended it after five characters) and then held to a twelve
     // character floor (`#415`). So for those three names the value is any run without a separator.
     let password = matches!(label, "password" | "passwd" | "pwd");
-    let end = if password {
+    let mut end = if password {
         run(b, j, |c| {
             !matches!(
                 c,
@@ -594,6 +594,14 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         }
         end
     };
+    // `#1787`: a full stop that ends the sentence is the sentence's, not the value's. The run
+    // reaches through `.` — that is what makes `v1.abcdef0123` a key — so a key written at the end
+    // of a sentence arrived here carrying its stop, the dotted rule below then read the key as a
+    // reference, and the secret went out in the clear. Trim only a stop that ends the text or is
+    // followed by whitespace: `v1.abcdef` still keeps its inside dot.
+    while end > j && b[end - 1] == b'.' && b.get(end).is_none_or(u8::is_ascii_whitespace) {
+        end -= 1;
+    }
     // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
     // either. The marker matters for idempotence: without `[` here, the second pass reads
     // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
@@ -1138,6 +1146,25 @@ mod tests {
         // A dotted value with no digit in it is a reference to something, not a key.
         passes("token: process.env.API_KEY");
         passes("api_key: config.keys.signing");
+    }
+
+    /// `#1787`: the sentence's full stop rode into the value, the dotted rule read the key as a
+    /// reference and left it in the clear — a secret at the end of a sentence was the one place
+    /// nobody redacted.
+    #[test]
+    fn a_key_that_ends_a_sentence_loses_only_the_full_stop() {
+        fires(
+            "Use api_key=abcdefghijkl.",
+            "Use api_key=[redacted:api_key].",
+        );
+        fires(
+            "the token is token=abcdefghijkl\nnext line",
+            "the token is token=[redacted:token]\nnext line",
+        );
+        // A password has no digit rule, and its own stop is the sentence's too.
+        fires("password=hunter2.", "password=[redacted:password].");
+        // …and a reference at the end of a sentence is still a reference.
+        passes("api_key: config.keys.signing.");
     }
 
     /// `#1533`: a query value ends where the query ends. `%26` is an `&` and `#` starts a
