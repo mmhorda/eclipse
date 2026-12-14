@@ -4491,7 +4491,6 @@ impl Agent {
         let mut write_epoch: u64 = 0;
         let mut poll_warned: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        let mut poll_warning: Option<Message> = None;
         let mut poll_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
@@ -5169,6 +5168,10 @@ impl Agent {
             // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
             // OpenAI-compatible provider accepts, so the next request could 400 the turn.
             let mut repeat_warning: Option<Message> = None;
+            // `#1777`: declared beside `repeat_warning`, inside the turn. It used to live outside
+            // the loop, so a turn where the cycle or streak note won left it `Some` and it was
+            // appended beside an unrelated turn's calls.
+            let mut poll_warning: Option<Message> = None;
             for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
