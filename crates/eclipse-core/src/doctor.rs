@@ -235,6 +235,27 @@ fn check_docs(env: EnvFn<'_>, found: &mut Vec<Finding>) {
         Some(dir) => format!("{}", dir.display()),
         None => "no `docs` directory".to_string(),
     };
+    // `#1767`: "prose from <dir>" used to be printed without asking whether there was any prose
+    // to read from it. A `<config>/docs` that exists and holds nothing got a healthy Note while
+    // the tool's own `index` answered "nothing" for the same install. Only judged when there is a
+    // root at all: an install with neither a config dir nor a checkout has nothing to judge.
+    if (sources.install_docs.is_some() || sources.checkout.is_some()) && !sources.has_prose() {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "docs",
+                format!(
+                    "docs: no `.md` or `.txt` file under the prose roots ({prose}), so the \
+                     `docs` tool answers `nothing` for this install"
+                ),
+            )
+            .fix(
+                "run `eclipse config docs` to write the shipped prose into `<config>/docs`, or \
+                 point the install at a checkout that has `docs/`",
+            ),
+        );
+        return;
+    }
     match (sources.checkout_dir(), &sources.checkout) {
         (Some(dir), _) => found.push(Finding::new(
             Level::Note,
@@ -3319,6 +3340,10 @@ model = "m"
         let (dir, env) = temp();
         std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
         std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        // `#1767`: a stock install ships prose beside its config, and an empty `docs/` is now a
+        // finding. The fixture had the directory but nothing in it, which is the unhealthy shape.
+        std::fs::create_dir_all(dir.path().join(".eclipse/docs")).unwrap();
+        std::fs::write(dir.path().join(".eclipse/docs/USER.md"), "# user\n").unwrap();
         let cfg = Config::default();
         let findings = check(&cfg, &env);
         let tally = Tally::of(&findings);
@@ -4064,6 +4089,55 @@ for line in sys.stdin:
             started.elapsed() < std::time::Duration::from_secs(5),
             "the probe is bounded, so the report finishes: {}s",
             started.elapsed().as_secs_f32()
+        );
+    }
+
+    /// `#1767`: a `docs` directory that exists and holds nothing is a warning, not a healthy row —
+    /// the tool answers `nothing` for that install, and the doctor used to say prose was being read
+    /// from it.
+    #[test]
+    fn a_docs_directory_with_no_prose_file_is_a_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let env = |key: &str| (key == "HOME").then(|| home.path().display().to_string());
+        let docs = crate::config::config_dir(&env)
+            .expect("a config directory under HOME")
+            .join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let mut found = Vec::new();
+        check_docs(&env, &mut found);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.area == "docs" && matches!(f.level, Level::Warn)),
+            "{found:?}"
+        );
+    }
+
+    /// The other half: a directory that does hold prose keeps the healthy row.
+    #[test]
+    fn a_docs_directory_holding_prose_is_not_a_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let env = |key: &str| (key == "HOME").then(|| home.path().display().to_string());
+        let docs = crate::config::config_dir(&env)
+            .expect("a config directory under HOME")
+            .join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("USER.md"), "# user\n").unwrap();
+
+        let mut found = Vec::new();
+        check_docs(&env, &mut found);
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.area == "docs" && matches!(f.level, Level::Warn)),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|f| f.area == "docs" && matches!(f.level, Level::Note)),
+            "{found:?}"
         );
     }
 }

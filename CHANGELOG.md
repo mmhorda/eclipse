@@ -6,6 +6,75 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.11] — 2026-12-14
+
+Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.
+the config shape does not move, and this build ships **27**: no key is added, renamed or removed, so nothing here needs a migration.
+
+### A record from an unknown shape is not read (`#1768`)
+
+`SetupRecord::read` never checked `"version"`, so a `setup.json` from a future shape — or one that had lost the field — was read through whatever fields it happened to share, and `config check` reported drift from a schema nobody could interpret. A file whose version is not this build's now reads as `None`, which is what the doc comment already promised.
+
+### A kill we sent reports the cancellation (`#1774`)
+
+`#1679` taught `Worker::stop()` to remember a `SIGKILL`, but `verdict()` still entered the crash branch when a cancelled or timed-out worker had no `done` — and reported "was killed by signal 9" over the reason the run ended. A recorded failure now wins, so the sentence names the cancellation or the deadline.
+
+### Escapes are consumed whole, not one byte at a time (`#1795`)
+
+`strip_ansi` took one byte after `ESC` outside `ESC [`, so an ISO-2022 charset shift (`ESC ( B`) left `B` and an OSC hyperlink left `8;;…` at the head of the line — and the diagnostic behind it was dropped. CSI, OSC to `BEL` or `ESC \`, and the intermediate+final designator are now consumed whole.
+
+### Only a path actually taken off the tree is a deletion (`#1793`)
+
+A `--all` rollback pushed every entry of its `remove` list into the ledger's `deleted`, including a path that is now a directory or one that could not be stat-ed. The ledger then described a tree the disk did not, and the next safe restore read a file that was still there as one the run had removed. The decision lives in `removal_outcome`, and a stat failure fails the restore instead of silently recording a deletion.
+
+### The verify promise is the recipe that was read (`#1796`)
+
+`budget.promise` was hashed after the approval card was awaited, so an edit that landed during the wait became the text the run was recorded as having approved: `inspect` ran the older recipe from memory, the promise named the newer file, and a rewrite compared equal to itself. The digest is now taken when `nearest` loads the recipe.
+
+### A stale pending marker is cleared only if it is still that marker (`#1797`)
+
+`queued_already` unlinked `maintenance.pending` unconditionally when the entry it read was stale or inactive. Two fronts racing that check could have the loser delete the winner's just-written marker and both spawn a unit; the file is now re-read and removed only while it still holds the entry the caller read.
+
+### Audio failures name the endpoint, not its credential (`#1788`)
+
+`check_routes` formatted `base_url` raw into every warning detail, and a cut audio stream formatted the `reqwest` error raw — both print the URL the request failed on, credentials included. They go through `shown_url` and `redacted_error`, as transcription failures already did.
+
+### A note sent in the timeout window is recovered (`#1801`)
+
+`after_write` handed its receiver to `tokio::time::timeout`, so expiry dropped it. A check that sent in the window between the timer firing and the receiver being dropped saw `tx.send` succeed, cleared its note from the store, and the message died with the receiver. The receiver is borrowed now, and `try_recv` recovers a just-sent note.
+
+### The ledger takes the path the write tool named (`#1775`)
+
+`written_path` cut at any trailing `(...)` and trimmed spaces, so `notes (1).md` was recorded as `notes` and `/w/foo ` as `/w/foo` — paths that do not exist, which the verify gate and `diagnostics` then looked at. Only the four note shapes `format::Outcome::note` writes are removed, and spaces in the path are kept.
+
+### A cycle at one repeat warns before it stops (`#1776`)
+
+`trailing_cycle` cannot see a cycle before its second lap, so with `max_identical_tool_calls = 1` the stop threshold was reached on the first lap reported — the run ended "after a warning" that had never been sent. One repeat warns at lap two; the stop waits for lap three.
+
+### The poll note lives for one turn (`#1777`)
+
+`poll_warning` was declared outside the turn loop. A turn in which the cycle or streak note won the note chain left it set, and it was appended on the next turn beside calls it said nothing about. It is now declared beside `repeat_warning`, inside the turn.
+
+### The docs walk is bounded in depth and bytes (`#1766`)
+
+`descend` had no recursion limit and `prose`/`code` had no total byte budget: `MAX_FILES` × `MAX_FILE_BYTES` was the only bound, so one action could exhaust the stack or load gigabytes before `search` filtered them. The walk stops at `MAX_DEPTH` and each pass at `MAX_TOTAL_BYTES`.
+
+### Doctor asks whether the docs roots hold prose (`#1767`)
+
+`check_docs` printed "prose from <dir>" as a healthy note without checking that a `.md`/`.txt` file existed, while the tool's own `index` answered `nothing` for that install. An empty `<config>/docs`, or a recorded checkout whose `docs/` is gone, is now a warning naming the repair; an install with no root at all stays silent.
+
+### The 501st entry is unseen (`#1785`)
+
+`remove_path` compared unseen entries against every drawable entry rather than the `count` rows the page was given, so entries past the listing cap were listed here and never drawn there — and could be removed without the `unseen` confirmation.
+
+### A collapsed call records the second outcome (`#1783`)
+
+When `addCall` folded a second running call into an existing `×N` row, `recordOutcome` had only run on the discarded element. The row went green when the first call finished while the second was still in flight, and a result naming the second id had nowhere to land.
+
+### Every release section is checked (`#1806`)
+
+`docs_claims` read only the newest `## [0.` section, so a duplicate issue heading or a repeated shape step in any older release could never fail it. It now walks every release section for those invariants and keeps the shipped-shape check on the newest alone. The `0.34.0` intro also no longer claims a test for a finding that was closed as filed-and-wrong.
+
 ## [0.35.10] — 2026-12-14
 
 Six repairs to one rule: a tool answer has a single byte ceiling, and the sentence that explains a
@@ -512,7 +581,9 @@ dials it — the one line in that report that asks a machine rather than compari
 ## [0.34.0] — 2026-12-12
 
 The audit of `0.30.0..0.33.0` filed 66 findings and this release is all of them: nine batches against
-one tree, each fix carrying a test that fails before it, one commit per issue, and one PR per batch.
+one tree, each fix that landed carrying a test that fails before it, one commit per issue, and one
+PR per batch — the findings closed as filed-and-wrong carry no fix, because there was nothing to
+fix.
 Nothing here adds, removes or renames a key — the config shape does not move, and this build ships
 **26**, the number `0.33.0` ended on — so an upgrade is a set of repairs rather than a migration. Two of the repairs change behaviour a person can see: a group chat
 no longer draws a tool's raw arguments, and a chat now has a conversation of its own instead of

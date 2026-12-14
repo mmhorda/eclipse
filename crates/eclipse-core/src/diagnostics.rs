@@ -166,17 +166,45 @@ fn strip_ansi(text: &str) -> String {
             out.push(c);
             continue;
         }
-        // CSI (`ESC [ … final`), and the shorter `ESC ( B` class that terminals also send. Anything
-        // else after the escape is dropped with it rather than printed as mojibake.
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('\u{40}'..='\u{7e}').contains(&c) {
-                    break;
+        // CSI (`ESC [ … final`), OSC (`ESC ] … BEL` or `ESC \\`, hyperlinks), and the `ESC ( B`
+        // class: a two-byte designator made of an intermediate (`(` `)` `*` `+` …) and a final
+        // byte. `#1795`: consuming a single byte after `ESC` left the `B` (or `8;;…`) at the head
+        // of the line, so the finding it prefixed was never parsed.
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
                 }
             }
-        } else {
-            chars.next();
+            Some(']') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {
+                while chars
+                    .peek()
+                    .is_some_and(|c| ('\u{20}'..='\u{2f}').contains(c))
+                {
+                    chars.next();
+                }
+                if chars
+                    .peek()
+                    .is_some_and(|c| ('\u{30}'..='\u{7e}').contains(c))
+                {
+                    chars.next();
+                }
+            }
         }
     }
     out
@@ -1502,5 +1530,22 @@ mod tests {
         });
         assert!(block.contains("src/main.rs:1:1: error: boom"), "{block}");
         assert!(!block.contains("old/other.rs"), "{block}");
+    }
+
+    /// `#1795`: an ISO-2022 charset shift (`ESC ( B`) and an OSC hyperlink are escapes too. One
+    /// byte after `ESC` was not enough: the `B` (or `8;;…`) stayed at the head of the line and the
+    /// diagnostic behind it was dropped.
+    #[test]
+    fn a_charset_shift_and_an_osc_hyperlink_do_not_hide_the_diagnostic() {
+        let shifted = parse("", "\u{1b}(Bsrc/main.rs:2:18: error: expected `;`\n");
+        assert_eq!(shifted.len(), 1, "{shifted:?}");
+        assert_eq!(shifted[0].path, "src/main.rs");
+
+        let linked = parse(
+            "",
+            "\u{1b}]8;;https://example.com\u{7}src/lib.rs:3:1: warning: unused import\u{1b}]8;;\u{7}\n",
+        );
+        assert_eq!(linked.len(), 1, "{linked:?}");
+        assert_eq!(linked[0].path, "src/lib.rs");
     }
 }

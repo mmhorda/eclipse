@@ -4491,7 +4491,6 @@ impl Agent {
         let mut write_epoch: u64 = 0;
         let mut poll_warned: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        let mut poll_warning: Option<Message> = None;
         let mut poll_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
@@ -5169,6 +5168,10 @@ impl Agent {
             // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
             // OpenAI-compatible provider accepts, so the next request could 400 the turn.
             let mut repeat_warning: Option<Message> = None;
+            // `#1777`: declared beside `repeat_warning`, inside the turn. It used to live outside
+            // the loop, so a turn where the cycle or streak note won left it `Some` and it was
+            // appended beside an unrelated turn's calls.
+            let mut poll_warning: Option<Message> = None;
             for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
@@ -5318,9 +5321,24 @@ impl Agent {
                 }
                 if self.max_identical_calls > 0 {
                     if let Some((period, laps)) = trailing_cycle(&cycle_history) {
-                        if laps >= self.max_identical_calls.saturating_mul(2) {
+                        // `#1776`: `trailing_cycle` cannot see a cycle before its second lap, so
+                        // at `max_identical_tool_calls = 1` the stop threshold (`2 * max`) was
+                        // reached on the first lap reported — the run ended "after a warning" that
+                        // had never been appended. One repeat warns at lap two; the stop waits for
+                        // the lap after that.
+                        // `#1776`: `trailing_cycle` cannot see a cycle before its second lap, so
+                        // at `max_identical_tool_calls = 1` the stop threshold (`2 * max`) was
+                        // reached on the first lap reported — the run ended "after a warning" that
+                        // had never been appended. One repeat warns at lap two; the stop waits for
+                        // the lap after that.
+                        let warn_at = self.max_identical_calls.max(2);
+                        let stop_at = self
+                            .max_identical_calls
+                            .saturating_mul(2)
+                            .max(warn_at.saturating_add(1));
+                        if laps >= stop_at {
                             cycle_stop = Some((period, laps, name.clone()));
-                        } else if laps >= self.max_identical_calls && !cycle_warned {
+                        } else if laps >= warn_at && !cycle_warned {
                             cycle_warned = true;
                             cycle_warning = Some(Message::user(format!(
                                 "You have now run the same {period} calls {laps} times over, and \
@@ -5440,18 +5458,38 @@ fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
             let rest = output.strip_prefix("wrote ")?.split_once(" to ")?.1;
             // `#1619`: the sentence may carry a formatter note after the path
             // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what
-            // the ledger needs — not the note. `#1687`: only a note that *ends* the sentence is a
-            // note; the path itself may contain `" ("` (`notes (1).md`), so cut from the right
-            // instead of at the first one, which silently truncated those paths to `notes`.
-            match rest.rsplit_once(" (") {
-                Some((path, note)) if note.ends_with(')') => path,
-                _ => rest,
-            }
+            // the ledger needs — not the note. `#1775`: only the shapes
+            // [`format::Outcome::note`] writes are notes. Cutting at any trailing `(...)` and
+            // trimming spaces turned `notes (1).md` into `notes` and `/w/foo ` into `/w/foo` —
+            // paths that do not exist, so the verify gate and `diagnostics` looked at nothing.
+            strip_formatter_note(rest)
         }
         "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
         _ => return None,
     };
-    Some(std::path::PathBuf::from(path.trim()))
+    Some(std::path::PathBuf::from(path))
+}
+
+/// `rest` without the write tool's own parenthesis, and nothing else (`#1775`).
+///
+/// Recognised by the four shapes [`format::Outcome::note`] writes: a counted formatter note, its
+/// two failure sentences, and the unsupported-type row. A file name that happens to end in
+/// parentheses is part of the name.
+fn strip_formatter_note(rest: &str) -> &str {
+    let Some(at) = rest.rfind(" (") else {
+        return rest;
+    };
+    let note = &rest[at + 1..];
+    let counted = (note.ends_with(" line changed)") || note.ends_with(" lines changed)"))
+        && note.contains(": ");
+    let failed = note.ends_with("file left as written)")
+        && (note.contains(" exited ") || note.contains(" could not be run;"));
+    let unsupported = note.starts_with("(no formatter for ") && note.ends_with(')');
+    if counted || failed || unsupported {
+        &rest[..at]
+    } else {
+        rest
+    }
 }
 
 /// What makes two tool calls "the same call" for the repeat guard (`#1632`): the tool's name and
@@ -12145,6 +12183,88 @@ memory = {memory:?}
                 AgentEvent::Delta(line) if line.contains("declares no way")
             )),
             "the reader is told nothing was checked: {events:?}"
+        );
+    }
+
+    /// `#1775`: the ledger takes the path the write tool named, and only the four note shapes
+    /// `format::Outcome::note` writes come off. A trailing `(...)` that is part of the name, and
+    /// a trailing space, are the path.
+    #[test]
+    fn the_ledger_takes_the_path_and_leaves_the_note_and_the_spaces_alone() {
+        let path = |out: &str| written_path("write_file", out);
+        assert_eq!(
+            path("wrote 12 bytes to src/lib.rs (rustfmt: 3 lines changed)"),
+            Some(std::path::PathBuf::from("src/lib.rs"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to notes (1).md"),
+            Some(std::path::PathBuf::from("notes (1).md")),
+            "a parenthesised name is the name"
+        );
+        assert_eq!(
+            path("wrote 3 bytes to notes (a draft)"),
+            Some(std::path::PathBuf::from("notes (a draft)"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to /w/foo "),
+            Some(std::path::PathBuf::from("/w/foo ")),
+            "a path ending in a space is the path the tool wrote"
+        );
+        assert_eq!(
+            path("wrote 3 bytes to a.js (prettier exited 2: bad input; file left as written)"),
+            Some(std::path::PathBuf::from("a.js"))
+        );
+        assert_eq!(
+            path("wrote 3 bytes to a.bin (no formatter for .bin)"),
+            Some(std::path::PathBuf::from("a.bin"))
+        );
+    }
+
+    /// `#1776`: with `max_identical_tool_calls = 1` a cycle used to stop on the first lap the
+    /// detector could see, saying "after a warning" when none had been sent. The warning comes at
+    /// lap two and the stop at lap three, and the model sees the sentence in its next request.
+    #[tokio::test]
+    async fn a_cycle_with_one_repeat_warns_before_it_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "A").unwrap();
+        std::fs::write(ws.join("b.txt"), "B").unwrap();
+        let read = |n: usize, file: &str| crate::message::ToolCall {
+            id: format!("c{n}"),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: format!(r#"{{"path":"{file}"}}"#),
+            },
+        };
+        let mut replies = Vec::new();
+        for lap in 0..4 {
+            let mut reply = Message::assistant(format!("lap {lap}"));
+            reply.tool_calls = vec![read(lap * 2 + 1, "a.txt"), read(lap * 2 + 2, "b.txt")];
+            replies.push(reply);
+        }
+        replies.push(Message::assistant("done"));
+        let p = Scripted::new(replies);
+        let a = agent(p.clone(), dir.path(), 10).with_max_identical_calls(1);
+        let err = a
+            .run(None, "read them", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => assert!(reason.contains("after a warning"), "{reason}"),
+            other => panic!("expected the cycle guard, got {other:?}"),
+        }
+        let warned = p.seen.lock().unwrap().iter().any(|messages| {
+            messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("calls") && c.contains("times over"))
+            })
+        });
+        assert!(
+            warned,
+            "the sentence the stop names was never sent to the model"
         );
     }
 }

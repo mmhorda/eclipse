@@ -52,6 +52,44 @@ fn section(document: &str, heading: &str) -> String {
     out.join("\n")
 }
 
+/// Every release section (`## [x.y.z] …`), newest first, headings included.
+///
+/// `[Unreleased]` carries no version and is not a release.
+fn releases(document: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in document.lines() {
+        if line.starts_with("## ") {
+            if let Some(done) = current.take() {
+                out.push(done.join("\n"));
+            }
+            let versioned = line
+                .strip_prefix("## [")
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_digit());
+            if versioned {
+                current = Some(vec![line]);
+            }
+        } else if let Some(block) = current.as_mut() {
+            block.push(line);
+        }
+    }
+    if let Some(done) = current {
+        out.push(done.join("\n"));
+    }
+    out
+}
+
+/// The shape numbers a section claims it moved to.
+fn shape_steps(section: &str) -> Vec<u32> {
+    section
+        .lines()
+        .filter_map(|line| line.split_once("config shape goes to **"))
+        .filter_map(|(_, rest)| rest.split_once("**"))
+        .filter_map(|(number, _)| number.trim().parse().ok())
+        .collect()
+}
+
 /// Every `` `#1234` `` issue tag in the `### ` headings of one section, in order.
 fn heading_issues(section: &str) -> Vec<String> {
     section
@@ -67,45 +105,49 @@ fn heading_issues(section: &str) -> Vec<String> {
         .collect()
 }
 
-/// `#1706`: the newest release's sections are one per issue, and the shape numbers they name are
-/// one per step.
+/// `#1706`: a release's sections are one per issue, and the shape numbers they name are one per
+/// step — in every release, not only the newest (`#1806`).
 ///
 /// `[0.33.0]` carried `#1639` twice — a second heading for the same change, saying shape 25 where
 /// the first said 26 — and an intro that counted two issues and two shape bumps for a release with
 /// three of each. A duplicate is invisible to whoever writes it (they read the section they just
 /// added, not the one above) and obvious to whoever reads it a month later.
+///
+/// `#1806`: this used to read only the top `## [0.` section, so a stale or contradictory claim in
+/// `0.35.1`, `0.35.0` or `0.34.0` could never fail it.
 #[test]
-fn the_newest_release_names_each_issue_and_each_shape_once() {
+fn every_release_names_each_issue_and_each_shape_once() {
     let changelog = read("CHANGELOG.md");
-    // The first `## ` heading with a version in it: `[Unreleased]` has none, so it is never this.
-    let newest = section(&changelog, "[0.");
-    let issues = heading_issues(&newest);
-    assert!(!issues.is_empty(), "the newest release has no sections");
-    let mut seen = issues.clone();
-    seen.sort();
-    seen.dedup();
-    assert_eq!(
-        seen.len(),
-        issues.len(),
-        "one issue appears under two headings: {issues:?}"
+    let releases = releases(&changelog);
+    assert!(
+        !releases.is_empty(),
+        "the changelog has no `## [x.y.z]` release section"
     );
+    for release in &releases {
+        let issues = heading_issues(release);
+        let mut seen = issues.clone();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(
+            seen.len(),
+            issues.len(),
+            "one issue appears under two headings in a release: {issues:?}"
+        );
+        let shapes = shape_steps(release);
+        let mut steps = shapes.clone();
+        steps.sort();
+        steps.dedup();
+        assert_eq!(
+            steps.len(),
+            shapes.len(),
+            "two steps claim the same shape in a release: {shapes:?}"
+        );
+    }
 
-    // The shape steps: each `### ` section that moves the shape names the number it moved it to,
-    // and a release cannot take two different steps to the same number.
-    let shapes: Vec<u32> = newest
-        .lines()
-        .filter_map(|line| line.split_once("config shape goes to **"))
-        .filter_map(|(_, rest)| rest.split_once("**"))
-        .filter_map(|(number, _)| number.trim().parse().ok())
-        .collect();
-    let mut steps = shapes.clone();
-    steps.sort();
-    steps.dedup();
-    assert_eq!(
-        steps.len(),
-        shapes.len(),
-        "two steps claim the same shape: {shapes:?}"
-    );
+    // The shape this build ships is a claim only the newest release can make: the older sections
+    // describe builds that are no longer this one.
+    let newest = &releases[0];
+    let shapes = shape_steps(newest);
     let ships = eclipse_core::config::CONFIG_VERSION;
     if shapes.is_empty() {
         // A release that repairs and adds no key moves nothing, so it names no step. What it owes
