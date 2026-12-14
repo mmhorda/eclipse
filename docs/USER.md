@@ -3946,6 +3946,11 @@ crates/eclipse-cli/Cargo.toml
   wide result, `context` prints lines either side of a match (`path-line-text` for context,
   `path:line:text` for the match, the way `grep -C` does), and a `count` answer is a per-file
   histogram.
+- **The byte cap covers its own notices.** `[tools] max_output_bytes` is the ceiling on the whole
+  answer, so the sentence that says where a page stopped is paid for before the last match is
+  printed. A capped answer never comes back longer than its cap; a single path or line too long for
+  it is cut and marked with `…` rather than returned whole; and when the budget cannot hold every
+  notice, the optional ones go before the one that explains the cut.
 - **It does not walk `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`** and it
   does not follow symlinks. Files over 2 MiB and files that look binary are skipped, and the
   answer says how many were, so "no match" never means "no match in what I happened to read".
@@ -5081,6 +5086,11 @@ eight rows either way whatever they held — nine lines of `ok` in a quiet stret
 cut in half for the same eight kilobytes. The window starts at four rows either side and grows while
 the read's budget has room, so the quiet half of a session comes back whole. A `window` you name
 yourself is read exactly: an explicit number, not a hint.
+A read never answers over its own budget either, and one message bigger than the whole read is cut
+to fit rather than dropped for a notice, so a long row is still readable. A page behind a row is
+sized from that row backwards — the row just before the `[#N]` you asked for is always on it, the
+heading names the rows you were actually shown, and `older rows:` names the first row the page did
+not print.
 
 **Your own conversations rank above the machinery.** A bot's lane, a flare worker and the child a
 `delegate` call ran write into the same archive, and a search covers them when `children` asks for
@@ -6046,6 +6056,8 @@ The screen is cleared before the banner, so the first thing you read is `eclipse
 rather than the tail of whatever the shell last printed. Only the visible screen is cleared: what you
 scrolled past is still one wheel notch away, because that is your copy/paste history and the program
 does not own it. `[cli] clear_on_exit` is the other end of the same session and does not change this.
+A narrow terminal keeps the head of that row and shrinks the workspace into what is left, cut to its
+tail with `…` — it is the field that says where the run is, so it goes last.
 
 ```
  ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x

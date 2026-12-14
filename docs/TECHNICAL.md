@@ -3477,7 +3477,10 @@ check it, while a tool can resolve a citation and refuse a claim the line does n
   line, or the path is not in the tree. Any of the last four is a **flag**, and the answer's first
   line says how many citations do not hold. `end_line` covers a quote that spans a sentence. A
   citation with no `quote` is read aloud and counted as unchecked, never as a pass.
-- **`index`** names the two halves the way `doctor` does, from one function: `sources(env)`.
+- **`index`** names the two halves the way `doctor` does, from one function: `sources(env)`, and it
+  is a page like every other answer: `cap_lines` measures the sentence that says the index was cut
+  before it prints the rows, so a tree with thousands of files cannot make `index` — or `check` over
+  a long citation list — answer past `max_output_bytes` (`#1764`).
 - **What `check` is not.** It checks the citation, not the inference. A quote that holds is a
   sentence the tree does not contradict; whether the mechanism the answer asserts follows from it
   is the reader's judgement. Describing this as a fact-checker would be the mistake `#1710` names.
@@ -3922,6 +3925,21 @@ row, exclusive, and the heading of every page names the row the next page starts
 is a position and the store needs no cursor column. The newest-rows shape names the page behind it
 for the same reason — the place a conversation is left is where walking back begins — and a page
 that lands on the first row answers `nothing older than #N` rather than an empty window.
+
+**The byte budget is the whole page, its own notices included (`#1778`–`#1782`, `#1764`).** A tool
+answer has one ceiling, `[tools] max_output_bytes`, and it used to be enforced against the rows
+alone: the sentence that explains a cut was appended after the room had been spent, so a capped
+read came back over its own cap and the registry trimmed the tail — the notice itself, which is the
+one line the reader needed. Each page now pays for its explanation before it spends a row.
+`SessionSearchTool::render` reserves `more_notice(n)` before measuring the first row and counts the
+notice against `budget`; `render_body` caps a row **once, whole**, so the tool calls appended after
+the prose cannot grow past the `cap` their caller counted; `page_back` sizes the slice backwards from
+the newest row, which is why a page's heading names rows it printed and its `older` link names the
+first row it did not; `tools_search`'s `page_room` subtracts the notices a page cannot drop
+(`cap_notice`, `stopped_notice`) from `max_bytes` and `with_notices` adds the optional ones —
+"more may remain", the skip counts, the file counter — only while they fit; `tools_docs`'
+`index` and `check` end on a line through `cap_lines`, which measures its own notice first. The
+registry's `[output truncated]` is the failure mode all of this exists to keep out of the answer.
 
 `window_for_budget` sizes a read-around to the budget instead (`#1728`): it starts at
 `default_window` rows either side, then grows older-first while the rows still fit, measuring each
