@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.14] — 2026-12-14
+
+The GPU hand-off (`#1853`): `[generation.gpu]` is a `pre_render`/`post_render` argv pair that frees
+the cards before a render and hands them back after it, so the image lane runs on a box whose
+render cards are also home to a resident model — and so an unattended run can render at all.
+the config shape goes to **30**: `[generation.gpu]` ships `pre_render = []`, `post_render = []` and
+`timeout_secs = 300`, and both commands empty is the off state, so an install with no shared card
+gains no behaviour.
+
+### The hand-off is a command pair, not a GPU driver (`#1853`)
+
+The thing sharing the cards is a container on one box, an API on another, a unit on a third; an argv
+pair is the honest abstraction, and the live box points it at the `pool_llm.py evict|handback` script
+it already has. **argv, never a shell**: no interpolation surprise, and the hook runs in its own
+process group so `timeout_secs` kills the group — a wrapper that backgrounds a worker cannot leave
+it running past the deadline (the `#1800` lesson). The pair runs inside the client's existing seam,
+between validation and submit, so the one-render-at-a-time lock covers a hand-off too and no second
+lock was added.
+
+A failing `pre_render` aborts the render before `/prompt` — the cards are not free, and starting
+anyway is the OOM — with the command and its stderr in the sentence. A failing `post_render` is a
+warning on the finished render instead: the artifact is written, the tool result says nothing was
+handed back, and the next run is told the cards may still be held. `doctor` resolves each hook's
+program the way the kernel would and warns when it cannot be found or executed, because a hand-off
+that silently does nothing is the failure the Hermes install shipped for weeks.
+
 ## [0.35.13] — 2026-12-14
 
 The generation foundation (`#1850`): a `[generation]` section, a ComfyUI client that submits a

@@ -2109,6 +2109,41 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         }
     }
 
+    // `#1853`: a hook that cannot start is a hand-off that silently does nothing, which is the
+    // failure the Hermes install shipped for weeks. The cards being free already is fine, so
+    // nothing is said about *when* a hook runs — only that the command exists.
+    for (key, argv) in [
+        ("pre_render", &cfg.generation.gpu.pre_render),
+        ("post_render", &cfg.generation.gpu.post_render),
+    ] {
+        let Some(program) = argv.first() else {
+            continue;
+        };
+        if crate::comfy::resolve_program(program).is_none() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    format!(
+                        "`[generation.gpu] {key}` starts `{program}`, which is not an executable this build can find"
+                    ),
+                )
+                .fix("write the full path, or install the command on PATH"),
+            );
+        }
+    }
+    if cfg.generation.gpu.is_configured() {
+        found.push(Finding::ok(
+            "generation",
+            format!(
+                "gpu hand-off: pre `{}`, post `{}`, {}s each",
+                crate::tools::truncate(cfg.generation.gpu.pre_render.join(" "), 80),
+                crate::tools::truncate(cfg.generation.gpu.post_render.join(" "), 80),
+                cfg.generation.gpu.timeout_secs
+            ),
+        ));
+    }
+
     // The template contract, checked before a render can find it: the file the config names, the
     // slots it declares, and the buckets it ships.
     let template_dir = cfg.generation_template_dir(env);

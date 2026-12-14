@@ -94,12 +94,14 @@ existing file gains a behaviour it did not ask for. The design record of everyth
 [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
 [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
 
-**0.35.13 is the generation foundation** (`#1850`), on `develop` and not yet released: `[generation]`
+**0.35.13 is the generation foundation** and **0.35.14 adds the GPU hand-off** (`#1853`) (`#1850`), on `develop` and not yet released: `[generation]`
 plus `[generation.image]`, a ComfyUI client that submits a template graph and collects the artifact,
 and the `generate_image` tool. The shape moves to **29**. Its three siblings are the next work and
 build on it — video (`#1851`), music (`#1852`), and the GPU evict/hand-back (`#1853`) that the
-client's `RenderHook` seam exists for. The weekly Joomla blog job's `render.py` stopgap is the
-migration target once the image lane has run on the live box.
+client's `RenderHook` seam exists for. The hand-off now fills that seam with a
+`[generation.gpu] pre_render`/`post_render` argv pair, so a render on the shared cards evicts the
+pool model and hands it back — including in an unattended run. The weekly Joomla blog job's
+`render.py` stopgap is the migration target once the image lane has run on the live box.
 
 ### Later — asked for, not scheduled
 

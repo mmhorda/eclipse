@@ -476,10 +476,123 @@ fn scalar_text(value: &Value) -> String {
 /// A hook pair around the render, so the GPU hand-off (`#1853`) is a seam rather than client code.
 #[async_trait::async_trait]
 pub trait RenderHook: Send + Sync {
-    /// Before anything is queued: evict a resident model, wait for VRAM.
+    /// Before anything is queued: evict a resident model, wait for VRAM. An `Err` means the cards
+    /// were not freed, so the render must not start — starting anyway is the OOM.
     async fn before_render(&self, lane: &str) -> Result<(), String>;
-    /// After the job ends, successfully or not: hand the card back.
-    async fn after_render(&self, lane: &str, ok: bool);
+    /// After the job ends, successfully or not: hand the card back. A failure here is a warning
+    /// beside the finished render, never a lost render: a bad hand-back is not worth the picture.
+    async fn after_render(&self, lane: &str, ok: bool) -> Option<String>;
+}
+
+/// The configured `pre_render`/`post_render` argv pair, run without a shell (`#1853`).
+///
+/// No shell means no interpolation surprise and no wrapper to leak: the argv is what runs, and a
+/// timed-out hook is killed with its process group, which is the `#1800` lesson applied here.
+pub struct CommandHook {
+    pre: Vec<String>,
+    post: Vec<String>,
+    timeout: Duration,
+}
+
+impl CommandHook {
+    /// `None` when both commands are empty: an unconfigured hand-off adds no work at all.
+    pub fn from_config(gpu: &crate::config::GenerationGpuConfig) -> Option<Self> {
+        gpu.is_configured().then(|| Self {
+            pre: gpu.pre_render.clone(),
+            post: gpu.post_render.clone(),
+            timeout: Duration::from_secs(gpu.timeout_secs.max(1)),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl RenderHook for CommandHook {
+    async fn before_render(&self, lane: &str) -> Result<(), String> {
+        if self.pre.is_empty() {
+            return Ok(());
+        }
+        run_hook(&self.pre, self.timeout, "pre_render", lane)
+            .await
+            .map(|_| ())
+    }
+
+    async fn after_render(&self, lane: &str, ok: bool) -> Option<String> {
+        if self.post.is_empty() {
+            return None;
+        }
+        let _ = ok;
+        run_hook(&self.post, self.timeout, "post_render", lane)
+            .await
+            .err()
+            .map(|e| {
+                format!(
+                    "{e} — the render stands, but nothing was handed back; the next run may find                      the cards still held"
+                )
+            })
+    }
+}
+
+/// Run one hook argv, killing its process group when the deadline passes.
+async fn run_hook(
+    argv: &[String],
+    timeout: Duration,
+    key: &str,
+    lane: &str,
+) -> Result<String, String> {
+    let Some(program) = argv.first() else {
+        return Err(format!("`[generation.gpu] {key}` names no program"));
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+    let child = cmd.spawn().map_err(|e| {
+        format!("`[generation.gpu] {key}` (`{program}`, {lane}) could not start: {e}")
+    })?;
+    let pid = child.id();
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Ok(if said.is_empty() {
+                program.clone()
+            } else {
+                said
+            })
+        }
+        Ok(Ok(out)) => {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "`[generation.gpu] {key}` (`{})` {}: {}",
+                argv.join(" "),
+                out.status,
+                crate::tools::truncate(said, 400)
+            ))
+        }
+        Ok(Err(e)) => Err(format!(
+            "`[generation.gpu] {key}` (`{program}`) could not be waited on: {e}"
+        )),
+        Err(_) => {
+            // The whole group, because the hook is usually a script that starts the real worker.
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            Err(format!(
+                "`[generation.gpu] {key}` (`{}`) did not finish within {}s and was killed",
+                argv.join(" "),
+                timeout.as_secs()
+            ))
+        }
+    }
 }
 
 /// A finished render, before it is written anywhere.
@@ -490,6 +603,9 @@ pub struct Rendered {
     pub filename: String,
     pub native: (u32, u32),
     pub final_dims: (u32, u32),
+    /// Hooks that failed after the work was done: a hand-back that did not happen is a warning
+    /// beside the render, not a reason to lose it.
+    pub warnings: Vec<String>,
 }
 
 /// The ComfyUI client: plain HTTP against the root, no OpenAI dialect.
@@ -659,11 +775,17 @@ impl Renderer {
         }
         let started = SystemTime::now();
         let result = self.run_job(&graph, &bucket, started).await;
-        if let Some(hook) = &hook {
-            hook.after_render("image", result.is_ok()).await;
-        }
+        let warning = match (&hook, &result) {
+            (Some(hook), _) => hook.after_render("image", result.is_ok()).await,
+            (None, _) => None,
+        };
         drop(guard);
-        result
+        result.map(|mut rendered| {
+            if let Some(warning) = warning {
+                rendered.warnings.push(warning);
+            }
+            rendered
+        })
     }
 
     async fn run_job(
@@ -689,6 +811,7 @@ impl Renderer {
             filename,
             native: bucket.native,
             final_dims: bucket.final_dims,
+            warnings: Vec::new(),
         })
     }
 
@@ -1073,6 +1196,35 @@ fn read_host_output(
     std::fs::read(&path).ok()
 }
 
+/// Resolve a hook's program the way the kernel would: a path is checked directly, a bare name is
+/// looked up on `PATH`, and the answer is `Some(path)` only when it is a file the user may execute.
+pub fn resolve_program(program: &str) -> Option<PathBuf> {
+    let executable = |path: &Path| -> bool {
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && is_executable(&meta))
+            .unwrap_or(false)
+    };
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return executable(&path).then_some(path);
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(program))
+        .find(|candidate| executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// A seed for a render with none asked for: the Hermes rule — milliseconds modulo 2^31, so a
 /// repeated seed is reproducible on purpose and never by accident.
 pub fn seed_now() -> u64 {
@@ -1410,10 +1562,249 @@ mod tests {
         .unwrap()
     }
 
+    /// `RENDER_LOCK` is process-wide on purpose, so two render tests in one binary have to take
+    /// turns — cargo runs them on separate threads of the same process.
+    static TEST_SERIAL: Mutex<()> = Mutex::const_new(());
+
+    fn script(dir: &Path, name: &str, body: &str) -> Vec<String> {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        vec![path.display().to_string()]
+    }
+
+    fn gpu_hooks(
+        pre: Vec<String>,
+        post: Vec<String>,
+        timeout_secs: u64,
+    ) -> crate::config::GenerationGpuConfig {
+        crate::config::GenerationGpuConfig {
+            pre_render: pre,
+            post_render: post,
+            timeout_secs,
+        }
+    }
+
+    /// `#1853`: the pair runs inside the client's seam — before the queue and after the job — and
+    /// an empty pair is no work at all.
+    #[tokio::test]
+    async fn a_pre_hook_runs_before_the_queue_and_a_post_hook_after_it() {
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-hooks-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+        let log = dir.join("hook.log");
+        let pre = script(&dir, "pre.sh", &format!("echo pre >> {}", log.display()));
+        let post = script(&dir, "post.sh", &format!("echo post >> {}", log.display()));
+
+        let object_info = serde_json::json!({
+            "PrimitiveString": {"input": {"required": {}}},
+            "SaveImage": {"input": {"required": {}}},
+        })
+        .to_string();
+        let history = serde_json::json!({
+            "p1": {"status": {"status_str": "success"}, "outputs": {"2": {"images": [{"filename": "out.png"}]}}}
+        })
+        .to_string();
+        let base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info),
+                ("/prompt".into(), 200, r#"{"prompt_id":"p1"}"#.into()),
+                ("/history".into(), 200, history),
+                ("/view".into(), 200, "PNGDATA".into()),
+            ],
+            4,
+        )
+        .await;
+
+        let hook = CommandHook::from_config(&gpu_hooks(pre, post, 20)).expect("configured");
+        let rendered = mock_renderer(&base, dir.clone())
+            .render_image(
+                "a barn",
+                "landscape",
+                7,
+                Some("trivial"),
+                Some(Arc::new(hook)),
+            )
+            .await
+            .expect("the render completes");
+        assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            said.trim(),
+            "pre\npost",
+            "the pair brackets the render: {said}"
+        );
+
+        // Nothing configured, nothing run.
+        assert!(CommandHook::from_config(&gpu_hooks(vec![], vec![], 20)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `pre_render` that fails stops the render before anything is dialled: the error names the
+    /// hook, and a dead port proves no HTTP was attempted.
+    #[tokio::test]
+    async fn a_failing_pre_hook_blocks_the_render_and_names_itself() {
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-pre-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+        let pre = script(&dir, "fail.sh", "echo 'no vram' >&2; exit 3");
+        let hook = CommandHook::from_config(&gpu_hooks(pre, vec![], 20)).expect("configured");
+        // `/object_info` is answered first (validation precedes the hand-off), and the only route
+        // the server offers is that one: a `/prompt` would 404 rather than block, so the sentence
+        // under test can only be the hook's.
+        let base = serve(
+            vec![(
+                "/object_info".into(),
+                200,
+                serde_json::json!({
+                    "PrimitiveString": {"input": {"required": {}}},
+                    "SaveImage": {"input": {"required": {}}},
+                })
+                .to_string(),
+            )],
+            2,
+        )
+        .await;
+        let err = mock_renderer(&base, dir.clone())
+            .render_image(
+                "a barn",
+                "landscape",
+                7,
+                Some("trivial"),
+                Some(Arc::new(hook)),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("pre_render"), "{err}");
+        assert!(
+            err.contains("no vram"),
+            "the hook's stderr is carried: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failing `post_render` is a warning beside a finished render, never a lost render.
+    #[tokio::test]
+    async fn a_failing_post_hook_keeps_the_render_and_warns() {
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-post-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+        let post = script(&dir, "bad-handback.sh", "exit 1");
+        let object_info = serde_json::json!({
+            "PrimitiveString": {"input": {"required": {}}},
+            "SaveImage": {"input": {"required": {}}},
+        })
+        .to_string();
+        let history = serde_json::json!({
+            "p1": {"status": {"status_str": "success"}, "outputs": {"2": {"images": [{"filename": "out.png"}]}}}
+        })
+        .to_string();
+        let base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info),
+                ("/prompt".into(), 200, r#"{"prompt_id":"p1"}"#.into()),
+                ("/history".into(), 200, history),
+                ("/view".into(), 200, "PNGDATA".into()),
+            ],
+            4,
+        )
+        .await;
+        let hook = CommandHook::from_config(&gpu_hooks(vec![], post, 20)).expect("configured");
+        let rendered = mock_renderer(&base, dir.clone())
+            .render_image(
+                "a barn",
+                "landscape",
+                7,
+                Some("trivial"),
+                Some(Arc::new(hook)),
+            )
+            .await
+            .expect("the render stands");
+        assert_eq!(rendered.bytes, b"PNGDATA");
+        assert_eq!(rendered.warnings.len(), 1, "{:?}", rendered.warnings);
+        assert!(
+            rendered.warnings[0].contains("post_render"),
+            "{:?}",
+            rendered.warnings
+        );
+        assert!(
+            rendered.warnings[0].contains("nothing was handed back"),
+            "{:?}",
+            rendered.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deadline kills the hook's process group: a hand-back that hangs must not hang Eclipse.
+    #[tokio::test]
+    async fn a_hook_that_hangs_is_killed_at_the_deadline() {
+        let _serial = TEST_SERIAL.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-timeout-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+        let pre = script(&dir, "sleep.sh", "sleep 30");
+        let hook = CommandHook::from_config(&gpu_hooks(pre, vec![], 1)).expect("configured");
+        let base = serve(
+            vec![(
+                "/object_info".into(),
+                200,
+                serde_json::json!({
+                    "PrimitiveString": {"input": {"required": {}}},
+                    "SaveImage": {"input": {"required": {}}},
+                })
+                .to_string(),
+            )],
+            2,
+        )
+        .await;
+        let started = Instant::now();
+        let err = mock_renderer(&base, dir.clone())
+            .render_image(
+                "a barn",
+                "landscape",
+                7,
+                Some("trivial"),
+                Some(Arc::new(hook)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("did not finish within 1s"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hook_program_is_resolved_the_way_the_kernel_would() {
+        assert!(resolve_program("sh").is_some(), "PATH lookup");
+        assert!(resolve_program("/nonexistent/hook").is_none());
+        assert!(resolve_program("no-such-hook-program").is_none());
+    }
+
     /// One test for the whole cycle, because `RENDER_LOCK` is process-wide on purpose: two render
     /// tests in one binary would race for it, which is exactly what the lock exists to prevent.
     #[tokio::test]
     async fn a_render_queues_polls_and_collects_the_file_under_the_ceiling() {
+        let _serial = TEST_SERIAL.lock().await;
         let dir = std::env::temp_dir().join(format!(
             "eclipse-comfy-render-{}",
             crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())

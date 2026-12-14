@@ -4251,6 +4251,23 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   artifact ceiling applies to the `/view` download *and* to a file copied out of `output_dir`, and
   a `filename`/`subfolder` ComfyUI returns is treated as hostile input — one leaf name, resolved
   path kept inside `output_dir`.
+- **A shared card: evict, then hand back.** When the render cards are also home to a model (the
+  live box keeps Qwen4 35B resident for chat), a render that starts beside it runs out of VRAM.
+  `[generation.gpu]` is the command pair that fixes that, and it is **argv, not a shell**:
+
+  ```toml
+  [generation.gpu]
+  # Both empty = off (the default). Nothing stops a model behind your back unless you say so.
+  pre_render  = ["python3", "/home/me/.hermes/scripts/pool_llm.py", "evict"]
+  post_render = ["python3", "/home/me/.hermes/scripts/pool_llm.py", "handback"]
+  timeout_secs = 300   # per command; the whole process group is killed at the deadline
+  ```
+
+  A failing `pre_render` **stops the render** (the cards are not free; starting anyway is the OOM),
+  and the error names the command and carries its stderr. A failing `post_render` **does not lose
+  the render** — the file is still written and the tool result carries a warning that nothing was
+  handed back. The hand-back command owns its own verification: "the container started" is not "the
+  model is serving", which is why the Hermes script ends with a one-token completion.
 - **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
   probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
   route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
