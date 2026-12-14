@@ -613,14 +613,13 @@ pub struct GenerateMusicTool {
 impl GenerateMusicTool {
     pub fn new(renderer: Arc<Renderer>, root: PathBuf) -> Self {
         let models = crate::comfy::Template::models_in(&renderer.template_dir, "music");
-        let description = format!(
-            "Write and render a full song (vocals + instrumental) on the local ComfyUI (YuE 2 3B). \
+        let description = "Write and render a full song (vocals + instrumental) on the local ComfyUI (YuE 2 3B). \
              `prompt` is the style: language first, then genre, vocal character, tempo, \
              instruments. `lyrics` are section-tagged. The song may stop before the cap; a render \
              takes 5–15 minutes. Output is `flac` (default), `mp3` or `opus`, written into the \
              workspace and handed back as a MEDIA line. YuE 2 is CC-BY-NC-4.0: unmonetised videos \
              only, and credit `Music: YuE2 (m-a-p/YuE2-3B, CC BY-NC 4.0)`."
-        );
+            .to_string();
         Self {
             timeout_secs: renderer.music.timeout_secs,
             renderer,
