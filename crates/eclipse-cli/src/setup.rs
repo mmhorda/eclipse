@@ -351,10 +351,144 @@ fn apply_clears(text: &str, search: bool, audio: bool, generation: bool) -> Stri
         out = config::toml_set_string(&out, "search", "url", "");
     }
     if audio {
+        // `#1895`: clearing the key used to leave the `aux-audio` route `setup` had written behind,
+        // referenced by nothing — so a Whisper endpoint appeared in the model picker as a chat route
+        // and `doctor` reported it unreachable. Answering `-` is the documented way to turn audio
+        // off; it should not leave a landmine.
+        let named = config::parse_text(&out).ok().and_then(|cfg| {
+            let key = cfg.audio.transcribe.trim().to_string();
+            (!key.is_empty()).then_some(key)
+        });
         out = config::toml_set_string(&out, "audio", "transcribe", "");
+        if let Some(key) = named {
+            if key == "aux-audio" {
+                // A route the person added by hand and references elsewhere is left alone: the name
+                // must occur nowhere after its own `name` line.
+                let quoted = format!("\"{key}\"");
+                if out.matches(quoted.as_str()).count() <= 1 {
+                    out = remove_route(&out, &key);
+                }
+            }
+        }
     }
     if generation {
         out = config::toml_set_string(&out, "generation", "comfyui", "");
+    }
+    out
+}
+
+/// The names the second-endpoint prompt must refuse: what the file already declares, plus what the
+/// generation and audio steps claimed earlier in this same run (`#1896`).
+fn seeded_route_names(existing: Vec<String>, comfy: bool, audio: bool) -> Vec<String> {
+    let mut names = existing;
+    for (claimed, name) in [(comfy, "comfy"), (audio, "aux-audio")] {
+        if claimed && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Set `base_url` and `model` inside the `[[provider.route]]` block named `route_name`, or append
+/// the block when there is none (`#1894`: re-running `setup` against a new endpoint used to leave
+/// the old URL in the file while printing the new one).
+fn put_route(text: &str, route_name: &str, base_url: &str, model: &str) -> String {
+    let q_url = serde_json::to_string(base_url).unwrap_or_else(|_| format!("\"{base_url}\""));
+    let q_model = serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut block: Option<(usize, usize)> = None;
+    let mut idx = 0;
+    while idx < lines.len() {
+        if lines[idx].trim() == "[[provider.route]]" {
+            let mut end = idx + 1;
+            while end < lines.len() && !lines[end].trim_start().starts_with('[') {
+                end += 1;
+            }
+            let wanted = format!("\"{route_name}\"");
+            let named = lines[idx + 1..end].iter().any(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("name") && trimmed.contains(&wanted)
+            });
+            if named {
+                block = Some((idx, end));
+                break;
+            }
+            idx = end;
+        } else {
+            idx += 1;
+        }
+    }
+    let mut out = match block {
+        Some((start, end)) => {
+            let key_at = |wanted: &str| {
+                (start + 1..end)
+                    .find(|&i| lines[i].split('=').next().unwrap_or("").trim() == wanted)
+            };
+            let url_at = key_at("base_url");
+            let model_at = key_at("model");
+            let mut inserts: Vec<(usize, String)> = Vec::new();
+            match url_at {
+                Some(i) => lines[i] = format!("base_url = {q_url}"),
+                None => inserts.push((end, format!("base_url = {q_url}"))),
+            }
+            match model_at {
+                Some(i) => lines[i] = format!("model = {q_model}"),
+                None => inserts.push((end, format!("model = {q_model}"))),
+            }
+            for (at, line) in inserts.into_iter().rev() {
+                lines.insert(at, line);
+            }
+            lines.join("\n")
+        }
+        None => {
+            let mut out = lines.join("\n");
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "\n[[provider.route]]\nname = \"{route_name}\"\nbase_url = {q_url}\nmodel = {q_model}\n"
+            ));
+            out
+        }
+    };
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Remove the `[[provider.route]]` block named `route_name`, and the blank line before it (`#1895`).
+fn remove_route(text: &str, route_name: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let wanted = format!("\"{route_name}\"");
+    let mut keep: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut idx = 0;
+    while idx < lines.len() {
+        if lines[idx].trim() == "[[provider.route]]" {
+            let mut end = idx + 1;
+            while end < lines.len() && !lines[end].trim_start().starts_with('[') {
+                end += 1;
+            }
+            let named = lines[idx + 1..end]
+                .iter()
+                .any(|line| line.trim().starts_with("name") && line.trim().contains(&wanted));
+            if named {
+                // Drop the blank separator the writer put in front of the block, if there is one.
+                if keep.last().is_some_and(|line| line.trim().is_empty()) {
+                    keep.pop();
+                }
+                idx = end;
+                continue;
+            }
+            idx = end;
+            continue;
+        }
+        keep.push(lines[idx]);
+        idx += 1;
+    }
+    let mut out = keep.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
     }
     out
 }
@@ -911,9 +1045,10 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // The generation and audio steps above may already have claimed `comfy` / `aux-audio`; the
     // second endpoint has to refuse those names here, because two routes with one name is a file
     // `validate_routes` rejects — after the wizard has printed what it was about to write.
-    if comfy_setup.is_some() && !route_names.iter().any(|n| n == "comfy") {
-        route_names.push("comfy".to_string());
-    }
+    //
+    // `#1896`: only `comfy` was pushed, so on a first run with an audio step `aux-audio` was free to
+    // be chosen as the second endpoint and the whole run rolled back.
+    route_names = seeded_route_names(route_names, comfy_setup.is_some(), audio_setup.is_some());
     let second = ask_second_endpoint(&dotenv, &route_names).await?;
     if let Some(route) = &second {
         probes.push(Probe::route(
@@ -1138,23 +1273,17 @@ fn write_probes(target: &Target, probes: Vec<Probe>) {
 /// text when the setup silent-clip probe succeeded (`#648`).
 fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud: bool) -> String {
     let mut out = config::toml_set_string(text, "audio", "transcribe", "aux-audio");
-    if allow_cloud {
-        out = config::toml_set_value(&out, "audio", "allow_cloud", "true");
-    }
-    let has_route = config::parse_text(&out)
-        .ok()
-        .is_some_and(|c| c.provider.route.iter().any(|r| r.name == "aux-audio"));
-    if !has_route {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let q_url = serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
-        let q_model = serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""));
-        out.push_str(&format!(
-            "\n[[provider.route]]\nname = \"aux-audio\"\nbase_url = {q_url}\nmodel = {q_model}\n"
-        ));
-    }
-    out
+    // `#1894`: an over-permissive flag used to outlive the reason it was set, so switching back to
+    // a local endpoint now clears it too.
+    out = config::toml_set_value(
+        &out,
+        "audio",
+        "allow_cloud",
+        if allow_cloud { "true" } else { "false" },
+    );
+    // `#1894`: the key was always written, the route only on a first run — so re-running `setup`
+    // against a new endpoint probed it, printed it, and left the old URL and model in the file.
+    put_route(&out, "aux-audio", url, model)
 }
 
 /// Write `[[provider.route]]` (`comfy`) and `[generation] comfyui = "comfy"` into the config text
@@ -1438,5 +1567,76 @@ mod tests {
         assert_eq!(Home::Server.base_url(), None);
         assert_eq!(Home::Server.profile(), None);
         assert_eq!(Home::Server.key_env(), None);
+    }
+    /// `#1894`: re-running `setup` against a new endpoint used to print the new address and leave
+    /// the old one in the file, and it never cleared `allow_cloud` on the way back to a local server.
+    #[test]
+    fn reconfiguring_audio_rewrites_the_route_it_already_wrote() {
+        let before = "[provider]\nbase_url = \"http://old/v1\"\nmodel = \"m\"\n\n\
+                      [[provider.route]]\nname = \"aux-audio\"\n\
+                      base_url = \"http://old:18001/v1\"\nmodel = \"whisper-old\"\n\n\
+                      [audio]\ntranscribe = \"aux-audio\"\nallow_cloud = true\n";
+        let after =
+            apply_audio_transcribe_setup(before, "http://new:18001/v1", "whisper-new", false);
+        assert!(
+            after.contains("base_url = \"http://new:18001/v1\""),
+            "{after}"
+        );
+        assert!(!after.contains("http://old:18001"), "{after}");
+        assert!(after.contains("model = \"whisper-new\""), "{after}");
+        assert!(!after.contains("whisper-old"), "{after}");
+        let cfg = config::parse_text(&after).unwrap();
+        assert_eq!(cfg.audio.transcribe, "aux-audio");
+        assert!(
+            !cfg.audio.allow_cloud,
+            "a local endpoint clears the flag: {after}"
+        );
+
+        // A first run still appends the block, exactly once.
+        let fresh = apply_audio_transcribe_setup(
+            "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+            "http://new/v1",
+            "whisper",
+            false,
+        );
+        assert_eq!(fresh.matches("name = \"aux-audio\"").count(), 1, "{fresh}");
+        let cfg = config::parse_text(&fresh).unwrap();
+        assert_eq!(cfg.audio.transcribe, "aux-audio");
+        assert_eq!(cfg.provider.route.len(), 1, "{fresh}");
+    }
+
+    /// `#1895`: answering `-` at the audio prompt leaves neither the key nor the route `setup` wrote,
+    /// and a route the person references elsewhere is left alone.
+    #[test]
+    fn clearing_audio_removes_the_route_setup_wrote_and_leaves_a_hand_written_one() {
+        let text = "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n\n\
+                    [[provider.route]]\nname = \"aux-audio\"\n\
+                    base_url = \"http://x:18001/v1\"\nmodel = \"whisper\"\n\n\
+                    [audio]\ntranscribe = \"aux-audio\"\n";
+        let cleared = apply_clears(text, false, true, false);
+        assert!(!cleared.contains("aux-audio"), "{cleared}");
+        let cfg = config::parse_text(&cleared).unwrap();
+        assert_eq!(cfg.audio.transcribe, "");
+        assert!(cfg.provider.route.is_empty(), "{cleared}");
+
+        // Referenced elsewhere: the block stays.
+        let shared = format!("{text}\n[vision]\nroute = \"aux-audio\"\n");
+        let kept = apply_clears(&shared, false, true, false);
+        assert!(kept.contains("name = \"aux-audio\""), "{kept}");
+        assert_eq!(config::parse_text(&kept).unwrap().audio.transcribe, "");
+    }
+
+    /// `#1896`: the second-endpoint prompt must refuse `aux-audio` when the audio step claimed it in
+    /// this run — `route_names` used to be seeded from the file alone, so a first run could pick the
+    /// name twice and `validate_routes` rolled the whole run back afterwards.
+    #[test]
+    fn the_second_endpoint_refuses_the_names_this_run_claimed() {
+        let names = seeded_route_names(Vec::new(), false, true);
+        assert!(names.iter().any(|n| n == "aux-audio"), "{names:?}");
+        let names = seeded_route_names(Vec::new(), true, false);
+        assert!(names.iter().any(|n| n == "comfy"), "{names:?}");
+        // Already in the file: not pushed twice.
+        let names = seeded_route_names(vec!["aux-audio".into()], false, true);
+        assert_eq!(names, vec!["aux-audio".to_string()]);
     }
 }

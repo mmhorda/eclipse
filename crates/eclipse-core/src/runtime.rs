@@ -1056,6 +1056,11 @@ const OWN_TOOLS: &[&str] = &[
     "delegate",
     "flares",
     "generate_image",
+    // `#1890`: `transcribe` and `speak` exist under exactly the same condition as `generate_image`
+    // — only when their lane is configured — so a plugin could take the name on an install with no
+    // audio lane and the built-in registration then met a taken name.
+    "transcribe",
+    "speak",
 ];
 
 /// What a goal's gate came to (`#1086`).

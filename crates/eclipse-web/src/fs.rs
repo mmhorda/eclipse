@@ -2059,13 +2059,47 @@ mod range_tests {
         assert_eq!(sniff_media(b"OggS\x00\x02"), Some("audio/ogg"));
         assert_eq!(sniff_media(b"fLaC\x00\x00"), Some("audio/flac"));
         assert_eq!(sniff_media(b"\x1aE\xdf\xa3"), Some("video/webm"));
+        // `#1877`: an `isom`/`mp42` brand cannot say whether the tracks are audio, so a head with no
+        // `moov` in it answers nothing and the name decides; a short file with one does say.
         let mut mp4 = vec![0u8, 0, 0, 0x20];
         mp4.extend_from_slice(b"ftypisom");
-        assert_eq!(sniff_media(&mp4), Some("video/mp4"));
+        assert_eq!(
+            sniff_media(&mp4),
+            None,
+            "a head cannot say, so the name does"
+        );
+        let mut m4v = vec![0u8, 0, 0, 0x20];
+        m4v.extend_from_slice(b"ftypM4V ");
+        assert_eq!(sniff_media(&m4v), Some("video/mp4"));
         let mut m4a = vec![0u8, 0, 0, 0x20];
         m4a.extend_from_slice(b"ftypM4A ");
         assert_eq!(sniff_media(&m4a), Some("audio/mp4"));
         assert_eq!(sniff_media(b"just words"), None);
+    }
+
+    /// `#1877`: one table, two readers — this crate reads `eclipse_core::audio::sniff_media`, so the
+    /// drift that once made a UTF-16 text file `audio/mpeg` here cannot come back unnoticed.
+    #[test]
+    fn the_web_sniffer_and_the_core_table_agree() {
+        let cases: Vec<&[u8]> = vec![
+            b"RIFF\x00\x00\x00\x00WAVEfmt ",
+            b"ID3\x04\x00",
+            &[0xFF, 0xFB, 0x90, 0x00],
+            &[0xFF, 0xF1, 0x50, 0x80],
+            &[0xFF, 0xFE, b'h', 0x00],
+            b"OggS\x00\x02",
+            b"fLaC\x00\x00",
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &[0xFF, 0xD8, 0xFF, 0xE0],
+            b"just words",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                sniff_media(bytes),
+                eclipse_core::audio::sniff_media(bytes).map(|media| media.mime),
+                "{bytes:?}"
+            );
+        }
     }
 
     /// `#1049`: a range of an empty file is unsatisfiable; a plain GET of one is still `200`.
