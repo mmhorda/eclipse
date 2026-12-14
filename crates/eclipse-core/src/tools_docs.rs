@@ -71,6 +71,15 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// directory; the count is reported, so a truncated index is a stated one.
 const MAX_FILES: usize = 4_000;
 
+/// How deep [`descend`] may recurse (`#1766`). A directory tree deep enough to exhaust the stack
+/// is not a documentation tree, and the walk had no bound at all.
+const MAX_DEPTH: usize = 32;
+
+/// The bytes one `prose`/`code` pass may read in total (`#1766`). [`MAX_FILES`] ×
+/// [`MAX_FILE_BYTES`] was the only bound, which let one action load gigabytes into memory before
+/// `search` filtered them.
+const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 /// The first bytes of a file are checked for NUL, as in `search_files`: a match in a binary is a
 /// row of replacement characters.
 const SNIFF_BYTES: usize = 8 * 1024;
@@ -132,6 +141,16 @@ impl Sources {
         roots
     }
 
+    /// Whether any prose root holds a file this tool would read (`#1767`).
+    ///
+    /// `doctor` asks this before it prints a healthy "prose from …" row: a directory that exists
+    /// and holds nothing answers `nothing` from `search` and `index`, which is a different fact.
+    pub fn has_prose(&self) -> bool {
+        self.prose_roots()
+            .iter()
+            .any(|root| !walk(root, &is_prose).is_empty())
+    }
+
     /// The checkout, if it is still there and still looks like this tree.
     pub fn checkout_dir(&self) -> Option<&Path> {
         self.checkout
@@ -175,7 +194,8 @@ impl Docs {
     fn prose(&self) -> Vec<Leaf> {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for root in self.sources.prose_roots() {
+        let mut bytes = 0usize;
+        'roots: for root in self.sources.prose_roots() {
             for path in walk(&root, &is_prose) {
                 let Ok(rest) = path.strip_prefix(&root) else {
                     continue;
@@ -184,9 +204,16 @@ impl Docs {
                 if !seen.insert(cite.clone()) {
                     continue;
                 }
-                if let Some(text) = read_text(&path) {
-                    out.push(Leaf { cite, text });
+                let Some(text) = read_text(&path) else {
+                    continue;
+                };
+                // `#1766`: a budget for the whole action, not per file. Past it the walk stops
+                // rather than loading the rest to throw it away.
+                if bytes.saturating_add(text.len()) > MAX_TOTAL_BYTES {
+                    break 'roots;
                 }
+                bytes += text.len();
+                out.push(Leaf { cite, text });
             }
         }
         out
@@ -197,16 +224,25 @@ impl Docs {
         let Some(root) = self.sources.checkout_dir() else {
             return Vec::new();
         };
-        walk(&root.join("crates"), &|p| {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for path in walk(&root.join("crates"), &|p| {
             p.extension().and_then(|e| e.to_str()) == Some("rs")
-        })
-        .into_iter()
-        .filter_map(|path| {
-            let cite = path.strip_prefix(root).ok()?.display().to_string();
-            let text = read_text(&path)?;
-            Some(Leaf { cite, text })
-        })
-        .collect()
+        }) {
+            let Ok(rest) = path.strip_prefix(root) else {
+                continue;
+            };
+            let cite = rest.display().to_string();
+            let Some(text) = read_text(&path) else {
+                continue;
+            };
+            if bytes.saturating_add(text.len()) > MAX_TOTAL_BYTES {
+                break;
+            }
+            bytes += text.len();
+            out.push(Leaf { cite, text });
+        }
+        out
     }
 
     /// `docs/…` or `crates/…` as a citation prints it, with the file it names, or `None` when the
@@ -813,12 +849,12 @@ fn inside(root: &Path, rest: &str) -> Option<PathBuf> {
 /// Every file under `root` that `keep` accepts, in a stable order, bounded by [`MAX_FILES`].
 fn walk(root: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    descend(root, keep, &mut out);
+    descend(root, keep, &mut out, 0);
     out
 }
 
-fn descend(root: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
-    if out.len() >= MAX_FILES {
+fn descend(root: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>, depth: usize) {
+    if out.len() >= MAX_FILES || depth > MAX_DEPTH {
         return;
     }
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -841,7 +877,7 @@ fn descend(root: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
                 .map(|name| name.starts_with('.') || SKIP_DIRS.contains(&name))
                 .unwrap_or(true);
             if !skip {
-                descend(&path, keep, out);
+                descend(&path, keep, out, depth + 1);
             }
         } else if kind.is_file() && keep(&path) {
             out.push(path);
@@ -1244,5 +1280,47 @@ mod tests {
             terms("Session_Search and session_search"),
             vec!["session_search"]
         );
+    }
+
+    /// `#1766`: the walk had no depth bound, so a deep hierarchy could recurse until the stack
+    /// ran out even while staying under `MAX_FILES`.
+    #[test]
+    fn a_deep_tree_is_not_walked_past_the_depth_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for level in 0..(MAX_DEPTH + 3) {
+            deep = deep.join(format!("d{level}"));
+            std::fs::create_dir(&deep).unwrap();
+        }
+        std::fs::write(deep.join("too-deep.md"), "# far down\n").unwrap();
+        assert!(
+            walk(dir.path(), &is_prose).is_empty(),
+            "a file past MAX_DEPTH is not part of the tree this tool reads"
+        );
+        // And a tree inside the bound still walks: the check above is the bound, not a broken walk.
+        std::fs::write(dir.path().join("near.md"), "# near\n").unwrap();
+        assert_eq!(walk(dir.path(), &is_prose).len(), 1);
+    }
+
+    /// `#1766`: `MAX_FILES` × `MAX_FILE_BYTES` was the only bound on an action's memory, so one
+    /// `prose` pass could load gigabytes before `search` threw them away. The action stops at its
+    /// total byte budget.
+    #[test]
+    fn a_prose_pass_stops_at_the_total_byte_budget() {
+        let dir = tree(&[]);
+        let docs = dir.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let body = "x".repeat(1_900_000);
+        for n in 0..9 {
+            std::fs::write(docs.join(format!("big-{n}.md")), &body).unwrap();
+        }
+        let tool = tool_with(dir.path());
+        let leaves = tool.prose();
+        let total: usize = leaves.iter().map(|leaf| leaf.text.len()).sum();
+        assert!(
+            total <= MAX_TOTAL_BYTES,
+            "read {total} bytes past a {MAX_TOTAL_BYTES} budget"
+        );
+        assert!(leaves.len() < 9, "the pass stopped: {} files", leaves.len());
     }
 }
