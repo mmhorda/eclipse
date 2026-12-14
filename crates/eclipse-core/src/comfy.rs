@@ -24,8 +24,17 @@ use tokio::sync::Mutex;
 
 /// The image template shipped beside the binary, so a fresh install renders before anyone has
 /// written a file. `template_dir` wins whenever it holds the same name.
-const BUILTIN_IMAGE_TEMPLATE: &str =
-    include_str!("../templates/generation/image/qwen-image-2.1.json");
+/// The image lane's shipped templates, compiled in for the same reason as the video lane's: a
+const BUILTIN_IMAGE_TEMPLATES: &[(&str, &str)] = &[
+    (
+        crate::config::DEFAULT_IMAGE_MODEL,
+        include_str!("../templates/generation/image/qwen-image-2.1.json"),
+    ),
+    (
+        "qwen-image-2.1-edit",
+        include_str!("../templates/generation/image/qwen-image-2.1-edit.json"),
+    ),
+];
 /// `#1851`: the video lane's shipped templates, compiled in for the same reason — a fresh install
 /// renders without first copying three files.
 const BUILTIN_VIDEO_TEMPLATES: &[(&str, &str)] = &[
@@ -41,6 +50,10 @@ const BUILTIN_VIDEO_TEMPLATES: &[(&str, &str)] = &[
         "minimax-h3-firstlast",
         include_str!("../templates/generation/video/minimax-h3-firstlast.json"),
     ),
+    (
+        "minimax-h3-ref2v",
+        include_str!("../templates/generation/video/minimax-h3-ref2v.json"),
+    ),
 ];
 
 /// `#1852`: the music lane's shipped template, compiled in like the video lane's — a fresh install
@@ -50,10 +63,30 @@ const BUILTIN_MUSIC_TEMPLATES: &[(&str, &str)] = &[(
     include_str!("../templates/generation/music/yue2.json"),
 )];
 
+/// Every graph compiled into this binary, as `(lane, name, text)`. The `model` enum, this listing
+/// and the `generation templates` verb all read this one list, so a graph cannot be shipped in one
+/// place and invisible in another.
+pub fn builtin_templates() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut all = Vec::new();
+    for (lane, set) in [
+        ("image", BUILTIN_IMAGE_TEMPLATES),
+        ("video", BUILTIN_VIDEO_TEMPLATES),
+        ("music", BUILTIN_MUSIC_TEMPLATES),
+    ] {
+        for (name, text) in set {
+            all.push((lane, *name, *text));
+        }
+    }
+    all
+}
+
 /// The template text for a lane/model pair that ships with the binary, or `None`.
 fn builtin_template(lane: &str, model: &str) -> Option<&'static str> {
-    if lane == "image" && model == crate::config::DEFAULT_IMAGE_MODEL {
-        return Some(BUILTIN_IMAGE_TEMPLATE);
+    if lane == "image" {
+        return BUILTIN_IMAGE_TEMPLATES
+            .iter()
+            .find(|(name, _)| *name == model)
+            .map(|(_, text)| *text);
     }
     if lane == "music" {
         return BUILTIN_MUSIC_TEMPLATES
@@ -362,25 +395,18 @@ impl Template {
     /// The template stems a directory offers, sorted: the `model` enum's source.
     pub fn models_in(dir: &Path, lane: &str) -> Vec<String> {
         let mut names = Self::models_on_disk(dir, lane);
-        // `#1851`: a fresh install has no template directory and still offers the shipped lane.
-        if lane == "video" {
-            for (name, _) in BUILTIN_VIDEO_TEMPLATES {
-                if !names.iter().any(|n| n == name) {
-                    names.push((*name).to_string());
-                }
+        // `#1851`, `#1852`: a fresh install has no template directory and still offers the shipped
+        // lanes — which is what makes a template swap a one-file change. Every lane, image
+        // included: an enum that omits the graph the default names is a worse lie than no enum.
+        for (_, name, _) in builtin_templates()
+            .into_iter()
+            .filter(|(l, _, _)| *l == lane)
+        {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
             }
-            names.sort();
         }
-        // `#1852`: the same for music — the shipped YuE 2 graph appears in the `model` enum on a
-        // fresh install, which is what makes the template swap test a one-file change.
-        if lane == "music" {
-            for (name, _) in BUILTIN_MUSIC_TEMPLATES {
-                if !names.iter().any(|n| n == name) {
-                    names.push((*name).to_string());
-                }
-            }
-            names.sort();
-        }
+        names.sort();
         names
     }
 
@@ -796,11 +822,16 @@ pub struct VideoRequest {
     /// The first frame (I2V) and the last frame (first+last): already staged on the server.
     pub first_frame: Option<String>,
     pub last_frame: Option<String>,
+    /// `#1869`: a reference picture (Ref2VA) — identity conditioning, already staged on the server.
+    pub reference: Option<String>,
 }
 
 impl VideoRequest {
-    /// `plain` / `i2v` / `firstlast`: what the template file is named after.
+    /// `plain` / `i2v` / `firstlast` / `ref2v`: what the template file is named after.
     pub fn mode(&self) -> &'static str {
+        if self.reference.is_some() {
+            return "ref2v";
+        }
         match (self.first_frame.is_some(), self.last_frame.is_some()) {
             (_, true) => "firstlast",
             (true, false) => "i2v",
@@ -847,6 +878,148 @@ pub struct Renderer {
     pub output_dir: Option<PathBuf>,
     pub max_bytes: usize,
     client: reqwest::Client,
+}
+
+/// `#1868`: one picture. `reference` present makes the call an instruction edit — a different
+/// template and a different canvas rule, the same one-tool-two-modes shape the video lane has.
+#[derive(Debug, Clone, Default)]
+pub struct ImageRequest {
+    pub prompt: String,
+    /// The canvas bucket; consulted only for text-to-image.
+    pub aspect: String,
+    pub seed: u64,
+    pub model: Option<String>,
+    /// The source picture, already staged on the server by the caller.
+    pub reference: Option<String>,
+    /// The source picture's own canvas, read from its header before the upload: an edit is
+    /// composed on the source's grid, never on an aspect bucket.
+    pub source_dims: Option<(u32, u32)>,
+}
+
+/// The suffix that turns a text-to-image stem into its edit variant.
+pub const EDIT_SUFFIX: &str = "-edit";
+
+impl ImageRequest {
+    pub fn new(prompt: impl Into<String>, aspect: impl Into<String>, seed: u64) -> Self {
+        Self {
+            prompt: prompt.into(),
+            aspect: aspect.into(),
+            seed,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_model(mut self, model: Option<&str>) -> Self {
+        self.model = model.map(str::to_string);
+        self
+    }
+
+    /// An edit of `reference`, whose canvas was read from the file as `dims`.
+    pub fn with_reference(mut self, reference: &str, dims: (u32, u32)) -> Self {
+        self.reference = Some(reference.to_string());
+        self.source_dims = Some(dims);
+        self
+    }
+
+    /// `text` / `edit`: what the template file is named after.
+    pub fn mode(&self) -> &'static str {
+        if self.reference.is_some() {
+            "edit"
+        } else {
+            "text"
+        }
+    }
+
+    /// The template stem: the text one is the configured model, the edit variant is suffixed.
+    pub fn template_stem(&self, configured: &str) -> String {
+        match (self.reference.is_some(), configured.ends_with(EDIT_SUFFIX)) {
+            (true, false) => format!("{configured}{EDIT_SUFFIX}"),
+            _ => configured.to_string(),
+        }
+    }
+}
+
+/// The grid an edit samples on: the source's aspect at about `resolution²` pixels, snapped to a
+/// multiple of 32 — the rule `TextEncodeQwenImage21` itself applies to `image_1`, restated here so
+/// the answer can name the canvas it actually wrote.
+pub fn reference_grid(dims: (u32, u32)) -> (u32, u32) {
+    const SIDE: f64 = 1024.0;
+    let (w, h) = (dims.0.max(1) as f64, dims.1.max(1) as f64);
+    let scale = (SIDE * SIDE / (w * h)).sqrt();
+    let snap = |v: f64| -> u32 {
+        let snapped = (v * scale / 32.0).round() as u32 * 32;
+        snapped.max(32)
+    };
+    (snap(w), snap(h))
+}
+
+/// The pixel size written in a PNG, JPEG or WebP header, or `None` for anything else.
+///
+/// An edit takes its canvas from the source, so the lane has to know it before the graph is
+/// built — and it cannot ask the server, because the graph is validated before anything is queued.
+pub fn image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.starts_with(&PNG) {
+        // Signature, then the IHDR length and type (8 bytes), then width and height.
+        let be = |at: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        };
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        return Some((be(16)?, be(20)?));
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        // The frame header is one of the SOFn markers; several are "not a frame".
+        let mut at = 2usize;
+        while at + 4 <= bytes.len() {
+            if bytes[at] != 0xff {
+                return None;
+            }
+            let marker = bytes[at + 1];
+            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            let is_frame = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
+            if is_frame {
+                let h = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?);
+                let w = u16::from_be_bytes(bytes.get(at + 7..at + 9)?.try_into().ok()?);
+                return Some((u32::from(w), u32::from(h)));
+            }
+            at += 2 + len;
+        }
+        return None;
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12)? == b"WEBP" {
+        let chunk = bytes.get(12..16)?;
+        return match chunk {
+            b"VP8X" => {
+                // Three little-endian bytes each, minus one: the field is the size less one.
+                let side = |at: usize| -> Option<u32> {
+                    let b = bytes.get(at..at + 3)?;
+                    Some((u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)) + 1)
+                };
+                Some((side(24)?, side(27)?))
+            }
+            // Lossy: the frame header carries 14-bit dimensions after the 3-byte start code,
+            // with the keyframe flag clear of the two fields.
+            b"VP8 " => {
+                let at = 26usize;
+                Some((
+                    u32::from(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]) & 0x3fff),
+                    u32::from(
+                        u16::from_le_bytes([*bytes.get(at + 2)?, *bytes.get(at + 3)?]) & 0x3fff,
+                    ),
+                ))
+            }
+            // Lossless: 14 bits each, packed across four bytes.
+            b"VP8L" => {
+                let b = bytes.get(21..25)?;
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 impl Renderer {
@@ -933,28 +1106,58 @@ impl Renderer {
         serde_json::from_str(&text).map_err(|e| format!("/object_info is not JSON: {e}"))
     }
 
-    /// Render one picture. Every failure before the queue names what to change.
+    /// Render one picture (`#1850`, `#1868`). Every failure before the queue names what to change.
     pub async fn render_image(
         &self,
-        prompt: &str,
-        aspect: &str,
-        seed: u64,
-        model: Option<&str>,
+        request: &ImageRequest,
         hook: Option<Arc<dyn RenderHook>>,
     ) -> Result<Rendered, String> {
-        let model = model
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .unwrap_or(&self.image.model);
+        let configured = self.image.model.trim();
+        let configured = if configured.is_empty() {
+            crate::config::DEFAULT_IMAGE_MODEL
+        } else {
+            configured
+        };
+        let editing = request.reference.is_some();
+        let stem = match request.model.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() && editing && !name.ends_with(EDIT_SUFFIX) => {
+                format!("{name}{EDIT_SUFFIX}")
+            }
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => request.template_stem(configured),
+        };
         let mut graph;
         let bucket;
         // Template first: a missing or broken file is a config error, not a reason to touch a GPU.
         {
-            let template = Template::load(&self.template_dir, "image", model)?;
-            bucket = template.bucket(aspect, &self.image.aspect_buckets)?;
+            let template = Template::load(&self.template_dir, "image", &stem)?;
+            // `#1868`: an edit's canvas is the SOURCE picture's grid, never an aspect bucket —
+            // a bucket centre-crops the composition (measured: a quarter of a 3:4 photo).
+            bucket = match &request.reference {
+                Some(_) => {
+                    let dims = request.source_dims.ok_or_else(|| {
+                        format!(
+                            "template `{stem}` is an edit and takes its canvas from the source \
+                             picture, but the caller read no size from the file — an edit cannot \
+                             fall back to an aspect bucket without cropping the source"
+                        )
+                    })?;
+                    let grid = reference_grid(dims);
+                    Bucket {
+                        native: grid,
+                        final_dims: grid,
+                    }
+                }
+                None => template.bucket(&request.aspect, &self.image.aspect_buckets)?,
+            };
             let mut values: BTreeMap<String, Value> = BTreeMap::new();
-            insert_str(&mut values, "prompt", prompt);
-            insert_num(&mut values, "seed", seed);
+            insert_str(&mut values, "prompt", &request.prompt);
+            insert_num(&mut values, "seed", request.seed);
+            // `#1868`: one reference per edit is the shape this build ships; more is a tool-shape
+            // decision (one tool with `images: []` or several tools), tracked separately.
+            if let Some(reference) = &request.reference {
+                insert_str(&mut values, "image_1", reference);
+            }
             insert_num(&mut values, "width", bucket.native.0);
             insert_num(&mut values, "height", bucket.native.1);
             insert_num(
@@ -996,7 +1199,7 @@ impl Renderer {
             if !unknown.is_empty() {
                 return Err(format!(
                     "template `{}` declares {} the image lane cannot fill ({}); this build fills {}",
-                    model,
+                    stem,
                     if unknown.len() == 1 { "a slot" } else { "slots" },
                     unknown.join(", "),
                     values.keys().cloned().collect::<Vec<_>>().join(", ")
@@ -1109,6 +1312,11 @@ impl Renderer {
                 }
                 if let Some(frame) = &request.last_frame {
                     insert_str(&mut values, "last_frame", frame);
+                }
+                // `#1869`: the ref2va checkpoint is a config key, and its template names it.
+                insert_str(&mut values, "unet_ref2v", &self.video.unet_ref2v);
+                if let Some(reference) = &request.reference {
+                    insert_str(&mut values, "reference", reference);
                 }
                 // A template that declares a slot this lane cannot fill is refused at load, so a
                 // variant asking for `unet_ref2v` fails loudly instead of rendering with H3's fl2va.
@@ -1950,7 +2158,7 @@ mod tests {
         let template = Template::parse(
             "image",
             crate::config::DEFAULT_IMAGE_MODEL,
-            BUILTIN_IMAGE_TEMPLATE,
+            BUILTIN_IMAGE_TEMPLATES[0].1,
             "<built in>",
         )
         .expect("the shipped qwen-image-2.1 template is sound");
@@ -2139,6 +2347,277 @@ mod tests {
             4096,
         )
         .unwrap()
+    }
+
+    // ---- `#1868` / `#1869`: the reference modes ------------------------------------------------
+
+    /// `#1868`: the edit template declares the reference and nothing it cannot size, and filling
+    /// it wires the source into the encoder and the sampler's latent to the encoder's own grid.
+    #[test]
+    fn the_shipped_edit_template_declares_one_reference_and_no_canvas_of_its_own() {
+        let template = Template::parse(
+            "image",
+            "qwen-image-2.1-edit",
+            BUILTIN_IMAGE_TEMPLATES[1].1,
+            "<built in>",
+        )
+        .expect("the shipped edit template is sound");
+        assert!(
+            template.slots.contains_key("image_1"),
+            "{:?}",
+            template.slots
+        );
+        assert!(template.buckets.is_empty(), "an edit has no buckets");
+        assert!(template.tail.is_none(), "an edit has no upscale tail");
+        assert_eq!(template.save_node, "99");
+
+        let mut v = BTreeMap::new();
+        v.insert("prompt".into(), Value::String("make the mug glass".into()));
+        v.insert("seed".into(), Value::from(3u64));
+        v.insert("steps".into(), Value::from(25u64));
+        v.insert("cfg".into(), Value::from(4.0));
+        v.insert("sampler".into(), Value::String("euler".into()));
+        v.insert("scheduler".into(), Value::String("simple".into()));
+        v.insert(
+            "unet".into(),
+            Value::String("qwen_image_2.1_int8_convrot.safetensors".into()),
+        );
+        v.insert(
+            "clip".into(),
+            Value::String("qwen_2.5_vl_7b.safetensors".into()),
+        );
+        v.insert(
+            "vae".into(),
+            Value::String("qwen_image_vae.safetensors".into()),
+        );
+        v.insert(
+            "image_1".into(),
+            Value::String("eclipse-image-a1b2c3.png".into()),
+        );
+        let graph = template
+            .fill(&v, true)
+            .expect("the declared slots are enough");
+        assert_eq!(graph["10"]["inputs"]["image"], "eclipse-image-a1b2c3.png");
+        assert_eq!(
+            graph["4"]["inputs"]["images.image_1"],
+            serde_json::json!(["10", 0])
+        );
+        assert_eq!(
+            graph["6"]["inputs"]["latent_image"],
+            serde_json::json!(["4", 2]),
+            "the sampler starts from the encoder's latent, which is the source's grid"
+        );
+        assert_eq!(
+            graph["6"]["inputs"]["denoise"], 1.0,
+            "denoise 1.0 keeps the reference"
+        );
+        assert!(!graph.to_string().contains("{{"), "{graph}");
+    }
+
+    /// `#1869`: the ref2v template names the ref2va checkpoint, stages the reference through a
+    /// LoadImage, and keeps the reference on the conditioning node rather than a frame slot.
+    #[test]
+    fn the_shipped_ref2v_template_conditions_on_a_reference_not_a_frame() {
+        let (_, text) = BUILTIN_VIDEO_TEMPLATES
+            .iter()
+            .find(|(name, _)| *name == "minimax-h3-ref2v")
+            .expect("the ref2v template ships");
+        let template = Template::parse("video", "minimax-h3-ref2v", text, "<built in>")
+            .expect("the shipped ref2v template is sound");
+        for slot in ["reference", "unet_ref2v", "prompt", "frames"] {
+            assert!(
+                template.slots.contains_key(slot),
+                "{slot} missing: {:?}",
+                template.slots
+            );
+        }
+        assert!(
+            !template.slots.contains_key("first_frame")
+                && !template.slots.contains_key("last_frame"),
+            "a reference is not a frame: {:?}",
+            template.slots
+        );
+        let mut v = BTreeMap::new();
+        v.insert("prompt".into(), Value::String("<Picture 1> walks.".into()));
+        v.insert("seed".into(), Value::from(5u64));
+        v.insert("refine_seed".into(), Value::from(6u64));
+        v.insert("width".into(), Value::from(544u64));
+        v.insert("height".into(), Value::from(960u64));
+        v.insert("final_width".into(), Value::from(1088u64));
+        v.insert("final_height".into(), Value::from(1920u64));
+        v.insert("frames".into(), Value::from(124u64));
+        v.insert("fps".into(), Value::from(24u64));
+        v.insert("clip".into(), Value::String("c.safetensors".into()));
+        v.insert("vae_video".into(), Value::String("v.safetensors".into()));
+        v.insert("vae_audio".into(), Value::String("a.safetensors".into()));
+        v.insert(
+            "reference".into(),
+            Value::String("eclipse-ref_image-00ff11.png".into()),
+        );
+        v.insert(
+            "unet_ref2v".into(),
+            Value::String("Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors".into()),
+        );
+        let graph = template
+            .fill(&v, false)
+            .expect("the declared slots are enough");
+        assert_eq!(
+            graph["1"]["inputs"]["unet_name"],
+            "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+            "the diffusion model is the configured ref2va checkpoint"
+        );
+        assert_eq!(graph["10"]["class_type"], "MiniMaxH3ReferenceToVideo");
+        assert_eq!(
+            graph["10"]["inputs"]["ref_images.ref_image_0"],
+            serde_json::json!(["6", 0])
+        );
+        assert_eq!(
+            graph["6"]["inputs"]["image"],
+            "eclipse-ref_image-00ff11.png"
+        );
+        assert!(graph.get("8").is_none(), "no last-frame node rides along");
+        assert!(!graph.to_string().contains("{{"), "{graph}");
+    }
+
+    /// `#1868`: the two modes are two stems, and the video lane's four are four.
+    #[test]
+    fn the_mode_picks_the_template_stem() {
+        let text = ImageRequest::new("a barn", "landscape", 1);
+        assert_eq!(text.mode(), "text");
+        assert_eq!(text.template_stem("qwen-image-2.1"), "qwen-image-2.1");
+        let edit = text.clone().with_reference("a.png", (1000, 1500));
+        assert_eq!(edit.mode(), "edit");
+        assert_eq!(edit.template_stem("qwen-image-2.1"), "qwen-image-2.1-edit");
+        assert_eq!(
+            edit.template_stem("qwen-image-2.1-edit"),
+            "qwen-image-2.1-edit"
+        );
+
+        let plain = VideoRequest::default();
+        assert_eq!(plain.mode(), "plain");
+        let first = VideoRequest {
+            first_frame: Some("a.png".into()),
+            ..Default::default()
+        };
+        assert_eq!(first.template_stem("minimax-h3"), "minimax-h3-i2v");
+        let both = VideoRequest {
+            first_frame: Some("a.png".into()),
+            last_frame: Some("b.png".into()),
+            ..Default::default()
+        };
+        assert_eq!(both.mode(), "firstlast");
+        let reference = VideoRequest {
+            reference: Some("r.png".into()),
+            ..Default::default()
+        };
+        assert_eq!(reference.mode(), "ref2v");
+        assert_eq!(reference.template_stem("minimax-h3"), "minimax-h3-ref2v");
+    }
+
+    /// `#1868`: an edit's canvas is the source's aspect at about a megapixel, snapped to 32 — the
+    /// same rule the encoder applies to the reference, so the answer names the canvas it wrote.
+    #[test]
+    fn an_edit_canvas_follows_the_source_and_stays_on_the_32_grid() {
+        for (source, expected_aspect) in [
+            ((1000u32, 1500u32), 1000.0 / 1500.0),
+            ((4000, 3000), 4.0 / 3.0),
+        ] {
+            let (w, h) = reference_grid(source);
+            assert_eq!(w % 32, 0, "{w} is not on the 32 grid");
+            assert_eq!(h % 32, 0, "{h} is not on the 32 grid");
+            let aspect = f64::from(w) / f64::from(h);
+            assert!(
+                (aspect - expected_aspect).abs() < 0.02,
+                "{w}x{h} does not keep the source's aspect {expected_aspect}"
+            );
+            let pixels = f64::from(w) * f64::from(h);
+            assert!(
+                (700_000.0..1_500_000.0).contains(&pixels),
+                "{w}x{h} is not about the encoder's megapixel"
+            );
+        }
+        assert_eq!(reference_grid((10, 10)), (1024, 1024));
+    }
+
+    /// `#1868`: the header sizes of the three formats a chat produces, and nothing for a file that
+    /// is none of them — an edit must not guess a canvas.
+    #[test]
+    fn image_dims_reads_png_jpeg_and_webp_headers() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&800u32.to_be_bytes());
+        png.extend_from_slice(&600u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert_eq!(image_dims(&png), Some((800, 600)));
+
+        // SOI, an APP0 segment to skip, then SOF0.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        jpeg.extend_from_slice(&[0u8; 14]);
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&1200u16.to_be_bytes());
+        jpeg.extend_from_slice(&1600u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(image_dims(&jpeg), Some((1600, 1200)));
+
+        // VP8X: the canvas size less one, three little-endian bytes each.
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&32u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0; 4]);
+        webp.extend_from_slice(&[
+            (1919u32 & 0xff) as u8,
+            (1919 >> 8) as u8,
+            (1919 >> 16) as u8,
+        ]);
+        webp.extend_from_slice(&[
+            (1079u32 & 0xff) as u8,
+            (1079 >> 8) as u8,
+            (1079 >> 16) as u8,
+        ]);
+        assert_eq!(image_dims(&webp), Some((1920, 1080)));
+
+        assert_eq!(image_dims(b"SECRET"), None);
+        assert_eq!(image_dims(&[]), None);
+    }
+
+    /// `#1868`: an edit with no source canvas is refused by name, and with one it never consults an
+    /// aspect bucket — the shipped edit template declares none, so a bucket lookup would say so.
+    #[tokio::test]
+    async fn an_edit_needs_the_sources_canvas_and_never_a_bucket() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-edit-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(
+            dir.join("image/qwen-image-2.1-edit.json"),
+            BUILTIN_IMAGE_TEMPLATES[1].1,
+        )
+        .unwrap();
+        let renderer = mock_renderer("http://127.0.0.1:1", dir.clone());
+
+        let unknown_canvas = ImageRequest {
+            reference: Some("a.png".into()),
+            ..ImageRequest::new("x", "landscape", 1)
+        };
+        let err = renderer
+            .render_image(&unknown_canvas, None)
+            .await
+            .expect_err("no canvas, no graph");
+        assert!(err.contains("source"), "{err}");
+        assert!(err.contains("canvas"), "{err}");
+
+        let sized = unknown_canvas.with_reference("a.png", (1000, 1500));
+        let err = renderer
+            .render_image(&sized, None)
+            .await
+            .expect_err("the port is closed");
+        assert!(
+            !err.contains("canvas bucket"),
+            "an edit consulted an aspect bucket: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `RENDER_LOCK` is process-wide on purpose, so two render tests in one binary have to take
@@ -2333,10 +2812,7 @@ mod tests {
         let hook = CommandHook::from_config(&gpu_hooks(pre, post, 20)).expect("configured");
         let rendered = mock_renderer(&base, dir.clone())
             .render_image(
-                "a barn",
-                "landscape",
-                7,
-                Some("trivial"),
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
                 Some(Arc::new(hook)),
             )
             .await
@@ -2385,10 +2861,7 @@ mod tests {
         .await;
         let err = mock_renderer(&base, dir.clone())
             .render_image(
-                "a barn",
-                "landscape",
-                7,
-                Some("trivial"),
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
                 Some(Arc::new(hook)),
             )
             .await
@@ -2434,10 +2907,7 @@ mod tests {
         let hook = CommandHook::from_config(&gpu_hooks(vec![], post, 20)).expect("configured");
         let rendered = mock_renderer(&base, dir.clone())
             .render_image(
-                "a barn",
-                "landscape",
-                7,
-                Some("trivial"),
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
                 Some(Arc::new(hook)),
             )
             .await
@@ -2485,10 +2955,7 @@ mod tests {
         let started = Instant::now();
         let err = mock_renderer(&base, dir.clone())
             .render_image(
-                "a barn",
-                "landscape",
-                7,
-                Some("trivial"),
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
                 Some(Arc::new(hook)),
             )
             .await
@@ -2509,7 +2976,7 @@ mod tests {
         assert!(resolve_program("no-such-hook-program").is_none());
     }
 
-    /// `#1851`: the three shipped video templates parse and fill completely — a leftover `{{…}}`
+    /// `#1851`, `#1869`: the shipped video templates parse and fill completely — a leftover `{{…}}`
     /// is a render that dies at `POST /prompt` after the cards were already freed.
     #[test]
     fn the_shipped_video_templates_parse_and_fill_for_the_lane() {
@@ -2533,6 +3000,10 @@ mod tests {
             insert_str(&mut values, "vae_audio", "va.safetensors");
             insert_str(&mut values, "first_frame", "first.png");
             insert_str(&mut values, "last_frame", "last.png");
+            // `#1869`: the reference variant's two slots, filled for every template because only
+            // the declared ones reach the graph.
+            insert_str(&mut values, "reference", "ref.png");
+            insert_str(&mut values, "unet_ref2v", "r2v.safetensors");
             let declared: BTreeMap<String, Value> = values
                 .into_iter()
                 .filter(|(name, _)| template.slots.contains_key(name))
@@ -2782,7 +3253,10 @@ mod tests {
 
         let renderer = mock_renderer(&base, dir.clone());
         let rendered = renderer
-            .render_image("a barn", "landscape", 7, Some("trivial"), None)
+            .render_image(
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
+                None,
+            )
             .await
             .expect("the mock server answers the whole cycle");
         assert_eq!(rendered.prompt_id, "p1");
@@ -2806,7 +3280,10 @@ mod tests {
         let mut capped = mock_renderer(&cap_base, dir.clone());
         capped.max_bytes = 1024;
         let err = capped
-            .render_image("a barn", "landscape", 7, Some("trivial"), None)
+            .render_image(
+                &ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial")),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(err.contains("max_bytes"), "{err}");
