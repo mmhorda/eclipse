@@ -74,22 +74,24 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.9 is released**, and it is four repairs: `skill_manage patch` refused arguments it had been
-given, because `str_arg` read "absent" and "present but not a string" as one thing and answered
-*missing string field* for both (`#1833`); a `~/` literal never reached the approval page, because
-`judge::path_literal` dropped it before the expansion under it could run (`#1791`); `..` in a
-missing tail fell out of the edit lock, so two edits of one file could take two mutexes (`#1792`);
-and the five browser verbs were missing from `DURABLE` (`#1790`). What is next is the open issues
-on GitHub, which this file does not duplicate; the roadmap list under
-[Later](#later--asked-for-not-scheduled) is empty. The next release is cut once that list is empty,
-and the number it carries is Max's call.
+**0.35.10 is released**, and it is six repairs to one rule: a tool answer has a single byte ceiling,
+and the sentence that explains a cut is part of the answer. Every page here spent its whole budget
+on rows and appended its notices on top, so a capped answer came back over its cap and the registry
+trimmed the notice — `search_files` at 150 bytes answered at ~200 (`#1781`, `#1782`). `session_search`
+now counts its truncation notice in the read it ends and cuts a message bigger than the whole read to
+fit rather than dropping it for a notice (`#1779`, `#1778`), its page behind a `[#N]` is sized from the
+anchor backwards so the heading names the rows printed (`#1780`), and the `docs` tool's `search`,
+`index` and `check` end on a line inside `max_output_bytes` (`#1764`). What is next is the open issues
+on GitHub — 23 of them, all `audit` findings from the 0.35.2 delta sweep — which this file does not
+duplicate; the roadmap list under [Later](#later--asked-for-not-scheduled) is empty. The next release
+is cut once that list is empty, and the number it carries is Max's call.
 
 One issue in the delta audit is still deliberately unscheduled: `#1753` (browser egress vetting).
 `netguard` refuses private ranges, so vetting `browser_navigate` would refuse the LAN dashboards the
 browser exists for — it needs a key of its own (`[browser] allow_local`) and a decision, not a
 silent flip.
 
-This release **keeps the config shape at 27**: four argument-surface and path repairs move nothing a
+This release **keeps the config shape at 27**: six page-budget repairs move nothing a
 config file holds, so no key is added, renamed or removed. The design record of everything before this is
 [HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
 [Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.

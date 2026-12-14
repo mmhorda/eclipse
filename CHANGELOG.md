@@ -6,6 +6,58 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.10] — 2026-12-14
+
+Six repairs to one rule: a tool answer has a single byte ceiling, and the sentence that explains a
+cut is part of the answer rather than a receipt stapled to the end of it. Every page here spent its
+whole budget on rows and then appended its notices on top, so a capped answer came back over its own
+cap and it was the registry that trimmed the tail — usually the notice, which is the one line the
+reader needed. `search_files` at a 150-byte cap answered at ~200. A page now pays for its explanation
+before it spends a row, a message bigger than the whole read is cut to fit instead of being replaced
+by a notice, and the page behind a `[#N]` is sized from the anchor backwards, so its heading names
+the rows it printed.
+the config shape does not move, and this build ships **27**: no key is added, renamed or removed,
+so nothing here needs a migration.
+
+### A message bigger than the read is cut to fit (`#1778`)
+
+`SessionSearchTool::render` cut only the prose of the first row — `compact::clean` is a character
+window, not a byte cap — and `render_body` appended every tool call after it, so a row with a dozen
+calls grew past the `cap` its caller had counted and the row was then dropped whole for a notice.
+The body is capped once, on a character boundary and marked, and the first row of a page is always
+printed: a read that answers with a notice and nothing else has not read anything.
+
+### The notice is counted in the page it ends (`#1779`)
+
+The truncation notice was appended after `used` had reached the budget, so an 8,000-byte read
+answered at ~8,066 and the registry trimmed the sentence. `more_notice` is built and subtracted
+before each row is measured, and it is written only if it fits the budget it belongs to.
+
+### A page behind a row ends at the rows it names (`#1780`)
+
+`before_message_id` and the newest-rows read sliced by row count and rendered oldest first, so a
+wordy page dropped the rows nearest the anchor while its heading claimed the whole slice and its
+`older` link pointed past rows it had never shown. `page_back` walks backwards from `end` against
+the budget, so the range a page names is the range it printed.
+
+### A file listing fits its cap with its notices (`#1781`)
+
+`list_files` kept the first path whatever it cost and appended `[N of M files …]` and the cap
+sentence after the room was gone. The cap sentence and the file counter are reserved first, and a
+path too long for the room is cut and marked with `…` rather than returned whole.
+
+### A content page fits its cap with its notices (`#1782`)
+
+`search_content` budgeted the page with `page_room` and then added "more may remain" and the skip
+counts unconditionally. Those are optional now: they are written while they fit, and dropped before
+the sentence that explains the cut.
+
+### The docs tool's answers end on a line (`#1764`)
+
+`search` reserved nothing for its "N more line(s)" notice, and `index`/`check` read no budget at all,
+so a large tree was cut by the registry mid-line. `cap_lines` measures its own notice first and both
+answers end inside `max_output_bytes`, saying they were cut.
+
 ## [0.35.9] — 2026-12-13
 
 Four repairs to the argument surface and the path facts, and the first of them is the one a
