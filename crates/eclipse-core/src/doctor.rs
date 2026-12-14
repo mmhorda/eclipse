@@ -3340,6 +3340,10 @@ model = "m"
         let (dir, env) = temp();
         std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
         std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        // `#1767`: a stock install ships prose beside its config, and an empty `docs/` is now a
+        // finding. The fixture had the directory but nothing in it, which is the unhealthy shape.
+        std::fs::create_dir_all(dir.path().join(".eclipse/docs")).unwrap();
+        std::fs::write(dir.path().join(".eclipse/docs/USER.md"), "# user\n").unwrap();
         let cfg = Config::default();
         let findings = check(&cfg, &env);
         let tally = Tally::of(&findings);
