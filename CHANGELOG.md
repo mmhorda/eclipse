@@ -512,7 +512,9 @@ dials it — the one line in that report that asks a machine rather than compari
 ## [0.34.0] — 2026-12-12
 
 The audit of `0.30.0..0.33.0` filed 66 findings and this release is all of them: nine batches against
-one tree, each fix carrying a test that fails before it, one commit per issue, and one PR per batch.
+one tree, each fix that landed carrying a test that fails before it, one commit per issue, and one
+PR per batch — the findings closed as filed-and-wrong carry no fix, because there was nothing to
+fix.
 Nothing here adds, removes or renames a key — the config shape does not move, and this build ships
 **26**, the number `0.33.0` ended on — so an upgrade is a set of repairs rather than a migration. Two of the repairs change behaviour a person can see: a group chat
 no longer draws a tool's raw arguments, and a chat now has a conversation of its own instead of
