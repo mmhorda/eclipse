@@ -1048,7 +1048,10 @@ fn remove_path(
             .map_err(|e| format!("`{asked}` cannot be listed: {e}"))?
             .flatten()
             .count();
-        let unseen = on_disk.saturating_sub(listed.len());
+        // `#1785`: `listed` holds every drawable entry, but the page was given `count` rows. Past
+        // `LIST_CAP` the extra entries were listed here and never drawn there, so they counted as
+        // seen and could be removed without the `unseen` confirmation.
+        let unseen = on_disk.saturating_sub(count);
         if unseen > 0 && !body.unseen {
             return Err(format!(
                 "`{asked}` also holds {unseen} entries this pane never draws (a `.env` and its \
@@ -1951,6 +1954,31 @@ mod tests {
             dir.exists(),
             "an unreadable directory was moved as if it were empty"
         );
+    }
+
+    /// `#1785`: the page is given `LIST_CAP` rows, so an entry past the cap was never drawn — and
+    /// the remove compared against every entry the listing *could* draw, so it counted as seen.
+    #[test]
+    fn an_entry_past_the_listing_cap_is_unseen() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_for(dir.path());
+        let trash = tempfile::tempdir().unwrap();
+        let many = dir.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..(LIST_CAP + 1) {
+            std::fs::write(many.join(format!("f{n}.txt")), "x").unwrap();
+        }
+        let why = remove_path(
+            &scope,
+            "many",
+            &RemoveBody {
+                entries: Some(LIST_CAP),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect_err("the 501st entry was never a row on the page");
+        assert!(why.contains("1 entries"), "{why}");
     }
 }
 
