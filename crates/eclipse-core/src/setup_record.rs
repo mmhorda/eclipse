@@ -171,6 +171,13 @@ impl SetupRecord {
     pub fn read(state_dir: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(Self::path(state_dir)).ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
+        // `#1768`: a file from a shape this build does not know — a future `version`, or one that
+        // lost the field altogether — is not a record it can read. Without this the fields an
+        // unknown schema happens to share were read as an answer, and `config check` reported
+        // drift from a shape nobody can interpret.
+        if value.get("version").and_then(Value::as_u64) != Some(VERSION) {
+            return None;
+        }
         let probes: Vec<Probe> = value
             .get("probes")?
             .as_array()?
@@ -537,5 +544,33 @@ mod tests {
             }),
             Vec::new()
         );
+    }
+
+    /// `#1768`: a `setup.json` from a shape this build does not know is not a record it can read.
+    /// A file that lost the version is not this program's either, and neither may produce drift
+    /// sentences from a schema nobody can check.
+    #[test]
+    fn a_file_from_an_unknown_shape_reads_as_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let future = serde_json::json!({
+            "version": VERSION + 1,
+            "at_ms": 1_765_000_000_000u64,
+            "probes": [{
+                "connection": PROVIDER,
+                "url": "http://127.0.0.1:8080/v1",
+                "answered": true,
+                "at_ms": 1,
+            }],
+        });
+        std::fs::write(SetupRecord::path(dir.path()), future.to_string()).unwrap();
+        assert_eq!(
+            SetupRecord::read(dir.path()),
+            None,
+            "a future shape is silent, not a record read through unknown fields"
+        );
+
+        let unversioned = serde_json::json!({"at_ms": 1, "probes": []});
+        std::fs::write(SetupRecord::path(dir.path()), unversioned.to_string()).unwrap();
+        assert_eq!(SetupRecord::read(dir.path()), None);
     }
 }
