@@ -1431,7 +1431,10 @@ fn verdict(name: &str, finished: Finished) -> Outcome {
     // `#1373` was about — it is `stop`'s own 300 ms deadline running out on a worker that was
     // tearing a session down, and reading it as a death threw its answer away. A kill we did not
     // send (`killed == false`) still fails here, whatever it said first.
-    if !success && !(killed && ending.done.is_some()) {
+    // `#1774`: a kill this process sent on cancellation or deadline is the *reason* the run
+    // ended, not a crash to report on top of it. A `failure` was already recorded by whoever
+    // cancelled, and it is the sentence the reader needs.
+    if !success && !(killed && (ending.done.is_some() || ending.failure.is_some())) {
         let how = match (exit, signal) {
             (Some(code), _) => format!("exited with status {code}"),
             (None, Some(number)) => format!("was killed by signal {number}"),
@@ -2420,5 +2423,34 @@ time.sleep(120)
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(gone, "pid {pid} outlived the worker that owned it");
+    }
+
+    /// `#1774`: a worker this process had to `SIGKILL` because the run was cancelled reports the
+    /// cancellation, not the signal we sent it. `#1679` made `stop()` remember the kill; the crash
+    /// branch still read it as a death because a cancelled worker never said `done`.
+    #[test]
+    fn a_kill_we_sent_reports_the_cancellation_not_the_signal() {
+        let finished = Finished {
+            ending: Ending {
+                done: None,
+                failure: Some(Failure {
+                    why: "the run was cancelled".to_string(),
+                    exit: None,
+                }),
+            },
+            exit: None,
+            success: false,
+            signal: Some(9),
+            killed: true,
+            stderr: String::new(),
+            calls: 0,
+        };
+        let outcome = verdict("worker", finished);
+        assert_eq!(
+            outcome
+                .answer
+                .expect_err("a cancelled run is not an answer"),
+            "the run was cancelled"
+        );
     }
 }
