@@ -4268,6 +4268,12 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   the render** — the file is still written and the tool result carries a warning that nothing was
   handed back. The hand-back command owns its own verification: "the container started" is not "the
   model is serving", which is why the Hermes script ends with a one-token completion.
+- **Every key is a setting, including the lane's own table.** `[generation.image]` and
+  `[generation.gpu]` are walked one level by the settings catalogue, so `eclipse config keys` lists
+  `generation.image.model`, `generation.gpu.pre_render` and the rest, `config set
+  generation.image.model flux-2` writes it, `config explain` explains it, and the TUI's `/settings`
+  and the dashboard's settings page show the same rows. `generation.image.aspect_buckets` is the
+  one exception: it is a map of canvases, so it stays a file edit.
 - **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
   probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
   route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether

@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.15] — 2026-12-14
+
+The generation surfaces (`#1854`): every key in `[generation]`, `[generation.image]` and
+`[generation.gpu]` now has a row in the settings catalogue, so it appears in `config keys`,
+`config set`, `config explain`, the TUI's `/settings` and the dashboard's settings page like every
+other setting.
+the config shape does not move, and this build ships **30**: no key is added, renamed or removed,
+so nothing here needs a migration.
+
+### A table of settings is walked one level (`#1854`)
+
+The catalogue derives itself from `Config`, and it stopped at `section.key` — so `generation.image`
+and `generation.gpu`, being tables, were *structures* and none of their scalars could be set. They
+are tables **of settings**: the walk now descends one level, which gives
+`generation.image.model`, `generation.gpu.pre_render` and the rest a row, a description, a default
+and a working `config set` (`generation.gpu.pre_render '["python3", "hook.py"]'` round-trips as a
+list). Anything two levels down — the bucket map, a hook's own options — stays out, and
+`provider.route`'s array of tables is skipped exactly as before.
+
+The one thing that had to move with it was the "did you mean" advice: with a nested `model` in the
+catalogue, `config set web.model` had two candidates and picked the wrong one. The shallowest path
+wins, so the suggestion is still `provider.model`.
+
 ## [0.35.14] — 2026-12-14
 
 The GPU hand-off (`#1853`): `[generation.gpu]` is a `pre_render`/`post_render` argv pair that frees

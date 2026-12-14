@@ -260,13 +260,10 @@ const NOT_SETTINGS: &[&str] = &[
     // `#1703`: `[[lsp.server]]` is an array of tables that ships empty, so the by-value test above
     // cannot tell it from a list of scalars. It is a structure, and the catalogue says so.
     "lsp.server",
-    // `#1850`: `[generation.image]` is the image lane's knob table. The catalogue walks one level
-    // (a key's path is `section.key`), so the lane is written in the file and explained in
-    // `docs/USER.md` — the same posture `[[lsp.server]]` has, and the reason a structure is not a
-    // setting: `config set` writes one line under one header.
+    // `#1854`: `[generation.image]` and `[generation.gpu]` are tables *of settings* — the walk
+    // descends one level and each scalar inside them is a row. The table itself is the structure
+    // this list names, exactly as `provider.route` is.
     "generation.image",
-    // `#1853`: `[generation.gpu]` is the hand-off's argv pair — a table of arrays, written in the
-    // file and explained in `docs/USER.md`, for the same reason `generation.image` is.
     "generation.gpu",
 ];
 
@@ -310,6 +307,43 @@ impl Config {
         for (section, table) in defaults.as_table().into_iter().flatten() {
             let loaded = current.get(section).and_then(toml::Value::as_table);
             for (key, default) in table.as_table().into_iter().flatten() {
+                if let Some(sub) = default.as_table() {
+                    // `#1854`: one level down, deliberately. `[generation.image]` and
+                    // `[generation.gpu]` are tables *of settings*, not structures: their scalars
+                    // are what a person edits, so they get a row each (`generation.image.model`).
+                    // The table itself is what `NOT_SETTINGS` names, and anything two levels down
+                    // (a bucket map, a hook's options) stays out.
+                    if matches!((section.as_str(), key.as_str()), ("lsp", "server")) {
+                        continue;
+                    }
+                    let loaded_sub = loaded
+                        .and_then(|t| t.get(key))
+                        .and_then(toml::Value::as_table);
+                    for (sub_key, sub_default) in sub {
+                        if matches!(sub_default, toml::Value::Table(_)) {
+                            continue;
+                        }
+                        if sub_default
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(toml::Value::is_table))
+                        {
+                            continue;
+                        }
+                        let value = loaded_sub.and_then(|t| t.get(sub_key)).cloned();
+                        out.push(Setting {
+                            section: format!("{section}.{key}"),
+                            key: sub_key.clone(),
+                            kind: Kind::of(sub_default),
+                            default: Some(sub_default.clone()),
+                            value,
+                            secret: is_secret_key(sub_key),
+                            applies: applies_to(section),
+                            about: "",
+                            choices: &[],
+                        });
+                    }
+                    continue;
+                }
                 if matches!(default, toml::Value::Table(_)) {
                     continue;
                 }
@@ -760,6 +794,20 @@ pub fn about(path: &str) -> &'static str {
         ("generation.max_bytes", "Byte ceiling on one generated artifact, host copy and download alike; 0 is refused while the route is set"),
         ("generation.template_dir", "Directory holding the workflow templates (<lane>/<model>.json); empty = <config dir>/generation-templates"),
         ("generation.output_dir", "Host path of ComfyUI's output directory when it is a bind mount; empty = always fetch through /view"),
+        ("generation.image.model", "Template stem under <template_dir>/image that defines the graph; a new model is a new file"),
+        ("generation.image.aspect_buckets", "Bucket name -> \"WxH->WxH\": sampled natively, then upscaled and cropped to; the template's own buckets are the fallback"),
+        ("generation.image.steps", "Sampler steps handed to the template's sampler node"),
+        ("generation.image.cfg_scale", "Classifier-free guidance scale handed to the template's sampler node"),
+        ("generation.image.sampler", "Sampler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.image.scheduler", "Scheduler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.image.upscale", "Run the template's upscale tail; false ships the native bucket"),
+        ("generation.image.upscale_model", "Upscale model file, resolved by ComfyUI itself"),
+        ("generation.image.unet", "Diffusion model file, by name"),
+        ("generation.image.clip", "Text encoder file, by name"),
+        ("generation.image.vae", "VAE file, by name"),
+        ("generation.gpu.pre_render", "argv run before a render, without a shell; empty = no eviction, so a shared card is never freed"),
+        ("generation.gpu.post_render", "argv run after a render, without a shell; a failure warns but never loses the render"),
+        ("generation.gpu.timeout_secs", "Deadline for one hook command in seconds; the hook's process group is killed after it (0 refused)"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
@@ -932,6 +980,14 @@ pub fn section_about(section: &str) -> Option<&'static str> {
         "audio" => Some(
             "Speech-to-text and text-to-speech route assignments, cloud egress gate and clip \
              duration cap; declare the routes before naming them here.",
+        ),
+        "generation.image" => Some(
+            "The image lane's knobs: which template defines the graph, the canvas buckets, the \
+             sampler settings and the model files — a new architecture is a new template file.",
+        ),
+        "generation.gpu" => Some(
+            "The evict/hand-back pair around a render: an argv run before it and one after, for a \
+             box whose render cards are also home to a resident model; both empty = off.",
         ),
         "generation" => Some(
             "Native image generation over a local ComfyUI: the route, the cloud egress gate, the \
@@ -1114,7 +1170,13 @@ fn unknown_setting(schema: &Config, path: &str) -> String {
     let path = path.trim();
     let (section, key) = path.split_once('.').unwrap_or(("", path));
     let settings = schema.settings();
-    if let Some(elsewhere) = settings.iter().find(|s| s.key == key) {
+    // The shallowest match wins: `model` is `provider.model`, not `generation.image.model`
+    // (`#1854`), because a nested table is the less obvious place for a key that also exists flat.
+    if let Some(elsewhere) = settings
+        .iter()
+        .filter(|s| s.key == key)
+        .min_by_key(|s| s.path().matches('.').count())
+    {
         return format!(
             "`{path}` is not a setting: `{key}` is read under [{}]. Write `{}`.",
             elsewhere.section,
@@ -1227,9 +1289,17 @@ mod tests {
             !paths.iter().any(|k| k.starts_with("provider.route")),
             "a route is a table to edit, not a value: {paths:?}"
         );
+        // A path is `section.key`, and a table *of settings* adds one more segment
+        // (`generation.image.model`, `#1854`). Nothing deeper: a bucket map or a hook's options is
+        // a structure, and a settings row for one would offer a write that cannot be made.
         assert!(
-            paths.iter().all(|k| k.matches('.').count() == 1),
+            paths.iter().all(|k| k.matches('.').count() <= 2),
             "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"generation.image.model".to_string())
+                && paths.contains(&"generation.gpu.pre_render".to_string()),
+            "a table of settings is walked one level: {paths:?}"
         );
         // Sorted, so three surfaces cannot list them in three orders.
         let mut sorted = paths.clone();
@@ -1476,6 +1546,38 @@ mod tests {
         let err =
             set_in_text(text, "web.session_ttl_hours", &toml::Value::Boolean(true)).unwrap_err();
         assert!(err.contains("an integer"), "{err}");
+    }
+
+    /// `#1854`: a setting inside `[generation.image]` is written through the same one setter, and
+    /// read back through the same catalogue — the nested table is not a special surface.
+    #[test]
+    fn a_setting_inside_a_nested_table_is_set_and_read_back() {
+        let starter = crate::config::starter_config().unwrap();
+        let edited = set_in_text(
+            &starter,
+            "generation.image.model",
+            &toml::Value::String("flux-2".into()),
+        )
+        .expect("the image lane's template stem is a setting");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.generation.image.model, "flux-2");
+        assert_eq!(
+            cfg.setting("generation.image.model").and_then(|s| s.value),
+            Some(toml::Value::String("flux-2".into()))
+        );
+
+        // A list key in a nested table round-trips as a list, not a string.
+        let edited = set_in_text(
+            &starter,
+            "generation.gpu.pre_render",
+            &toml::Value::Array(vec![
+                toml::Value::String("python3".into()),
+                toml::Value::String("hook.py".into()),
+            ]),
+        )
+        .expect("the hand-off argv is a setting");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.generation.gpu.pre_render, ["python3", "hook.py"]);
     }
 
     #[test]
