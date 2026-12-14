@@ -724,6 +724,7 @@ pub fn about(path: &str) -> &'static str {
         ("browser.url", "DevTools endpoint of the browser the five `browser_*` tools drive, e.g. `http://localhost:9222`; empty means there are none"),
         ("browser.token", "Bearer token sent to that endpoint (prefer `ECLIPSE_BROWSER_TOKEN` in `.env`); empty sends no `Authorization` header"),
         ("browser.timeout_secs", "Seconds one browser command, handshake or page load may take before it gives up and names the address"),
+        ("browser.allow_local", "Whether `browser_navigate` may reach private, loopback and `localhost` addresses (`true`) or only the public web, vetted like `fetch` (`false`)"),
         // [sessions]
         ("sessions.auto_prune", "Apply retention limits on CLI startup (skips if >10 sessions would go; web never prunes)"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
