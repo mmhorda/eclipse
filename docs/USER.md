@@ -4259,7 +4259,7 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   [generation.gpu]
   # Both empty = off (the default). Nothing stops a model behind your back unless you say so.
   pre_render  = ["python3", "/home/me/.hermes/scripts/pool_llm.py", "evict"]
-  post_render = ["python3", "/home/me/.hermes/scripts/pool_llm.py", "handback"]
+  post_render = ["python3", "/home/me/.hermes/scripts/gpu_handback.py", "--quiet"]
   timeout_secs = 300   # per command; the whole process group is killed at the deadline
   ```
 
@@ -4268,6 +4268,11 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   the render** — the file is still written and the tool result carries a warning that nothing was
   handed back. The hand-back command owns its own verification: "the container started" is not "the
   model is serving", which is why the Hermes script ends with a one-token completion.
+
+  The two ends are not interchangeable on every box. On the live install the post command also has
+  to release the *renderer's* cache before the cards can be measured (ComfyUI keeps its diffusion
+  models resident), which is why it is `gpu_handback.py` and not the eviction script's mirror: a
+  hand-back that only restarts the model fails its own VRAM gate on the renderer's leftovers.
 - **Video is a lane with a switch.** `[generation.video] enabled = true` registers
   `generate_video`; nothing is offered until you do, because a clip can hold the render cards for
   the better part of an hour and an install that never wanted video should not gain a tool that
