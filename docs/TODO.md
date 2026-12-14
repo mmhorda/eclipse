@@ -17,13 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.12**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). `develop` has moved past it: 0.35.13 (the
-  generation foundation), 0.35.14 (the GPU hand-off) and 0.35.15 (the lane tables as settings) are
-  merged and unreleased.
+- **0.35.17**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). It carries the whole generation epic — the
+  foundation (0.35.13), the GPU hand-off (0.35.14), the lane tables as settings (0.35.15), video
+  (0.35.16) and music (0.35.17) — plus the audit pass over it and two Telegram ordering fixes.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v30** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v32** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -76,50 +76,30 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.12 is released**, and it closes the `0.35.2` delta sweep: the last seven findings of
-`audit-0350`, each a defect with a test that failed before the fix — a Telegram card whose side
-effects ran before its answer was on screen (`#1770`), the expiry edit a cancelled gate left in
-flight (`#1772`), a command's finish mark painted before its reply was sent (`#1773`), a formatter
-that left its wrapper's children running (`#1800`), a trash slot two removals could choose at once
-(`#1784`), a redaction exemption a sentence's full stop could switch off (`#1787`), and a browser
-that was a second, ungated way out (`#1753`). The open issues are the generation roadmap below
-(`#1851` video, `#1852` music, plus the release-hygiene tail); what is left beyond them is under
-[Later](#later--asked-for-not-scheduled) and in the tails each milestone in
-[HISTORY.md](HISTORY.md) records.
+**0.35.17 is released**, and it is the generation epic: Eclipse draws pictures, renders clips and
+writes songs on a local ComfyUI, behind one render lock and one `[generation.gpu]` hand-off that
+frees the cards a resident model is holding. The config shape is **32**, reached in four steps —
+`[generation]` and `[generation.image]` (29), the hook pair (30), the lane tables as settings (30,
+no move), video (31) and music (32) — and every lane is off or inert by default, so a file that never
+mentions the section gains no tool.
 
-One of the seven needed a key rather than a repair. `#1753` (browser egress vetting): `netguard`
-refuses private ranges, so vetting `browser_navigate` like `fetch` would refuse the LAN dashboards
-the browser exists for. It ships as `[browser] allow_local = false` — strict by default, and the
-operator's one line when the browser is meant to reach their own network.
+The epic's own audit found the defects that mattered and they are fixed in the same release: a
+`[generation.gpu]` table that omitted `timeout_secs` loaded as zero and was then refused by
+`validate` (the config stopped loading); a song's style string was truncated at a byte index, which
+panics on any non-Latin language; the saved artifact is now the node the template names rather than
+the first `Save*` in id order; and a slot value is substituted once, so a prompt containing `{{…}}`
+cannot pull another slot's value into itself. `/resume` and the message behind it in one Telegram
+poll were racing, and now arrive in order.
 
-The config shape is **28**: `[browser] allow_local` is the one new key, and it ships `false`, so no
-existing file gains a behaviour it did not ask for. The design record of everything before this is
-[HISTORY.md](HISTORY.md), not a plan; the questions the milestones left open are under
-[Later](#later--asked-for-not-scheduled) and in each milestone's own `state` section.
+What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
+tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
+already shipped.
 
-**0.35.13 is the generation foundation** (`#1850`) on `develop` and not yet released: `[generation]`
-plus `[generation.image]`, a ComfyUI client that submits a template graph and collects the artifact,
-and the `generate_image` tool — proven with a real 3840x2160 render on the live box. **0.35.14** adds
-the GPU hand-off (`#1853`): `[generation.gpu] pre_render`/`post_render` as an argv pair, proven
-end-to-end with `pool_llm.py evict|handback`. **0.35.15** makes the lane tables settable (`#1854`):
-the settings catalogue walks them one level, so `generation.image.model` and
-`generation.gpu.pre_render` are ordinary settings. **0.35.16** adds the video lane (`#1851`):
-`generate_video` over MiniMax H3, three compiled-in templates, the lane's own 5400 s deadline and
-its own on/off switch. The shape is **31**.
-
-**0.35.17** adds the music lane (`#1852`): `generate_music` over YuE 2 3B, one compiled-in
-template whose `_meta.savers` block picks `SaveAudio`/`SaveAudioMP3`/`SaveAudioOpus` by `format`, and
-the two string blobs (`default_tags`, `default_lyrics`) that make a bare `{prompt}` call produce a
-song. The shape is **32**. The starter writes those blobs as **escaped single-line strings**: a
-multi-line `"""` block puts `[Chorus]` in a config file, and every reader that walks one by lines
-reads that as a table header.
-
-The music lane built on the same client and templates —
-`comfy::Template` and `Renderer` already take a `lane`, and the render lock and hook pair are
-section-wide, so a lane is a template directory, a tool and its docs. Reference-to-video is the one
-mode the video lane names but does not ship: it needs a `<model>-ref2v` template with the ref2va
-checkpoint, and the refusal names the file. The weekly Joomla blog job's
-`render.py` stopgap is the migration target now that the image lane has run on the live box.
+Reference-to-video is the one video mode that does not exist in this build: the request carries a
+first frame and a last frame and nothing else, the refusal says exactly that, and no template would
+make it work. The weekly Joomla blog job's `render.py` stopgap is the migration target now that the
+image lane has run on the live box, and the music lane's remaining tail is a vocal-forward prompt
+recipe, which is a template concern rather than a code one.
 
 ### Later — asked for, not scheduled
 
