@@ -17,11 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.35.9**, dated **2026-12-13** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published).
+- **0.35.12**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). `develop` has moved past it: 0.35.13 (the
+  generation foundation), 0.35.14 (the GPU hand-off) and 0.35.15 (the lane tables as settings) are
+  merged and unreleased.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v27** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v30** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -80,8 +82,9 @@ effects ran before its answer was on screen (`#1770`), the expiry edit a cancell
 flight (`#1772`), a command's finish mark painted before its reply was sent (`#1773`), a formatter
 that left its wrapper's children running (`#1800`), a trash slot two removals could choose at once
 (`#1784`), a redaction exemption a sentence's full stop could switch off (`#1787`), and a browser
-that was a second, ungated way out (`#1753`). The issue queue is empty; what is left is the roadmap
-list under [Later](#later--asked-for-not-scheduled) and the tails each milestone in
+that was a second, ungated way out (`#1753`). The open issues are the generation roadmap below
+(`#1851` video, `#1852` music, plus the release-hygiene tail); what is left beyond them is under
+[Later](#later--asked-for-not-scheduled) and in the tails each milestone in
 [HISTORY.md](HISTORY.md) records.
 
 One of the seven needed a key rather than a repair. `#1753` (browser egress vetting): `netguard`
