@@ -6,6 +6,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.17] — 2026-12-14
+
+The music lane (`#1852`): `generate_music` writes and renders a full song — vocals and
+instrumental — with YuE 2 3B on the same local ComfyUI, from the same client and behind the same
+one-render-at-a-time lock as pictures and clips. the config shape goes to **32**: `[generation.music]`
+ships fifteen keys and `enabled = false`, so an install that never asked for music registers nothing.
+
+### One template, a saver per format
+
+`music/yue2.json` is the graph, compiled in like the video lane's three: eleven nodes, the ABC
+planner and the music node sharing one seed and one style. What is new in the engine is
+`_meta.savers`: a map of `format` → the `Save…` node that writes it (`SaveAudio` for FLAC,
+`SaveAudioMP3` / `SaveAudioOpus` with their own `quality` COMBO). The lane swaps the node by id and
+builds nothing itself, so a music model with a different saver is a template edit, not a commit, and
+a format the template does not offer is refused with the list it does.
+
+### Everything numeric is refused before the GPU moves
+
+BPM 30..300, `duration_s` up to the smaller of 300 and `duration_cap_s`, `steps` 4..64, a key that
+matches `E major` / `C# minor`, a language code the shipped list has, and a `quality` the mp3/opus
+node lists. All of them are checked in the tool before any HTTP call, because the alternative is a
+refusal from ComfyUI after the resident model was already evicted for the render.
+
+### The starter stopped writing multi-line strings
+
+`default_tags` and `default_lyrics` are the first settings this build ships with a newline in them,
+and `toml`'s own writer spells those as a `"""` block — whose `[Chorus]` line every reader that walks
+a config file by lines (the migration's key map, the shape fixture, `config keys`) reads as a table
+header. The starter now writes such strings escaped on one line, which is what makes the new shape
+list parseable at all.
+
 ## [0.35.16] — 2026-12-14
 
 The video lane (`#1851`): `generate_video` renders a MiniMax H3 clip — joint audio and video — on

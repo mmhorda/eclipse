@@ -107,7 +107,14 @@ the settings catalogue walks them one level, so `generation.image.model` and
 `generate_video` over MiniMax H3, three compiled-in templates, the lane's own 5400 s deadline and
 its own on/off switch. The shape is **31**.
 
-The music lane (`#1852`, YuE 2) is the next one and builds on the same client and templates —
+**0.35.17** adds the music lane (`#1852`): `generate_music` over YuE 2 3B, one compiled-in
+template whose `_meta.savers` block picks `SaveAudio`/`SaveAudioMP3`/`SaveAudioOpus` by `format`, and
+the two string blobs (`default_tags`, `default_lyrics`) that make a bare `{prompt}` call produce a
+song. The shape is **32**. The starter writes those blobs as **escaped single-line strings**: a
+multi-line `"""` block puts `[Chorus]` in a config file, and every reader that walks one by lines
+reads that as a table header.
+
+The music lane built on the same client and templates —
 `comfy::Template` and `Renderer` already take a `lane`, and the render lock and hook pair are
 section-wide, so a lane is a template directory, a tool and its docs. Reference-to-video is the one
 mode the video lane names but does not ship: it needs a `<model>-ref2v` template with the ref2va

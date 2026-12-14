@@ -4300,8 +4300,39 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   progress goes to stderr — which a human at a TUI sees and a cron report does not, since it
   captures the final answer. The dashboard adds no server-side request timeout, so a long render
   survives the HTTP call; a browser reload loses the card, not the run.
-- **Every key is a setting, including the lane's own table.** `[generation.image]` and
-  `[generation.gpu]` are walked one level by the settings catalogue, so `eclipse config keys` lists
+
+- **Music is a lane with a switch too.** `[generation.music] enabled = true` registers
+  `generate_music`, which renders a full song — vocals and instrumental — with YuE 2 3B on the same
+  ComfyUI. Nothing is offered until you set it: a song is 5–15 minutes of a card, so an install that
+  never asked for music should not gain a tool that can take it.
+
+  ```
+  generate_music(prompt, lyrics?, bpm?, key?, language?, duration_s?, format?, quality?, seed?, model?, path?)
+  ```
+
+  `prompt` is the style, in the order the model actually reads: language first, then genre, vocal
+  character, tempo, instruments (`Czech, warm female vocal, synthpop, 100 BPM, analog synths`). BPM,
+  key and language are *written into that string* — YuE 2 has no separate inputs for them — and
+  `bpm` outside 30..300 or `duration_s` above the smaller of 300 and `duration_cap_s` is refused
+  before anything is queued. `duration_s` is a **cap**: the model stops when the song is done, so a
+  210 s ask often returns a 90 s song. `lyrics` are section-tagged (`[Verse 1]`, `[Chorus]`);
+  passing `[Instrumental]` sends empty lyrics, which is the model's own spelling for no vocal.
+
+  `format` picks the saver: `flac` (default, lossless master), `mp3` or `opus`. `quality` is the
+  node's own list — mp3 `V0`/`128k`/`320k`, opus `64k`..`320k` — and a value outside it is refused
+  client-side, because the server would reject it after the model had already been evicted for the
+  render. The default sampler is `dpm_2` on `sgm_uniform` at 32 steps: the official template's own
+  values, measured good on this checkpoint, not a taste call.
+
+  YuE 2 is **CC-BY-NC-4.0**: the output may go into unmonetised video only, and the description has
+  to credit `Music: YuE2 (m-a-p/YuE2-3B, CC BY-NC 4.0)`.
+
+  One song renders at a time, under the same lock as every other lane: a second render would queue
+  behind the first on one card. The deadline is `timeout_secs` (default 3600), and a timeout says
+  the song was still rendering — not that it failed.
+- **Every key is a setting, including the lane's own table.** `[generation.image]`,
+  `[generation.gpu]`, `[generation.video]` and `[generation.music]` are walked one level by the
+  settings catalogue, so `eclipse config keys` lists
   `generation.image.model`, `generation.gpu.pre_render` and the rest, `config set
   generation.image.model flux-2` writes it, `config explain` explains it, and the TUI's `/settings`
   and the dashboard's settings page show the same rows. `generation.image.aspect_buckets` is the
@@ -4309,7 +4340,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
 - **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
   probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
   route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
-  the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`.
+  the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`. For the music lane it also checks that the
+  template offers a saver for the configured `format` and that `quality` is one the mp3/opus node
+  lists — both are otherwise a refusal after the model was evicted.
 
 ### What a shell command may reach
 

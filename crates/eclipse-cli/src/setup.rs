@@ -1186,6 +1186,7 @@ async fn probe_comfy(url: &str) -> std::result::Result<String, String> {
         route,
         eclipse_core::config::ImageGenerationConfig::default(),
         eclipse_core::config::VideoGenerationConfig::default(),
+        eclipse_core::config::MusicGenerationConfig::default(),
         std::path::PathBuf::new(),
         None,
         1,
