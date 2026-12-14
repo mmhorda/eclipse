@@ -133,11 +133,16 @@ impl Hook {
         tokio::spawn(task.run());
 
         // `deferred` has no receiver: the note is queued and nobody waits for it.
-        let rx = rx?;
-        match tokio::time::timeout(self.budget(), rx).await {
+        let mut rx = rx?;
+        match tokio::time::timeout(self.budget(), &mut rx).await {
             Ok(Ok(note)) => note,
+            // `#1801`: the check can send on `tx` after the timer fired but before the receiver
+            // was polled — `tx.send` then succeeds, `deliver` clears its note because the note was
+            // "delivered", and the message sits in a receiver about to be dropped. Recovering it
+            // here is what keeps "a note is never silently dropped" true.
+            Err(_) => rx.try_recv().ok().flatten(),
             // The task will finish on its own and queue its note: the write has already returned.
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Err(_)) => None,
         }
     }
 }
