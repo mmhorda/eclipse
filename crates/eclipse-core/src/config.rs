@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 28;
+pub const CONFIG_VERSION: u32 = 29;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1963,6 +1963,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub vision: VisionConfig,
     pub audio: AudioConfig,
+    /// `[generation]`: native media generation over a local ComfyUI (`#1850`).
+    pub generation: GenerationConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
@@ -2561,6 +2563,17 @@ pub enum VisionMode {
 /// Default ceiling on one audio file's duration, in seconds (`#648`).
 pub const DEFAULT_AUDIO_MAX_SECONDS: u64 = 600;
 
+/// Default ceiling on one generated artifact, in bytes (`#1850`): 512 MiB, above a 4K video clip
+/// and far above any picture, so the ceiling is a runaway guard rather than a workflow limit.
+pub const DEFAULT_GENERATION_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The directory generation templates live in, under the config root, when
+/// `[generation] template_dir` is empty.
+pub const DEFAULT_GENERATION_TEMPLATE_DIR: &str = "generation-templates";
+
+/// The image template a fresh install names, and the one shipped beside the binary.
+pub const DEFAULT_IMAGE_MODEL: &str = "qwen-image-2.1";
+
 /// `[audio]`: speech-to-text and text-to-speech (`#648`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2598,6 +2611,126 @@ impl AudioConfig {
         }
         Ok(())
     }
+}
+
+/// `[generation]`: native media generation over a local ComfyUI (`#1850`).
+///
+/// The same contract `[audio]` uses: one key per lane naming a `[[provider.route]]`, empty = the
+/// lane is off, and a name that matches no route is refused at load. Nothing here needs ComfyUI to
+/// be present — an install that never fills `comfyui` advertises no generation tool at all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenerationConfig {
+    /// The route whose `base_url` is the ComfyUI HTTP root (`http://127.0.0.1:8188`), not an
+    /// OpenAI `/v1` base. Empty = no generation; a named-but-unknown route is refused at load.
+    pub comfyui: String,
+    /// Let generation leave this machine. Off by default, the same rule as `[audio]`/`[vision]`.
+    pub allow_cloud: bool,
+    /// Byte ceiling on one downloaded artifact, all lanes; 0 is refused when the lane is on.
+    pub max_bytes: u64,
+    /// Directory holding the workflow templates (`<lane>/<model>.json`). Empty = the default
+    /// `<config dir>/generation-templates`.
+    pub template_dir: String,
+    /// Host path of the ComfyUI container's output directory when it is a bind mount. Empty =
+    /// always fetch through `/view`.
+    pub output_dir: String,
+    /// The image lane's knobs. There is deliberately no `enabled` key: the `comfyui` route is the
+    /// opt-in, exactly as `[audio] transcribe` is.
+    pub image: ImageGenerationConfig,
+}
+
+impl Default for GenerationConfig {
+    fn default() -> Self {
+        Self {
+            comfyui: String::new(),
+            allow_cloud: false,
+            max_bytes: DEFAULT_GENERATION_MAX_BYTES,
+            template_dir: String::new(),
+            output_dir: String::new(),
+            image: ImageGenerationConfig::default(),
+        }
+    }
+}
+
+impl GenerationConfig {
+    /// Whether any lane is configured at all.
+    pub fn is_configured(&self) -> bool {
+        !self.comfyui.trim().is_empty()
+    }
+
+    /// `max_bytes` bounds every artifact, host copy included; `0` would mean "accept nothing".
+    pub fn validate(&self) -> Result<()> {
+        if self.is_configured() && self.max_bytes == 0 {
+            return Err(Error::Config(
+                "generation.max_bytes: 0 refuses every artifact; use at least 1 (default 536870912)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The image lane's knobs (`[generation.image]`).
+///
+/// Every value here is a *default the template may be given*, never a node structure: the graph
+/// itself is the template file, so swapping architectures is a file plus `model`, not a commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageGenerationConfig {
+    /// The template stem under `<template_dir>/image/` that defines the graph.
+    pub model: String,
+    /// Bucket name → `"WxH->WxH"`: the size sampled natively, then upscaled and cropped to. A
+    /// validation list in front of the template's own `_meta` buckets.
+    pub aspect_buckets: std::collections::BTreeMap<String, String>,
+    /// Sampler steps.
+    pub steps: u32,
+    /// Classifier-free guidance scale.
+    pub cfg_scale: f64,
+    /// Sampler name, passed to ComfyUI as-is.
+    pub sampler: String,
+    /// Scheduler name, passed to ComfyUI as-is.
+    pub scheduler: String,
+    /// Run the template's upscale tail. False ships the native bucket.
+    pub upscale: bool,
+    /// Upscale model file, resolved by ComfyUI itself.
+    pub upscale_model: String,
+    /// Diffusion model file, by name.
+    pub unet: String,
+    /// Text encoder file, by name.
+    pub clip: String,
+    /// VAE file, by name.
+    pub vae: String,
+}
+
+impl Default for ImageGenerationConfig {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_IMAGE_MODEL.to_string(),
+            aspect_buckets: default_image_buckets(),
+            steps: 25,
+            cfg_scale: 1.0,
+            sampler: "euler".to_string(),
+            scheduler: "simple".to_string(),
+            upscale: true,
+            upscale_model: "4x-UltraSharpV2.pth".to_string(),
+            unet: "qwen_image_2.1_int8_convrot.safetensors".to_string(),
+            clip: "qwen3vl_8b_int8_convrot_heretic.safetensors".to_string(),
+            vae: "qwen_image_2.1_vae_bf16.safetensors".to_string(),
+        }
+    }
+}
+
+/// The three creation buckets the live Qwen-Image 2.1 install uses.
+fn default_image_buckets() -> std::collections::BTreeMap<String, String> {
+    let mut buckets = std::collections::BTreeMap::new();
+    for (name, spec) in [
+        ("landscape", "1376x768->3840x2160"),
+        ("portrait", "768x1376->2160x3840"),
+        ("square", "1024x1024->3072x3072"),
+    ] {
+        buckets.insert(name.to_string(), spec.to_string());
+    }
+    buckets
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2808,6 +2941,7 @@ impl Config {
         cfg.memory.validate()?;
         cfg.context.validate()?;
         cfg.audio.validate()?;
+        cfg.generation.validate()?;
         cfg.tools.validate()?;
         // `#1621`: a `[[lsp.server]]` with no command or no extensions can never run, and two
         // servers with one name make the registry's `(server, root)` key ambiguous.
@@ -2831,6 +2965,26 @@ impl Config {
     pub fn state_dir(&self, env: EnvFn) -> Result<PathBuf> {
         state_dir_for(env, self.profile.as_deref())
             .ok_or_else(|| Error::Config("cannot determine state dir: HOME is not set".into()))
+    }
+
+    /// Where generation templates are read from: `[generation] template_dir`, else
+    /// `<config dir>/generation-templates`. A relative value is under the config dir, the same rule
+    /// `[plugins] dir` follows (`#1419`), so all three binaries agree on one folder.
+    pub fn generation_template_dir(&self, env: EnvFn) -> PathBuf {
+        let raw = self.generation.template_dir.trim();
+        if raw.is_empty() {
+            return home_root(env)
+                .map(|root| root.join(DEFAULT_GENERATION_TEMPLATE_DIR))
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_GENERATION_TEMPLATE_DIR));
+        }
+        expand_dir(Path::new(raw), env)
+    }
+
+    /// The host-side ComfyUI output directory, when the operator named one. `~` and relative paths
+    /// are expanded the same way every other configured directory is.
+    pub fn generation_output_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        let raw = self.generation.output_dir.trim();
+        (!raw.is_empty()).then(|| expand_dir(Path::new(raw), env))
     }
 
     /// Where plugins are looked for, in order: this profile's own `plugins/` directory
@@ -3099,6 +3253,9 @@ impl Config {
         if self.audio.speak.trim() == wanted {
             refs.push("audio.speak");
         }
+        if self.generation.comfyui.trim() == wanted {
+            refs.push("generation.comfyui");
+        }
         if self
             .flares
             .routes
@@ -3354,6 +3511,41 @@ impl Config {
                 return Err(Error::Config(format!(
                     "`[audio] {role} = \"{raw_name}\"` ({shown}) is not on this machine, and \
                      sending audio there would leave it — set `[audio] allow_cloud = true` if that \
+                     is what you want"
+                )));
+            }
+        }
+        // `[generation] comfyui`: the same rule as `[audio]` — an unknown route or a
+        // not-approved remote endpoint is refused before a render can ever be queued (`#1850`).
+        // The route's `base_url` is the ComfyUI HTTP root, not an OpenAI `/v1` base, so the only
+        // shape checked here is that it is an http(s) URL.
+        let comfy = self.generation.comfyui.trim();
+        if !comfy.is_empty() {
+            let Some(route) = crate::config::find_route(&declared, comfy) else {
+                return Err(Error::Config(format!(
+                    "generation.comfyui names `{comfy}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
+            };
+            let url = route.config.base_url.trim();
+            if url.is_empty() {
+                return Err(Error::Config(format!(
+                    "`[generation] comfyui = \"{comfy}\"` points at a route with no `base_url`"
+                )));
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                let shown = redact_url(url).unwrap_or_else(|| url.to_string());
+                return Err(Error::Config(format!(
+                    "`[generation] comfyui = \"{comfy}\"` ({shown}) is not an http(s) URL; it is the \
+                     ComfyUI root, e.g. `http://127.0.0.1:8188`"
+                )));
+            }
+            if !crate::vision::is_local_url(url) && !self.generation.allow_cloud {
+                // `#1418`: the address is the leak here, not the route name.
+                let shown = redact_url(url).unwrap_or_else(|| url.to_string());
+                return Err(Error::Config(format!(
+                    "`[generation] comfyui = \"{comfy}\"` ({shown}) is not on this machine, and \
+                     every render would leave it — set `[generation] allow_cloud = true` if that \
                      is what you want"
                 )));
             }
@@ -4063,6 +4255,33 @@ fn shipped_text(spelling: &str) -> String {
     toml::Value::String(spelling.to_string()).to_string()
 }
 
+/// One TOML value as the right-hand side of a line inside a nested section: a string quoted, an
+/// array or a table inline (`aspect_buckets = { landscape = "…" }`), everything else as TOML
+/// writes it. A nested table is written inline rather than as a third-level header, because one
+/// level of nesting is the shape the settings catalogue can still explain.
+fn inline_value(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+        toml::Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(inline_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        toml::Value::Table(table) => format!(
+            "{{ {} }}",
+            table
+                .iter()
+                .map(|(k, v)| format!("{k} = {}", inline_value(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// The order sections appear in the file: the ones a new install edits first, first.
 const SECTION_ORDER: &[&str] = &[
     "provider",
@@ -4087,6 +4306,7 @@ const SECTION_ORDER: &[&str] = &[
     "skills",
     "vision",
     "audio",
+    "generation",
 ];
 
 /// The shipped `config.toml`: every setting this build reads, and no prose.
@@ -4158,19 +4378,23 @@ pub fn starter_config() -> Result<String> {
                 out.push_str(&format!("{key} = {text}\n"));
             }
         }
-        // A hook's own options are a table, not a setting, and are written as one so the block is
-        // copy-pasteable. `[hooks.<name>]` for a hook that is not in `order` is a parse error, so
-        // this follows the serialised default exactly rather than adding anything.
+        // A nested table (`[generation.image]`, a hook's own options) is a structure, not a
+        // setting, and is written as its own section so the block is copy-pasteable. The header
+        // carries the parent (`[generation.image]`, not `[image]`): a bare `[key]` would be a
+        // top-level section, which is what a nested table is not.
         nested.sort();
         for key in nested {
-            let Some(sub) = table.and_then(|t| t.get(key)) else {
+            let Some(sub) = table
+                .and_then(|t| t.get(key))
+                .and_then(toml::Value::as_table)
+            else {
                 continue;
             };
-            let mut wrapped = toml::map::Map::new();
-            wrapped.insert(key.to_string(), sub.clone());
-            if let Ok(text) = toml::to_string(&toml::Value::Table(wrapped)) {
-                out.push('\n');
-                out.push_str(&text);
+            out.push_str(&format!("\n[{section}.{key}]\n"));
+            let mut inner: Vec<(&String, &toml::Value)> = sub.iter().collect();
+            inner.sort_by_key(|(k, _)| k.as_str());
+            for (sub_key, value) in inner {
+                out.push_str(&format!("{sub_key} = {}\n", inline_value(value)));
             }
         }
         // The hook that is on by default has no settings table in the default config (its options

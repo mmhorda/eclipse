@@ -877,7 +877,10 @@ fn base_registry(
     crate::tools_image::register(&mut registry, read_roots.clone(), cfg.tools.read_file);
     // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
     // route (`#648`).
-    crate::tools_audio::register(&mut registry, cfg, read_roots, problems);
+    crate::tools_audio::register(&mut registry, cfg, read_roots.clone(), problems);
+    // `generate_image` exists only where `[generation] comfyui` names a route (`#1850`). The graph
+    // it submits is a template file, so a new model needs no code here.
+    crate::tools_generation::register(&mut registry, cfg, env, read_roots, problems);
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
     if let Some(delegate) = parts.delegate.clone() {
@@ -1052,6 +1055,7 @@ const OWN_TOOLS: &[&str] = &[
     "skill_manage",
     "delegate",
     "flares",
+    "generate_image",
 ];
 
 /// What a goal's gate came to (`#1086`).

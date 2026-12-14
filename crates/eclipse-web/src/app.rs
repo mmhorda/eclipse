@@ -3524,6 +3524,8 @@ const SETTINGS_SECTION_ORDER: &[&str] = &[
     "skills",
     "vision",
     "audio",
+    "generation",
+    "generation.image",
 ];
 
 /// Non-numeric words a numeric setting accepts (`settings.rs`'s `word_default`/`UNLIMITED`).
