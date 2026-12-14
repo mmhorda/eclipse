@@ -392,7 +392,10 @@ pub fn queued_already(state: &Path, active: impl Fn(&str) -> bool) -> Option<Pen
     let text = std::fs::read_to_string(pending_path(state)).ok()?;
     let pending: Pending = serde_json::from_str(&text).ok()?;
     if now().saturating_sub(pending.at) > MAX_AGE_SECS || !active(&pending.unit) {
-        clear_pending(state);
+        // `#1797`: remove the file that was *read*, not whatever is at the path now. A second
+        // front can replace a stale marker with its own between this read and the unlink, and an
+        // unconditional remove deleted a marker whose `create_new` had just won.
+        clear_pending_if_unchanged(state, &pending);
         return None;
     }
     Some(pending)
@@ -400,6 +403,19 @@ pub fn queued_already(state: &Path, active: impl Fn(&str) -> bool) -> Option<Pen
 
 pub fn clear_pending(state: &Path) {
     let _ = std::fs::remove_file(pending_path(state));
+}
+
+/// Remove the pending marker only while it still holds `seen` (`#1797`).
+///
+/// The read in `queued_already` and this unlink are not one operation, and a marker written in
+/// between is somebody else's request rather than the stale one this path noticed.
+fn clear_pending_if_unchanged(state: &Path, seen: &Pending) {
+    let current = std::fs::read_to_string(pending_path(state))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Pending>(&text).ok());
+    if current.as_ref() == Some(seen) {
+        clear_pending(state);
+    }
 }
 
 /// `#1681`: `create_new` is the exclusivity `queued_already` only pretends to have. Two fronts can
@@ -1149,5 +1165,37 @@ mod tests {
         assert!(dirs
             .iter()
             .any(|d| d.ends_with("profiles/work/state/sessions")));
+    }
+
+    /// `#1797`: a stale marker is cleared by the front that read it, and a marker that replaced it
+    /// in between belongs to whoever wrote it — an unconditional unlink deleted a request that
+    /// had just won its own `create_new`.
+    #[test]
+    fn a_stale_marker_is_cleared_only_while_it_is_still_the_one_that_was_read() {
+        let dir = state();
+        let stale = Pending {
+            unit: "eclipse-restart-old".into(),
+            verb: "restart".into(),
+            at: 1,
+        };
+        write_pending(dir.path(), &stale).unwrap();
+        let fresh = Pending {
+            unit: "eclipse-upgrade-new".into(),
+            verb: "upgrade".into(),
+            at: now(),
+        };
+        // The reader's view of the file, then the replacement it cannot see.
+        clear_pending_if_unchanged(dir.path(), &stale);
+        assert!(!pending_path(dir.path()).exists(), "the stale marker goes");
+
+        write_pending(dir.path(), &stale).unwrap();
+        std::fs::write(
+            pending_path(dir.path()),
+            serde_json::to_string(&fresh).unwrap(),
+        )
+        .unwrap();
+        clear_pending_if_unchanged(dir.path(), &stale);
+        let held = queued_already(dir.path(), |_| true).expect("the fresh marker survives");
+        assert_eq!(held.unit, "eclipse-upgrade-new");
     }
 }

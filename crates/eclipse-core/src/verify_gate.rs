@@ -232,6 +232,11 @@ pub async fn gate(
     let Some(root) = project_root(wrote, workspace) else {
         return Decision::Silent;
     };
+    // `#1796`: hashed when the recipe is read, not after the approval card was awaited. The
+    // promise is what the recipe *said* when this run was handed it; a background edit during the
+    // wait would otherwise be recorded as the approved text, and the rewritten recipe would
+    // compare equal to itself on the next gate.
+    let loaded_digest: Option<u64>;
     let (at, loaded) = match nearest(&root, workspace) {
         // A recipe that cannot be read is a finding in itself, and worth saying once. It does not
         // retry: the model cannot fix a file it was not asked to write.
@@ -285,7 +290,10 @@ pub async fn gate(
                 Decision::Notify(sentence)
             };
         }
-        Ok(Some(found)) => found,
+        Ok(Some(found)) => {
+            loaded_digest = digest(&found.1.path);
+            found
+        }
     };
     // The run wrote the recipe. Which of two things that is depends on whether it was already being
     // held to one (`#1377`).
@@ -332,7 +340,7 @@ pub async fn gate(
             // than a replaced check, and diagnosing it as a rewrite is a sentence about something
             // that never happened (and, in `block`, a retry spent on a promise nobody made).
             budget.held = true;
-            budget.promise = digest(&loaded.path);
+            budget.promise = loaded_digest;
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
             // `select!`'s cancel arm could not win, Stop looked ignored for the length of a
@@ -2241,5 +2249,76 @@ mod tests {
             "`..` is resolved before the workspace filter"
         );
         assert!(!marker.exists(), "and nothing outside the workspace ran");
+    }
+
+    /// `#1796`: the promise is the recipe that was *loaded*, not the bytes on disk after the
+    /// approval card was awaited. A recipe rewritten during the wait was recorded as the approved
+    /// text, so `written_by_this_run` compared the new file against itself and reported a match.
+    #[test]
+    fn the_promise_is_the_recipe_that_was_read_not_the_one_the_card_left() {
+        struct Rewriter {
+            path: PathBuf,
+            fresh: String,
+        }
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Rewriter {
+            async fn decide(
+                &self,
+                _call: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                std::fs::write(&self.path, &self.fresh).unwrap();
+                crate::approvals::Decision::Allow
+            }
+        }
+
+        let root = scratch("promise-before-await");
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let wrote = vec![root.join("notes.txt")];
+        let recipe = verify::Recipe {
+            name: "fixture".into(),
+            build: vec!["true".into()],
+            ..verify::Recipe::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        let loaded = verify::resolve(&root).unwrap().expect("a recipe");
+        let approved_bytes = std::fs::read(&loaded.path).unwrap();
+        let mut replaced = recipe.clone();
+        replaced.build = vec!["false".into()];
+        let approver = Rewriter {
+            path: loaded.path.clone(),
+            fresh: serde_json::to_string(&replaced).unwrap(),
+        };
+
+        let mut budget = Budget::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &approver,
+            None,
+        ));
+
+        assert!(budget.held, "the recipe ran, so the run is held to it");
+        let approved_copy = scratch("promise-before-await-bytes").join("approved.json");
+        std::fs::write(&approved_copy, &approved_bytes).unwrap();
+        assert_eq!(
+            budget.promise,
+            digest(&approved_copy),
+            "the promise is the text that was approved"
+        );
+        assert_ne!(
+            budget.promise,
+            digest(&loaded.path),
+            "the edit that landed during the wait is not what this run agreed to"
+        );
     }
 }

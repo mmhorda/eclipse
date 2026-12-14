@@ -158,6 +158,9 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             continue;
         };
         let raw_base = route.config.base_url.trim();
+        // `#1788`: every sentence below may be read in a terminal, a dashboard pane or a bug
+        // report, and a `base_url` can carry a userinfo or a secret query parameter.
+        let shown_base = shown_url(raw_base);
         let trimmed_base = raw_base.trim_end_matches('/');
         let parsed = match reqwest::Url::parse(raw_base) {
             Ok(u) if matches!(u.scheme(), "http" | "https") => u,
@@ -165,7 +168,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
                 warnings.push(RouteWarning {
                     key,
                     detail: format!(
-                        "`[{key}]` route `{route_name}` has `base_url = {raw_base:?}`, which is not an http(s) URL serving `{expected_path}`"
+                        "`[{key}]` route `{route_name}` has `base_url = {shown_base:?}`, which is not an http(s) URL serving `{expected_path}`"
                     ),
                     fix: format!(
                         "set `base_url` on route `{route_name}` to an OpenAI-compatible audio endpoint (e.g. `http://127.0.0.1:18001/v1`)"
@@ -192,7 +195,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) looks like a chat endpoint, not a base URL serving `{expected_path}`"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) looks like a chat endpoint, not a base URL serving `{expected_path}`"
                 ),
                 fix: format!(
                     "point `[{key}]` at a dedicated route whose `base_url` serves `{expected_path}`"
@@ -205,7 +208,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at `{wrong_audio_path}` instead of a base URL serving `{expected_path}`"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) points at `{wrong_audio_path}` instead of a base URL serving `{expected_path}`"
                 ),
                 fix: format!(
                     "set `base_url` on route `{route_name}` to the prefix up to `/v1` of an endpoint serving `{expected_path}`"
@@ -218,7 +221,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) already ends with `{expected_path}`; Eclipse appends `{expected_path}` to `base_url`"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) already ends with `{expected_path}`; Eclipse appends `{expected_path}` to `base_url`"
                 ),
                 fix: format!(
                     "strip `{expected_path}` from `base_url` on route `{route_name}` so it ends at the prefix (e.g. `/v1`)"
@@ -231,7 +234,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at `{host}`, which is a chat provider and does not serve `{expected_path}`"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) points at `{host}`, which is a chat provider and does not serve `{expected_path}`"
                 ),
                 fix: format!(
                     "point `[{key}]` at a dedicated route serving `{expected_path}`"
@@ -249,7 +252,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) uses wire profile `llamacpp`, which is a chat server and does not serve `{expected_path}`"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) uses wire profile `llamacpp`, which is a chat server and does not serve `{expected_path}`"
                 ),
                 fix: format!(
                     "declare a dedicated audio route for `[{key}]` pointing at an endpoint that serves `{expected_path}`"
@@ -270,7 +273,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
             warnings.push(RouteWarning {
                 key,
                 detail: format!(
-                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at a chat/aux route; an audio endpoint is its own route serving `{expected_path}` (not `[provider]` or `[provider] aux`)"
+                    "`[{key}]` route `{route_name}` (`{shown_base}`) points at a chat/aux route; an audio endpoint is its own route serving `{expected_path}` (not `[provider]` or `[provider] aux`)"
                 ),
                 fix: format!(
                     "declare a dedicated `[[provider.route]]` for `[{key}]` whose `base_url` serves `{expected_path}`"
@@ -810,7 +813,13 @@ pub async fn speak_bytes(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("`[audio] speak` ({shown}) cut the audio stream: {e}"))?
+        // `#1788`: reqwest prints the URL it failed on, credentials included.
+        .map_err(|e| {
+            format!(
+                "`[audio] speak` ({shown}) cut the audio stream: {}",
+                redacted_error(&e)
+            )
+        })?
     {
         audio.extend_from_slice(&chunk);
         if audio.len() > MAX_AUDIO_BYTES {
@@ -1880,5 +1889,39 @@ mod tests {
         // A small one of the same shape is still accepted: the cap is a bound, not a ban.
         let small = vec![0u8; 1_000];
         assert!(check_upload_caps("clip.webm", &small, 10 * 1024 * 1024, max_seconds).is_ok());
+    }
+
+    /// `#1788`: a route warning names the endpoint through the redactor. A `base_url` may carry a
+    /// userinfo or a secret query parameter, and this sentence is read in a terminal or pasted
+    /// into a bug report — the shape stays, the credential does not.
+    #[test]
+    fn a_route_warning_never_prints_a_credential_from_base_url() {
+        let mut cfg = Config::default();
+        cfg.provider.base_url = "http://127.0.0.1:8080/v1".into();
+        cfg.provider.model = "qwen".into();
+        cfg.provider.route.push(RouteConfig {
+            name: "leaky".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "https://user:s3cret@stt.example/v1/chat/completions".into(),
+                model: "whisper-large-v3".into(),
+                ..Default::default()
+            },
+        });
+        cfg.audio.transcribe = "leaky".into();
+
+        let warnings = check_routes(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            !warnings[0].detail.contains("s3cret"),
+            "the credential is printed: {}",
+            warnings[0].detail
+        );
+        assert!(
+            warnings[0].detail.contains("stt.example"),
+            "the endpoint still names where it points: {}",
+            warnings[0].detail
+        );
     }
 }

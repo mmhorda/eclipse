@@ -2015,6 +2015,10 @@
       prev.dataset.calls = ids.join(' ');
       const tag = prev.querySelector('summary .count');
       if (tag) tag.textContent = '×' + n;
+      // `#1783`: the collapsed `el` is discarded, so its outcome has to land on the row that
+      // stands for it. Without this the ×N card knew only the first call's verdict and went green
+      // while the second was still running.
+      recordOutcome(prev, c.callId, c.state || 'running');
       return prev;
     }
     if (hidden) {
