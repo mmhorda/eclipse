@@ -10,7 +10,7 @@
 //! runs with a single timeout and no retry storm, and every transcript passes through
 //! `redact-secrets` and the output cap.
 
-use crate::config::{Config, DEFAULT_ROUTE};
+use crate::config::{find_route, Config, DEFAULT_ROUTE};
 use crate::vision::is_local_url;
 use serde::Deserialize;
 use std::time::Duration;
@@ -25,6 +25,10 @@ const TRANSCRIPT_READ_CAP: usize = 2 * 1024 * 1024;
 pub const DEFAULT_VOICE: &str = "alloy";
 /// Maximum characters kept in a sanitized audio filename label.
 const MAX_FILENAME_CHARS: usize = 100;
+/// Ceiling on `clean_filename`'s answer in UTF-8 bytes, below the 255-byte `NAME_MAX` that ext4 and
+/// APFS enforce, so a caller that uses the result as a path component never fails at the filesystem
+/// (`#1880`).
+const MAX_FILENAME_BYTES: usize = 200;
 
 /// Resolved route settings for one audio half (`transcribe` or `speak`).
 #[derive(Debug, Clone)]
@@ -48,19 +52,31 @@ impl AudioRoute {
     }
 
     /// `<base_url>/audio/transcriptions`
+    ///
+    /// `#1881`: appending to the string is only correct when the base is a bare path. A route may
+    /// carry `?token=…` (`redact_url` exists for exactly that), and `…/v1?token=…/audio/x` puts the
+    /// whole endpoint in the query value while the path stays `/v1`. The endpoint is joined onto the
+    /// parsed path and the query and fragment are kept.
     pub fn transcriptions_url(&self) -> String {
-        format!(
-            "{}/audio/transcriptions",
-            self.base_url.trim().trim_end_matches('/')
-        )
+        self.endpoint_url("audio/transcriptions")
     }
 
     /// `<base_url>/audio/speech`
     pub fn speech_url(&self) -> String {
-        format!(
-            "{}/audio/speech",
-            self.base_url.trim().trim_end_matches('/')
-        )
+        self.endpoint_url("audio/speech")
+    }
+
+    /// Join `endpoint` onto the base URL's path, keeping its query and fragment.
+    fn endpoint_url(&self, endpoint: &str) -> String {
+        let base = self.base_url.trim();
+        match reqwest::Url::parse(base) {
+            Ok(mut url) => {
+                let path = format!("{}/{endpoint}", url.path().trim_end_matches('/'));
+                url.set_path(&path);
+                url.to_string()
+            }
+            Err(_) => format!("{}/{endpoint}", base.trim_end_matches('/')),
+        }
     }
 }
 
@@ -131,9 +147,7 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
     let default_base = cfg.provider.base_url.trim().trim_end_matches('/');
     let aux_name = cfg.provider.aux.as_deref().map(str::trim);
     let aux_base = aux_name.and_then(|name| {
-        declared
-            .iter()
-            .find(|r| r.name == name)
+        find_route(&declared, name)
             .map(|r| r.config.base_url.trim().trim_end_matches('/').to_string())
     });
 
@@ -154,9 +168,14 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
         if route_name.is_empty() {
             continue;
         }
-        let Some(route) = declared.iter().find(|r| r.name == route_name) else {
+        // `#1882`: `resolve_route` and `Config::validate_routes` both go through `find_route`, which
+        // matches a route's `name` *or* its `label`. This lookup knew about names only, so a lane
+        // naming a label found nothing and every warning below was skipped — and `doctor` then
+        // printed `ok` for a route pointed at a chat endpoint.
+        let Some(route) = find_route(&declared, route_name) else {
             continue;
         };
+        let declared_name = route.name.as_str();
         let raw_base = route.config.base_url.trim();
         // `#1788`: every sentence below may be read in a terminal, a dashboard pane or a bug
         // report, and a `base_url` can carry a userinfo or a secret query parameter.
@@ -262,8 +281,8 @@ pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
         }
 
         let is_multi_endpoint = MULTI_ENDPOINT_HOSTS.contains(&host.as_str());
-        let shares_chat_role = route_name == DEFAULT_ROUTE
-            || aux_name == Some(route_name)
+        let shares_chat_role = declared_name == DEFAULT_ROUTE
+            || aux_name == Some(declared_name)
             || (!is_multi_endpoint
                 && is_local_url(raw_base)
                 && ((!default_base.is_empty() && trimmed_base == default_base)
@@ -295,11 +314,17 @@ pub struct Transcript {
 }
 
 /// Clean a filename so it is safe in a single-line transcript label and multipart header.
+///
+/// `#1880`: `Path::file_name` answers `None` for `.`, `..` and `dir/..`, so the old `unwrap_or(raw)`
+/// handed the raw string straight back — traversal survived cleaning. The cap was counted in
+/// characters, so a 100-character Cyrillic name could exceed the 255-byte `NAME_MAX`. The last
+/// non-empty segment is taken, `.`/`..`/empty answer `audio`, and the cap is applied in bytes on a
+/// char boundary, keeping the extension.
 pub fn clean_filename(raw: &str) -> String {
-    let base = std::path::Path::new(raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(raw);
+    let base = raw
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("audio");
     let cleaned: String = base
         .chars()
         .map(|c| {
@@ -311,10 +336,33 @@ pub fn clean_filename(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "audio".to_string();
     }
-    trimmed.chars().take(MAX_FILENAME_CHARS).collect()
+    truncate_filename(trimmed)
+}
+
+/// Cap a filename in characters and in UTF-8 bytes without splitting a character, keeping its
+/// extension — the extension is split off first so neither cap can eat it (`#1880`).
+fn truncate_filename(name: &str) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let stem: String = stem.chars().take(MAX_FILENAME_CHARS).collect();
+    let budget = MAX_FILENAME_BYTES.saturating_sub(ext.len());
+    if stem.len() <= budget {
+        return format!("{stem}{ext}");
+    }
+    let mut end = 0;
+    for (i, c) in stem.char_indices() {
+        let next = i + c.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{ext}", &stem[..end])
 }
 
 /// Format a transcript as a labelled block that enters the turn and is persisted in the session
@@ -399,6 +447,20 @@ pub fn check_upload_caps(
             bytes.len()
         ));
     }
+    // `#1872`: the byte ceiling used to be the `else` arm of the duration check, so a container that
+    // parsed at all was believed absolutely — and every duration here is a header the sender wrote.
+    // A 25 MiB file claiming one second passed. Size bounds duration from above without trusting the
+    // file, so the ceiling runs first and unconditionally; the duration check stays as the tighter,
+    // friendlier error when the header is believable.
+    let ceiling = max_seconds.saturating_mul(BYTES_PER_SECOND_CEILING);
+    if bytes.len() as u64 > ceiling {
+        return Err(format!(
+            "`{name}` is {} bytes — over the size that `[audio] max_seconds` ({max_seconds}s) could \
+             hold even at the highest bitrate a recording uses ({ceiling} bytes), so it is refused \
+             before upload. Convert it to WAV or split it.",
+            bytes.len()
+        ));
+    }
     let dur = duration_seconds(bytes);
     if let Some(secs) = dur {
         if secs > max_seconds as f64 {
@@ -406,28 +468,23 @@ pub fn check_upload_caps(
                 "`{name}` is {secs:.1}s long, over `[audio] max_seconds` ({max_seconds}s) — refused before upload"
             ));
         }
-    } else {
-        // `#863`: a container whose duration cannot be read (WebM from a browser recorder, ADTS,
-        // odd MP3 layers) used to face the byte cap alone — so an hours-long recording was uploaded
-        // and run through STT in full. Duration cannot be recovered from size without knowing the
-        // bitrate, but size can bound it from above: no speech codec used for a recording goes over
-        // `BYTES_PER_SECOND_CEILING`, so more bytes than `max_seconds` of that is over the cap
-        // whatever the real duration turns out to be, and it is refused instead of guessed.
-        let ceiling = max_seconds.saturating_mul(BYTES_PER_SECOND_CEILING);
-        if bytes.len() as u64 > ceiling {
-            return Err(format!(
-                "`{name}` is {} bytes and its duration cannot be read from the file — over what \
-                 `[audio] max_seconds` ({max_seconds}s) could hold even at the highest bitrate a \
-                 recording uses, so it is refused before upload. Convert it to WAV or split it.",
-                bytes.len()
-            ));
-        }
     }
     Ok(dur)
 }
 
 /// Decode a browser `data:` URL carrying audio bytes (`#648`).
-pub fn decode_audio_data_url(name: &str, url: &str) -> Result<(String, String, Vec<u8>), String> {
+///
+/// `#1878`: `MAX_AUDIO_BYTES` used to be consulted only inside `transcribe_bytes`, after the base64
+/// had been decoded — the dashboard body cap was the only bound, so ~33 MiB was allocated for a
+/// 25 MiB refusal. `max_bytes` is checked against the payload length before any decode.
+/// `#1879`: the declared type was accepted whenever it merely started with `audio/`, and was then
+/// formatted straight into a `Content-Type:` header — a `\r\n` in it injected header lines into the
+/// request to the STT endpoint. Only `audio/[a-z0-9.+-]` is accepted now.
+pub fn decode_audio_data_url(
+    name: &str,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(String, String, Vec<u8>), String> {
     let clean = clean_filename(name);
     let trimmed = url.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
@@ -443,17 +500,41 @@ pub fn decode_audio_data_url(name: &str, url: &str) -> Result<(String, String, V
     if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
         return Err(format!("{clean}: only base64 data URLs are accepted"));
     }
+    // Three bytes per four base64 characters; the `+ 3` absorbs padding so an honest payload at
+    // exactly the limit is not refused.
+    if payload.len() / 4 * 3 > max_bytes.saturating_add(3) {
+        return Err(format!(
+            "{clean}: that audio attachment is about {} bytes, over the {max_bytes}-byte audio limit",
+            payload.len() / 4 * 3
+        ));
+    }
     let decoded = crate::message::decode_base64(payload)
         .ok_or_else(|| format!("{clean}: that data URL is not valid base64"))?;
     if decoded.is_empty() {
         return Err(format!("{clean}: that audio attachment is empty"));
     }
     let mime = if declared_mime.starts_with("audio/") {
+        if !is_safe_audio_mime(&declared_mime) {
+            return Err(format!(
+                "{clean}: the declared type carries characters outside `audio/[a-z0-9.+-]`, which a \
+                 multipart part header cannot hold — the attachment is refused rather than sanitised"
+            ));
+        }
         declared_mime
     } else {
         mime_for(&clean, &decoded).to_string()
     };
     Ok((clean, mime, decoded))
+}
+
+/// Whether a declared `audio/…` type is safe to place in a multipart part header (`#1879`).
+fn is_safe_audio_mime(mime: &str) -> bool {
+    match mime.strip_prefix("audio/") {
+        Some(rest) if !rest.is_empty() => rest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '+' | '-')),
+        _ => false,
+    }
 }
 
 /// Build an RFC 7578 `multipart/form-data` body for `/audio/transcriptions`.
@@ -582,10 +663,34 @@ async fn post_transcription(
             "`[audio] transcribe` ({shown}) must use http:// or https://"
         ));
     }
-    let boundary = format!(
-        "eclipse-audio-{}",
-        crate::token::random_hex(12).unwrap_or_else(|_| "boundary0123456789".to_string())
-    );
+    // `#1879`: this used to fall back to the fixed string `boundary0123456789` when `random_hex`
+    // failed — with attacker-chosen bytes that makes a forged part reachable. A boundary that cannot
+    // be made at random, or that already occurs in the audio, refuses the request instead.
+    let boundary = {
+        let mut chosen = None;
+        for _ in 0..4 {
+            let Ok(hex) = crate::token::random_hex(12) else {
+                continue;
+            };
+            let candidate = format!("eclipse-audio-{hex}");
+            if !bytes
+                .windows(candidate.len())
+                .any(|window| window == candidate.as_bytes())
+            {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        match chosen {
+            Some(b) => b,
+            None => {
+                return Err(format!(
+                    "`[audio] transcribe` ({shown}) could not build a multipart boundary that is absent \
+                     from the audio bytes, so nothing was uploaded"
+                ));
+            }
+        }
+    };
     let body =
         build_transcription_multipart(&boundary, &route.model, filename, mime, bytes, language);
 
@@ -669,6 +774,85 @@ const WAVE64_GUID: [u8; 16] = [
     0x72, 0x69, 0x66, 0x66, 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00,
 ];
 
+/// The MPEG audio frame-header validation `mp3_duration` uses (`#1877`).
+///
+/// Eleven set bits is only the sync; the version, layer, bitrate and sample-rate fields have to be
+/// legal too. Layer III only, which is what an `.mp3` is — `FF FE` (a UTF-16LE text file's BOM) has
+/// layer bits `11` and is refused.
+fn is_mpeg_layer3_frame(bytes: &[u8], pos: usize) -> bool {
+    if pos + 4 > bytes.len() || bytes[pos] != 0xFF || (bytes[pos + 1] & 0xE0) != 0xE0 {
+        return false;
+    }
+    let ver_bits = (bytes[pos + 1] >> 3) & 0x03;
+    let layer_bits = (bytes[pos + 1] >> 1) & 0x03;
+    let bitrate_idx = (bytes[pos + 2] >> 4) & 0x0F;
+    let sr_idx = (bytes[pos + 2] >> 2) & 0x03;
+    ver_bits != 1 && layer_bits == 1 && bitrate_idx != 0 && bitrate_idx != 15 && sr_idx != 3
+}
+
+/// The boxes between `start` and `end`, as `(kind offset, content start, box end)` (`#1877`).
+///
+/// Bounded at 512 boxes so a crafted chain of 8-byte headers cannot make the walk quadratic, and
+/// an extended length is clamped rather than converted, so a huge `mdat` does not abort it.
+fn child_boxes(bytes: &[u8], start: usize, end: usize) -> Vec<(usize, usize, usize)> {
+    let end = end.min(bytes.len());
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos + 8 <= end && out.len() < 512 {
+        let raw = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4]));
+        let (header_len, box_len) = match raw {
+            0 => (8usize, end.saturating_sub(pos)),
+            1 => {
+                if pos + 16 > end {
+                    break;
+                }
+                let ext = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap_or([0; 8]));
+                (16usize, usize::try_from(ext).unwrap_or(usize::MAX))
+            }
+            n => (8usize, n as usize),
+        };
+        if box_len < header_len {
+            break;
+        }
+        let box_end = pos.saturating_add(box_len).min(end);
+        out.push((pos + 4, pos + header_len, box_end));
+        pos = box_end;
+    }
+    out
+}
+
+/// Whether the MP4 `moov` in these bytes declares a video track (`#1877`), or `None` when no `moov`
+/// is present at all — a caller holding only a head then falls back to the name.
+fn mp4_has_video_track(bytes: &[u8]) -> Option<bool> {
+    let mut seen_moov = false;
+    let mut has_video = false;
+    for (kind, moov_start, moov_end) in child_boxes(bytes, 0, bytes.len()) {
+        if &bytes[kind..kind + 4] != b"moov" {
+            continue;
+        }
+        seen_moov = true;
+        for (trak_kind, trak_start, trak_end) in child_boxes(bytes, moov_start, moov_end) {
+            if &bytes[trak_kind..trak_kind + 4] != b"trak" {
+                continue;
+            }
+            for (mdia_kind, mdia_start, mdia_end) in child_boxes(bytes, trak_start, trak_end) {
+                if &bytes[mdia_kind..mdia_kind + 4] != b"mdia" {
+                    continue;
+                }
+                for (hdlr_kind, hdlr_start, hdlr_end) in child_boxes(bytes, mdia_start, mdia_end) {
+                    if &bytes[hdlr_kind..hdlr_kind + 4] != b"hdlr" || hdlr_start + 12 > hdlr_end {
+                        continue;
+                    }
+                    if &bytes[hdlr_start + 8..hdlr_start + 12] == b"vide" {
+                        has_video = true;
+                    }
+                }
+            }
+        }
+    }
+    seen_moov.then_some(has_video)
+}
+
 /// The media the first bytes actually are, when they say so.
 ///
 /// A TTS route behind a proxy can answer `200 OK` with an HTML error page, and the old check —
@@ -705,7 +889,10 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
         if bytes[1] & 0xF6 == 0xF0 {
             return of("AAC", "audio/aac");
         }
-        if bytes[1] & 0xE0 == 0xE0 {
+        // `#1877`: this arm matched the first byte's top three bits only, so `FF FE` — the UTF-16LE
+        // BOM that opens a text file — was `audio/mpeg`, and web's `fs.rs` serves every workspace
+        // file through this sniffer. The MPEG header validation is the one `mp3_duration` uses.
+        if is_mpeg_layer3_frame(bytes, 0) {
             return of("MP3", "audio/mpeg");
         }
     }
@@ -725,7 +912,18 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
         if brand.starts_with(b"M4A") || brand.starts_with(b"M4B") {
             return of("M4A", "audio/mp4");
         }
-        return of("MP4", "video/mp4");
+        if brand.starts_with(b"M4V") {
+            return of("MP4", "video/mp4");
+        }
+        // `#1877`: the brand alone cannot say whether an `isom`/`mp42` file is audio, so a perfectly
+        // ordinary phone `.m4a` was `video/mp4` and Telegram sent it as a document. When a `moov` is
+        // in these bytes the track says so; a head with no `moov` answers `None` and the caller's
+        // name-based fallback decides.
+        match mp4_has_video_track(bytes) {
+            Some(false) => return of("M4A", "audio/mp4"),
+            None if bytes.len() < 8192 => return None,
+            _ => return of("MP4", "video/mp4"),
+        }
     }
     if bytes.starts_with(b"\x89PNG") {
         return of("PNG", "image/png");
@@ -989,7 +1187,11 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
         let payload_start = pos + 8;
         let payload_end = payload_start.saturating_add(size as usize);
-        if id == b"fmt " && payload_start + 16 <= bytes.len() {
+        // `#1876`: the bounds check used to be against the whole buffer rather than the chunk, so a
+        // `fmt ` chunk declaring `size = 4` read the next chunk's bytes as sample rate and byte rate.
+        if id == b"fmt " && size >= 16 && payload_end <= bytes.len() {
+            let audio_format =
+                u16::from_le_bytes(bytes[payload_start..payload_start + 2].try_into().ok()?);
             let channels = u16::from_le_bytes(
                 bytes[payload_start + 2..payload_start + 4]
                     .try_into()
@@ -1013,7 +1215,18 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
             let computed = sample_rate
                 .saturating_mul(u32::from(channels))
                 .saturating_mul(u32::from(bps / 8));
-            byte_rate = Some(if br > 0 { br } else { computed });
+            // `#1876`: for PCM the byte rate is arithmetic, not a claim — `sample_rate × channels ×
+            // bps/8` is what the file must contain. Trusting the field where arithmetic is available
+            // made the one container whose length can be computed honestly the easiest to forge (a
+            // header claiming `byte_rate = u32::MAX` divided 25 MiB down to milliseconds). Compressed
+            // WAV (`audio_format != 1`) keeps the field, because the arithmetic does not apply.
+            byte_rate = Some(if audio_format == 1 && computed > 0 {
+                computed
+            } else if br > 0 {
+                br
+            } else {
+                computed
+            });
         } else if id == b"data" {
             // Allow truncated streaming/test buffers where the header declares a data size — but
             // believe the bytes that are actually here. A live recorder writes `0xFFFFFFFF` (or 0)
@@ -1067,7 +1280,9 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> O
                     return None;
                 }
                 let ext = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().ok()?);
-                (16usize, usize::try_from(ext).ok()?)
+                // `#1873`: clamp rather than convert, so a huge `mdat` does not abort the walk on a
+                // 32-bit target.
+                (16usize, usize::try_from(ext).unwrap_or(usize::MAX))
             }
             n => (8usize, n as usize),
         };
@@ -1080,7 +1295,12 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> O
             if let Some(d) = find_mvhd_duration(bytes, content_start, box_end, depth + 1) {
                 return Some(d);
             }
-        } else if kind == b"mvhd" && content_start < box_end {
+        } else if kind == b"mvhd" && depth > 0 && content_start < box_end {
+            // `#1873`: `mvhd` outside `moov` is only ever crafted — a real file has it one level in.
+            // A fragmented MP4/M4A (what a browser or phone writes recording straight to MP4) puts
+            // `0` in `duration` and the real length in the fragments; `u32::MAX`/`u64::MAX` are the
+            // "unknown" sentinels. Returning `Some(0.0)` for either was the strongest possible bypass
+            // of `max_seconds`, so both now fall through and the walk answers `None`.
             let version = bytes[content_start];
             if version == 0 && content_start + 20 <= box_end {
                 let timescale = u32::from_be_bytes(
@@ -1093,7 +1313,7 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> O
                         .try_into()
                         .ok()?,
                 );
-                if timescale > 0 {
+                if timescale > 0 && duration != 0 && duration != u32::MAX {
                     return Some(f64::from(duration) / f64::from(timescale));
                 }
             } else if version == 1 && content_start + 32 <= box_end {
@@ -1107,7 +1327,7 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> O
                         .try_into()
                         .ok()?,
                 );
-                if timescale > 0 {
+                if timescale > 0 && duration != 0 && duration != u64::MAX {
                     return Some(duration as f64 / f64::from(timescale));
                 }
             }
@@ -1166,16 +1386,30 @@ fn ogg_duration(bytes: &[u8]) -> Option<f64> {
         return None;
     }
     // Scan backwards for the last OggS page header to read its granule position.
+    //
+    // `#1874`: the scan matched the four magic bytes and nothing else, but `OggS` occurs inside
+    // compressed payloads, album art and metadata often enough to hit — and `granule == 0` is the
+    // first page of every stream, so a false hit answered 0.0 s for an hour-long recording and
+    // bypassed `max_seconds`. A real page header is version 0, carries the same bitstream serial as
+    // the first page, keeps its segment table inside the buffer, and has `granule > 0`.
+    let first_serial = bytes.get(14..18)?;
     let search_start = bytes.len().saturating_sub(65_536);
-    let mut pos = bytes.len().saturating_sub(14);
-    while pos >= search_start {
-        if &bytes[pos..pos + 4] == b"OggS" {
-            let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
-            if granule >= 0 {
-                return Some(granule as f64 / sample_rate);
+    let mut pos = bytes.len().saturating_sub(27);
+    loop {
+        if pos + 27 <= bytes.len()
+            && &bytes[pos..pos + 4] == b"OggS"
+            && bytes[pos + 4] == 0
+            && &bytes[pos + 14..pos + 18] == first_serial
+        {
+            let segs = bytes[pos + 26] as usize;
+            if pos + 27 + segs <= bytes.len() {
+                let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+                if granule > 0 {
+                    return Some(granule as f64 / sample_rate);
+                }
             }
         }
-        if pos == 0 {
+        if pos == 0 || pos <= search_start {
             break;
         }
         pos -= 1;
@@ -1279,9 +1513,38 @@ fn mp3_duration(bytes: &[u8]) -> Option<f64> {
                 let flags = u32::from_be_bytes(bytes[xing + 4..xing + 8].try_into().ok()?);
                 if flags & 1 != 0 {
                     let frames = u32::from_be_bytes(bytes[xing + 8..xing + 12].try_into().ok()?);
+                    // `#1875`: `frames == 0` is a header written before the encoder finished — what a
+                    // killed recording leaves — and multiplying it through answered `Some(0.0)`, which
+                    // looked like a successful parse of a short file. It is no duration at all.
+                    if frames == 0 {
+                        return None;
+                    }
                     return Some(
                         f64::from(frames) * f64::from(samples_per_frame) / f64::from(sample_rate),
                     );
+                }
+            }
+            // `#1875`: a `VBRI` header (Fraunhofer VBR) is not read here, so the first-frame estimate
+            // below does not describe the file.
+            if pos + 40 <= bytes.len() && &bytes[pos + 36..pos + 40] == b"VBRI" {
+                return None;
+            }
+            // `#1875`: CBR is estimated from the *first* frame's bitrate, and for a VBR file that is
+            // the one frame least likely to represent it — a 320 kbps first frame on a 32 kbps average
+            // under-reported the length tenfold, which is a bypass of `max_seconds`. A second frame at
+            // a different bitrate means the estimate does not hold.
+            let padding = usize::from((bytes[pos + 2] >> 1) & 0x01);
+            let coeff = if ver_bits == 3 { 144 } else { 72 };
+            let frame_len = (coeff * bitrate_kbps as usize * 1000) / sample_rate as usize + padding;
+            let next = pos + frame_len;
+            if frame_len > 0 && next + 4 <= bytes.len() {
+                let next_bitrate = (bytes[next + 2] >> 4) & 0x0F;
+                if bytes[next] == 0xFF
+                    && (bytes[next + 1] & 0xE0) == 0xE0
+                    && next_bitrate != 0
+                    && next_bitrate != bitrate_idx as u8
+                {
+                    return None;
                 }
             }
             // Fall back to CBR estimate from remaining audio bytes.
@@ -1884,7 +2147,7 @@ mod tests {
         let max_seconds = 10; // 10s * 64_000 B/s = 640 KB could not hold more
         let why = check_upload_caps("recording.webm", &bytes, 10 * 1024 * 1024, max_seconds)
             .expect_err("too big to be short");
-        assert!(why.contains("duration cannot be read"), "{why}");
+        assert!(why.contains("over the size that"), "{why}");
 
         // A small one of the same shape is still accepted: the cap is a bound, not a ban.
         let small = vec![0u8; 1_000];
@@ -1921,6 +2184,218 @@ mod tests {
         assert!(
             warnings[0].detail.contains("stt.example"),
             "the endpoint still names where it points: {}",
+            warnings[0].detail
+        );
+    }
+
+    // ---- audio-lane audit batch (`#1872`–`#1882`) ---------------------------------------------
+
+    fn ogg_page(granule: i64, serial: u32, header_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0); // version
+        page.push(header_type);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes()); // sequence
+        page.extend_from_slice(&0u32.to_le_bytes()); // crc
+        page.push(1); // one segment
+        page.push(payload.len() as u8);
+        page.extend_from_slice(payload);
+        page
+    }
+
+    /// `#1872`: a duration is a header the sender wrote, so the byte ceiling that bounds duration
+    /// from above runs first and unconditionally — it used to be the `else` arm of a parse that
+    /// succeeded, which is exactly the crafted case it never ran for.
+    #[test]
+    fn a_container_that_claims_one_second_cannot_upload_twenty_five_mebibytes() {
+        let mut bytes = wav(1);
+        bytes.resize(MAX_AUDIO_BYTES, 0);
+        assert_eq!(
+            duration_seconds(&bytes),
+            Some(1.0),
+            "the fixture's header still claims one second"
+        );
+        let why = check_upload_caps("memo.wav", &bytes, MAX_AUDIO_BYTES, 60)
+            .expect_err("25 MiB cannot be 60 s of speech at any bitrate a recording uses");
+        assert!(why.contains("over the size that"), "{why}");
+
+        // An honest short clip at a high bit rate is still accepted: this is a bound, not a ban.
+        assert!(check_upload_caps("memo.wav", &wav(1), MAX_AUDIO_BYTES, 60).is_ok());
+    }
+
+    /// `#1873`: a fragmented M4A — what a browser or phone writes recording straight to MP4 —
+    /// writes `0` into `mvhd`'s duration, and `Some(0.0)` was the strongest possible bypass of
+    /// `max_seconds`. It is no duration at all.
+    #[test]
+    fn a_fragmented_m4a_has_no_readable_duration() {
+        assert_eq!(duration_seconds(&test_m4a_bytes(0)), None);
+        // The same container with a real length still answers it.
+        assert_eq!(duration_seconds(&test_m4a_bytes(3)), Some(3.0));
+    }
+
+    /// `#1874`: `OggS` occurs inside compressed payloads, album art and metadata, and `granule == 0`
+    /// is the first page of every stream — so a stray hit answered 0.0 s for an hour-long recording.
+    #[test]
+    fn an_ogg_length_comes_from_a_real_page_not_stray_magic_bytes() {
+        let mut opus_head = b"OpusHead".to_vec();
+        opus_head.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let first = ogg_page(0, 0x1234_5678, 2, &opus_head);
+        let last = ogg_page(48_000 * 5, 0x1234_5678, 4, &[0u8]);
+        let mut real = first.clone();
+        real.extend_from_slice(&last);
+        assert_eq!(
+            duration_seconds(&real),
+            Some(5.0),
+            "an honest Opus recording keeps its length"
+        );
+
+        let mut stray = first;
+        stray.extend_from_slice(b"..OggS");
+        stray.extend_from_slice(&[0u8; 40]);
+        stray.extend_from_slice(&0xAAu8.to_le_bytes());
+        stray.resize(stray.len() + 64, 0xAA);
+        assert_eq!(duration_seconds(&stray), None);
+    }
+
+    /// `#1875`: `frames == 0` is a header written before the encoder finished, and a CBR estimate
+    /// from the first frame of a VBR file is the frame least likely to represent it.
+    #[test]
+    fn a_zero_frame_xing_header_and_a_vbr_file_have_no_cbr_length() {
+        // `FF FB 90 00` — MPEG1 Layer III, 128 kbps, 44.1 kHz, stereo (32-byte side info).
+        let mut stalled = vec![0xFF, 0xFB, 0x90, 0x00];
+        stalled.resize(36, 0);
+        stalled.extend_from_slice(b"Xing");
+        stalled.extend_from_slice(&1u32.to_be_bytes()); // flags: frame count present
+        stalled.extend_from_slice(&0u32.to_be_bytes()); // ... and the count is zero
+        stalled.resize(600, 0);
+        assert_eq!(duration_seconds(&stalled), None);
+
+        // Two frames at different bitrates: 128 kbps is not the file's average.
+        let mut vbr = vec![0xFF, 0xFB, 0x90, 0x00];
+        vbr.resize(417, 0); // 144 * 128 000 / 44 100
+        vbr.extend_from_slice(&[0xFF, 0xFB, 0x50, 0x00]); // the same frame at 64 kbps
+        vbr.resize(900, 0);
+        assert_eq!(duration_seconds(&vbr), None);
+    }
+
+    /// `#1876`: the `fmt ` bounds check was against the whole buffer, and a PCM byte rate was taken
+    /// from the header even where the arithmetic is available to contradict it.
+    #[test]
+    fn a_truncated_fmt_chunk_and_a_forged_byte_rate_do_not_measure() {
+        let mut truncated = b"RIFF\x00\x00\x00\x00WAVEfmt ".to_vec();
+        truncated.extend_from_slice(&4u32.to_le_bytes()); // fmt chunk declaring four bytes
+        truncated.extend_from_slice(&1u16.to_le_bytes());
+        truncated.extend_from_slice(&1u16.to_le_bytes());
+        truncated.extend_from_slice(b"data");
+        truncated.extend_from_slice(&1000u32.to_le_bytes());
+        truncated.resize(truncated.len() + 1000, 0);
+        assert_eq!(duration_seconds(&truncated), None);
+
+        let mut forged = wav(1);
+        forged[28..32].copy_from_slice(&u32::MAX.to_le_bytes()); // byte rate
+        assert_eq!(duration_seconds(&forged), Some(1.0));
+    }
+
+    /// `#1877`: `FF FE` is the UTF-16LE BOM, and an `isom`-branded M4A was `video/mp4`, which
+    /// Telegram sent as a document.
+    #[test]
+    fn a_utf16_text_file_is_not_mp3_and_an_isom_m4a_is_audio() {
+        assert_eq!(sniff_media(&[0xFF, 0xFE, b'h', 0x00]).map(|m| m.mime), None);
+        assert_eq!(
+            sniff_media(&[0xFF, 0xFB, 0x90, 0x00]).map(|m| m.mime),
+            Some("audio/mpeg")
+        );
+
+        let mut m4a = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".to_vec();
+        let hdlr = b"\x00\x00\x00\x14hdlr\x00\x00\x00\x00\x00\x00\x00\x00soun".to_vec();
+        let mut mdia = b"\x00\x00\x00\x1cmdia".to_vec();
+        mdia.extend_from_slice(&hdlr);
+        let mut trak = b"\x00\x00\x00\x24trak".to_vec();
+        trak.extend_from_slice(&mdia);
+        let mut moov = b"\x00\x00\x00\x2cmoov".to_vec();
+        moov.extend_from_slice(&trak);
+        m4a.extend_from_slice(&moov);
+        assert_eq!(sniff_media(&m4a).map(|m| m.mime), Some("audio/mp4"));
+    }
+
+    /// `#1878`: the size bound used to run after the base64 had been decoded.
+    #[test]
+    fn an_oversized_data_url_is_refused_before_it_is_decoded() {
+        let url = format!("data:audio/wav;base64,{}", "A".repeat(4_000));
+        let why = decode_audio_data_url("clip.wav", &url, 1_000)
+            .expect_err("3 000 bytes over a 1 000-byte limit");
+        assert!(why.contains("over the 1000-byte audio limit"), "{why}");
+        assert!(decode_audio_data_url("clip.wav", &url, 4_000).is_ok());
+    }
+
+    /// `#1879`: the declared type was formatted straight into a `Content-Type:` header.
+    #[test]
+    fn a_declared_type_cannot_inject_a_header_line() {
+        let url = "data:audio/wav\r\nX-Injected: 1;base64,AAAA";
+        let why = decode_audio_data_url("clip.wav", url, MAX_AUDIO_BYTES)
+            .expect_err("a type carrying a CRLF is refused");
+        assert!(why.contains("outside `audio/[a-z0-9.+-]`"), "{why}");
+        assert!(
+            !why.contains("X-Injected"),
+            "the injection is echoed: {why}"
+        );
+    }
+
+    /// `#1880`: `Path::file_name` answers `None` for `.` and `..`, so the raw string came back.
+    #[test]
+    fn traversal_does_not_survive_cleaning_and_a_long_name_fits_the_filesystem() {
+        assert_eq!(clean_filename(".."), "audio");
+        assert_eq!(clean_filename("a/.."), "audio");
+        assert_eq!(clean_filename("../../etc/passwd"), "passwd");
+        assert_eq!(clean_filename("dir\\notes.wav"), "notes.wav");
+
+        let long = format!("{}.wav", "щ".repeat(100));
+        let cleaned = clean_filename(&long);
+        assert!(cleaned.len() <= 200, "{} bytes", cleaned.len());
+        assert!(cleaned.ends_with(".wav"), "{cleaned}");
+    }
+
+    /// `#1881`: appending to the string put the endpoint inside a query value.
+    #[test]
+    fn a_query_carrying_base_url_keeps_its_query_and_gets_the_endpoint() {
+        let route = AudioRoute {
+            route_name: "stt".into(),
+            base_url: "https://mirror.example/v1?token=abc".into(),
+            model: "whisper".into(),
+            api_key: None,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        for (url, path) in [
+            (route.transcriptions_url(), "/v1/audio/transcriptions"),
+            (route.speech_url(), "/v1/audio/speech"),
+        ] {
+            let parsed = reqwest::Url::parse(&url).expect("a URL");
+            assert_eq!(parsed.path(), path, "{url}");
+            assert_eq!(parsed.query(), Some("token=abc"), "{url}");
+        }
+    }
+
+    /// `#1882`: `resolve_route` matches a route's name *or* its label; `check_routes` knew names only.
+    #[test]
+    fn a_lane_naming_a_route_label_gets_the_same_warnings_a_name_gets() {
+        let mut cfg = Config::default();
+        cfg.provider.base_url = "http://127.0.0.1:8080/v1/chat/completions".into();
+        cfg.provider.model = "qwen".into();
+        cfg.provider.name = Some("mmnuc".into());
+        cfg.audio.transcribe = "mmnuc".into();
+
+        let warnings = check_routes(&cfg);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "a label-named route was never checked: {warnings:?}"
+        );
+        assert_eq!(warnings[0].key, "audio.transcribe");
+        assert!(
+            warnings[0].detail.contains("chat endpoint"),
+            "{}",
             warnings[0].detail
         );
     }

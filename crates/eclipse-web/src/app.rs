@@ -7643,8 +7643,11 @@ async fn compose_turn(
         match item.kind.as_str() {
             "audio" => {
                 let route = audio_route.as_ref().expect("checked above");
-                let (clean_name, _mime, bytes) =
-                    eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
+                let (clean_name, _mime, bytes) = eclipse_core::audio::decode_audio_data_url(
+                    &item.name,
+                    &item.value,
+                    eclipse_core::audio::MAX_AUDIO_BYTES,
+                )?;
                 let transcript = eclipse_core::audio::transcribe_bytes(
                     route,
                     &clean_name,
