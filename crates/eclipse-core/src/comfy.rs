@@ -43,10 +43,23 @@ const BUILTIN_VIDEO_TEMPLATES: &[(&str, &str)] = &[
     ),
 ];
 
+/// `#1852`: the music lane's shipped template, compiled in like the video lane's — a fresh install
+/// renders a song without first copying a file.
+const BUILTIN_MUSIC_TEMPLATES: &[(&str, &str)] = &[(
+    "yue2",
+    include_str!("../templates/generation/music/yue2.json"),
+)];
+
 /// The template text for a lane/model pair that ships with the binary, or `None`.
 fn builtin_template(lane: &str, model: &str) -> Option<&'static str> {
     if lane == "image" && model == crate::config::DEFAULT_IMAGE_MODEL {
         return Some(BUILTIN_IMAGE_TEMPLATE);
+    }
+    if lane == "music" {
+        return BUILTIN_MUSIC_TEMPLATES
+            .iter()
+            .find(|(name, _)| *name == model)
+            .map(|(_, text)| *text);
     }
     BUILTIN_VIDEO_TEMPLATES
         .iter()
@@ -146,6 +159,9 @@ pub struct Template {
     pub buckets: BTreeMap<String, String>,
     pub tail: Option<UpscaleTail>,
     pub save_node: String,
+    /// `#1852`: format → the save node this template uses for it, as a full node definition. The
+    /// lane picks one by `format`; a format with no entry is refused before anything is queued.
+    pub savers: BTreeMap<String, Value>,
     graph: Value,
 }
 
@@ -283,6 +299,39 @@ impl Template {
             }
         };
 
+        let savers = match meta.get("savers") {
+            None => BTreeMap::new(),
+            Some(raw) => {
+                let raw = raw.as_object().ok_or_else(|| {
+                    format!("template `{source}`: `_meta.savers` is not an object")
+                })?;
+                let mut savers = BTreeMap::new();
+                for (format, node) in raw {
+                    let class =
+                        node.get("class_type")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                format!(
+                            "template `{source}`: saver `{format}` needs a `class_type` string"
+                        )
+                            })?;
+                    if !class.starts_with("Save") {
+                        return Err(format!(
+                            "template `{source}`: saver `{format}` names class `{class}`, and a \
+                             saver has to be a node that writes a file (`Save…`)"
+                        ));
+                    }
+                    if node.get("inputs").and_then(Value::as_object).is_none() {
+                        return Err(format!(
+                            "template `{source}`: saver `{format}` has no `inputs` object"
+                        ));
+                    }
+                    savers.insert(format.clone(), node.clone());
+                }
+                savers
+            }
+        };
+
         let save_node = match object.iter().find(|(_, node)| {
             node.get("class_type")
                 .and_then(Value::as_str)
@@ -305,6 +354,7 @@ impl Template {
             buckets,
             tail,
             save_node,
+            savers,
             graph: doc,
         })
     }
@@ -315,6 +365,16 @@ impl Template {
         // `#1851`: a fresh install has no template directory and still offers the shipped lane.
         if lane == "video" {
             for (name, _) in BUILTIN_VIDEO_TEMPLATES {
+                if !names.iter().any(|n| n == name) {
+                    names.push((*name).to_string());
+                }
+            }
+            names.sort();
+        }
+        // `#1852`: the same for music — the shipped YuE 2 graph appears in the `model` enum on a
+        // fresh install, which is what makes the template swap test a one-file change.
+        if lane == "music" {
+            for (name, _) in BUILTIN_MUSIC_TEMPLATES {
                 if !names.iter().any(|n| n == name) {
                     names.push((*name).to_string());
                 }
@@ -385,6 +445,42 @@ impl Template {
                 self.source
             ));
         }
+        Ok(graph)
+    }
+
+    /// `#1852`: swap the save node for the one this format names. The id does not move, so the
+    /// collection anchor and `@save` marker stay valid; the node body comes from the template, so
+    /// the lane still builds no graph of its own.
+    pub fn with_saver(
+        &self,
+        mut graph: Value,
+        format: &str,
+        values: &BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        let Some(saver) = self.savers.get(format) else {
+            let offered: Vec<&str> = self.savers.keys().map(String::as_str).collect();
+            return Err(format!(
+                "template `{}` cannot save `{format}`: it offers {}",
+                self.source,
+                if offered.is_empty() {
+                    "no formats at all (`_meta.savers` is missing)".to_string()
+                } else {
+                    offered.join(", ")
+                }
+            ));
+        };
+        let mut saver = saver.clone();
+        substitute(&mut saver, values);
+        if let Some(left) = first_placeholder(&saver) {
+            return Err(format!(
+                "template `{}`: saver `{format}` still holds `{{{{{left}}}}}` after filling",
+                self.source
+            ));
+        }
+        let nodes = graph
+            .as_object_mut()
+            .ok_or_else(|| format!("template `{}` is not an object of nodes", self.source))?;
+        nodes.insert(self.save_node.clone(), saver);
         Ok(graph)
     }
 
@@ -683,12 +779,32 @@ impl VideoRequest {
     }
 }
 
+/// `#1852`: one song. The style string carries language, genre, vocal character and tempo (YuE 2
+/// has no separate inputs for them), and `format` picks the template's saver.
+#[derive(Debug, Clone, Default)]
+pub struct MusicRequest {
+    pub prompt: String,
+    pub model: Option<String>,
+    /// The style tag line: language first, then genre, vocal, tempo, instruments.
+    pub style: String,
+    /// Section-tagged lyrics (`[Verse 1]`, `[Chorus]`). Empty = instrumental.
+    pub lyrics: String,
+    /// A cap, not a target: the model may finish the song earlier.
+    pub max_duration: u32,
+    pub seed: u64,
+    /// `flac` | `mp3` | `opus`, already checked against the template's savers.
+    pub format: String,
+    /// `SaveAudioMP3` / `SaveAudioOpus` quality, checked against the template's own list.
+    pub quality: String,
+}
+
 /// The ComfyUI client: plain HTTP against the root, no OpenAI dialect.
 #[derive(Debug, Clone)]
 pub struct Renderer {
     pub route: GenerationRoute,
     pub image: ImageGenerationConfig,
     pub video: crate::config::VideoGenerationConfig,
+    pub music: crate::config::MusicGenerationConfig,
     pub template_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     pub max_bytes: usize,
@@ -700,6 +816,7 @@ impl Renderer {
         route: GenerationRoute,
         image: ImageGenerationConfig,
         video: crate::config::VideoGenerationConfig,
+        music: crate::config::MusicGenerationConfig,
         template_dir: PathBuf,
         output_dir: Option<PathBuf>,
         max_bytes: u64,
@@ -713,6 +830,7 @@ impl Renderer {
             route,
             image,
             video,
+            music,
             template_dir,
             output_dir,
             max_bytes: max_bytes.max(1) as usize,
@@ -962,6 +1080,103 @@ impl Renderer {
         let result = self.run_job(&graph, &bucket, started, timeout).await;
         let warning = match &hook {
             Some(hook) => hook.after_render("video", result.is_ok()).await,
+            None => None,
+        };
+        drop(guard);
+        result.map(|mut rendered| {
+            if let Some(warning) = warning {
+                rendered.warnings.push(warning);
+            }
+            rendered
+        })
+    }
+
+    /// `#1852`: render one song. Everything is clamped and the saver chosen before the queue, so a
+    /// bad format or an unknown quality costs no eviction.
+    pub async fn render_music(
+        &self,
+        request: &MusicRequest,
+        hook: Option<Arc<dyn RenderHook>>,
+    ) -> Result<Rendered, String> {
+        let configured = self.music.model.trim();
+        let configured = if configured.is_empty() {
+            crate::config::DEFAULT_MUSIC_MODEL
+        } else {
+            configured
+        };
+        let stem = match request.model.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => configured.to_string(),
+        };
+        let mut values: BTreeMap<String, Value> = BTreeMap::new();
+        insert_str(&mut values, "prompt", &request.prompt);
+        insert_str(&mut values, "style", &request.style);
+        insert_str(&mut values, "lyrics", &request.lyrics);
+        insert_num(&mut values, "seed", request.seed);
+        insert_num(&mut values, "max_duration", u64::from(request.max_duration));
+        insert_num(&mut values, "steps", u64::from(self.music.steps));
+        insert_str(&mut values, "sampler", &self.music.sampler);
+        insert_str(&mut values, "scheduler", &self.music.scheduler);
+        insert_str(&mut values, "ckpt", &self.music.checkpoint);
+        insert_str(
+            &mut values,
+            "filename_prefix",
+            &format!(
+                "Music/eclipse-{}",
+                crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+            ),
+        );
+        // The saver's own knob: `quality` is only read by the mp3/opus nodes, and a template
+        // without those formats never sees it.
+        insert_str(&mut values, "quality", &request.quality);
+
+        let graph =
+            {
+                let template = Template::load(&self.template_dir, "music", &stem)?;
+                let unknown: Vec<&str> = template
+                    .slots
+                    .keys()
+                    .filter(|name| !values.contains_key(*name))
+                    .map(String::as_str)
+                    .collect();
+                if !unknown.is_empty() {
+                    return Err(format!(
+                    "template `{stem}` declares {} the music lane cannot fill ({}); this build \
+                     fills {}",
+                    if unknown.len() == 1 { "a slot" } else { "slots" },
+                    unknown.join(", "),
+                    values.keys().cloned().collect::<Vec<_>>().join(", ")
+                ));
+                }
+                let declared: BTreeMap<String, Value> = values
+                    .into_iter()
+                    .filter(|(name, _)| template.slots.contains_key(name))
+                    .collect();
+                let graph = template.fill(&declared, false)?;
+                let graph = template.with_saver(graph, &request.format, &declared)?;
+                attach_save_marker(graph, &template.save_node)
+            };
+
+        let guard = RENDER_LOCK.try_lock().map_err(|_| {
+            "a generation job is already running in this process — wait for it to finish"
+                .to_string()
+        })?;
+        let info = self.object_info().await?;
+        validate_graph(&graph, &info)?;
+
+        if let Some(hook) = &hook {
+            hook.before_render("music").await?;
+        }
+        let started = SystemTime::now();
+        let timeout = Duration::from_secs(self.music.timeout_secs.max(1));
+        // Audio has no canvas; the fields exist on `Rendered` for the picture and video lanes.
+        let bucket = Bucket {
+            native: (0, 0),
+            final_dims: (0, 0),
+        };
+        let result = self.run_job(&graph, &bucket, started, timeout).await;
+        let warning = match &hook {
+            Some(hook) => hook.after_render("music", result.is_ok()).await,
             None => None,
         };
         drop(guard);
@@ -1807,6 +2022,7 @@ mod tests {
             },
             crate::config::ImageGenerationConfig::default(),
             crate::config::VideoGenerationConfig::default(),
+            crate::config::MusicGenerationConfig::default(),
             dir,
             None,
             4096,
@@ -2090,6 +2306,61 @@ mod tests {
                 text.contains("VAEDecodeAudio"),
                 "{model} has no audio decoder"
             );
+        }
+    }
+
+    /// `#1852`: the shipped music template parses, fills, and switches saver with the format —
+    /// the graph is the file, so this is what "the lane builds no graph" means in practice.
+    #[test]
+    fn the_shipped_music_template_fills_and_picks_a_saver_per_format() {
+        let text = builtin_template("music", "yue2").expect("shipped");
+        let template = Template::parse("music", "yue2", text, "<built in>").expect("yue2");
+        assert_eq!(template.lane, "music");
+        assert_eq!(template.save_node, "10");
+        let mut offered: Vec<&str> = template.savers.keys().map(String::as_str).collect();
+        offered.sort_unstable();
+        assert_eq!(
+            offered,
+            ["flac", "mp3", "opus"],
+            "{:?}",
+            template.savers.keys()
+        );
+
+        let mut values: BTreeMap<String, Value> = BTreeMap::new();
+        insert_str(&mut values, "prompt", "synthwave");
+        insert_str(&mut values, "style", "English, synthwave, 100 BPM");
+        insert_str(&mut values, "lyrics", "[Verse 1]\na line");
+        insert_num(&mut values, "seed", 7u64);
+        insert_num(&mut values, "max_duration", 210u64);
+        insert_num(&mut values, "steps", 32u64);
+        insert_str(&mut values, "sampler", "dpm_2");
+        insert_str(&mut values, "scheduler", "sgm_uniform");
+        insert_str(&mut values, "ckpt", "yue2_3b_bf16.safetensors");
+        insert_str(&mut values, "filename_prefix", "Music/probe");
+        insert_str(&mut values, "quality", "320k");
+        let declared: BTreeMap<String, Value> = values
+            .into_iter()
+            .filter(|(name, _)| template.slots.contains_key(name))
+            .collect();
+        let base = template.fill(&declared, false).expect("fills");
+        assert!(!base.to_string().contains("{{"), "{}", base);
+
+        for (format, class) in [
+            ("flac", "SaveAudio"),
+            ("mp3", "SaveAudioMP3"),
+            ("opus", "SaveAudioOpus"),
+        ] {
+            let graph = template
+                .with_saver(base.clone(), format, &declared)
+                .expect(format);
+            assert_eq!(graph["10"]["class_type"], class, "{format}");
+            let text = graph.to_string();
+            assert!(
+                !text.contains("{{"),
+                "{format} left a slot unfilled: {text}"
+            );
+            // The decode node is what the saver reads, so a swap must not lose the link.
+            assert_eq!(graph["10"]["inputs"]["audio"], serde_json::json!(["9", 0]));
         }
     }
 

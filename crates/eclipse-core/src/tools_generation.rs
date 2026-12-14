@@ -573,6 +573,454 @@ impl Tool for GenerateVideoTool {
     }
 }
 
+/// `#1852`: the language codes a song may ask for, and the word written into the style tags.
+///
+/// YuE 2 has no language input at all: the vocal language comes from the style string, and putting
+/// it first is the official prompting convention. A code outside this list is refused rather than
+/// silently rendering English phonemes over foreign lyrics.
+const MUSIC_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("cs", "Czech"),
+    ("sk", "Slovak"),
+    ("ru", "Russian"),
+    ("uk", "Ukrainian"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("pl", "Polish"),
+    ("nl", "Dutch"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+];
+
+/// The mp3/opus COMBO values this ComfyUI offers, checked against the live server's node defs.
+pub const MP3_QUALITIES: &[&str] = &["V0", "128k", "320k"];
+pub const OPUS_QUALITIES: &[&str] = &["64k", "96k", "128k", "192k", "320k"];
+
+/// `generate_music` (`#1852`): one song per call, on the same cards as the pictures.
+pub struct GenerateMusicTool {
+    renderer: Arc<Renderer>,
+    root: PathBuf,
+    models: Vec<String>,
+    timeout_secs: u64,
+    hook: Option<Arc<dyn crate::comfy::RenderHook>>,
+    description: String,
+}
+
+impl GenerateMusicTool {
+    pub fn new(renderer: Arc<Renderer>, root: PathBuf) -> Self {
+        let models = crate::comfy::Template::models_in(&renderer.template_dir, "music");
+        let description = "Write and render a full song (vocals + instrumental) on the local ComfyUI (YuE 2 3B). \
+             `prompt` is the style: language first, then genre, vocal character, tempo, \
+             instruments. `lyrics` are section-tagged. The song may stop before the cap; a render \
+             takes 5–15 minutes. Output is `flac` (default), `mp3` or `opus`, written into the \
+             workspace and handed back as a MEDIA line. YuE 2 is CC-BY-NC-4.0: unmonetised videos \
+             only, and credit `Music: YuE2 (m-a-p/YuE2-3B, CC BY-NC 4.0)`."
+            .to_string();
+        Self {
+            timeout_secs: renderer.music.timeout_secs,
+            renderer,
+            root,
+            models,
+            hook: None,
+            description,
+        }
+    }
+
+    pub fn with_hook(mut self, hook: Option<Arc<dyn crate::comfy::RenderHook>>) -> Self {
+        self.hook = hook;
+        self
+    }
+}
+
+fn music_language(code: &str) -> Option<&'static str> {
+    MUSIC_LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, name)| *name)
+}
+
+#[async_trait]
+impl Tool for GenerateMusicTool {
+    fn name(&self) -> &str {
+        "generate_music"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        let mut properties = json!({
+            "prompt": {
+                "type": "string",
+                "description": "The style, in YuE 2's official order: language, genre, vocal character, tempo, instruments, e.g. 'Czech, warm female vocal, synthpop, 100 BPM, analog synths'."
+            },
+            "lyrics": {
+                "type": "string",
+                "description": "Section-tagged lyrics (`[Verse 1]`, `[Chorus]`). Defaults to `[generation.music] default_lyrics`; pass `[Instrumental]` for no vocals."
+            },
+            "bpm": {
+                "type": "integer",
+                "description": "Advisory tempo written into the style tags, 30..300. The model drifts a few BPM up regardless; re-roll the seed rather than repeating the tag."
+            },
+            "key": {
+                "type": "string",
+                "description": "Musical key, e.g. `E major` or `C# minor`."
+            },
+            "language": {
+                "type": "string",
+                "description": "Lyrics language code: en, cs, sk, ru, uk, de, fr, es, it, pt, pl, nl, ja, ko, zh. Rendered as the first style tag."
+            },
+            "duration_s": {
+                "type": "integer",
+                "description": "A cap on the song's length in seconds, never above 300 or `[generation.music] duration_cap_s`. The model may finish earlier.",
+                "minimum": 1,
+                "maximum": 300
+            },
+            "format": {
+                "type": "string",
+                "description": "Output format: `flac` (lossless master, default), `mp3` or `opus`.",
+                "enum": ["flac", "mp3", "opus"]
+            },
+            "quality": {
+                "type": "string",
+                "description": "Quality for mp3 (`V0`, `128k`, `320k`) or opus (`64k`..`320k`); FLAC ignores it."
+            },
+            "seed": {
+                "type": "integer",
+                "description": "Optional seed; the same seed, style and lyrics reproduce the same song."
+            },
+            "path": {
+                "type": "string",
+                "description": "Optional output file path inside the workspace. Defaults to a new file named from the prompt."
+            }
+        });
+        if !self.models.is_empty() {
+            properties["model"] = json!({
+                "type": "string",
+                "description": "Optional music template (file stem under the music template directory). Defaults to `[generation.music] model`.",
+                "enum": self.models,
+            });
+        }
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": ["prompt"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let seconds = args
+            .get("duration_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(self.renderer.music.duration_cap_s));
+        format!(
+            "generate_music (≤{}s): {}",
+            seconds,
+            crate::tools::truncate(prompt.trim().to_string(), 80)
+        )
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let prompt = crate::tools::str_arg(&args, "prompt")?;
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "`prompt` is required and cannot be empty".into(),
+            ));
+        }
+        // Every value is checked BEFORE anything is dialled: a rejection after the eviction would
+        // cost the resident model its place for nothing (`#1852` acceptance 3).
+        let bpm = match args.get("bpm") {
+            Some(Value::Number(n)) => {
+                let asked = n.as_u64().ok_or_else(|| {
+                    ToolError::InvalidArgs(format!("`bpm` must be a whole number, got {n}"))
+                })?;
+                if !(30..=300).contains(&asked) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`bpm` is {asked}: YuE 2 reads tempo in the range 30..300"
+                    )));
+                }
+                Some(asked as u32)
+            }
+            Some(Value::Null) | None => None,
+            Some(other) => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "`bpm` must be an integer, got {other}"
+                )))
+            }
+        };
+        let key = match args
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(key) => {
+                if !crate::config::MusicGenerationConfig::key_is_valid(key) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`key` is `{key}`: write a key like `E major` or `C# minor`"
+                    )));
+                }
+                Some(key.to_string())
+            }
+            None => None,
+        };
+        let language = match args
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(code) => {
+                let code = code.to_ascii_lowercase();
+                if code == "auto" {
+                    None
+                } else if let Some(name) = music_language(&code) {
+                    Some(name)
+                } else {
+                    let known: Vec<&str> = MUSIC_LANGUAGES.iter().map(|(code, _)| *code).collect();
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`language` is `{code}`: use `auto` or one of {}",
+                        known.join(", ")
+                    )));
+                }
+            }
+            None => None,
+        };
+        let cap = self.renderer.music.clamp_seconds(None);
+        let seconds = match args.get("duration_s") {
+            Some(Value::Number(n)) => {
+                let asked = n.as_u64().ok_or_else(|| {
+                    ToolError::InvalidArgs(format!(
+                        "`duration_s` must be a whole number of seconds, got {n}"
+                    ))
+                })?;
+                if asked == 0 || asked > u64::from(crate::config::MAX_MUSIC_SECONDS) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`duration_s` is {asked}s: the model renders at most \
+                         {}s per song; a longer piece is several renders",
+                        crate::config::MAX_MUSIC_SECONDS
+                    )));
+                }
+                if asked > u64::from(self.renderer.music.duration_cap_s) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`duration_s` is {asked}s, above `[generation.music] duration_cap_s` = {}s; \
+                         raise the config key or ask for less",
+                        self.renderer.music.duration_cap_s
+                    )));
+                }
+                asked as u32
+            }
+            Some(Value::Null) | None => cap,
+            Some(other) => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "`duration_s` must be an integer, got {other}"
+                )))
+            }
+        };
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| self.renderer.music.format.clone());
+        if !matches!(format.as_str(), "flac" | "mp3" | "opus") {
+            return Err(ToolError::InvalidArgs(format!(
+                "`format` is `{format}`: use flac, mp3 or opus"
+            )));
+        }
+        // A quality the node's COMBO does not list is refused server-side, after the eviction —
+        // which is exactly the cost this check exists to avoid.
+        let quality = match format.as_str() {
+            "mp3" => {
+                let asked = args
+                    .get("quality")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .unwrap_or("320k")
+                    .to_string();
+                if !MP3_QUALITIES.contains(&asked.as_str()) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`quality` is `{asked}`: this server's mp3 saver offers {}",
+                        MP3_QUALITIES.join(", ")
+                    )));
+                }
+                asked
+            }
+            "opus" => {
+                let asked = args
+                    .get("quality")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .unwrap_or("192k")
+                    .to_string();
+                if !OPUS_QUALITIES.contains(&asked.as_str()) {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "`quality` is `{asked}`: this server's opus saver offers {}",
+                        OPUS_QUALITIES.join(", ")
+                    )));
+                }
+                asked
+            }
+            _ => self.renderer.music.quality.clone(),
+        };
+        let seed = match args.get("seed") {
+            Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+                ToolError::InvalidArgs(format!("`seed` must be a non-negative integer, got {n}"))
+            })?,
+            Some(Value::Null) | None => seed_now(),
+            Some(other) => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "`seed` must be an integer, got {other}"
+                )))
+            }
+        };
+        // The style string: language first, then the caller's tags (or the config's), then tempo
+        // and key. This is the whole of how YuE 2 is steered — there is no BPM node input.
+        let mut style = args
+            .get("tags")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| prompt.clone());
+        if style.is_empty() {
+            style = self.renderer.music.default_tags.clone();
+        }
+        if let Some(name) = language {
+            if !style.to_lowercase().starts_with(&name.to_lowercase()) {
+                style = format!("{name}, {style}");
+            }
+        }
+        let bpm = self.renderer.music.clamp_bpm(bpm);
+        style = format!("{style}, {bpm} BPM");
+        let key = key.unwrap_or_else(|| self.renderer.music.key.clone());
+        if !key.is_empty() {
+            style = format!("{style}, {key}");
+        }
+        style = style.split_whitespace().collect::<Vec<_>>().join(" ");
+        style.truncate(600);
+
+        let mut lyrics = args
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.renderer.music.default_lyrics.clone());
+        if lyrics
+            .trim()
+            .trim_matches(['[', ']'])
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| {
+                first.eq_ignore_ascii_case("instrumental") || first.eq_ignore_ascii_case("inst.")
+            })
+        {
+            // YuE 2's instrumental spec is EMPTY lyrics; "[Instrumental]" is the house spelling.
+            lyrics = String::new();
+        }
+
+        let requested = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (dest, display) = match requested {
+            Some(p) => {
+                let confined = crate::tools::confine(&self.root, p)?;
+                if confined.is_dir() {
+                    return Err(ToolError::Failed(format!(
+                        "`{p}` is a directory inside workspace `{}`; pass a file path",
+                        self.root.display()
+                    )));
+                }
+                let rel = confined
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&confined)
+                    .display()
+                    .to_string();
+                (confined, rel)
+            }
+            None => {
+                let suffix = crate::token::random_hex(4).unwrap_or_else(|_| "0000".into());
+                let name = format!("music-{}-{suffix}.{format}", prompt_slug(&prompt));
+                (self.root.join(&name), name)
+            }
+        };
+        if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+            return Err(ToolError::Failed(format!(
+                "`{display}` already exists: `generate_music` does not overwrite a file. Pick \
+                 another name, or delete it first"
+            )));
+        }
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let request = crate::comfy::MusicRequest {
+            prompt: prompt.clone(),
+            model,
+            style,
+            lyrics,
+            max_duration: seconds,
+            seed,
+            format: format.clone(),
+            quality,
+        };
+        eprintln!(
+            "[generate_music] {} (up to {}s, {}) — waiting up to {}s",
+            request
+                .model
+                .as_deref()
+                .unwrap_or(&self.renderer.music.model),
+            seconds,
+            format,
+            self.timeout_secs
+        );
+        let rendered = self
+            .renderer
+            .render_music(&request, self.hook.clone())
+            .await
+            .map_err(ToolError::Failed)?;
+
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
+            })?;
+        }
+        land(&dest, &rendered.bytes, &display).await?;
+        let abs = tokio::fs::canonicalize(&dest)
+            .await
+            .unwrap_or_else(|_| dest.clone());
+        let warning = if rendered.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("\nwarning: {}", rendered.warnings.join("; "))
+        };
+        Ok(format!(
+            "wrote `{display}` ({} bytes, {}, cap {}s, seed {seed}){warning}\nMEDIA:{}",
+            rendered.bytes.len(),
+            format,
+            seconds,
+            abs.display()
+        ))
+    }
+}
+
 pub fn register(
     registry: &mut ToolRegistry,
     cfg: &Config,
@@ -594,6 +1042,7 @@ pub fn register(
         route,
         cfg.generation.image.clone(),
         cfg.generation.video.clone(),
+        cfg.generation.music.clone(),
         cfg.generation_template_dir(env),
         cfg.generation_output_dir(env),
         cfg.generation.max_bytes,
@@ -624,8 +1073,21 @@ pub fn register(
     if cfg.generation.video.enabled {
         registry.register(
             Arc::new(
-                GenerateVideoTool::new(renderer, roots.write_root().to_path_buf(), roots.clone())
-                    .with_hook(hook),
+                GenerateVideoTool::new(
+                    renderer.clone(),
+                    roots.write_root().to_path_buf(),
+                    roots.clone(),
+                )
+                .with_hook(hook.clone()),
+            ),
+            cfg.tools.write_file,
+        );
+    }
+    // `#1852`: the music lane, off unless asked for — a song holds a shared card for minutes.
+    if cfg.generation.music.enabled {
+        registry.register(
+            Arc::new(
+                GenerateMusicTool::new(renderer, roots.write_root().to_path_buf()).with_hook(hook),
             ),
             cfg.tools.write_file,
         );
@@ -711,6 +1173,7 @@ mod tests {
                 },
                 cfg.generation.image.clone(),
                 video,
+                cfg.generation.music.clone(),
                 dir.join("no-templates"),
                 None,
                 4096,
@@ -807,6 +1270,223 @@ mod tests {
             .as_array()
             .expect("an aspect enum");
         assert!(aspects.iter().any(|a| a == "landscape"), "{schema}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- `#1852`: the music lane -------------------------------------------
+
+    /// A renderer pointed at a port nothing listens on, so any dial is an error: every refusal in
+    /// these tests has to arrive before one.
+    fn music_tool(cfg: &Config, dir: std::path::PathBuf) -> GenerateMusicTool {
+        let renderer = std::sync::Arc::new(
+            Renderer::new(
+                crate::comfy::GenerationRoute {
+                    route_name: "comfy".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    api_key: None,
+                    timeout: std::time::Duration::from_secs(2),
+                },
+                cfg.generation.image.clone(),
+                cfg.generation.video.clone(),
+                cfg.generation.music.clone(),
+                dir,
+                None,
+                4096,
+            )
+            .expect("the probe renderer builds"),
+        );
+        GenerateMusicTool::new(renderer, std::path::PathBuf::from("/tmp"))
+    }
+
+    fn music_error(tool: &GenerateMusicTool, args: Value) -> String {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        match rt.block_on(tool.call(args)) {
+            Ok(answer) => panic!("expected a refusal, got: {answer}"),
+            Err(e) => format!("{e}"),
+        }
+    }
+
+    /// Acceptance 3: a BPM outside 30..300 and a duration above the model's cap are refused with
+    /// the range named, before anything is dialled (the port is dead, so a dial would say so).
+    #[test]
+    fn an_out_of_range_tempo_or_duration_is_refused_before_any_http() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+
+        let slow = music_error(&tool, json!({"prompt": "synthwave", "bpm": 12}));
+        assert!(slow.contains("30..300"), "{slow}");
+        let fast = music_error(&tool, json!({"prompt": "synthwave", "bpm": 400}));
+        assert!(fast.contains("30..300"), "{fast}");
+        let long = music_error(&tool, json!({"prompt": "synthwave", "duration_s": 400}));
+        assert!(long.contains("300"), "{long}");
+        // Above the config's own cap is its own sentence, naming the key to change.
+        let above_cap = music_error(&tool, json!({"prompt": "synthwave", "duration_s": 240}));
+        assert!(above_cap.contains("duration_cap_s"), "{above_cap}");
+        // Not an error, but the same rule: `bpm` has to be a whole number.
+        let float = music_error(&tool, json!({"prompt": "synthwave", "bpm": 120.5}));
+        assert!(float.contains("whole number"), "{float}");
+    }
+
+    /// A key is a musical key or nothing: the style string is the only place YuE 2 hears it.
+    #[test]
+    fn a_key_outside_the_regex_is_refused() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        // `E  major` is accepted: the range check is on the letters, not the spacing (`\s+`).
+        // An empty key is not an error: it means "use `[generation.music] key`".
+        for bad in ["H major", "E", "E majorish", "Em"] {
+            let err = music_error(&tool, json!({"prompt": "synthwave", "key": bad}));
+            assert!(err.contains("C# minor"), "for `{bad}`: {err}");
+        }
+        assert!(crate::config::MusicGenerationConfig::key_is_valid(
+            "E major"
+        ));
+        assert!(crate::config::MusicGenerationConfig::key_is_valid(
+            "C# minor"
+        ));
+        assert!(crate::config::MusicGenerationConfig::key_is_valid(
+            "Bb major"
+        ));
+        assert!(!crate::config::MusicGenerationConfig::key_is_valid(
+            "e Major"
+        ));
+    }
+
+    /// The quality COMBO is the server's, checked client-side: a rejected value would otherwise
+    /// surface after the model was already evicted.
+    #[test]
+    fn a_quality_outside_the_nodes_list_is_refused_with_the_list() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        let mp3 = music_error(
+            &tool,
+            json!({"prompt": "synthwave", "format": "mp3", "quality": "192k"}),
+        );
+        assert!(mp3.contains("V0"), "{mp3}");
+        let opus = music_error(
+            &tool,
+            json!({"prompt": "synthwave", "format": "opus", "quality": "V0"}),
+        );
+        assert!(opus.contains("64k"), "{opus}");
+        let fmt = music_error(&tool, json!({"prompt": "synthwave", "format": "wav"}));
+        assert!(fmt.contains("flac, mp3 or opus"), "{fmt}");
+    }
+
+    /// An unknown language code would render English phonemes over foreign lyrics, silently.
+    #[test]
+    fn an_unknown_language_code_is_refused_with_the_list() {
+        let cfg = config_with("comfy");
+        let tool = music_tool(&cfg, std::env::temp_dir());
+        let err = music_error(&tool, json!({"prompt": "synthwave", "language": "xx"}));
+        assert!(err.contains("use `auto` or one of en, cs"), "{err}");
+    }
+
+    /// Acceptance 5: dropping a second template into `<template_dir>/music/` puts it in the enum
+    /// with no code change — and the lane is off until `enabled`, like video.
+    #[test]
+    fn the_music_lane_is_off_until_enabled_and_a_dropped_template_joins_the_enum() {
+        let mut cfg = config_with("comfy");
+        let (registry, _) = registry_for(&cfg);
+        assert!(
+            !registry.names().iter().any(|n| n == "generate_music"),
+            "off by default: {:?}",
+            registry.names()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-music-enum-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let lane = dir.join("music");
+        std::fs::create_dir_all(&lane).unwrap();
+        std::fs::write(
+            lane.join("trivial.json"),
+            r#"{
+                "_meta": {"slots": {"prompt": "string"}},
+                "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+                "2": {"class_type": "SaveAudio", "inputs": {"audio": ["1", 0]}}
+            }"#,
+        )
+        .unwrap();
+
+        cfg.generation.music.enabled = true;
+        cfg.generation.template_dir = dir.display().to_string();
+        let (registry, problems) = registry_for(&cfg);
+        assert!(problems.is_empty(), "{problems:?}");
+        let descriptor = registry
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "generate_music")
+            .expect("registered once enabled");
+        assert_eq!(descriptor.policy, cfg.tools.write_file);
+        let models = descriptor.parameters["properties"]["model"]["enum"]
+            .as_array()
+            .expect("a model enum");
+        assert!(
+            models.iter().any(|m| m == "trivial"),
+            "the dropped template is in the enum: {models:?}"
+        );
+        assert!(
+            models.iter().any(|m| m == "yue2"),
+            "the shipped template is there on a fresh install: {models:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A template that names a slot this lane cannot fill fails at load with both lists, before a
+    /// request is made — the `#1850` contract, exercised on the music lane.
+    #[test]
+    fn a_template_asking_for_an_unfillable_slot_fails_before_any_http() {
+        let cfg = config_with("comfy");
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-music-slot-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let lane = dir.join("music");
+        std::fs::create_dir_all(&lane).unwrap();
+        // `loras` is not something this lane has: the refusal names the slot and the fill list.
+        std::fs::write(
+            lane.join("yue2.json"),
+            r#"{
+                "_meta": {"slots": {"prompt": "string", "loras": "string"}},
+                "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+                "2": {"class_type": "SaveAudio", "inputs": {"audio": ["1", 0], "x": "{{loras}}"}}
+            }"#,
+        )
+        .unwrap();
+        let tool = music_tool(&cfg, dir.clone());
+        let err = music_error(&tool, json!({"prompt": "synthwave"}));
+        assert!(err.contains("loras"), "{err}");
+        assert!(err.contains("filename_prefix"), "the fill list: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The format picks the saver: a template with only FLAC refuses `mp3` by naming the formats it
+    /// does offer, rather than queueing a graph whose save node cannot be collected.
+    #[test]
+    fn a_format_with_no_saver_in_the_template_is_refused() {
+        let cfg = config_with("comfy");
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-music-saver-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let lane = dir.join("music");
+        std::fs::create_dir_all(&lane).unwrap();
+        std::fs::write(
+            lane.join("yue2.json"),
+            r#"{
+                "_meta": {"slots": {"prompt": "string"}},
+                "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+                "2": {"class_type": "SaveAudio", "inputs": {"audio": ["1", 0]}}
+            }"#,
+        )
+        .unwrap();
+        let tool = music_tool(&cfg, dir.clone());
+        let err = music_error(&tool, json!({"prompt": "synthwave", "format": "opus"}));
+        assert!(err.contains("cannot save `opus`"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

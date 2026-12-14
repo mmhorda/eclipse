@@ -266,6 +266,7 @@ const NOT_SETTINGS: &[&str] = &[
     "generation.image",
     "generation.gpu",
     "generation.video",
+    "generation.music",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
@@ -821,6 +822,21 @@ pub fn about(path: &str) -> &'static str {
         ("generation.video.clip", "Text encoder for the video lane, by name"),
         ("generation.video.vae_video", "Video VAE, by name"),
         ("generation.video.vae_audio", "Audio VAE: H3 is joint audio+video, so both decoders must be declared"),
+        ("generation.music.enabled", "Register `generate_music`. Off by default: a song is 5-15 minutes of a shared render card"),
+        ("generation.music.model", "Template stem under <template_dir>/music/; a new music model is a new file plus this key"),
+        ("generation.music.bpm", "Advisory tempo written into the style tags, 30..300; the model drifts a few BPM up regardless"),
+        ("generation.music.key", "Musical key written into the style tags: `E major`, `C# minor`"),
+        ("generation.music.language", "Lyrics language code, rendered as the first style tag (YuE 2 has no language input)"),
+        ("generation.music.duration_cap_s", "Ceiling on one song's length in seconds, at most 300; a CAP, so a song may finish earlier"),
+        ("generation.music.steps", "Sampler steps, 4..64; the measured-good value for this checkpoint is 32"),
+        ("generation.music.sampler", "Sampler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.music.scheduler", "Scheduler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.music.quality", "Quality for the mp3/opus savers (V0/128k/320k, 64k..320k); FLAC ignores it"),
+        ("generation.music.format", "Which saver the template uses: flac, mp3 or opus"),
+        ("generation.music.checkpoint", "The template's checkpoint slot: the YuE 2 weights file, by name"),
+        ("generation.music.default_tags", "Style tags used when a call gives no styling of its own (language first, then genre, vocal, tempo)"),
+        ("generation.music.default_lyrics", "Lyrics used when a call passes none; section tags like [Verse 1] / [Chorus]"),
+        ("generation.music.timeout_secs", "Deadline for one song in seconds; the measured worst case is 3600"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
@@ -1006,6 +1022,11 @@ pub fn section_about(section: &str) -> Option<&'static str> {
         "generation.gpu" => Some(
             "The evict/hand-back pair around a render: an argv run before it and one after, for a \
              box whose render cards are also home to a resident model; both empty = off.",
+        ),
+        "generation.music" => Some(
+            "The music lane: YuE 2 songs on the same ComfyUI, off unless `enabled`. BPM, key and \
+             language go into the style tags rather than a node, `duration_cap_s` caps a song, and \
+             `format` picks the saver.",
         ),
         "generation" => Some(
             "Native image generation over a local ComfyUI: the route, the cloud egress gate, the \

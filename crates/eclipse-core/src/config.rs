@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 31;
+pub const CONFIG_VERSION: u32 = 32;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2598,6 +2598,36 @@ pub const DEFAULT_GPU_HOOK_TIMEOUT_SECS: u64 = 300;
 /// The image template a fresh install names, and the one shipped beside the binary.
 pub const DEFAULT_IMAGE_MODEL: &str = "qwen-image-2.1";
 
+/// The music lane's shipped template: YuE 2 3B, extracted from the verified graph (`#1852`).
+pub const DEFAULT_MUSIC_MODEL: &str = "yue2";
+pub const DEFAULT_MUSIC_BPM: u32 = 112;
+pub const DEFAULT_MUSIC_KEY: &str = "E major";
+pub const DEFAULT_MUSIC_LANGUAGE: &str = "en";
+/// A cap, not a target: YuE 2 stops when the song is done.
+pub const DEFAULT_MUSIC_DURATION_CAP: u32 = 210;
+/// The model's own ceiling on one render, whatever the config asks for.
+pub const MAX_MUSIC_SECONDS: u32 = 300;
+pub const DEFAULT_MUSIC_STEPS: u32 = 32;
+/// Measured-good on the live box (the official template's own values): dpm_2 / sgm_uniform at
+/// cfg 1.0. Not a taste call — the 32-step `dpm_2` pass is what renders cleanly on this checkpoint.
+pub const DEFAULT_MUSIC_SAMPLER: &str = "dpm_2";
+pub const DEFAULT_MUSIC_SCHEDULER: &str = "sgm_uniform";
+pub const DEFAULT_MUSIC_QUALITY: &str = "320k";
+pub const DEFAULT_MUSIC_FORMAT: &str = "flac";
+pub const DEFAULT_MUSIC_CHECKPOINT: &str = "yue2_3b_bf16.safetensors";
+/// A 3.5-minute song is 5–15 minutes on the live box; the deadline has to survive a queue.
+pub const DEFAULT_MUSIC_TIMEOUT_SECS: u64 = 3600;
+/// YuE 2 reads tempo from the style tags and drifts up by ~7 BPM regardless; the default is the
+/// value the plugin measured, and `bpm` is appended to the style string rather than node-tuned.
+pub const DEFAULT_MUSIC_TAGS: &str = "warm female vocal, synth-pop, analog synths, rounded bass, restrained drums, clear diction, wide stereo";
+pub const DEFAULT_MUSIC_LYRICS: &str = "[Verse 1]
+We boot the dream in the neon light,
+Tiny sparks turning into sound tonight.
+
+[Chorus]
+Make it sing, make it shine,
+Turn the code into a melody line.";
+
 /// `[audio]`: speech-to-text and text-to-speech (`#648`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2665,6 +2695,8 @@ pub struct GenerationConfig {
     pub gpu: GenerationGpuConfig,
     /// The video lane (`#1851`). Off unless `enabled` — a clip can hold the cards for hours.
     pub video: VideoGenerationConfig,
+    /// The music lane (`#1852`). Off unless `enabled`, for the same reason as video.
+    pub music: MusicGenerationConfig,
 }
 
 impl Default for GenerationConfig {
@@ -2682,6 +2714,7 @@ impl Default for GenerationConfig {
                 timeout_secs: DEFAULT_GPU_HOOK_TIMEOUT_SECS,
             },
             video: VideoGenerationConfig::default(),
+            music: MusicGenerationConfig::default(),
         }
     }
 }
@@ -2702,6 +2735,7 @@ impl GenerationConfig {
         }
         self.gpu.validate()?;
         self.video.validate()?;
+        self.music.validate()?;
         Ok(())
     }
 }
@@ -2854,6 +2888,150 @@ impl VideoGenerationConfig {
             return Err(Error::Config(
                 "generation.video.timeout_secs: 0 kills every clip the moment it is queued; the \
                  measured default is 5400"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[generation.music]`: the music lane's knobs (`#1852`).
+///
+/// A lane with a switch, like video: a song is 5–15 minutes of a shared card, and a box whose
+/// resident model matters must not gain a tool that can evict it unless asked. `enabled = false`
+/// registers nothing at all.
+///
+/// YuE 2 takes no BPM/key/language *node inputs*: the style string carries them (language first,
+/// which is the official prompting convention), so those keys are composed into the text rather
+/// than wired into the graph. Everything numeric that does reach a node is clamped here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicGenerationConfig {
+    /// Register `generate_music`. Off by default.
+    pub enabled: bool,
+    /// Template stem under `<template_dir>/music/`.
+    pub model: String,
+    /// Advisory tempo, appended to the style string. Clamped 30..300.
+    pub bpm: u32,
+    /// Musical key, appended to the style string: `E major`, `C# minor`.
+    pub key: String,
+    /// Lyrics language code, rendered as the first style tag.
+    pub language: String,
+    /// A cap on one song's length, in seconds; never above `MAX_MUSIC_SECONDS`.
+    pub duration_cap_s: u32,
+    /// Sampler steps, clamped 4..64.
+    pub steps: u32,
+    /// Sampler name; a template's COMBO check refuses one this server does not have.
+    pub sampler: String,
+    pub scheduler: String,
+    /// `SaveAudioMP3` / `SaveAudioOpus` quality; `flac` ignores it.
+    pub quality: String,
+    /// `flac` | `mp3` | `opus`: which saver the template uses.
+    pub format: String,
+    /// The template's checkpoint slot.
+    pub checkpoint: String,
+    /// Style tags used when the call gives no `prompt` styling of its own.
+    pub default_tags: String,
+    /// Lyrics used when the call passes none.
+    pub default_lyrics: String,
+    /// Deadline for one song, in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for MusicGenerationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: DEFAULT_MUSIC_MODEL.to_string(),
+            bpm: DEFAULT_MUSIC_BPM,
+            key: DEFAULT_MUSIC_KEY.to_string(),
+            language: DEFAULT_MUSIC_LANGUAGE.to_string(),
+            duration_cap_s: DEFAULT_MUSIC_DURATION_CAP,
+            steps: DEFAULT_MUSIC_STEPS,
+            sampler: DEFAULT_MUSIC_SAMPLER.to_string(),
+            scheduler: DEFAULT_MUSIC_SCHEDULER.to_string(),
+            quality: DEFAULT_MUSIC_QUALITY.to_string(),
+            format: DEFAULT_MUSIC_FORMAT.to_string(),
+            checkpoint: DEFAULT_MUSIC_CHECKPOINT.to_string(),
+            default_tags: DEFAULT_MUSIC_TAGS.to_string(),
+            default_lyrics: DEFAULT_MUSIC_LYRICS.to_string(),
+            timeout_secs: DEFAULT_MUSIC_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl MusicGenerationConfig {
+    /// The length cap a call gets: its own ask, clamped by the config's cap and the model's own
+    /// ceiling. A `0` asks for the config default rather than a zero-second song.
+    pub fn clamp_seconds(&self, asked: Option<u32>) -> u32 {
+        let cap = self.duration_cap_s.clamp(1, MAX_MUSIC_SECONDS);
+        asked.unwrap_or(cap).clamp(1, cap)
+    }
+
+    /// Tempo in the model's own range.
+    pub fn clamp_bpm(&self, asked: Option<u32>) -> u32 {
+        asked.unwrap_or(self.bpm).clamp(30, 300)
+    }
+
+    /// Steps in the model's own range.
+    pub fn clamp_steps(&self, asked: Option<u32>) -> u32 {
+        asked.unwrap_or(self.steps).clamp(4, 64)
+    }
+
+    /// `key` as the style string spells it: `E major`, `C# minor`, `Bb minor`.
+    pub fn key_is_valid(key: &str) -> bool {
+        let key = key.trim();
+        let Some((note, mode)) = key.split_once(char::is_whitespace) else {
+            return false;
+        };
+        let mut chars = note.chars();
+        let Some(letter) = chars.next() else {
+            return false;
+        };
+        if !matches!(letter, 'A'..='G' | 'a'..='g') {
+            return false;
+        }
+        let rest: String = chars.collect();
+        if !matches!(rest.as_str(), "" | "#" | "b") {
+            return false;
+        }
+        matches!(mode.trim(), "major" | "minor")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=MAX_MUSIC_SECONDS).contains(&self.duration_cap_s) {
+            return Err(Error::Config(format!(
+                "generation.music.duration_cap_s: {}s is outside the model's own 1..\
+                 {MAX_MUSIC_SECONDS}s cap; a longer piece is several renders",
+                self.duration_cap_s
+            )));
+        }
+        if !(4..=64).contains(&self.steps) {
+            return Err(Error::Config(format!(
+                "generation.music.steps: {} is outside 4..64 (the measured default is \
+                 {DEFAULT_MUSIC_STEPS})",
+                self.steps
+            )));
+        }
+        if !Self::key_is_valid(&self.key) {
+            return Err(Error::Config(format!(
+                "generation.music.key: `{}` is not a key; write `E major` or `C# minor`",
+                self.key
+            )));
+        }
+        if !matches!(self.format.as_str(), "flac" | "mp3" | "opus") {
+            return Err(Error::Config(format!(
+                "generation.music.format: `{}` is not an audio format; use flac, mp3 or opus",
+                self.format
+            )));
+        }
+        if self.timeout_secs == 0 {
+            return Err(Error::Config(
+                "generation.music.timeout_secs: 0 kills every song the moment it is queued; the \
+                 measured default is 3600"
                     .into(),
             ));
         }
@@ -4443,9 +4621,33 @@ fn shipped_text(spelling: &str) -> String {
 /// array or a table inline (`aspect_buckets = { landscape = "…" }`), everything else as TOML
 /// writes it. A nested table is written inline rather than as a third-level header, because one
 /// level of nesting is the shape the settings catalogue can still explain.
+/// A TOML basic string on ONE line, escapes included.
+///
+/// `toml::Value`'s own `Display` writes a string that holds a newline as a `"""` block, and a block
+/// is not line-parseable: the lyrics this build ships contain `[Chorus]`, which every reader that
+/// walks a config file by lines — the migration's key map, the shape fixture — reads as a table
+/// header. Escaping keeps one setting on one line, which is what those readers assume.
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn inline_value(value: &toml::Value) -> String {
     match value {
-        toml::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+        toml::Value::String(s) => toml_string(s),
         toml::Value::Array(items) => format!(
             "[{}]",
             items
@@ -4538,7 +4740,11 @@ pub fn starter_config() -> Result<String> {
                             .iter()
                             .find(|(s, k, _)| s == section && k == key)
                             .map(|(_, _, spelling)| shipped_text(spelling));
-                        lines.push((key.clone(), shipped.unwrap_or_else(|| other.to_string())));
+                        let text = match other {
+                            toml::Value::String(v) => toml_string(v),
+                            other => other.to_string(),
+                        };
+                        lines.push((key.clone(), shipped.unwrap_or(text)));
                     }
                 }
             }
