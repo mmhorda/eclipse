@@ -186,6 +186,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_route_reach(cfg, &mut found);
     check_superseded_profiles(cfg, env, &mut found);
     check_audio(cfg, &mut found);
+    check_generation(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
@@ -2031,6 +2032,115 @@ fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Findi
             if asked { "one does" } else { "none does" }
         ),
     ));
+}
+
+/// `[generation]`: offline checks on the ComfyUI route and the image template (`#1850`).
+///
+/// Silent when `[generation] comfyui` is empty, so an install without generation sees no noise.
+fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let route_name = cfg.generation.comfyui.trim();
+    if route_name.is_empty() {
+        return;
+    }
+    let Some(route) = crate::comfy::GenerationRoute::from_config(cfg) else {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "generation",
+                format!("`[generation] comfyui` names `{route_name}`, which is not a declared route"),
+            )
+            .fix("declare it as `[[provider.route]]`, or clear the key to take generation out of the build"),
+        );
+        return;
+    };
+    let shown =
+        crate::config::redact_url(&route.base_url).unwrap_or_else(|| route.base_url.clone());
+    if route.base_url.trim_end_matches('/').ends_with("/v1")
+        || route.base_url.contains("/chat/completions")
+    {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "generation",
+                format!(
+                    "route `{}` (`{shown}`) looks like an OpenAI `/v1` endpoint; ComfyUI's `base_url` is its HTTP root, usually `http://127.0.0.1:8188`",
+                    route.route_name
+                ),
+            )
+            .fix("drop the `/v1` from the route's `base_url`"),
+        );
+    }
+    if !crate::vision::is_local_url(&route.base_url) && !cfg.generation.allow_cloud {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "generation",
+                format!(
+                    "route `{}` (`{shown}`) is not on this machine and `[generation] allow_cloud` is false, so every render would be refused",
+                    route.route_name
+                ),
+            )
+            .fix("set `[generation] allow_cloud = true`, or point the route at a local ComfyUI"),
+        );
+    }
+    if cfg.generation.max_bytes == 0 {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "generation",
+                "`[generation] max_bytes = 0` refuses every artifact",
+            )
+            .fix("set a ceiling in bytes (default 536870912)"),
+        );
+    }
+    if let Some(dir) = cfg.generation_output_dir(env) {
+        if !dir.is_dir() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    format!(
+                        "`[generation] output_dir = {}` is not a directory, so every artifact is fetched through `/view`",
+                        dir.display()
+                    ),
+                )
+                .fix("point it at the host side of ComfyUI's output bind mount, or leave it empty"),
+            );
+        }
+    }
+
+    // The template contract, checked before a render can find it: the file the config names, the
+    // slots it declares, and the buckets it ships.
+    let template_dir = cfg.generation_template_dir(env);
+    let image = &cfg.generation.image;
+    match crate::comfy::Template::load(&template_dir, "image", &image.model) {
+        Ok(template) => {
+            let mut note = format!(
+                "image via `{}` ({}), template `{}` from {}",
+                route.route_name, shown, image.model, template.source
+            );
+            if let Some(bucket) = image.aspect_buckets.get("landscape") {
+                note.push_str(&format!(", landscape {bucket}"));
+            }
+            found.push(Finding::ok("generation", note));
+            for (name, spec) in &image.aspect_buckets {
+                if crate::comfy::parse_bucket(spec).is_err() {
+                    found.push(
+                        Finding::new(
+                            Level::Warn,
+                            "generation",
+                            format!("`[generation.image] aspect_buckets.{name} = \"{spec}\"` is not `\"WxH->WxH\"`"),
+                        )
+                        .fix("write it as e.g. \"1376x768->3840x2160\", or delete the key to use the template's own bucket"),
+                    );
+                }
+            }
+        }
+        Err(e) => found.push(Finding::new(Level::Warn, "generation", e).fix(
+            "drop the template file into `<template_dir>/image/`, or point \
+                 `[generation.image] model` at one that exists",
+        )),
+    }
 }
 
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {

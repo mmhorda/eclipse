@@ -3428,6 +3428,9 @@ pub fn icon(name: &str) -> &'static str {
         // against the name it labels.
         "speak" => "🔊",
         "transcribe" => "🎤",
+        // `#1850`: a tool whose answer is a picture it made. `🎨` (U+1F3A8) is *Wide*, the same
+        // rule as `💻` above, so the name is not flush against the glyph.
+        "generate_image" => "🎨",
         "skill" | "skills" | "skill_view" => "📚",
         // `#1729`: the program's own manual and source, answered with a citation. `📖` (U+1F4D6) is
         // *Wide*, the rule `💻` above paid for; a book rather than `📚`, which already means the
@@ -3970,6 +3973,9 @@ mod tests {
             // were added to the map, and this list is the guard that could not see them.
             "speak",
             "transcribe",
+            // `#1850`: `generate_image` is the third tool a configured section adds, and it wore
+            // the placeholder until it was added to the map.
+            "generate_image",
         ] {
             assert_eq!(face(name), icon(name));
             assert_ne!(face(name), "", "{name} keeps its face");

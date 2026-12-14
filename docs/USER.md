@@ -3820,6 +3820,7 @@ The model can call:
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
 | `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration. Absent when `[audio] speak` is empty. |
+| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -4185,6 +4186,75 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   endpoint with a one-second silent WAV clip and writes the section only when it answers; when it
   does not, setup says so plainly and leaves the file untouched. `eclipse doctor` checks the route
   shapes offline and re-probes `/audio/transcriptions` when online.
+
+### Generation: making pictures on a local ComfyUI
+
+Generation is a client for a ComfyUI you already run, one lane at a time under `[generation]`:
+
+```toml
+[[provider.route]]
+name = "comfy"
+base_url = "http://127.0.0.1:8188"   # ComfyUI's HTTP root, NOT an OpenAI /v1 base
+model = "comfyui"                    # a label; ComfyUI itself chooses the graph
+
+[generation]
+comfyui = "comfy"          # route serving ComfyUI; empty = no generation, unknown route refused at load
+allow_cloud = false        # a render is private too; a non-local route is refused at load unless true
+max_bytes = 536870912      # ceiling on one artifact, download and host copy alike
+template_dir = ""          # "" = <config dir>/generation-templates
+output_dir = ""            # host path of ComfyUI's output mount; "" = always fetch through /view
+
+[generation.image]
+model = "qwen-image-2.1"   # template stem under <template_dir>/image/
+aspect_buckets = { landscape = "1376x768->3840x2160", portrait = "768x1376->2160x3840", square = "1024x1024->3072x3072" }
+steps = 25
+cfg_scale = 1.0
+sampler = "euler"
+scheduler = "simple"
+upscale = true
+upscale_model = "4x-UltraSharpV2.pth"
+unet = "qwen_image_2.1_int8_convrot.safetensors"
+clip = "qwen3vl_8b_int8_convrot_heretic.safetensors"
+vae = "qwen_image_2.1_vae_bf16.safetensors"
+```
+
+- **The graph is a file, not code.** Each model's workflow is a JSON template under
+  `<template_dir>/<lane>/<model>.json` in ComfyUI's **API format** (the object `POST /prompt`
+  takes), with `{{name}}` placeholders for everything the tool fills — the prompt, the seed, the
+  canvas, the model filenames, the sampler knobs. A `_meta` block declares the slots (so the
+  tool's schema and `doctor` are derived from the file), the canvas buckets, and the optional
+  upscale tail. **Adding a model is dropping a template file and changing `model`** — no rebuild,
+  no PR. `image/qwen-image-2.1.json` ships inside the binary and is used whenever the template
+  directory has no file of that name.
+- **The tool.** `generate_image {prompt, aspect?, seed?, model?, path?}` appears only when
+  `[generation] comfyui` names a route; an empty key is a build with no generation, and `doctor`
+  stays silent about it. The `model` enum is every template stem in `<template_dir>/image/`, so a
+  dropped file shows up in the schema with no code change. `aspect` defaults to `landscape`;
+  `seed` defaults to the clock (`time_ms % 2^31`), and a seed you pass reproduces the picture.
+- **What it writes.** A PNG inside `[tools] workspace_root` — `path` is confined to it exactly as
+  `speak` is, and an existing file is never overwritten — named from the prompt plus a short id so
+  two renders in one session do not collide. The result names the relative path, the size, the
+  prompt id and the `MEDIA:` line, which the chat surfaces draw as the picture. The bytes are not
+  inlined into the model's context: a 4K PNG is 10+ MiB, and a model that wants to look can
+  `view_image` the file it just made.
+- **Renders take minutes, not seconds.** The deadline is the route's `timeout_secs` with a floor
+  of 600 s; on expiry the job is interrupted and dropped from the queue so the GPU is not left
+  rendering for nobody. **One render at a time** per process, whatever lane asks: two jobs on one
+  card is how both fail, and a second call answers "a generation job is already running".
+- **Checked before the GPU is touched.** A missing or unparseable template, an undeclared
+  `{{slot}}`, an aspect the buckets do not cover, and a graph the server does not understand
+  (unknown class, missing required input, a value outside a COMBO list — from `/object_info`) all
+  fail before anything is queued, naming the file, the node and the input. ComfyUI's own refusal,
+  body and all, is surfaced verbatim.
+- **Privacy and bounds.** A non-local `comfyui` route is refused **at config load** unless
+  `[generation] allow_cloud = true`; a LAN address (`192.168.x.x`, `.lan`, a bare IP) is local. The
+  artifact ceiling applies to the `/view` download *and* to a file copied out of `output_dir`, and
+  a `filename`/`subfolder` ComfyUI returns is treated as hostile input — one leaf name, resolved
+  path kept inside `output_dir`.
+- **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
+  probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
+  route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
+  the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`.
 
 ### What a shell command may reach
 

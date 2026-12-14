@@ -1,0 +1,1478 @@
+//! ComfyUI client and the workflow-template engine (`#1850`).
+//!
+//! Generation is **model-agnostic by design**: a model's graph is a JSON template file under
+//! `<template_dir>/<lane>/<model>.json`, and this module contains no node structure of any kind.
+//! Adding a model is dropping a file; swapping an architecture is `model` plus that file.
+//!
+//! The template is ComfyUI's API format — the same object `POST /prompt` takes. Inputs the filler
+//! substitutes are written as `{{name}}`; a `_meta` block declares the slots (so the tool schema
+//! and the doctor check are derived from the template itself), the canvas buckets, and the
+//! optional upscale tail.
+//!
+//! Every failure that a person can act on names the file, the node and the input: a template that
+//! is missing, unparseable or still holds a `{{slot}}` fails **before** any HTTP call, a graph the
+//! server does not understand is refused from `/object_info` **before** anything is queued, and a
+//! timeout interrupts the job rather than leaving the GPU rendering for nobody.
+
+use crate::config::ImageGenerationConfig;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::Mutex;
+
+/// The image template shipped beside the binary, so a fresh install renders before anyone has
+/// written a file. `template_dir` wins whenever it holds the same name.
+const BUILTIN_IMAGE_TEMPLATE: &str =
+    include_str!("../templates/generation/image/qwen-image-2.1.json");
+
+/// The shortest deadline a render gets, whatever the route's `timeout_secs` says: a chat-shaped
+/// 120 s route default is a fifth of one image on the live box.
+pub const MIN_RENDER_DEADLINE: Duration = Duration::from_secs(600);
+
+/// How long to wait between `/history` polls.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Consecutive `/history` misses after which the prompt is declared lost — but only when `/queue`
+/// does not hold it either (server restarted mid-job).
+const LOST_AFTER_MISSES: u32 = 10;
+
+/// A job whose output file is older than this before the job started is somebody else's file.
+const STALE_SLACK: Duration = Duration::from_secs(10);
+
+/// One render at a time, for the whole process and every lane: two jobs on one card is how both
+/// fail. `#1851`/`#1852` share this lock; there is deliberately no per-lane one.
+static RENDER_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// The route that serves ComfyUI: `base_url` is the ComfyUI HTTP root, not an OpenAI `/v1` base.
+#[derive(Debug, Clone)]
+pub struct GenerationRoute {
+    pub route_name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub timeout: Duration,
+}
+
+impl GenerationRoute {
+    /// Resolve `[generation] comfyui` against the declared routes. `None` means the lane is off.
+    pub fn from_config(cfg: &crate::config::Config) -> Option<Self> {
+        let name = cfg.generation.comfyui.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let found = cfg.route_named(name)?;
+        Some(Self {
+            route_name: found.name,
+            base_url: found
+                .config
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            api_key: found.config.api_key.filter(|k| !k.trim().is_empty()),
+            // A render is minutes, not a chat turn: the route's timeout is a floor, not the answer.
+            timeout: Duration::from_secs(found.config.timeout_secs.max(1)).max(MIN_RENDER_DEADLINE),
+        })
+    }
+}
+
+/// What a template `_meta` says a slot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotKind {
+    Str,
+    Integer,
+    Float,
+}
+
+impl SlotKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "string" | "str" => Ok(SlotKind::Str),
+            "integer" | "int" => Ok(SlotKind::Integer),
+            "float" | "number" => Ok(SlotKind::Float),
+            other => Err(format!(
+                "slot kind `{other}` is not one this build fills (string, integer, float)"
+            )),
+        }
+    }
+}
+
+/// The template's optional upscale tail: which nodes implement it, which node saves, and what the
+/// save node reads instead when the tail is off.
+#[derive(Debug, Clone)]
+pub struct UpscaleTail {
+    pub nodes: Vec<String>,
+    pub save_node: String,
+    pub bypass_to: Value,
+}
+
+/// A workflow template, loaded and validated against its own `_meta`.
+#[derive(Debug, Clone)]
+pub struct Template {
+    pub lane: String,
+    pub model: String,
+    /// The file it was read from, or `<built in>`.
+    pub source: String,
+    pub slots: BTreeMap<String, SlotKind>,
+    pub buckets: BTreeMap<String, String>,
+    pub tail: Option<UpscaleTail>,
+    pub save_node: String,
+    graph: Value,
+}
+
+impl Template {
+    /// Read `<dir>/<lane>/<model>.json`, falling back to the built-in template of the same name.
+    ///
+    /// A missing file is a failure that names the path and the two ways out; the *load* of a
+    /// config does not consult this, so a configured route with a missing template registers the
+    /// tool and fails the call before any HTTP — with `doctor` saying so in advance.
+    pub fn load(dir: &Path, lane: &str, model: &str) -> Result<Self, String> {
+        for part in [lane, model] {
+            if part.trim().is_empty() || part.contains(['/', '\\']) || part == "." || part == ".." {
+                return Err(format!(
+                    "`{part}` is not a template name: the lane and the model are single path \
+                     segments under `{}`",
+                    dir.display()
+                ));
+            }
+        }
+        let path = dir.join(lane).join(format!("{model}.json"));
+        let (text, source) = match std::fs::read_to_string(&path) {
+            Ok(text) => (text, path.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if lane == "image" && model == crate::config::DEFAULT_IMAGE_MODEL {
+                    (BUILTIN_IMAGE_TEMPLATE.to_string(), "<built in>".to_string())
+                } else {
+                    return Err(format!(
+                        "no template `{}` for lane `{lane}` model `{model}` — drop one there \
+                         (ComfyUI API format with a `_meta` block), or point \
+                         `[generation.{lane}] model` at a file that exists",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!("cannot read template `{}`: {e}", path.display()));
+            }
+        };
+        Self::parse(lane, model, &text, &source)
+    }
+
+    /// Parse a template document: the graph plus its `_meta` contract.
+    pub fn parse(lane: &str, model: &str, text: &str, source: &str) -> Result<Self, String> {
+        let mut doc: Value = serde_json::from_str(text)
+            .map_err(|e| format!("template `{source}` is not valid JSON: {e}"))?;
+        let object = doc
+            .as_object_mut()
+            .ok_or_else(|| format!("template `{source}` is not a JSON object of nodes"))?;
+        let meta = object
+            .remove("_meta")
+            .ok_or_else(|| {
+                format!(
+                    "template `{source}` has no `_meta` block: it declares the slots this lane \
+                     fills, the canvas buckets and the optional upscale tail"
+                )
+            })?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| format!("template `{source}`: `_meta` is not an object"))?;
+
+        let mut slots = BTreeMap::new();
+        let declared = meta
+            .get("slots")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                format!("template `{source}`: `_meta.slots` is missing — name every `{{name}}` it fills")
+            })?;
+        for (name, kind) in declared {
+            let raw = kind.as_str().ok_or_else(|| {
+                format!(
+                    "template `{source}`: slot `{name}` needs a kind string (string/integer/float)"
+                )
+            })?;
+            let kind = SlotKind::parse(raw)
+                .map_err(|e| format!("template `{source}`: slot `{name}`: {e}"))?;
+            slots.insert(name.clone(), kind);
+        }
+        if !slots.contains_key("prompt") {
+            return Err(format!(
+                "template `{source}` declares no `prompt` slot, which every lane fills"
+            ));
+        }
+
+        let mut buckets = BTreeMap::new();
+        if let Some(map) = meta.get("buckets").and_then(Value::as_object) {
+            for (name, spec) in map {
+                let spec = spec.as_str().ok_or_else(|| {
+                    format!("template `{source}`: bucket `{name}` must be a `\"WxH->WxH\"` string")
+                })?;
+                // Parse now so a typo in a shipped template is a load error, not a bad render.
+                parse_bucket(spec)
+                    .map_err(|e| format!("template `{source}`: bucket `{name}`: {e}"))?;
+                buckets.insert(name.clone(), spec.to_string());
+            }
+        }
+
+        let tail = match meta.get("upscale_tail") {
+            None => None,
+            Some(raw) => {
+                let raw = raw.as_object().ok_or_else(|| {
+                    format!("template `{source}`: `_meta.upscale_tail` is not an object")
+                })?;
+                let nodes = raw
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|nodes| !nodes.is_empty())
+                    .ok_or_else(|| {
+                        format!("template `{source}`: `_meta.upscale_tail.nodes` names no node")
+                    })?;
+                let save_node = raw
+                    .get("save_node")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("template `{source}`: `_meta.upscale_tail.save_node` is missing")
+                    })?
+                    .to_string();
+                let bypass_to = raw.get("bypass_to").cloned().ok_or_else(|| {
+                    format!(
+                        "template `{source}`: `_meta.upscale_tail.bypass_to` is missing — the \
+                         save node's `images` input when the tail is off"
+                    )
+                })?;
+                Some(UpscaleTail {
+                    nodes,
+                    save_node,
+                    bypass_to,
+                })
+            }
+        };
+
+        let save_node = match object.iter().find(|(_, node)| {
+            node.get("class_type")
+                .and_then(Value::as_str)
+                .is_some_and(|class| class.starts_with("Save"))
+        }) {
+            Some((id, _)) => id.clone(),
+            None => {
+                return Err(format!(
+                    "template `{source}` has no save node: a node whose `class_type` starts with \
+                     `Save` is what the output is collected from"
+                ))
+            }
+        };
+
+        Ok(Self {
+            lane: lane.to_string(),
+            model: model.to_string(),
+            source: source.to_string(),
+            slots,
+            buckets,
+            tail,
+            save_node,
+            graph: doc,
+        })
+    }
+
+    /// The template stems a directory offers, sorted: the `model` enum's source.
+    pub fn models_in(dir: &Path, lane: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join(lane))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(|e| e.to_str()) == Some("json"))
+                    .then(|| {
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_string)
+                    })
+                    .flatten()
+            })
+            .collect();
+        if lane == "image"
+            && !names
+                .iter()
+                .any(|n| n == crate::config::DEFAULT_IMAGE_MODEL)
+            && !dir.join(lane).join("qwen-image-2.1.json").is_file()
+        {
+            names.push(crate::config::DEFAULT_IMAGE_MODEL.to_string());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Fill the graph: substitute every declared slot, drop the upscale tail when it is off, and
+    /// refuse anything still holding a `{{...}}`.
+    pub fn fill(&self, values: &BTreeMap<String, Value>, upscale: bool) -> Result<Value, String> {
+        let mut graph = self.graph.clone();
+        if !upscale {
+            if let Some(tail) = &self.tail {
+                if let Some(nodes) = graph.as_object_mut() {
+                    for id in &tail.nodes {
+                        nodes.remove(id);
+                    }
+                }
+                let save = graph
+                    .get_mut(&tail.save_node)
+                    .and_then(|node| node.get_mut("inputs"))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| {
+                        format!(
+                            "template `{}`: save node `{}` has no `inputs` object to rewire",
+                            self.source, tail.save_node
+                        )
+                    })?;
+                save.insert("images".to_string(), tail.bypass_to.clone());
+            }
+        }
+        substitute(&mut graph, values);
+        if let Some(left) = first_placeholder(&graph) {
+            return Err(format!(
+                "template `{}` still holds `{{{{{left}}}}}` after filling — `_meta.slots` has to \
+                 declare every input the graph parameterises",
+                self.source
+            ));
+        }
+        Ok(graph)
+    }
+
+    /// The canvas for `aspect`: `[generation]`'s own list wins, the template's `_meta` is next.
+    pub fn bucket(
+        &self,
+        aspect: &str,
+        configured: &BTreeMap<String, String>,
+    ) -> Result<Bucket, String> {
+        let spec = configured
+            .get(aspect)
+            .or_else(|| self.buckets.get(aspect))
+            .ok_or_else(|| {
+                let mut known: Vec<&str> = configured.keys().map(String::as_str).collect();
+                known.extend(self.buckets.keys().map(String::as_str));
+                known.sort_unstable();
+                known.dedup();
+                format!(
+                    "`{aspect}` is not a canvas bucket; `{}` declares {}. Set \
+                     `[generation.image] aspect_buckets.{aspect}` to `\"WxH->WxH\"` to add it",
+                    self.source,
+                    known.join(", ")
+                )
+            })?;
+        parse_bucket(spec)
+    }
+}
+
+/// A canvas: the size sampled natively, and the size delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bucket {
+    pub native: (u32, u32),
+    pub final_dims: (u32, u32),
+}
+
+/// Parse `"1376x768->3840x2160"`. The arrow is optional (`"1024x1024"` samples and delivers one
+/// size), and both sides must be non-zero so a typo cannot ask for a 0-pixel render.
+pub fn parse_bucket(spec: &str) -> Result<Bucket, String> {
+    let spec = spec.trim();
+    let (native, final_dims) = match spec.split_once("->") {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (spec, spec),
+    };
+    let dims = |raw: &str| -> Result<(u32, u32), String> {
+        let (w, h) = raw
+            .split_once(['x', 'X'])
+            .ok_or_else(|| format!("`{raw}` is not `WxH`"))?;
+        let w: u32 = w
+            .trim()
+            .parse()
+            .map_err(|_| format!("`{raw}`: width is not a number"))?;
+        let h: u32 = h
+            .trim()
+            .parse()
+            .map_err(|_| format!("`{raw}`: height is not a number"))?;
+        if w == 0 || h == 0 {
+            return Err(format!("`{raw}`: a canvas cannot be 0 pixels"));
+        }
+        Ok((w, h))
+    };
+    Ok(Bucket {
+        native: dims(native)?,
+        final_dims: dims(final_dims)?,
+    })
+}
+
+/// Substitute `{{name}}` in every string value: a whole-string placeholder takes the value's own
+/// JSON type (so `"{{width}}"` becomes a number), and an embedded one is replaced as text.
+fn substitute(value: &mut Value, values: &BTreeMap<String, Value>) {
+    match value {
+        Value::Object(map) => {
+            for inner in map.values_mut() {
+                substitute(inner, values);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute(item, values);
+            }
+        }
+        Value::String(text) => {
+            if let Some(name) = whole_placeholder(text) {
+                if let Some(replacement) = values.get(name) {
+                    *value = replacement.clone();
+                    return;
+                }
+            }
+            let mut out = text.clone();
+            for (name, replacement) in values {
+                let needle = format!("{{{{{name}}}}}");
+                if out.contains(&needle) {
+                    out = out.replace(&needle, &scalar_text(replacement));
+                }
+            }
+            *text = out;
+        }
+        _ => {}
+    }
+}
+
+/// `"{{width}}"` → `Some("width")`; anything else → `None`.
+fn whole_placeholder(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix("{{")?.strip_suffix("}}")?;
+    (!inner.contains(['{', '}'])).then_some(inner.trim())
+}
+
+/// The first `{{name}}` still in the document, for a sentence that names it.
+fn first_placeholder(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let start = text.find("{{")?;
+            let rest = &text[start + 2..];
+            let end = rest.find("}}")?;
+            Some(rest[..end].trim().to_string())
+        }
+        Value::Array(items) => items.iter().find_map(first_placeholder),
+        Value::Object(map) => map.values().find_map(first_placeholder),
+        _ => None,
+    }
+}
+
+/// A fill value as text, for a placeholder embedded in a longer string.
+fn scalar_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A hook pair around the render, so the GPU hand-off (`#1853`) is a seam rather than client code.
+#[async_trait::async_trait]
+pub trait RenderHook: Send + Sync {
+    /// Before anything is queued: evict a resident model, wait for VRAM.
+    async fn before_render(&self, lane: &str) -> Result<(), String>;
+    /// After the job ends, successfully or not: hand the card back.
+    async fn after_render(&self, lane: &str, ok: bool);
+}
+
+/// A finished render, before it is written anywhere.
+#[derive(Debug, Clone)]
+pub struct Rendered {
+    pub bytes: Vec<u8>,
+    pub prompt_id: String,
+    pub filename: String,
+    pub native: (u32, u32),
+    pub final_dims: (u32, u32),
+}
+
+/// The ComfyUI client: plain HTTP against the root, no OpenAI dialect.
+#[derive(Debug, Clone)]
+pub struct Renderer {
+    pub route: GenerationRoute,
+    pub image: ImageGenerationConfig,
+    pub template_dir: PathBuf,
+    pub output_dir: Option<PathBuf>,
+    pub max_bytes: usize,
+    client: reqwest::Client,
+}
+
+impl Renderer {
+    pub fn new(
+        route: GenerationRoute,
+        image: ImageGenerationConfig,
+        template_dir: PathBuf,
+        output_dir: Option<PathBuf>,
+        max_bytes: u64,
+    ) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("cannot build the ComfyUI HTTP client: {e}"))?;
+        Ok(Self {
+            route,
+            image,
+            template_dir,
+            output_dir,
+            max_bytes: max_bytes.max(1) as usize,
+            client,
+        })
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{}", self.route.base_url.trim_end_matches('/'), path)
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, self.url(path));
+        if let Some(key) = &self.route.api_key {
+            req = req.bearer_auth(key);
+        }
+        req
+    }
+
+    /// `/system_stats`, for `setup` and `doctor`: the ComfyUI version it answers with.
+    pub async fn probe(&self) -> Result<String, String> {
+        let resp = self
+            .request(reqwest::Method::GET, "/system_stats")
+            .send()
+            .await
+            .map_err(|e| format!("`{}` did not answer: {e}", self.route.base_url))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "`{}` answered HTTP {status}: {}",
+                self.route.base_url,
+                crate::tools::truncate(text, 400)
+            ));
+        }
+        let value: Value = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "`{}` answered something that is not JSON: {e}",
+                self.route.base_url
+            )
+        })?;
+        let version = value
+            .get("system")
+            .and_then(|s| s.get("comfyui_version"))
+            .and_then(Value::as_str)
+            .unwrap_or("version unknown");
+        Ok(version.to_string())
+    }
+
+    /// `/object_info`, which answers every class type and every COMBO list the server has.
+    pub async fn object_info(&self) -> Result<Value, String> {
+        let resp = self
+            .request(reqwest::Method::GET, "/object_info")
+            .send()
+            .await
+            .map_err(|e| format!("`{}` did not answer /object_info: {e}", self.route.base_url))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("/object_info answered HTTP {status}"));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("/object_info is not JSON: {e}"))
+    }
+
+    /// Render one picture. Every failure before the queue names what to change.
+    pub async fn render_image(
+        &self,
+        prompt: &str,
+        aspect: &str,
+        seed: u64,
+        model: Option<&str>,
+        hook: Option<Arc<dyn RenderHook>>,
+    ) -> Result<Rendered, String> {
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.image.model);
+        let mut graph;
+        let bucket;
+        // Template first: a missing or broken file is a config error, not a reason to touch a GPU.
+        {
+            let template = Template::load(&self.template_dir, "image", model)?;
+            bucket = template.bucket(aspect, &self.image.aspect_buckets)?;
+            let mut values: BTreeMap<String, Value> = BTreeMap::new();
+            insert_str(&mut values, "prompt", prompt);
+            insert_num(&mut values, "seed", seed);
+            insert_num(&mut values, "width", bucket.native.0);
+            insert_num(&mut values, "height", bucket.native.1);
+            insert_num(
+                &mut values,
+                "final_width",
+                if self.image.upscale {
+                    bucket.final_dims.0
+                } else {
+                    bucket.native.0
+                },
+            );
+            insert_num(
+                &mut values,
+                "final_height",
+                if self.image.upscale {
+                    bucket.final_dims.1
+                } else {
+                    bucket.native.1
+                },
+            );
+            insert_num(&mut values, "steps", self.image.steps);
+            values.insert("cfg".into(), Value::from(self.image.cfg_scale));
+            insert_str(&mut values, "sampler", &self.image.sampler);
+            insert_str(&mut values, "scheduler", &self.image.scheduler);
+            insert_str(&mut values, "unet", &self.image.unet);
+            insert_str(&mut values, "clip", &self.image.clip);
+            insert_str(&mut values, "vae", &self.image.vae);
+            insert_str(&mut values, "upscale_model", &self.image.upscale_model);
+            // Only the slots the template declares reach the graph; an undeclared one is dropped
+            // here and would otherwise be a leftover `{{…}}`, which `fill` refuses by name.
+            let declared: BTreeMap<String, Value> = values
+                .into_iter()
+                .filter(|(name, _)| template.slots.contains_key(name))
+                .collect();
+            graph = template.fill(&declared, self.image.upscale)?;
+            graph = attach_save_marker(graph, &template.save_node);
+        }
+
+        // One render at a time, process-wide.
+        let guard = RENDER_LOCK.try_lock().map_err(|_| {
+            "a generation job is already running in this process — wait for it to finish"
+                .to_string()
+        })?;
+
+        // The server's own opinion of the graph, fetched before anything is evicted or queued: a
+        // COMBO value it does not have would otherwise be rejected *after* the GPU was cleared.
+        let info = self.object_info().await?;
+        validate_graph(&graph, &info)?;
+
+        if let Some(hook) = &hook {
+            hook.before_render("image").await?;
+        }
+        let started = SystemTime::now();
+        let result = self.run_job(&graph, &bucket, started).await;
+        if let Some(hook) = &hook {
+            hook.after_render("image", result.is_ok()).await;
+        }
+        drop(guard);
+        result
+    }
+
+    async fn run_job(
+        &self,
+        graph: &Value,
+        bucket: &Bucket,
+        started: SystemTime,
+    ) -> Result<Rendered, String> {
+        let graph = strip_marker(graph);
+        let prompt_id = self.submit(&graph).await?;
+        let entry = match self.wait(&prompt_id).await {
+            Ok(entry) => entry,
+            Err(e) => {
+                // The GPU is not left rendering a job nobody wants.
+                self.cancel(&prompt_id).await;
+                return Err(e);
+            }
+        };
+        let (filename, bytes) = self.collect(&entry, started).await?;
+        Ok(Rendered {
+            bytes,
+            prompt_id,
+            filename,
+            native: bucket.native,
+            final_dims: bucket.final_dims,
+        })
+    }
+
+    /// `POST /prompt`. A refusal carries ComfyUI's own body — `node_errors` and all — verbatim.
+    pub async fn submit(&self, graph: &Value) -> Result<String, String> {
+        let payload = serde_json::json!({
+            "prompt": graph,
+            "client_id": format!("eclipse-image-{}", crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())),
+        });
+        let resp = self
+            .request(reqwest::Method::POST, "/prompt")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "queueing the render on `{}` failed: {e}",
+                    self.route.base_url
+                )
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "ComfyUI refused the graph (HTTP {status}): {}",
+                crate::tools::truncate(text.trim().to_string(), 2000)
+            ));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("`POST /prompt` answered something that is not JSON: {e}"))?;
+        if let Some(err) = value.get("node_errors").and_then(Value::as_object) {
+            if !err.is_empty() {
+                return Err(format!(
+                    "ComfyUI refused the graph: {}",
+                    crate::tools::truncate(text.trim().to_string(), 2000)
+                ));
+            }
+        }
+        value
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "`POST /prompt` answered no `prompt_id`".to_string())
+    }
+
+    /// Poll `/history/<id>` until the job lands. A poll that errors before the deadline is
+    /// transient — ComfyUI stops answering while it is busy — so it sleeps and tries again.
+    pub async fn wait(&self, prompt_id: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + self.route.timeout;
+        let mut misses = 0u32;
+        loop {
+            let path = format!("/history/{prompt_id}");
+            match self.request(reqwest::Method::GET, &path).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let text = resp.text().await.unwrap_or_default();
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if let Some(entry) = value.get(prompt_id) {
+                            let status = entry
+                                .get("status")
+                                .and_then(|s| s.get("status_str"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if status == "success" {
+                                return Ok(entry.clone());
+                            }
+                            if status == "error" || !status.is_empty() {
+                                return Err(format!(
+                                    "the render failed: {}",
+                                    crate::tools::truncate(
+                                        entry
+                                            .get("status")
+                                            .cloned()
+                                            .unwrap_or(Value::Null)
+                                            .to_string(),
+                                        1200
+                                    )
+                                ));
+                            }
+                        }
+                    }
+                    misses += 1;
+                }
+                _ => {
+                    misses += 1;
+                }
+            }
+            if misses >= LOST_AFTER_MISSES && self.is_lost(prompt_id).await {
+                return Err(format!(
+                    "render `{prompt_id}` is in neither `/history` nor `/queue` any more — the \
+                     ComfyUI server probably restarted. Nothing was written"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "render `{prompt_id}` did not finish within {}s; it has been interrupted so the \
+                     GPU is not left rendering for nobody",
+                    self.route.timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// The TOCTOU guard: present in `/queue` (running or pending) means keep waiting.
+    async fn is_lost(&self, prompt_id: &str) -> bool {
+        let Ok(resp) = self.request(reqwest::Method::GET, "/queue").send().await else {
+            return false;
+        };
+        let Ok(text) = resp.text().await else {
+            return false;
+        };
+        !text.contains(prompt_id)
+    }
+
+    /// Best-effort: stop the job and drop it from the queue. Failures are not worth a sentence —
+    /// the deadline is already the answer.
+    pub async fn cancel(&self, prompt_id: &str) {
+        let _ = self
+            .request(reqwest::Method::POST, "/interrupt")
+            .json(&serde_json::json!({"prompt_id": prompt_id}))
+            .send()
+            .await;
+        let _ = self
+            .request(reqwest::Method::POST, "/queue")
+            .json(&serde_json::json!({"delete": [prompt_id]}))
+            .send()
+            .await;
+    }
+
+    /// Take the saved file out of a finished entry: the host output directory when the operator
+    /// named one (a stat and a copy), else `GET /view`.
+    async fn collect(
+        &self,
+        entry: &Value,
+        started: SystemTime,
+    ) -> Result<(String, Vec<u8>), String> {
+        let outputs = entry
+            .get("outputs")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "the finished render carries no `outputs`".to_string())?;
+        let mut found: Option<(String, String, String)> = None;
+        for node in outputs.values() {
+            let Some(images) = node.get("images").and_then(Value::as_array) else {
+                continue;
+            };
+            for image in images {
+                let filename = image
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if filename.is_empty() {
+                    continue;
+                }
+                found = Some((
+                    filename.to_string(),
+                    image
+                        .get("subfolder")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    image
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("output")
+                        .to_string(),
+                ));
+                break;
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (filename, subfolder, kind) =
+            found.ok_or_else(|| "the finished render names no output file".to_string())?;
+
+        if let Some(dir) = &self.output_dir {
+            if let Some(bytes) =
+                read_host_output(dir, &subfolder, &filename, started, self.max_bytes)
+            {
+                return Ok((filename, bytes));
+            }
+        }
+        let bytes = self.view(&filename, &subfolder, &kind).await?;
+        Ok((filename, bytes))
+    }
+
+    /// `GET /view`, bounded by `max_bytes` while streaming so a runaway job cannot fill the disk.
+    pub async fn view(
+        &self,
+        filename: &str,
+        subfolder: &str,
+        kind: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut req = self.request(reqwest::Method::GET, "/view").query(&[
+            ("filename", filename),
+            ("subfolder", subfolder),
+            ("type", kind),
+        ]);
+        req = req.timeout(self.route.timeout);
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("fetching `{filename}` from ComfyUI failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "`/view` answered HTTP {status} for `{filename}`: {}",
+                crate::tools::truncate(body.trim().to_string(), 400)
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("`{filename}` was cut off mid-download: {e}"))?
+        {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > self.max_bytes {
+                return Err(format!(
+                    "`{filename}` is over the {}-byte `[generation] max_bytes` ceiling; the \
+                     download was stopped",
+                    self.max_bytes
+                ));
+            }
+        }
+        if bytes.is_empty() {
+            return Err(format!("`{filename}` came back empty"));
+        }
+        Ok(bytes)
+    }
+}
+
+fn insert_str(values: &mut BTreeMap<String, Value>, key: &str, value: &str) {
+    values.insert(key.to_string(), Value::String(value.to_string()));
+}
+
+fn insert_num(values: &mut BTreeMap<String, Value>, key: &str, value: impl Into<u64>) {
+    values.insert(key.to_string(), Value::from(value.into()));
+}
+
+/// The save node id rides beside the graph so `collect` does not have to guess; the marker is
+/// stripped before the graph is sent.
+fn attach_save_marker(mut graph: Value, save_node: &str) -> Value {
+    if let Some(map) = graph.as_object_mut() {
+        map.insert("@save".into(), Value::String(save_node.to_string()));
+    }
+    graph
+}
+
+fn strip_marker(graph: &Value) -> Value {
+    match graph.as_object() {
+        Some(map) => {
+            let mut clean = Map::new();
+            for (k, v) in map {
+                if k != "@save" {
+                    clean.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(clean)
+        }
+        None => graph.clone(),
+    }
+}
+
+/// Refuse a graph the server cannot run: an unknown class, a missing required input, or a value
+/// outside a COMBO list. All three name the node and the input, because the alternative is
+/// ComfyUI's own refusal arriving after a model was evicted to make room.
+pub fn validate_graph(graph: &Value, object_info: &Value) -> Result<(), String> {
+    let nodes = graph
+        .as_object()
+        .ok_or_else(|| "the template graph is not an object".to_string())?;
+    for (id, node) in nodes {
+        if id.starts_with('@') {
+            continue;
+        }
+        let Some(class) = node.get("class_type").and_then(Value::as_str) else {
+            return Err(format!("node `{id}` has no `class_type`"));
+        };
+        let Some(class_info) = object_info.get(class) else {
+            return Err(format!(
+                "node `{id}` uses class `{class}`, which this ComfyUI server does not have"
+            ));
+        };
+        let inputs = node.get("inputs").and_then(Value::as_object);
+        let required = class_info
+            .get("input")
+            .and_then(|i| i.get("required"))
+            .and_then(Value::as_object);
+        if let Some(required) = required {
+            for (name, spec) in required {
+                let Some(value) = inputs.and_then(|i| i.get(name)) else {
+                    return Err(format!(
+                        "node `{id}` (`{class}`) is missing required input `{name}`"
+                    ));
+                };
+                // A COMBO is `[["a", "b"], {...}]`: the first element is the list of answers.
+                if let Some(choices) = spec.get(0).and_then(Value::as_array) {
+                    if choices.iter().all(Value::is_string) && !choices.is_empty() {
+                        if let Some(text) = value.as_str() {
+                            if !choices.iter().any(|c| c.as_str() == Some(text)) {
+                                return Err(format!(
+                                    "node `{id}` (`{class}`) input `{name}` is `{text}`, which \
+                                     this server does not offer (one of: {})",
+                                    choices
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .take(12)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read the output file from the host side of the container's bind mount, with the stale-file
+/// guard the Hermes plugin needed: a file older than the job is somebody else's picture.
+fn read_host_output(
+    dir: &Path,
+    subfolder: &str,
+    filename: &str,
+    started: SystemTime,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    // Hostile input: a name or a folder from ComfyUI is not trusted to stay inside `dir`.
+    let leaf = Path::new(filename);
+    if leaf.components().count() != 1 {
+        return None;
+    }
+    let mut path = dir.to_path_buf();
+    for part in subfolder.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        if part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        path.push(part);
+    }
+    path.push(leaf);
+    if !path.starts_with(dir) {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    if let Ok(age) = started.duration_since(modified) {
+        if age > STALE_SLACK {
+            return None;
+        }
+    }
+    std::fs::read(&path).ok()
+}
+
+/// A seed for a render with none asked for: the Hermes rule — milliseconds modulo 2^31, so a
+/// repeated seed is reproducible on purpose and never by accident.
+pub fn seed_now() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    millis % (1 << 31)
+}
+
+/// Turn "a picture of a red barn at dusk!" into `a-picture-of-a-red-barn-at-dusk`, bounded, for a
+/// filename two renders in one session cannot collide on.
+pub fn prompt_slug(prompt: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in prompt.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "render".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO_NODE: &str = r#"{
+        "_meta": {
+            "lane": "image",
+            "model": "trivial",
+            "slots": {"prompt": "string", "width": "integer", "label": "string"},
+            "buckets": {"landscape": "64x32->128x64"}
+        },
+        "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "prefix": "{{label}}"}},
+        "3": {"class_type": "EmptyLatentImage", "inputs": {"width": "{{width}}", "height": 32}}
+    }"#;
+
+    fn values() -> BTreeMap<String, Value> {
+        let mut v = BTreeMap::new();
+        v.insert("prompt".into(), Value::String("a barn".into()));
+        v.insert("width".into(), Value::from(64));
+        v.insert("label".into(), Value::String("test".into()));
+        v
+    }
+
+    #[test]
+    fn a_whole_placeholder_takes_its_own_type_and_an_embedded_one_takes_text() {
+        let template = Template::parse("image", "trivial", TWO_NODE, "inline").unwrap();
+        let graph = template.fill(&values(), true).unwrap();
+        // Integer, not the string "64": `EmptyLatentImage` would reject a string.
+        assert_eq!(graph["3"]["inputs"]["width"], serde_json::json!(64));
+        assert_eq!(graph["1"]["inputs"]["value"], serde_json::json!("a barn"));
+        assert_eq!(template.save_node, "2");
+    }
+
+    #[test]
+    fn an_unsubstituted_slot_fails_before_any_http_and_names_the_key() {
+        let template = Template::parse("image", "trivial", TWO_NODE, "inline").unwrap();
+        let mut values = values();
+        values.remove("prompt");
+        let err = template.fill(&values, true).unwrap_err();
+        assert!(err.contains("prompt"), "{err}");
+        assert!(err.contains("inline"), "the file is named: {err}");
+    }
+
+    #[test]
+    fn a_template_without_a_meta_block_or_a_save_node_is_refused() {
+        let err = Template::parse(
+            "image",
+            "x",
+            r#"{"1": {"class_type": "LoadImage"}}"#,
+            "inline",
+        )
+        .unwrap_err();
+        assert!(err.contains("_meta"), "{err}");
+        let no_save =
+            r#"{"_meta": {"slots": {"prompt": "string"}}, "1": {"class_type": "LoadImage"}}"#;
+        let err = Template::parse("image", "x", no_save, "inline").unwrap_err();
+        assert!(err.contains("save node"), "{err}");
+    }
+
+    #[test]
+    fn a_bucket_parses_both_the_arrow_and_the_single_size_form() {
+        let b = parse_bucket("1376x768->3840x2160").unwrap();
+        assert_eq!(b.native, (1376, 768));
+        assert_eq!(b.final_dims, (3840, 2160));
+        let single = parse_bucket("1024x1024").unwrap();
+        assert_eq!(single.native, single.final_dims);
+        assert!(parse_bucket("0x10").is_err());
+        assert!(parse_bucket("wide").is_err());
+    }
+
+    #[test]
+    fn an_unknown_aspect_names_the_buckets_that_exist() {
+        let template = Template::parse("image", "trivial", TWO_NODE, "inline").unwrap();
+        let configured = BTreeMap::new();
+        let bucket = template.bucket("landscape", &configured).unwrap();
+        assert_eq!(bucket.native, (64, 32));
+        let err = template.bucket("panorama", &configured).unwrap_err();
+        assert!(err.contains("landscape"), "{err}");
+    }
+
+    #[test]
+    fn the_upscale_tail_is_dropped_and_the_save_node_rewired_when_it_is_off() {
+        let template = Template::parse(
+            "image",
+            "tail",
+            r#"{
+                "_meta": {
+                    "slots": {"prompt": "string"},
+                    "upscale_tail": {"nodes": ["9", "10"], "save_node": "11", "bypass_to": ["1", 0]}
+                },
+                "1": {"class_type": "VAEDecode", "inputs": {}},
+                "9": {"class_type": "UpscaleModelLoader", "inputs": {}},
+                "10": {"class_type": "ImageUpscaleWithModel", "inputs": {}},
+                "11": {"class_type": "SaveImage", "inputs": {"images": ["10", 0]}}
+            }"#,
+            "inline",
+        )
+        .unwrap();
+        let mut v = BTreeMap::new();
+        v.insert("prompt".into(), Value::String("x".into()));
+        let on = template.fill(&v, true).unwrap();
+        assert!(on.get("9").is_some());
+        let off = template.fill(&v, false).unwrap();
+        assert!(off.get("9").is_none() && off.get("10").is_none());
+        assert_eq!(off["11"]["inputs"]["images"], serde_json::json!(["1", 0]));
+    }
+
+    #[test]
+    fn the_shipped_template_parses_and_fills_for_its_three_buckets() {
+        let template = Template::parse(
+            "image",
+            crate::config::DEFAULT_IMAGE_MODEL,
+            BUILTIN_IMAGE_TEMPLATE,
+            "<built in>",
+        )
+        .expect("the shipped qwen-image-2.1 template is sound");
+        assert_eq!(template.save_node, "99");
+        assert!(template.tail.is_some());
+        let configured = crate::config::ImageGenerationConfig::default().aspect_buckets;
+        for aspect in ["landscape", "portrait", "square"] {
+            let bucket = template.bucket(aspect, &configured).unwrap();
+            assert!(bucket.native.0 > 0 && bucket.final_dims.0 >= bucket.native.0);
+        }
+        let mut v = BTreeMap::new();
+        v.insert("prompt".into(), Value::String("a red barn".into()));
+        v.insert("seed".into(), Value::from(7u64));
+        v.insert("width".into(), Value::from(1376u64));
+        v.insert("height".into(), Value::from(768u64));
+        v.insert("final_width".into(), Value::from(3840u64));
+        v.insert("final_height".into(), Value::from(2160u64));
+        v.insert("steps".into(), Value::from(25u64));
+        v.insert("cfg".into(), Value::from(1.0));
+        for name in [
+            "sampler",
+            "scheduler",
+            "unet",
+            "clip",
+            "vae",
+            "upscale_model",
+        ] {
+            v.insert(name.into(), Value::String("x".into()));
+        }
+        let declared: BTreeMap<String, Value> = v
+            .into_iter()
+            .filter(|(name, _)| template.slots.contains_key(name))
+            .collect();
+        let graph = template.fill(&declared, true).expect("fills");
+        assert_eq!(
+            graph["4"]["inputs"]["prompt"],
+            serde_json::json!("a red barn")
+        );
+        assert_eq!(graph["6"]["inputs"]["steps"], serde_json::json!(25));
+        assert_eq!(graph["99"]["class_type"], serde_json::json!("SaveImage"));
+    }
+
+    #[test]
+    fn a_graph_the_server_does_not_have_is_refused_with_the_node_and_input() {
+        let graph = serde_json::json!({
+            "1": {"class_type": "KSampler", "inputs": {"sampler_name": "nonesuch"}},
+        });
+        let info = serde_json::json!({
+            "KSampler": {"input": {"required": {
+                "sampler_name": [["euler", "dpmpp_2m"], {}],
+            }}},
+        });
+        let err = validate_graph(&graph, &info).unwrap_err();
+        assert!(
+            err.contains("sampler_name") && err.contains("nonesuch"),
+            "{err}"
+        );
+        assert!(err.contains("node `1`"), "{err}");
+
+        let missing = serde_json::json!({"1": {"class_type": "KSampler", "inputs": {}}});
+        let err = validate_graph(&missing, &info).unwrap_err();
+        assert!(
+            err.contains("missing required input `sampler_name`"),
+            "{err}"
+        );
+
+        let unknown = serde_json::json!({"1": {"class_type": "NoSuchNode", "inputs": {}}});
+        let err = validate_graph(&unknown, &info).unwrap_err();
+        assert!(err.contains("NoSuchNode"), "{err}");
+    }
+
+    #[test]
+    fn a_hostile_subfolder_or_filename_never_leaves_the_output_directory() {
+        let dir = std::env::temp_dir().join("eclipse-comfy-hostile");
+        let _ = std::fs::create_dir_all(&dir);
+        let now = SystemTime::now();
+        assert!(read_host_output(&dir, "../../etc", "passwd", now, 1024).is_none());
+        assert!(read_host_output(&dir, "", "../escape.png", now, 1024).is_none());
+        // A real file inside the directory is read; an oversized one is refused by the ceiling.
+        let ok = dir.join("shot.png");
+        std::fs::write(&ok, b"png").unwrap();
+        assert_eq!(
+            read_host_output(&dir, "", "shot.png", now, 1024).as_deref(),
+            Some(&b"png"[..])
+        );
+        assert!(read_host_output(&dir, "", "shot.png", now, 2).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One HTTP request/response over a real socket, routed by path: `(path, status, body)`.
+    async fn serve(routes: Vec<(String, u16, String)>, requests: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for _ in 0..requests {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(at);
+                    }
+                };
+                let Some(head_end) = head_end else { return };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(want, _, _)| path.starts_with(want.as_str()))
+                    .map(|(_, status, body)| (*status, body.clone()))
+                    .unwrap_or((404, String::new()));
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        base
+    }
+
+    /// A trivial graph the mock server "has": two classes, no required inputs.
+    const MOCK_TEMPLATE: &str = r#"{
+        "_meta": {"slots": {"prompt": "string"}, "buckets": {"landscape": "64x32->128x64"}},
+        "1": {"class_type": "PrimitiveString", "inputs": {"value": "{{prompt}}"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}
+    }"#;
+
+    fn mock_renderer(base: &str, dir: PathBuf) -> Renderer {
+        Renderer::new(
+            GenerationRoute {
+                route_name: "comfy".into(),
+                base_url: base.to_string(),
+                api_key: None,
+                timeout: Duration::from_secs(20),
+            },
+            crate::config::ImageGenerationConfig::default(),
+            dir,
+            None,
+            4096,
+        )
+        .unwrap()
+    }
+
+    /// One test for the whole cycle, because `RENDER_LOCK` is process-wide on purpose: two render
+    /// tests in one binary would race for it, which is exactly what the lock exists to prevent.
+    #[tokio::test]
+    async fn a_render_queues_polls_and_collects_the_file_under_the_ceiling() {
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-render-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+
+        let object_info = serde_json::json!({
+            "PrimitiveString": {"input": {"required": {}}},
+            "SaveImage": {"input": {"required": {}}},
+        })
+        .to_string();
+        let history = serde_json::json!({
+            "p1": {
+                "status": {"status_str": "success", "completed": true},
+                "outputs": {"2": {"images": [{"filename": "out.png", "subfolder": "", "type": "output"}]}}
+            }
+        })
+        .to_string();
+        let base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info.clone()),
+                ("/prompt".into(), 200, r#"{"prompt_id":"p1"}"#.into()),
+                ("/history".into(), 200, history.clone()),
+                ("/view".into(), 200, "PNGDATA".into()),
+            ],
+            4,
+        )
+        .await;
+
+        let renderer = mock_renderer(&base, dir.clone());
+        let rendered = renderer
+            .render_image("a barn", "landscape", 7, Some("trivial"), None)
+            .await
+            .expect("the mock server answers the whole cycle");
+        assert_eq!(rendered.prompt_id, "p1");
+        assert_eq!(rendered.filename, "out.png");
+        assert_eq!(rendered.bytes, b"PNGDATA");
+        // `[generation.image] aspect_buckets` wins over the template's own bucket: the operator's
+        // list is the one a render is validated against.
+        assert_eq!(rendered.native, (1376, 768));
+
+        // The ceiling bounds the `/view` path too, and the sentence names the file.
+        let cap_base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info),
+                ("/prompt".into(), 200, r#"{"prompt_id":"p1"}"#.into()),
+                ("/history".into(), 200, history),
+                ("/view".into(), 200, "X".repeat(5000)),
+            ],
+            4,
+        )
+        .await;
+        let mut capped = mock_renderer(&cap_base, dir.clone());
+        capped.max_bytes = 1024;
+        let err = capped
+            .render_image("a barn", "landscape", 7, Some("trivial"), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_bytes"), "{err}");
+        assert!(err.contains("out.png"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_graph_the_server_refuses_is_reported_with_its_own_body() {
+        let object_info =
+            serde_json::json!({"PrimitiveString": {"input": {"required": {}}}}).to_string();
+        let base = serve(
+            vec![
+                ("/object_info".into(), 200, object_info),
+                (
+                    "/prompt".into(),
+                    200,
+                    r#"{"error":"invalid prompt","node_errors":{"1":{"errors":["bad"]}}}"#.into(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let renderer = mock_renderer(&base, std::env::temp_dir());
+        let graph = serde_json::json!({
+            "1": {"class_type": "PrimitiveString", "inputs": {"value": "x"}},
+        });
+        let err = renderer.submit(&graph).await.unwrap_err();
+        assert!(
+            err.contains("node_errors"),
+            "the body is surfaced verbatim: {err}"
+        );
+    }
+
+    #[test]
+    fn a_seed_is_bounded_and_a_slug_reads_as_a_name() {
+        assert!(seed_now() < (1 << 31));
+        assert_eq!(prompt_slug("A red barn, at dusk!"), "a-red-barn-at-dusk");
+        assert_eq!(prompt_slug("   "), "render");
+        assert!(prompt_slug(&"x".repeat(200)).len() <= 40);
+    }
+
+    #[test]
+    fn models_in_lists_a_dropped_template_and_keeps_the_shipped_one_visible() {
+        let dir = std::env::temp_dir().join("eclipse-comfy-models");
+        let lane = dir.join("image");
+        std::fs::create_dir_all(&lane).unwrap();
+        std::fs::write(lane.join("trivial.json"), TWO_NODE).unwrap();
+        let models = Template::models_in(&dir, "image");
+        assert!(models.contains(&"trivial".to_string()), "{models:?}");
+        assert!(
+            models.contains(&crate::config::DEFAULT_IMAGE_MODEL.to_string()),
+            "the built-in is in the enum: {models:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
