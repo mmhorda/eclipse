@@ -6,10 +6,34 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ## [0.35.12] — 2026-12-14
 
 The last seven findings of the `0.35.2` delta audit (`audit-0350`), one commit each and a test per fix that was watched failing against the unfixed tree: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a sentence's full stop could switch off, and a browser that was a second, ungated way out.
 the config shape goes to **28**: `[browser] allow_local` is the one new key and it ships `false`, so `browser_navigate` is vetted like `fetch` until an operator says their own network is what their browser is for.
+
+### A formatter's children die with it (`#1800`)
+
+`format::run` waited with `wait_with_output`, which reads the formatter's stderr into an unbounded
+`Vec` and returns only after every process holding the pipe has exited — so a wrapped formatter
+(`prettier`, `elixir --format`, a shell script that backgrounds a watcher) handed its children the
+inherited stderr and the run blocked until they died, minutes after the deadline it was given, with
+the output of all of it in memory. The child now gets its own process group, its stderr is drained
+into a bounded buffer while it runs, and the deadline kills the group.
+
+### A trash slot is chosen and filled under one lock (`#1784`)
+
+`remove_path` checked `dest.symlink_metadata()` for uniqueness and then moved the file, so two
+removals of the same name in one dashboard session both found the slot free and one overwrote the
+other's backup — the file that was supposed to be recoverable gone. The probe and the rename are one
+critical section, and the loop that numbers slots retries with the truth the move returned.
+
+### A sentence's full stop is not part of the key (`#1787`)
+
+The redactor's exemption for a dotted reference — `crates.foo.bar` is code, not a secret — read the
+trailing `.` of an English sentence as another segment, so `password = hunter2.` was not redacted
+when the key happened to look like a path. A key's full stop is now stripped before the exemption is
+asked, and the value is redacted either way.
 
 ### A navigation is vetted before the transport opens (`#1753`)
 
@@ -28,6 +52,8 @@ The `Gate`, `Models` and `NewSession` cards acted before the message was rewritt
 
 A slash command was marked done when the table answered it, before the answer was sent, so a reply the Bot API refused still left 🔥 on a message nobody answered — and nothing painted a failure at all. The mark is now painted after delivery: done when the answer reached the chat, failed when it reached none of its destinations.
 
+=======
+>>>>>>> origin/main
 ## [0.35.11] — 2026-12-14
 
 Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.

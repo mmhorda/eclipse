@@ -74,15 +74,15 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.35.11 is released**, and it is sixteen of the open `audit` findings — the small, localised ones
-the 0.35.2 delta sweep filed: a guard that named the signal instead of the cancellation, a redactor
-that missed a clause, a docs walk with no bound, a ledger that recorded a deletion it never made.
-Every fix carries a test that failed before it. Seven findings remain open, and they are the ones
-that need a design rather than a repair: `#1753` (browser egress vetting), `#1770` (card side effects
-before the edit), `#1772` (gate expiry across a restart), `#1773` (the finish mark before delivery),
-`#1784` (a trash-slot race), `#1787` (a redaction exemption) and `#1800` (a formatter process group).
-This file does not duplicate the issue text; the roadmap list under
-[Later](#later--asked-for-not-scheduled) is empty.
+**0.35.12 is released**, and it closes the `0.35.2` delta sweep: the last seven findings of
+`audit-0350`, each a defect with a test that failed before the fix — a Telegram card whose side
+effects ran before its answer was on screen (`#1770`), the expiry edit a cancelled gate left in
+flight (`#1772`), a command's finish mark painted before its reply was sent (`#1773`), a formatter
+that left its wrapper's children running (`#1800`), a trash slot two removals could choose at once
+(`#1784`), a redaction exemption a sentence's full stop could switch off (`#1787`), and a browser
+that was a second, ungated way out (`#1753`). The issue queue is empty; what is left is the roadmap
+list under [Later](#later--asked-for-not-scheduled) and the tails each milestone in
+[HISTORY.md](HISTORY.md) records.
 
 One of the seven needed a key rather than a repair. `#1753` (browser egress vetting): `netguard`
 refuses private ranges, so vetting `browser_navigate` like `fetch` would refuse the LAN dashboards
