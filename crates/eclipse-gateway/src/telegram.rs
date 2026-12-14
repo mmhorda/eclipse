@@ -152,11 +152,17 @@ impl TelegramAdapters {
             .collect()
     }
 
-    pub fn shutdown(mut self) {
+    /// Stop the lanes, then wait for the card edits a cancelled run left behind (`#1772`).
+    ///
+    /// The wait is the whole point of the `async`: a `/restart` or an `/upgrade` exits this process
+    /// seconds after the lanes stop, and a gate card whose expiry edit was still in flight stayed in
+    /// the chat with its buttons — which the *next* process then answers with "no longer live".
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        drain_gate_edits().await;
     }
 }
 
@@ -836,31 +842,29 @@ fn run_lane_thread(
                     // task and before the agent can see it. `/help` used to be a prompt — the
                     // model answered what it thought the word meant — and `/stop` could not stop
                     // the turn it was sent to stop.
-                    let outcome =
+                    // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
+                    // delivered, so the reactor comes back with the answer instead of being painted
+                    // here — a reply that never sent used to be marked 🔥 anyway.
+                    let (outcome, command) =
                         match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
                             // `#1487`: a command the table answered is a finished turn too.
-                            Some(answer) => {
-                                // `#1667`: the answer does not wait for a reaction. `set` holds
-                                // `shown` across the Bot API call, so a slow or throttled
-                                // `setMessageReaction` delayed every `/model`, `/help` and `/stop`
-                                // by up to `REACT_TIMEOUT` — `run_bot_turn` has painted its last
-                                // stage with `finish` since `#1505` for exactly this reason.
-                                reactor.finish(Stage::Done);
-                                Ok(answer)
-                            }
+                            Some(answer) => (Ok(answer), Some(reactor)),
                             // The turn paints its own outcome: it is the only frame that knows a
                             // `/stop` from a failure, and 💀 on a stopped turn would be a lie.
-                            None => run_bot_turn(
-                                turn_state,
-                                turn_bot.clone(),
-                                prompt,
-                                got.images,
-                                turn_lane,
-                                reactor,
-                                turn_rx,
-                            )
-                            .await
-                            .map(LaneAnswer::Text),
+                            None => (
+                                run_bot_turn(
+                                    turn_state,
+                                    turn_bot.clone(),
+                                    prompt,
+                                    got.images,
+                                    turn_lane,
+                                    reactor,
+                                    turn_rx,
+                                )
+                                .await
+                                .map(LaneAnswer::Text),
+                                None,
+                            ),
                         };
                     let answer = match outcome {
                         Ok(answer) => answer,
@@ -911,6 +915,11 @@ fn run_lane_thread(
                     }
                     let chunks = answer_messages(&answer);
                     if chunks.is_empty() {
+                        // Nothing to say is not delivered: a command whose answer was empty says
+                        // nothing was answered (`#1773`).
+                        if let Some(reactor) = command {
+                            reactor.finish(Stage::Failed);
+                        }
                         return;
                     }
                     // `#1095`: a picker takes the place of the picker before it. `/model` run
@@ -995,6 +1004,16 @@ fn run_lane_thread(
                                 record_error(&turn_status, clean, false);
                             }
                         }
+                    }
+                    // `#1773`: and only now the finish mark, on what actually happened. A command
+                    // whose reply reached the chat is done; one that failed everywhere it was sent
+                    // is failed, because the message is still sitting in the chat unanswered.
+                    if let Some(reactor) = command {
+                        reactor.finish(if drawn.is_some() {
+                            Stage::Done
+                        } else {
+                            Stage::Failed
+                        });
                     }
                     // The card is in the chat now, so the slot knows which message to redraw next
                     // time — and which to delete if it is closed (`#1095`).
@@ -3270,6 +3289,9 @@ struct Transport {
     api_base: String,
     token: String,
     timeout: Duration,
+    /// The message the press came from, so work deferred to `Pressed::after` can put its own outcome
+    /// on the card it belongs to (`#1770`). `None` when the update carried no message to rewrite.
+    message_id: Option<i64>,
 }
 
 /// What one press did: the sentence the client shows, and the card it rewrote.
@@ -3483,8 +3505,10 @@ async fn press(
         .await;
     }
     let bots = state.bots();
+    // Cloned, not borrowed: the work a press defers runs after the card is edited, which is after
+    // this function has returned (`#1770`).
     let agent = match bots.agent(&card.bot) {
-        Some(Ok(agent)) => agent,
+        Some(Ok(agent)) => std::sync::Arc::clone(agent),
         Some(Err(why)) => {
             // `#1205`: the card is live, so it is redrawn without buttons rather than left as a
             // picker that cannot act.
@@ -3545,16 +3569,24 @@ async fn press(
             let Some(i) = picked(done.len()) else {
                 return stale_press();
             };
-            if let Some(reply) = reply {
-                let _ = reply.send(i);
-            }
+            // `#1770`: the press *is* the answer to the run, and the run used to be answered before
+            // the card said so — a message Telegram refused to edit left the tool running while the
+            // chat still showed the buttons that asked. `deliver_press` runs this only once the card
+            // took the answer, so a failed edit leaves the run to its deadline instead.
+            let after: After = Box::new(move || {
+                Box::pin(async move {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(i);
+                    }
+                })
+            });
             // A gate card never takes a slot (the run that drew it is the one waiting), so this
             // only keeps a *press on it* from being the exception to the rule above (`#1523`).
             forget_card(&card.bot, chat, api_base, token);
             Pressed {
                 toast: String::new(),
                 redraw: Some((done[i].clone(), no_keyboard())),
-                after: None,
+                after: Some(after),
             }
         }
         CardKind::Routes { rows } => {
@@ -3562,7 +3594,7 @@ async fn press(
                 return stale_press();
             };
             let route = rows[i].id.clone();
-            match eclipse_web::verb::models_on(agent, Some(&route)).await {
+            match eclipse_web::verb::models_on(&agent, Some(&route)).await {
                 Ok(models) if models.is_empty() => settled(
                     &card.bot,
                     chat,
@@ -3658,17 +3690,41 @@ async fn press(
             // The card has been answered: the message becomes the answer and stops being a
             // picker (`#1127`).
             forget_card(&card.bot, chat, api_base, token);
-            match eclipse_web::verb::pick_model(agent, &model, route.as_deref()).await {
-                Ok(said) => Pressed {
-                    toast: "model switched".to_string(),
-                    redraw: Some((said, no_keyboard())),
-                    after: None,
-                },
-                Err(why) => Pressed {
-                    toast: why.clone(),
-                    redraw: Some((format!("could not switch: {why}"), no_keyboard())),
-                    after: None,
-                },
+            // `#1770`: the switch is the work, and it used to happen here — before `deliver_press`
+            // tried to edit the card. A message Telegram refused to edit then left the model
+            // changed under a picker that still offered the old one. The card draws the sentence the
+            // switch produces, and the switch itself waits for the card to take it; a switch that
+            // fails corrects the card it sits on.
+            let said = eclipse_web::verb::model_sentence(&model);
+            let spot = transport.as_ref().and_then(|t| t.message_id);
+            let after: After = Box::new(move || {
+                Box::pin(async move {
+                    if let Err(why) =
+                        eclipse_web::verb::pick_model(&agent, &model, route.as_deref()).await
+                    {
+                        let said = format!("could not switch: {why}");
+                        match (transport, spot) {
+                            (Some(t), Some(id)) => {
+                                let _ = edit_message_text(
+                                    &t.client,
+                                    &t.api_base,
+                                    &t.token,
+                                    chat,
+                                    id,
+                                    Reply::redraw(&said, &no_keyboard()),
+                                    t.timeout,
+                                )
+                                .await;
+                            }
+                            _ => eprintln!("[telegram] lane: {said}"),
+                        }
+                    }
+                })
+            });
+            Pressed {
+                toast: "model switched".to_string(),
+                redraw: Some((said, no_keyboard())),
+                after: Some(after),
             }
         }
         CardKind::NewSession { archive } => match picked(2) {
@@ -3686,27 +3742,6 @@ async fn press(
                     );
                     return settled(&card.bot, chat, api_base, token, said.clone(), said);
                 }
-                // `#1504`: the grants go only once the row really was filed. Taken first, a store
-                // error left the chat's standing approvals gone and the conversation they were
-                // given for still open and still answering.
-                if let Err(why) = state.store.set_archived(&archive, true) {
-                    let said = format!("could not start a new session: {why}");
-                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
-                }
-                forget_grants(&card.bot, chat);
-                // `#1494`: the row that was filed is the row this chat was pointed at, so the
-                // pointer goes with it — a pointer at a filed conversation is not followed, and
-                // leaving it behind would say "this chat is on X" about a transcript it left.
-                if state
-                    .store
-                    .lane_pointer(&card.bot, chat)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(archive.as_str())
-                {
-                    let _ = state.store.drop_lane_pointer(&card.bot, chat);
-                }
                 // The message the question left becomes the read-out (`#1463`), and it becomes a
                 // message again: a read-out has nothing to press, so it carries no card and no
                 // keyboard (`#1480`). The slot goes with the card — nothing here can be answered,
@@ -3717,10 +3752,56 @@ async fn press(
                         Ok(text) => ("new session".to_string(), text),
                         Err(why) => (why.clone(), why),
                     };
+                // `#1770`, `#1504`: filing the row is the work, and it used to run before the card
+                // took the answer — a message Telegram refused to edit left the session filed and
+                // the chat still asking whether to file it. The grants go only once the row really
+                // was filed; a store error corrects the read-out on the card it sits on, because the
+                // card has already said the row is filed and that is the sentence that has to be
+                // true.
+                let st = state.clone();
+                let bot = card.bot.clone();
+                let filed = archive.clone();
+                let spot = transport.as_ref().and_then(|t| t.message_id);
+                let after: After = Box::new(move || {
+                    Box::pin(async move {
+                        match st.store.set_archived(&filed, true) {
+                            Ok(()) => {
+                                forget_grants(&bot, chat);
+                                // `#1494`: the row that was filed is the row this chat was pointed
+                                // at, so the pointer goes with it — a pointer at a filed
+                                // conversation is not followed, and leaving it behind would say
+                                // "this chat is on X" about a transcript it left.
+                                if st.store.lane_pointer(&bot, chat).ok().flatten().as_deref()
+                                    == Some(filed.as_str())
+                                {
+                                    let _ = st.store.drop_lane_pointer(&bot, chat);
+                                }
+                            }
+                            Err(why) => {
+                                let said = format!("could not start a new session: {why}");
+                                match (transport, spot) {
+                                    (Some(t), Some(id)) => {
+                                        let _ = edit_message_text(
+                                            &t.client,
+                                            &t.api_base,
+                                            &t.token,
+                                            chat,
+                                            id,
+                                            Reply::redraw(&said, &no_keyboard()),
+                                            t.timeout,
+                                        )
+                                        .await;
+                                    }
+                                    _ => eprintln!("[telegram] lane: {said}"),
+                                }
+                            }
+                        }
+                    })
+                });
                 Pressed {
                     toast,
                     redraw: Some((text, no_keyboard())),
-                    after: None,
+                    after: Some(after),
                 }
             }
             Some(1) => {
@@ -3777,6 +3858,7 @@ async fn serve_press(
         api_base: api_base.clone(),
         token: token.clone(),
         timeout,
+        message_id: query.message.as_ref().map(|message| message.message_id),
     };
     // `#1127`: a slot is a conversation, so a press has to name the one its message is in — a
     // press never carries a chat of its own.
@@ -5598,7 +5680,10 @@ impl Drop for PendingGate {
         };
         let lane = self.lane.clone();
         let expired = self.expired.clone();
-        handle.spawn(async move {
+        // `#1772`: tracked, not fired and forgotten. `Handle::spawn` gives back the join handle, and
+        // the lane's shutdown waits on it — a process that exits with this edit in flight leaves the
+        // card on screen with live buttons that the next process answers as stale.
+        let edit = handle.spawn(async move {
             let _ = edit_message_text(
                 &lane.client,
                 &lane.api_base,
@@ -5610,6 +5695,32 @@ impl Drop for PendingGate {
             )
             .await;
         });
+        let mut edits = gate_edits().lock().unwrap_or_else(|e| e.into_inner());
+        edits.retain(|edit| !edit.is_finished());
+        edits.push(edit);
+    }
+}
+
+/// The gate-card edits a dropped run still owes the chat (`#1772`).
+///
+/// `PendingGate::drop` cannot await — it runs on whatever task dropped the gate, and often on the
+/// way out of the process. The join handles are kept here so the lane's shutdown can wait for them
+/// before the binary swaps itself; finished ones are pruned as the next is filed, so a long-lived
+/// gateway does not collect them.
+fn gate_edits() -> &'static std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
+    static EDITS: std::sync::OnceLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        std::sync::OnceLock::new();
+    EDITS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Wait for every card edit a cancelled run started (`#1772`), two seconds each.
+async fn drain_gate_edits() {
+    let waiting: Vec<tokio::task::JoinHandle<()>> = {
+        let mut edits = gate_edits().lock().unwrap_or_else(|e| e.into_inner());
+        edits.drain(..).collect()
+    };
+    for edit in waiting {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), edit).await;
     }
 }
 
@@ -6235,6 +6346,11 @@ mod tests {
                             let ok = r#"{"ok":true,"result":{"message_id":99}}"#.to_string();
                             match serde_json::from_str::<serde_json::Value>(raw_body) {
                                 Ok(v) => {
+                                    let turned_down = refused
+                                        .lock()
+                                        .unwrap()
+                                        .iter()
+                                        .any(|m| m == "sendMessage");
                                     let parse_mode = v["parse_mode"].as_str().map(str::to_string);
                                     let markup =
                                         v.get("reply_markup").filter(|m| !m.is_null()).cloned();
@@ -6250,6 +6366,14 @@ mod tests {
                                                 "{{\"ok\":false,\"description\":\"Bad Request: \
                                                  message is too long ({units})\"}}"
                                             ),
+                                        )
+                                    } else if turned_down {
+                                        // `#1773`: a message this bot may not send to this chat —
+                                        // the chat is gone, the bot was removed.
+                                        (
+                                            "400 Bad Request",
+                                            r#"{"ok":false,"description":"Bad Request: chat not found"}"#
+                                                .to_string(),
                                         )
                                     } else if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst)
                                     {
@@ -6636,6 +6760,192 @@ mod tests {
         ))
     }
 
+    /// A press as the chat sees it (`#1770`): `deliver_press` edits the card first and runs the
+    /// deferred work only when that edit succeeded, so a test that asserts what a press *did* has to
+    /// run it the same way. A test that asserts what a press *would* do can read `after` itself.
+    async fn delivered(pressed: Pressed) -> Pressed {
+        let Pressed {
+            toast,
+            redraw,
+            after,
+        } = pressed;
+        if let Some(after) = after {
+            after().await;
+        }
+        Pressed {
+            toast,
+            redraw,
+            after: None,
+        }
+    }
+
+    /// `#1770`: the press *is* the answer, and a card Telegram would not rewrite must not answer a
+    /// run on the person's behalf — the tool then runs with nothing on screen saying they agreed.
+    #[tokio::test]
+    async fn a_gate_press_whose_card_would_not_take_the_answer_leaves_the_run_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_at(&sent[0], 0).expect("an Allow button");
+        let query: CallbackQuery = serde_json::from_value(serde_json::json!({
+            "id": "press-1770",
+            "data": data,
+            "message": { "message_id": 5, "chat": { "id": 42, "type": "private" } },
+        }))
+        .expect("a callback query");
+
+        // The card is gone, or too old, or this bot may not edit it: the answer never lands.
+        tg.refuse_method("editMessageText");
+        let pressed = press(st, None, 42, &tg.base_url, &data).await;
+        deliver_press(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            Duration::from_secs(2),
+            "nox",
+            &query,
+            pressed,
+        )
+        .await;
+
+        // And so the run is not answered at all: it waits out its deadline and denies.
+        let answered = asked.await.unwrap();
+        assert!(
+            matches!(answered.decision, Decision::Deny(_)),
+            "a press on a card that was never rewritten answered the run: {:?}",
+            answered.decision
+        );
+    }
+
+    /// `#1770`: the switch is the work, not the sentence. A press draws the sentence the switch will
+    /// produce and leaves the agent alone until the card has taken the answer.
+    #[tokio::test]
+    async fn a_model_press_switches_only_after_the_card_took_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        remember(
+            "tok-model-1770",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Models {
+                    route: None,
+                    options: vec!["small".into(), "big".into()],
+                    back: false,
+                    routes: Vec::new(),
+                },
+            },
+        );
+        // The lane's own agent, which is the one a press on its card acts on (`#1494`).
+        let model = |st: &Shared| {
+            st.bots()
+                .agent("nox")
+                .and_then(|agent| agent.as_ref().ok())
+                .and_then(|agent| agent.model())
+        };
+        let before = model(&st);
+
+        let pressed = press(st.clone(), None, 42, &tg.base_url, "tok-model-1770:1").await;
+        let (text, _) = pressed.redraw.clone().expect("the card answers in place");
+        assert!(
+            text.contains("big"),
+            "the card names the model it is about to use: {text}"
+        );
+        assert_eq!(
+            model(&st),
+            before,
+            "the model changed before the card said so"
+        );
+
+        delivered(pressed).await;
+        assert_eq!(
+            model(&st).as_deref(),
+            Some("big"),
+            "the switch the card promised did not happen"
+        );
+    }
+
+    /// `#1773`: a command whose answer never reached the chat was marked 🔥, because the finish was
+    /// painted before the send. The mark now waits for the answer and says what happened to it.
+    #[tokio::test]
+    async fn a_command_whose_answer_never_sent_is_marked_failed_not_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 411,
+            "message": {
+                "message_id": 21,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "/help"
+            }
+        }])])
+        .await;
+        // The command runs; every answer it sends is refused, so the chat hears nothing.
+        tg.refuse_method("sendMessage");
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+                reactions: Default::default(),
+            }],
+            fast_timings(),
+        );
+        let marks = wait_for_marks(&tg, 2).await;
+        adapters.shutdown().await;
+
+        let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
+        assert_eq!(
+            glyphs,
+            vec![REACT_ACCEPTED, REACT_FAILED],
+            "a command whose answer never sent was marked done: {marks:?}"
+        );
+    }
+
+    /// `#1772`: the expiry rewrite a dropped run owes the chat is tracked, and the lane's shutdown
+    /// waits for it — a `/restart` that exits first leaves the card live for the next process.
+    #[tokio::test]
+    async fn a_dropped_gate_card_edit_is_waited_for_by_the_shutdown() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        drop(PendingGate {
+            token: "tok-1772".into(),
+            message_id: Some(5),
+            lane: gate.lane.clone(),
+            expired: "⌛ this question expired".into(),
+            settled: false,
+        });
+        assert_eq!(
+            gate_edits().lock().unwrap().len(),
+            1,
+            "the expiry edit was fired and forgotten"
+        );
+        drain_gate_edits().await;
+        assert!(
+            gate_edits().lock().unwrap().is_empty(),
+            "the shutdown did not drain the edit"
+        );
+        let edited = tg.edited.lock().unwrap().clone();
+        assert_eq!(edited.len(), 1, "the card was never rewritten: {edited:?}");
+        assert!(
+            edited[0].1.contains("expired"),
+            "the card does not say why it stopped asking: {edited:?}"
+        );
+    }
+
     /// One stubbed update carrying a text message, optionally in a forum topic.
     fn update_text(id: i64, text: &str, thread: Option<i64>) -> serde_json::Value {
         let mut message = serde_json::json!({
@@ -6772,7 +7082,7 @@ mod tests {
             fast_timings(),
         );
         wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let marks = wait_for_marks(&tg, 2).await;
         let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
@@ -6820,7 +7130,7 @@ mod tests {
             fast_timings(),
         );
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(!sent.is_empty(), "the switch off must not cost the answer");
         assert!(
@@ -6927,7 +7237,7 @@ mod tests {
         );
         // Let the mark finish so the stub is not left holding a request open.
         held.add_permits(1);
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let marks = wait_for_marks(&tg, 2).await;
         assert_eq!(
@@ -6965,7 +7275,7 @@ mod tests {
         );
         // Let the mark finish so the stub is not left holding a request open.
         held.add_permits(1);
-        adapters.shutdown();
+        adapters.shutdown().await;
     }
 
     /// `#1487`: the block is what watches the run's events, so it is what turns ⚡ into 🧠 — a
@@ -7044,7 +7354,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 5).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -7120,7 +7430,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 2).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -7153,7 +7463,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["status"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 0, "`/status` is a command");
         assert!(
@@ -7189,7 +7499,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(
             sent[0].text.starts_with("🆕 Start a new session?"),
@@ -7203,7 +7513,7 @@ mod tests {
         );
 
         let start = button_in(&sent[0], 0, 0).expect("the confirm button");
-        let pressed = press(st.clone(), None, 42, &tg.base_url, &start).await;
+        let pressed = delivered(press(st.clone(), None, 42, &tg.base_url, &start).await).await;
         assert_eq!(pressed.toast, "new session");
         let after = st.store.bot_session("nox").unwrap();
         assert_ne!(
@@ -7308,7 +7618,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(sent.len(), 1, "one card: {sent:?}");
         let markup = button_at(&sent[0], 0).expect("a button for the first model");
@@ -7460,7 +7770,7 @@ mod tests {
             }
         })
         .await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert!(
             gone.is_ok(),
             "a card that was never sent kept its token live: {:?}",
@@ -7538,7 +7848,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(tg.sent.lock().unwrap().len(), 1, "one card, not two");
         let edited = tg.edited.lock().unwrap().clone();
@@ -7562,6 +7872,7 @@ mod tests {
             api_base: tg.base_url.clone(),
             token: "111:test-secret".into(),
             timeout: Duration::from_secs(2),
+            message_id: Some(5),
         };
         let conv = &tg.base_url;
         let pressed = press(st.clone(), Some(transport), 42, conv, &close).await;
@@ -7579,7 +7890,7 @@ mod tests {
         // one — which is what the person saw as "no card at all".
         tg.push(serde_json::json!([update_text(391, "/model", None)]));
         let after = wait_for_sends(&tg, 2).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert_eq!(after.len(), 2, "a second, fresh card: {after:?}");
         assert!(
             tg.edited.lock().unwrap().is_empty(),
@@ -7642,6 +7953,7 @@ mod tests {
             api_base: tg.base_url.clone(),
             token: "111:test-secret".into(),
             timeout: Duration::from_secs(2),
+            message_id: Some(5),
         };
         let closed = press(
             st.clone(),
@@ -7848,7 +8160,7 @@ mod tests {
         }]));
 
         let edits = wait_for_edits(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(
             tg.answered
@@ -7969,7 +8281,7 @@ mod tests {
         // be joined while this runtime — which serves the stub — is blocked in the join.
         held.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert!(
             asked,
             "the poll loop never asked past the photo while it downloaded; offsets {while_downloading:?}"
@@ -8192,7 +8504,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let published = tg.published.lock().unwrap().clone();
         assert!(published.contains(&"help".to_string()), "{published:?}");
@@ -8233,7 +8545,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 0, "an edit is not a turn");
         assert!(
@@ -8304,7 +8616,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 0).expect("an Allow button");
-        let pressed = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        let pressed = delivered(press(st.clone(), None, 42, &tg.base_url, &data).await).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
             "✅ allowed — running it"
@@ -8409,7 +8721,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
-        let _ = press(st.clone(), None, 43, &tg.base_url, &data).await;
+        let _ = delivered(press(st.clone(), None, 43, &tg.base_url, &data).await).await;
         assert!(matches!(asked.await.unwrap(), Decision::Allow));
 
         // The same tool, the same session: no card, still a yes.
@@ -8477,7 +8789,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
-        let _ = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        let _ = delivered(press(st.clone(), None, 42, &tg.base_url, &data).await).await;
         assert!(matches!(asked.await.unwrap(), Decision::Allow));
 
         // The same conversation does not ask again: that is what the button offered.
@@ -8535,7 +8847,7 @@ mod tests {
             .unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 3).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(
             sent.iter()
@@ -8581,7 +8893,7 @@ mod tests {
         st.store.append(mine, &Message::user("mine")).unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 3).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(
             sent.iter()
@@ -9072,7 +9384,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 1).expect("a button for sqlite");
-        let _ = press(st, None, 42, &tg.base_url, &data).await;
+        let _ = delivered(press(st, None, 42, &tg.base_url, &data).await).await;
 
         match waiting.await.unwrap() {
             eclipse_core::question::Answer::Answered(words) => {
@@ -9136,7 +9448,7 @@ mod tests {
         // The delete lands either way before the join, for the reason `#1138`'s test records.
         held.add_permits(1);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert!(
             acknowledged,
             "the press was acknowledged only after the delete it started"
@@ -9224,7 +9536,7 @@ mod tests {
 
         // And it is still a question: the button allows the call.
         let data = button_at(&sent[0], 0).expect("an Allow button");
-        let pressed = press(st, None, 42, &tg.base_url, &data).await;
+        let pressed = delivered(press(st, None, 42, &tg.base_url, &data).await).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
             "✅ allowed — running it"
@@ -9263,7 +9575,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(
             tg.answered.lock().unwrap().clone(),
@@ -9294,7 +9606,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(sent[0].thread, Some(77));
         assert_eq!(sent[0].parse_mode.as_deref(), Some("Markdown"));
@@ -9431,7 +9743,7 @@ mod tests {
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 2).await;
         let edited = tg.edited.lock().unwrap().clone();
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let texts: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts.len(), 2, "a block and an answer: {texts:?}");
@@ -9496,7 +9808,7 @@ mod tests {
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 2).await;
         let block = latest_block(&tg, &sent);
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(
             sent.len(),
@@ -9532,7 +9844,7 @@ mod tests {
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 2).await;
         let block = latest_block(&tg, &sent);
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert!(
             block.contains('✖') && block.contains("the probe refused"),
@@ -9558,7 +9870,7 @@ mod tests {
 
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 1).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(sent.len(), 1, "the refused attempt is not a delivery");
         assert_eq!(
@@ -9739,7 +10051,7 @@ allowed_chats = []
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -9800,7 +10112,7 @@ allowed_chats = []
         // `#1176`: two replies, waited for as events. Polling the count inside a window is what
         // made this one fail one run in three under the full suite.
         let sent = wait_for_sends(&tg, 2).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         assert_eq!(sent.len(), 2);
         assert!(
@@ -9907,7 +10219,7 @@ allowed_chats = []
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let sent = tg.sent.lock().unwrap().clone();
         // `#1138`: the two turns are spawned together and fetch their own attachments, so the
@@ -10058,7 +10370,7 @@ allowed_chats = []
         // `#1176`: the three addressed replies, waited for as events. The helper's settle window
         // is the confirmation that the unaddressed update drew no stray reply.
         let sent = wait_for_sends(&tg, 3).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert_eq!(
             sent.len(),
             3,
@@ -10243,7 +10555,7 @@ allowed_chats = []
 
         // Shutdown finishes promptly even while a second hanging poll may be in flight.
         let stop_start = tokio::time::Instant::now();
-        adapters.shutdown();
+        adapters.shutdown().await;
         assert!(
             stop_start.elapsed() < Duration::from_secs(2),
             "shutdown stalled on wedged poll: {:?}",
@@ -10302,7 +10614,7 @@ allowed_chats = []
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        adapters.shutdown();
+        adapters.shutdown().await;
         server.abort();
     }
 
@@ -11085,7 +11397,7 @@ allowed_chats = []
 
         tg.push(serde_json::json!([update_text(701, "/new", None)]));
         let sent = wait_for_sends(&tg, 2).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
 
         let card = sent.last().expect("the answer to `/new`");
         assert!(
@@ -11160,11 +11472,11 @@ allowed_chats = []
 
         tg.push(serde_json::json!([update_text(711, "/new", None)]));
         let sent = wait_for_sends(&tg, 2).await;
-        adapters.shutdown();
+        adapters.shutdown().await;
         let card = sent.last().expect("the answer to `/new`");
         let start = button_in(card, 0, 0).expect("the confirm button");
 
-        let pressed = press(st.clone(), None, 42, &tg.base_url, &start).await;
+        let pressed = delivered(press(st.clone(), None, 42, &tg.base_url, &start).await).await;
         assert_eq!(pressed.toast, "new session");
         let (text, markup) = pressed.redraw.expect("the card answers in place");
         assert!(

@@ -3248,6 +3248,10 @@ would answer them, and that fact decides their whole shape. Four pieces, each wi
     token first, so the request that asks can never act and a card cannot be pressed twice.
   - *Telegram*: the card is `CardKind::Maintenance`, the press is the consent, and the queue rides
     `Pressed::after` — a future `serve_press` awaits *after* `editMessageText`, never before it.
+    This is not the maintenance card's own rule but the lane's (`#1770`): every card's side effect
+    — a gate's answer, a model switch, a filing — is `after` work, and `deliver_press` runs it only
+    when the message took the sentence reporting it. A card is a claim about what happened, and a
+    claim that outlives the thing it describes is worse than no card: it invites a second press.
   - *Terminals*: the typed line is the consent and the process doing the asking is not the one being
     replaced, so the answer cannot be lost; the TUI hands both verbs to `spawn_report` (a
     `systemd-run` fork, or `upgrade --check` over the network) rather than blocking the loop.

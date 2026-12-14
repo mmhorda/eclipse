@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A press is the answer only once the card says so (`#1770`)
+
+The `Gate`, `Models` and `NewSession` cards acted before the message was rewritten: the run was
+answered, the model switched, the conversation filed — and only then did `editMessageText` try to
+turn the buttons into the sentence reporting it. When Telegram refused that edit (a message too old
+to edit, a bot removed from the group, a chat that was deleted) the side effect stayed and the
+sentence did not: a tool ran under a card still asking whether to allow it, and a picker still
+offered the model it had already replaced. Every one of them now rides `Pressed::after`, which
+`deliver_press` awaits only after the edit succeeds; a switch or a filing that fails corrects the
+card it sits on, because the card has already promised it.
+
+### The lane's shutdown waits for the card it cancelled (`#1772`)
+
+`PendingGate::drop` rewrote the expired card on a spawned task nobody held, so `/restart` and
+`/upgrade` could exit with that `editMessageText` in flight and leave a live gate card in the chat
+for the next process to answer as stale. The join handles are filed in a small registry and
+`TelegramAdapters::shutdown` is now async: it drains them, two seconds each, before the binary
+replaces itself.
+
+### A command's mark describes the answer it sent (`#1773`)
+
+A slash command was marked done when the table answered it, before the answer was sent, so a reply
+the Bot API refused still left 🔥 on a message nobody answered — and nothing painted a failure at
+all. The mark is now painted after delivery: done when the answer reached the chat, failed when it
+reached none of its destinations.
+
 ## [0.35.11] — 2026-12-14
 
 Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.

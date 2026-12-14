@@ -171,9 +171,16 @@ pub async fn pick_model(
     agent
         .set_model(Some(model.to_string()))
         .map_err(|e| e.to_string())?;
-    Ok(format!(
-        "model: {model} — the next turn uses it; config.toml is not touched"
-    ))
+    Ok(model_sentence(model))
+}
+
+/// What the chat says when a model is picked (`#1770`).
+///
+/// The sentence is here, not at the call site, because a card has to draw it *before* the switch
+/// happens: the switch is deferred until the card has taken the answer, and a second copy of this
+/// text in the lane is a second copy that drifts.
+pub fn model_sentence(model: &str) -> String {
+    format!("model: {model} — the next turn uses it; config.toml is not touched")
 }
 
 /// The agent a command acts on: the front's own (`#1494`).
