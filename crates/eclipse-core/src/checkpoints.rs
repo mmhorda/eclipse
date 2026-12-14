@@ -1011,19 +1011,18 @@ impl Checkpoints {
         let mut failure: Option<String> = None;
         for rel in &remove {
             let path = dir.join(rel);
-            // A directory is not something the agent created as a file; leave it and say nothing.
-            if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    // Gone already is what the caller asked for.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        failure = Some(format!("{}: {e}", path.display()));
-                        break;
-                    }
+            // `#1793`: only a path this loop took off the disk is a deletion. A path that is now a
+            // directory (a gitlink checked out as one), or one that cannot be stat-ed at all, was
+            // skipped — and the ledger used to drop it anyway, so the next safe restore read a
+            // tree the ledger no longer described.
+            match removal_outcome(&path) {
+                Removal::Done => deleted.push(rel.clone()),
+                Removal::Skipped => {}
+                Removal::Failed(why) => {
+                    failure = Some(format!("{}: {why}", path.display()));
+                    break;
                 }
             }
-            deleted.push(rel.clone());
         }
         // What is on disk now came from the snapshot, so the ledger has to say so: a second safe
         // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
@@ -2216,6 +2215,33 @@ pub fn after_call(cp: &Checkpoints, name: &str, args: &Value, failed: bool) {
         cp.workspace.join(path)
     };
     cp.record_agent_write(&abs);
+}
+
+/// What became of one path a rollback meant to delete (`#1793`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Removal {
+    /// It was a file and is not now — a deletion the ledger records.
+    Done,
+    /// It is a directory, so this rollback did not create or remove it: nothing to record.
+    Skipped,
+    /// It could not be read or unlinked: a failure to report rather than a deletion to record.
+    Failed(String),
+}
+
+/// Take one path off the tree, or say why not (`#1793`).
+fn removal_outcome(path: &Path) -> Removal {
+    match fs::symlink_metadata(path) {
+        // A directory is not something the agent created as a file; leave it and say nothing.
+        Ok(meta) if meta.is_dir() => Removal::Skipped,
+        Ok(_) => match fs::remove_file(path) {
+            Ok(()) => Removal::Done,
+            // Gone already is what the caller asked for.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Removal::Done,
+            Err(e) => Removal::Failed(e.to_string()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Removal::Done,
+        Err(e) => Removal::Failed(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -3525,6 +3551,30 @@ mod tests {
             !cp.load_ledger(dir).contains_key("b.txt"),
             "a file the rollback deleted is not one the ledger still holds: {:?}",
             cp.load_ledger(dir)
+        );
+    }
+
+    /// `#1793`: a path the rollback skipped — one that is now a directory — was never deleted, so
+    /// the ledger must keep its entry. The decision is what the loop records; this pins it.
+    #[test]
+    fn a_directory_is_skipped_rather_than_recorded_as_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let replaced = dir.path().join("now-a-dir");
+        fs::create_dir(&replaced).unwrap();
+        assert_eq!(
+            removal_outcome(&replaced),
+            Removal::Skipped,
+            "a directory is not a deletion"
+        );
+
+        let file = dir.path().join("gone.txt");
+        fs::write(&file, "x\n").unwrap();
+        assert_eq!(removal_outcome(&file), Removal::Done);
+        assert!(!file.exists());
+        assert_eq!(
+            removal_outcome(&file),
+            Removal::Done,
+            "gone already is what the caller asked for"
         );
     }
 }
