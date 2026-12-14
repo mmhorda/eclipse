@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+Two test-harness races that reddened unrelated pull requests, both fixed in the code rather than
+retried in CI. The gate-card edit registry is now scoped to the runtime that filed each edit, so a
+shutdown waits for its own and leaves a neighbour's alone — a process hosting two runtimes (one per
+`#[tokio::test]`, in parallel) previously shared one list, and `a_dropped_gate_card_edit_is_waited_for_by_the_shutdown`
+failed on a loaded runner with nothing wrong. And a test that proves a turn was filed now waits for
+the row instead of the reply: the send lands first, so reading the store straight after it was a race
+that `a_resumed_conversation_takes_the_next_message` lost on CI. Twelve saturated runs of the module
+are green, and the new `a_drain_takes_only_the_edits_this_runtime_filed` goes red against an
+unscoped drain.
+
 ## [0.35.17] — 2026-12-14
 
 The music lane (`#1852`): `generate_music` writes and renders a full song — vocals and
