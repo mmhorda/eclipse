@@ -260,6 +260,13 @@ const NOT_SETTINGS: &[&str] = &[
     // `#1703`: `[[lsp.server]]` is an array of tables that ships empty, so the by-value test above
     // cannot tell it from a list of scalars. It is a structure, and the catalogue says so.
     "lsp.server",
+    // `#1854`: `[generation.image]` and `[generation.gpu]` are tables *of settings* — the walk
+    // descends one level and each scalar inside them is a row. The table itself is the structure
+    // this list names, exactly as `provider.route` is.
+    "generation.image",
+    "generation.gpu",
+    "generation.video",
+    "generation.music",
 ];
 
 /// A key that is absent by default but still has an answer this build stands behind.
@@ -279,9 +286,14 @@ fn absent_default(section: &str, key: &str) -> Option<toml::Value> {
 }
 
 /// A TOML value as one line: strings quoted and escaped, everything else as TOML writes it.
+///
+/// `toml`'s own `Display` writes a string that holds a newline as a `"""` block, and a block is not
+/// line-parseable — this file's own readers (`place_line`, `toml_value`, `shape_keys`) treat a
+/// `[Chorus]` line as a table header. `toml_string` is the one escaped spelling, so every writer
+/// goes through it.
 fn render(value: &toml::Value) -> String {
     match value {
-        toml::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+        toml::Value::String(s) => super::toml_string(s),
         other => other.to_string(),
     }
 }
@@ -302,6 +314,43 @@ impl Config {
         for (section, table) in defaults.as_table().into_iter().flatten() {
             let loaded = current.get(section).and_then(toml::Value::as_table);
             for (key, default) in table.as_table().into_iter().flatten() {
+                if let Some(sub) = default.as_table() {
+                    // `#1854`: one level down, deliberately. `[generation.image]` and
+                    // `[generation.gpu]` are tables *of settings*, not structures: their scalars
+                    // are what a person edits, so they get a row each (`generation.image.model`).
+                    // The table itself is what `NOT_SETTINGS` names, and anything two levels down
+                    // (a bucket map, a hook's options) stays out.
+                    if matches!((section.as_str(), key.as_str()), ("lsp", "server")) {
+                        continue;
+                    }
+                    let loaded_sub = loaded
+                        .and_then(|t| t.get(key))
+                        .and_then(toml::Value::as_table);
+                    for (sub_key, sub_default) in sub {
+                        if matches!(sub_default, toml::Value::Table(_)) {
+                            continue;
+                        }
+                        if sub_default
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(toml::Value::is_table))
+                        {
+                            continue;
+                        }
+                        let value = loaded_sub.and_then(|t| t.get(sub_key)).cloned();
+                        out.push(Setting {
+                            section: format!("{section}.{key}"),
+                            key: sub_key.clone(),
+                            kind: Kind::of(sub_default),
+                            default: Some(sub_default.clone()),
+                            value,
+                            secret: is_secret_key(sub_key),
+                            applies: applies_to(section),
+                            about: "",
+                            choices: &[],
+                        });
+                    }
+                    continue;
+                }
                 if matches!(default, toml::Value::Table(_)) {
                     continue;
                 }
@@ -539,6 +588,17 @@ pub fn set_in_text(
             )
         })?;
     }
+    // `[generation]` and its lane tables are checked at load too — a `max_bytes` of zero, a clip
+    // longer than the model renders, an `H major` key. Without this arm `config set` wrote a file
+    // that every later `Config::load` refused.
+    if setting.section == "generation" || setting.section.starts_with("generation.") {
+        checked.generation.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -743,6 +803,55 @@ pub fn about(path: &str) -> &'static str {
         ("audio.speak", "Route for text-to-speech (`/audio/speech`); empty = off; unknown route refused at load"),
         ("audio.allow_cloud", "Let audio leave this machine to a route that is not local; off by default"),
         ("audio.max_seconds", "Max duration in seconds of one audio file accepted for transcription (minimum 1; 0 refused)"),
+        // [generation]
+        (
+            "generation.comfyui",
+            "Route whose base_url is the ComfyUI root (not an OpenAI /v1 base); empty = no generation, unknown route refused at load",
+        ),
+        ("generation.allow_cloud", "Let a render leave this machine to a route that is not local; off by default"),
+        ("generation.max_bytes", "Byte ceiling on one generated artifact, host copy and download alike; 0 is refused while the route is set"),
+        ("generation.template_dir", "Directory holding the workflow templates (<lane>/<model>.json); empty = <config dir>/generation-templates"),
+        ("generation.output_dir", "Host path of ComfyUI's output directory when it is a bind mount; empty = always fetch through /view"),
+        ("generation.image.model", "Template stem under <template_dir>/image that defines the graph; a new model is a new file"),
+        ("generation.image.steps", "Sampler steps handed to the template's sampler node"),
+        ("generation.image.cfg_scale", "Classifier-free guidance scale handed to the template's sampler node"),
+        ("generation.image.sampler", "Sampler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.image.scheduler", "Scheduler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.image.upscale", "Run the template's upscale tail; false ships the native bucket"),
+        ("generation.image.upscale_model", "Upscale model file, resolved by ComfyUI itself"),
+        ("generation.image.unet", "Diffusion model file, by name"),
+        ("generation.image.clip", "Text encoder file, by name"),
+        ("generation.image.vae", "VAE file, by name"),
+        ("generation.gpu.pre_render", "argv run before a render, without a shell; empty = no eviction, so a shared card is never freed"),
+        ("generation.gpu.post_render", "argv run after a render, without a shell; a failure warns but never loses the render"),
+        ("generation.gpu.timeout_secs", "Deadline for one hook command in seconds; the hook's process group is killed after it (0 refused)"),
+        ("generation.video.enabled", "Register `generate_video`. Off by default: a clip can hold the render cards for the better part of an hour"),
+        ("generation.video.model", "Template stem under <template_dir>/video/ for a plain T2V clip; `-i2v` and `-firstlast` variants are picked by the arguments"),
+        ("generation.video.duration", "Clip length in seconds, 1..15 — the model's own range; a longer piece is several clips"),
+        ("generation.video.fps", "Frames per second of the delivered clip"),
+        ("generation.video.width", "Final width; the two-pass template samples at half of it and reconstructs the rest"),
+        ("generation.video.height", "Final height; the two-pass template samples at half of it"),
+        ("generation.video.timeout_secs", "Deadline for one clip in seconds; the measured worst case on this box is 5400, not the image lane's 900"),
+        ("generation.video.unet_fl2v", "Diffusion model for plain T2V / I2V / first+last (the fl2va checkpoint), by name"),
+        ("generation.video.unet_ref2v", "Diffusion model for reference-to-video (the ref2va checkpoint), by name"),
+        ("generation.video.clip", "Text encoder for the video lane, by name"),
+        ("generation.video.vae_video", "Video VAE, by name"),
+        ("generation.video.vae_audio", "Audio VAE: H3 is joint audio+video, so both decoders must be declared"),
+        ("generation.music.enabled", "Register `generate_music`. Off by default: a song is 5-15 minutes of a shared render card"),
+        ("generation.music.model", "Template stem under <template_dir>/music/; a new music model is a new file plus this key"),
+        ("generation.music.bpm", "Advisory tempo written into the style tags, 30..300; the model drifts a few BPM up regardless"),
+        ("generation.music.key", "Musical key written into the style tags: `E major`, `C# minor`"),
+        ("generation.music.language", "Lyrics language code, rendered as the first style tag (YuE 2 has no language input)"),
+        ("generation.music.duration_cap_s", "Ceiling on one song's length in seconds, at most 300; a CAP, so a song may finish earlier"),
+        ("generation.music.steps", "Sampler steps, 4..64; the measured-good value for this checkpoint is 32"),
+        ("generation.music.sampler", "Sampler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.music.scheduler", "Scheduler name, passed to ComfyUI as-is; must be one the server offers"),
+        ("generation.music.quality", "Quality for the mp3/opus savers (V0/128k/320k, 64k..320k); FLAC ignores it"),
+        ("generation.music.format", "Which saver the template uses: flac, mp3 or opus"),
+        ("generation.music.checkpoint", "The template's checkpoint slot: the YuE 2 weights file, by name"),
+        ("generation.music.default_tags", "Style tags used when a call gives no styling of its own (language first, then genre, vocal, tempo)"),
+        ("generation.music.default_lyrics", "Lyrics used when a call passes none; section tags like [Verse 1] / [Chorus]"),
+        ("generation.music.timeout_secs", "Deadline for one song in seconds; the measured worst case is 3600"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
@@ -916,6 +1025,28 @@ pub fn section_about(section: &str) -> Option<&'static str> {
             "Speech-to-text and text-to-speech route assignments, cloud egress gate and clip \
              duration cap; declare the routes before naming them here.",
         ),
+        "generation.image" => Some(
+            "The image lane's knobs: which template defines the graph, the canvas buckets, the \
+             sampler settings and the model files — a new architecture is a new template file.",
+        ),
+        "generation.video" => Some(
+            "The video lane: MiniMax H3 clips on the same ComfyUI, off unless `enabled`. A clip \
+             renders its own audio, takes minutes to an hour, and needs the turbo LoRA and the \
+             chunked low-VRAM chain the shipped templates already carry.",
+        ),
+        "generation.gpu" => Some(
+            "The evict/hand-back pair around a render: an argv run before it and one after, for a \
+             box whose render cards are also home to a resident model; both empty = off.",
+        ),
+        "generation.music" => Some(
+            "The music lane: YuE 2 songs on the same ComfyUI, off unless `enabled`. BPM, key and \
+             language go into the style tags rather than a node, `duration_cap_s` caps a song, and \
+             `format` picks the saver.",
+        ),
+        "generation" => Some(
+            "Native media generation over a local ComfyUI — pictures, clips and songs. Holds the \
+             route, the cloud egress gate, the byte ceiling, the template and output directories.",
+        ),
         _ => None,
     }
 }
@@ -998,6 +1129,9 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "memory.backend" => &["file", "hindsight"],
         "memory.bank_retain" => &["off", "settled"],
         "vision.mode" => &["native", "text", "auto"],
+        // The music lane's saver choice: three words, and a form that offered free text for a key
+        // that accepts only these three is the `#424` trap again.
+        "generation.music.format" => &["flac", "mp3", "opus"],
         // `smart` shipped in #340 and was missing here, so the dashboard's select could not offer
         // the mode the build supports (#546).
         "agent.verify_gate" => &["off", "warn", "block"],
@@ -1047,6 +1181,7 @@ fn names_a_route_path(path: &str) -> bool {
                 | "vision.route"
                 | "audio.transcribe"
                 | "audio.speak"
+                | "generation.comfyui"
                 | "flares.routes"
         )
 }
@@ -1090,9 +1225,15 @@ pub fn unset_in_text(text: &str, path: &str) -> std::result::Result<String, Stri
 /// started `config check` — the table that *does* read a key of that name.
 fn unknown_setting(schema: &Config, path: &str) -> String {
     let path = path.trim();
-    let (section, key) = path.split_once('.').unwrap_or(("", path));
+    let (section, key) = path.rsplit_once('.').unwrap_or(("", path));
     let settings = schema.settings();
-    if let Some(elsewhere) = settings.iter().find(|s| s.key == key) {
+    // The shallowest match wins: `model` is `provider.model`, not `generation.image.model`
+    // (`#1854`), because a nested table is the less obvious place for a key that also exists flat.
+    if let Some(elsewhere) = settings
+        .iter()
+        .filter(|s| s.key == key)
+        .min_by_key(|s| s.path().matches('.').count())
+    {
         return format!(
             "`{path}` is not a setting: `{key}` is read under [{}]. Write `{}`.",
             elsewhere.section,
@@ -1205,9 +1346,17 @@ mod tests {
             !paths.iter().any(|k| k.starts_with("provider.route")),
             "a route is a table to edit, not a value: {paths:?}"
         );
+        // A path is `section.key`, and a table *of settings* adds one more segment
+        // (`generation.image.model`, `#1854`). Nothing deeper: a bucket map or a hook's options is
+        // a structure, and a settings row for one would offer a write that cannot be made.
         assert!(
-            paths.iter().all(|k| k.matches('.').count() == 1),
+            paths.iter().all(|k| k.matches('.').count() <= 2),
             "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"generation.image.model".to_string())
+                && paths.contains(&"generation.gpu.pre_render".to_string()),
+            "a table of settings is walked one level: {paths:?}"
         );
         // Sorted, so three surfaces cannot list them in three orders.
         let mut sorted = paths.clone();
@@ -1454,6 +1603,38 @@ mod tests {
         let err =
             set_in_text(text, "web.session_ttl_hours", &toml::Value::Boolean(true)).unwrap_err();
         assert!(err.contains("an integer"), "{err}");
+    }
+
+    /// `#1854`: a setting inside `[generation.image]` is written through the same one setter, and
+    /// read back through the same catalogue — the nested table is not a special surface.
+    #[test]
+    fn a_setting_inside_a_nested_table_is_set_and_read_back() {
+        let starter = crate::config::starter_config().unwrap();
+        let edited = set_in_text(
+            &starter,
+            "generation.image.model",
+            &toml::Value::String("flux-2".into()),
+        )
+        .expect("the image lane's template stem is a setting");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.generation.image.model, "flux-2");
+        assert_eq!(
+            cfg.setting("generation.image.model").and_then(|s| s.value),
+            Some(toml::Value::String("flux-2".into()))
+        );
+
+        // A list key in a nested table round-trips as a list, not a string.
+        let edited = set_in_text(
+            &starter,
+            "generation.gpu.pre_render",
+            &toml::Value::Array(vec![
+                toml::Value::String("python3".into()),
+                toml::Value::String("hook.py".into()),
+            ]),
+        )
+        .expect("the hand-off argv is a setting");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.generation.gpu.pre_render, ["python3", "hook.py"]);
     }
 
     #[test]

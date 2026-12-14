@@ -1509,6 +1509,24 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
     }
 }
 
+/// An optional string argument: absent or `null` is `Ok(None)`, a wrong type is still refused.
+///
+/// The optional fields of the generation tools used to read `.and_then(Value::as_str)`, so a model
+/// that sent `"format": 123` or `"image": ["a.png"]` had the field silently treated as omitted —
+/// and a four-minute render, or a ninety-minute one, ran on defaults instead of hearing about the
+/// mistake. `str_arg`'s refusal is the right shape for an optional field too.
+pub(crate) fn opt_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`{key}` must be a string, not {} — got {}",
+            json_kind(other),
+            clip_value(other)
+        ))),
+    }
+}
+
 /// A JSON value's kind, spelled for a sentence (`#1833`).
 fn json_kind(value: &Value) -> &'static str {
     match value {
@@ -3428,6 +3446,9 @@ pub fn icon(name: &str) -> &'static str {
         // against the name it labels.
         "speak" => "🔊",
         "transcribe" => "🎤",
+        // `#1850`: a tool whose answer is a picture it made. `🎨` (U+1F3A8) is *Wide*, the same
+        // rule as `💻` above, so the name is not flush against the glyph.
+        "generate_image" => "🎨",
         "skill" | "skills" | "skill_view" => "📚",
         // `#1729`: the program's own manual and source, answered with a citation. `📖` (U+1F4D6) is
         // *Wide*, the rule `💻` above paid for; a book rather than `📚`, which already means the
@@ -3970,6 +3991,9 @@ mod tests {
             // were added to the map, and this list is the guard that could not see them.
             "speak",
             "transcribe",
+            // `#1850`: `generate_image` is the third tool a configured section adds, and it wore
+            // the placeholder until it was added to the map.
+            "generate_image",
         ] {
             assert_eq!(face(name), icon(name));
             assert_ne!(face(name), "", "{name} keeps its face");

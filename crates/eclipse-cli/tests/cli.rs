@@ -2570,7 +2570,7 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     let (base, server) = serve_models_and_replies(&["small", "big"], "hello from the model", 2);
 
     // provider preset, url, key (none), model by its number, profile, tools, search (none), audio (none), dashboard
-    let answers = format!("1\n{base}\n\n2\n1\n1\n\n\ny\n");
+    let answers = format!("1\n{base}\n\n2\n1\n1\n\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -2619,7 +2619,7 @@ fn setup_offers_ollama_cloud_and_writes_only_the_token() {
     // preset 3 (Ollama Cloud), the token, the model typed by hand, tools, search, dashboard.
     // `ECLIPSE_BASE_URL` stands in for the cloud's address so the probe has somewhere to answer;
     // the preset is what decides the profile and the key variable.
-    let answers = "3\ntok-cloud\ngpt-oss:120b\n\n\n\nn\n";
+    let answers = "3\ntok-cloud\ngpt-oss:120b\n\n\n\n\nn\n";
     let out = run_with_env_stdin(
         home.path(),
         &[("ECLIPSE_BASE_URL", &base)],
@@ -2668,7 +2668,7 @@ fn setup_offers_ollama_cloud_and_writes_only_the_token() {
 fn setup_writes_ollama_cloud_even_when_the_probe_cannot_answer() {
     let home = tempfile::tempdir().unwrap();
     // Nothing listens on port 9: the probe is refused at once rather than timing out.
-    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\nn\n";
+    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\n\nn\n";
     let out = run_with_env_stdin(
         home.path(),
         &[("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")],
@@ -2695,7 +2695,7 @@ fn setup_records_what_each_probe_answered_and_config_check_names_the_drift() {
 
     // provider preset, url, key (none), model 1, profile 1, tools 1, search (none), audio (none),
     // dashboard n; the second endpoint is EOF.
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\nn\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\nn\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -2743,7 +2743,7 @@ fn setup_records_what_each_probe_answered_and_config_check_names_the_drift() {
 fn setup_records_a_provider_that_did_not_answer_and_config_check_warns_about_it() {
     let home = tempfile::tempdir().unwrap();
     // Nothing listens on port 9: the probe is refused at once rather than timing out.
-    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\nn\n";
+    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\n\nn\n";
     let out = run_with_env_stdin(
         home.path(),
         &[("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")],
@@ -2821,7 +2821,7 @@ fn setup_adds_a_second_endpoint_as_a_named_route() {
 
     // preset 1, main url, no key, model 1, profile 1, tools, search, dashboard n,
     // second endpoint y, name aux, aux url, key, model 1, profile 1.
-    let answers = format!("1\n{main}\n\n1\n1\n\n\n\nn\ny\naux\n{aux}\nsk-aux\n1\n1\n");
+    let answers = format!("1\n{main}\n\n1\n1\n\n\n\n\nn\ny\naux\n{aux}\nsk-aux\n1\n1\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     main_server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -2910,7 +2910,7 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (search, searx) = serve_searxng("200 OK", ANSWER, 1);
     // provider preset, url, key, model, profile, tools, search, audio (none), dashboard
-    let answers = format!("1\n{base}\n\n1\n1\n1\n{search}\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n{search}\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     searx.join().unwrap();
@@ -2928,7 +2928,7 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (dead, searx) = serve_searxng("403 Forbidden", "", 1);
-    let answers = format!("1\n{base}\n\n1\n1\n1\n{dead}\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n{dead}\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     searx.join().unwrap();
@@ -3004,7 +3004,7 @@ fn setup_writes_the_audio_section_only_when_the_silent_clip_probe_answers() {
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (stt, stt_handle) = serve_stt("200 OK", r#"{"text":""}"#);
     // url, key, model, profile, tools, search (none), audio url, audio model, dashboard
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{stt}\nwhisper-large-v3\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{stt}\nwhisper-large-v3\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     let raw_probe = stt_handle.join().unwrap();
@@ -3022,7 +3022,7 @@ fn setup_writes_the_audio_section_only_when_the_silent_clip_probe_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (dead_stt, stt_handle) = serve_stt("503 Service Unavailable", "");
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{dead_stt}\nwhisper-1\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{dead_stt}\nwhisper-1\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     let _ = stt_handle.join().unwrap();
@@ -3046,7 +3046,7 @@ fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
     // provider preset, url, key (none), model by its number, wire profile, tools, search (none), audio (none).
     // No dashboard question: the dashboard reads the base config, so a profile has nothing to say
     // about it.
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\n");
     let out = run_with_stdin(home.path(), &["--profile", "work", "setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -3076,7 +3076,7 @@ fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
 fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -3101,7 +3101,7 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 
     // Second run: keep the preset, the URL and the model, add a key, keep the rest.
     let (base2, server2) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = "1\n\nsk-typed\n\n\n\n\n\n\n";
+    let answers = "1\n\nsk-typed\n\n\n\n\n\n\n\n";
     let _ = base2;
     let out = run_with_stdin(home.path(), &["setup"], answers);
     assert!(out.status.success(), "{out:?}");
@@ -3128,7 +3128,7 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -3150,7 +3150,7 @@ fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
     let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
     let _ = base2;
-    let out = run_with_stdin(home.path(), &["setup"], "1\n\n\n\n\n\n\n\n\n");
+    let out = run_with_stdin(home.path(), &["setup"], "1\n\n\n\n\n\n\n\n\n\n\n");
     assert!(out.status.success(), "{out:?}");
 
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -3204,7 +3204,7 @@ fn the_first_run_question_can_set_everything_up_in_one_go() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["only-model"], "hi", 1);
     // provider preset, "y" answers the first-run question, then the wizard's eight answers.
-    let answers = format!("y\n1\n{base}\n\n1\n1\n1\n\n\nn\n");
+    let answers = format!("y\n1\n{base}\n\n1\n1\n1\n\n\n\nn\n");
     let out = run_with_stdin(home.path(), &[], &answers);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");

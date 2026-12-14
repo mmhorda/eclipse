@@ -757,6 +757,22 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                // `#1865`: `/resume` is answered here, in the loop, not in the task below. It
+                // reads the numbers this chat was shown and writes the pointer, both in memory and
+                // with no network wait — and Telegram hands several updates to one poll, so a
+                // spawned task left that write racing the update right behind it: the next message
+                // resolved the *old* pointer and landed in a new session (the reply went out, the
+                // resumed row never moved), and `/resume 1` could run before `/resume` had recorded
+                // its list. Arrival order is the whole meaning of the pair. Only the send is spawned.
+                let resumed = if without_target(&line)
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|word| word == "/resume")
+                {
+                    lane_command(state.clone(), &bot_name, message.chat.id, &line).await
+                } else {
+                    None
+                };
                 // `#868`, `#1138`: the turn gets its own task and the poll loop keeps reading.
                 // Awaiting the reply inline froze `getUpdates` for every other chat and every
                 // other bot on this token until the slowest tool run finished, with the offset
@@ -776,6 +792,7 @@ fn run_lane_thread(
                 let turn_base = lane.api_base.clone();
                 let turn_token = lane.token.clone();
                 let turn_label = label.to_string();
+                let turn_resumed = resumed;
                 let send_timeout = timings.send_timeout;
                 let chat_id = message.chat.id;
                 let reply_to = message.message_id;
@@ -845,8 +862,10 @@ fn run_lane_thread(
                     // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
                     // delivered, so the reactor comes back with the answer instead of being painted
                     // here — a reply that never sent used to be marked 🔥 anyway.
-                    let (outcome, command) =
-                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
+                    let (outcome, command) = match turn_resumed {
+                        // The answer `/resume` already gave, in the poll loop's order (`#1865`).
+                        Some(answer) => (Ok(answer), Some(reactor)),
+                        None => match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
                             // `#1487`: a command the table answered is a finished turn too.
                             Some(answer) => (Ok(answer), Some(reactor)),
                             // The turn paints its own outcome: it is the only frame that knows a
@@ -865,7 +884,8 @@ fn run_lane_thread(
                                 .map(LaneAnswer::Text),
                                 None,
                             ),
-                        };
+                        },
+                    };
                     let answer = match outcome {
                         Ok(answer) => answer,
                         // The offset has already moved past this update, so Telegram will not
@@ -5696,28 +5716,62 @@ impl Drop for PendingGate {
             .await;
         });
         let mut edits = gate_edits().lock().unwrap_or_else(|e| e.into_inner());
-        edits.retain(|edit| !edit.is_finished());
-        edits.push(edit);
+        edits.retain(|(_, edit)| !edit.is_finished());
+        edits.push((tokio::runtime::Handle::current().id(), edit));
     }
 }
 
-/// The gate-card edits a dropped run still owes the chat (`#1772`).
+/// The gate-card edits a dropped run still owes the chat (`#1772`), filed by the runtime that
+/// spawned them.
 ///
 /// `PendingGate::drop` cannot await — it runs on whatever task dropped the gate, and often on the
 /// way out of the process. The join handles are kept here so the lane's shutdown can wait for them
 /// before the binary swaps itself; finished ones are pruned as the next is filed, so a long-lived
 /// gateway does not collect them.
-fn gate_edits() -> &'static std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
-    static EDITS: std::sync::OnceLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
-        std::sync::OnceLock::new();
+///
+/// **The runtime id is the scope, not decoration.** A process can host more than one runtime — the
+/// gateway does in tests, one per `#[tokio::test]`, in parallel — and a drain that took every
+/// handle would wait on another test's edits, or find the list non-empty straight after draining
+/// it because a neighbour filed one in between. That is exactly how
+/// `a_dropped_gate_card_edit_is_waited_for_by_the_shutdown` failed on a loaded runner: nothing was
+/// wrong with the shutdown, the registry was shared.
+/// One filed edit: the runtime that owns it, and the task rewriting the card.
+type GateEdit = (tokio::runtime::Id, tokio::task::JoinHandle<()>);
+
+fn gate_edits() -> &'static std::sync::Mutex<Vec<GateEdit>> {
+    static EDITS: std::sync::OnceLock<std::sync::Mutex<Vec<GateEdit>>> = std::sync::OnceLock::new();
     EDITS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Wait for every card edit a cancelled run started (`#1772`), two seconds each.
+/// How many card edits this runtime still owes — the number a shutdown is about to wait for.
+#[cfg(test)]
+fn pending_gate_edits() -> usize {
+    let Ok(owner) = tokio::runtime::Handle::try_current() else {
+        return 0;
+    };
+    let owner = owner.id();
+    let mut edits = gate_edits().lock().unwrap_or_else(|e| e.into_inner());
+    edits.retain(|(_, edit)| !edit.is_finished());
+    edits.iter().filter(|(id, _)| *id == owner).count()
+}
+
+/// Wait for every card edit a cancelled run started (`#1772`), two seconds each — this runtime's
+/// edits only, so a neighbour's are neither waited on nor credited to this shutdown.
 async fn drain_gate_edits() {
+    let Ok(owner) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let owner = owner.id();
     let waiting: Vec<tokio::task::JoinHandle<()>> = {
         let mut edits = gate_edits().lock().unwrap_or_else(|e| e.into_inner());
-        edits.drain(..).collect()
+        let (mine, rest): (Vec<_>, Vec<_>) = edits.drain(..).partition(|(id, _)| *id == owner);
+        // A neighbour's finished handle is not worth keeping; an unfinished one is its shutdown's
+        // to wait for, not ours.
+        *edits = rest
+            .into_iter()
+            .filter(|(_, edit)| !edit.is_finished())
+            .collect();
+        mine.into_iter().map(|(_, edit)| edit).collect()
     };
     for edit in waiting {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), edit).await;
@@ -6929,13 +6983,14 @@ mod tests {
             settled: false,
         });
         assert_eq!(
-            gate_edits().lock().unwrap().len(),
+            pending_gate_edits(),
             1,
             "the expiry edit was fired and forgotten"
         );
         drain_gate_edits().await;
-        assert!(
-            gate_edits().lock().unwrap().is_empty(),
+        assert_eq!(
+            pending_gate_edits(),
+            0,
             "the shutdown did not drain the edit"
         );
         let edited = tg.edited.lock().unwrap().clone();
@@ -6944,6 +6999,63 @@ mod tests {
             edited[0].1.contains("expired"),
             "the card does not say why it stopped asking: {edited:?}"
         );
+    }
+
+    /// The registry is scoped to the runtime that filed the edit: a drain waits for this
+    /// runtime's edits and leaves a neighbour's alone.
+    ///
+    /// Without the scope, a process hosting two runtimes — one per `#[tokio::test]`, in parallel —
+    /// has one shared list, and a shutdown that drains it either waits on another test's edits or
+    /// finds it refilled right after draining. That is the flake this pins down, not a theory about
+    /// it: no product behaviour changes, only which handles one shutdown owns.
+    #[tokio::test]
+    async fn a_drain_takes_only_the_edits_this_runtime_filed() {
+        // A second runtime, on its own thread (a runtime cannot be dropped inside an async
+        // context), files one edit the way `PendingGate::drop` would from another test's task.
+        let (filed, filed_rx) = std::sync::mpsc::channel::<tokio::runtime::Id>();
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (keep, wait) = tokio::sync::oneshot::channel::<()>();
+            let handle = rt.handle().spawn(async move {
+                let _ = wait.await;
+            });
+            gate_edits()
+                .lock()
+                .unwrap()
+                .push((rt.handle().id(), handle));
+            filed.send(rt.handle().id()).unwrap();
+            // Held open until the test is done: an unfinished edit is what a shutdown waits on.
+            let _ = done_rx.recv();
+            drop(keep);
+        });
+        let other_id = filed_rx.recv().unwrap();
+
+        assert_eq!(
+            pending_gate_edits(),
+            0,
+            "another runtime's edit counted as this one's"
+        );
+        drain_gate_edits().await;
+        assert!(
+            gate_edits()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == other_id),
+            "this drain took an edit it does not own"
+        );
+
+        // Leave the registry as it was found.
+        gate_edits()
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != other_id);
+        let _ = done.send(());
+        other.join().unwrap();
     }
 
     /// One stubbed update carrying a text message, optionally in a forum topic.
@@ -7028,6 +7140,39 @@ mod tests {
             timeout: Duration::from_secs(2),
             gate: Duration::from_secs(1),
             dm: true,
+        }
+    }
+
+    /// Wait until a session holds an **assistant** message whose text contains `text`.
+    ///
+    /// It used to wait for any record: the user's own prompt is filed first, so a turn that then
+    /// failed or was cancelled still passed the wait — the test proved that the lane had read the
+    /// message, not that it had answered. Matching the assistant side is what the assertion was
+    /// ever about.
+    async fn wait_for_stored(st: &Shared, session: &str, text: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let stored = st.store.load_records(session).unwrap_or_default();
+            if stored.iter().any(|r| {
+                r.message.role == eclipse_core::message::Role::Assistant
+                    && r.message
+                        .content
+                        .as_deref()
+                        .is_some_and(|body| body.contains(text))
+            }) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for an assistant message containing `{text}` in \
+                     `{session}`; the row holds {:?}",
+                    stored
+                        .iter()
+                        .map(|r| (r.message.role, r.message.content.clone()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -8847,6 +8992,10 @@ mod tests {
             .unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
         let sent = wait_for_sends(&tg, 3).await;
+        // The row is waited for *before* the shutdown: the reply is sent first, the turn is filed
+        // after it, and a shutdown at the send count cuts the write. That was the CI flake — the
+        // wait belongs here, on the effect, not after the lane was already gone.
+        wait_for_stored(&st, mine, "hello from the lane").await;
         adapters.shutdown().await;
 
         assert!(
@@ -8866,12 +9015,17 @@ mod tests {
             Some(mine),
             "the chat is pointed at the conversation the list offered"
         );
+        // The wait already held the assistant reply, so this is the record the resumed turn filed.
         let stored = st.store.load_records(mine).unwrap();
         assert!(
             stored
                 .iter()
-                .any(|r| r.message.content.as_deref() == Some("hello from the lane")),
-            "the turn landed in that row: {stored:?}"
+                .any(|r| r.message.role == eclipse_core::message::Role::Assistant
+                    && r.message
+                        .content
+                        .as_deref()
+                        .is_some_and(|body| body.contains("hello from the lane"))),
+            "the reply landed in that row: {stored:?}"
         );
     }
 
@@ -9439,7 +9593,9 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // A generous ceiling: this says whether the ack came *before* the delete, and a loaded
+        // runner must not be able to answer that question by being slow.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut acknowledged = false;
         while !acknowledged && tokio::time::Instant::now() < deadline {
             acknowledged = answered();
@@ -9466,26 +9622,22 @@ mod tests {
         tg.throttle_next("deleteMessage", 1);
         tg.throttle_next("editMessageText", 1);
 
+        // The same generous ceiling as the test above: what is under test is the retry, not the
+        // clock. At two seconds a loaded runner reported the platform's 429 as a dead connection.
+        let ceiling = Duration::from_secs(20);
         answer_callback_query(
             &client,
             &tg.base_url,
             "111:test-secret",
             "press-1",
             None,
-            Duration::from_secs(2),
+            ceiling,
         )
         .await
         .expect("a press is acknowledged on the retry");
-        delete_message(
-            &client,
-            &tg.base_url,
-            "111:test-secret",
-            42,
-            99,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("a card is deleted on the retry");
+        delete_message(&client, &tg.base_url, "111:test-secret", 42, 99, ceiling)
+            .await
+            .expect("a card is deleted on the retry");
         let markup = no_keyboard();
         edit_message_text(
             &client,
@@ -9494,7 +9646,7 @@ mod tests {
             42,
             99,
             Reply::redraw("done", &markup),
-            Duration::from_secs(2),
+            ceiling,
         )
         .await
         .expect("a card is rewritten on the retry");

@@ -186,6 +186,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_route_reach(cfg, &mut found);
     check_superseded_profiles(cfg, env, &mut found);
     check_audio(cfg, &mut found);
+    check_generation(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
@@ -2031,6 +2032,320 @@ fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Findi
             if asked { "one does" } else { "none does" }
         ),
     ));
+}
+
+/// `[generation]`: offline checks on the ComfyUI route and the image template (`#1850`).
+///
+/// Silent when `[generation] comfyui` is empty, so an install without generation sees no noise.
+fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let route_name = cfg.generation.comfyui.trim();
+    if route_name.is_empty() {
+        // An enabled lane with no endpoint registers nothing at all — the operator turned a switch
+        // on and got silence, which is the one thing `doctor` must never do. (`register` returns
+        // before building any tool when `comfyui` is empty, so this is the only place it is said.)
+        for (lane, enabled) in [
+            ("video", cfg.generation.video.enabled),
+            ("music", cfg.generation.music.enabled),
+        ] {
+            if enabled {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "generation",
+                        format!(
+                            "`[generation.{lane}] enabled = true` but `[generation] comfyui` is \
+                             empty, so the lane registers no tool"
+                        ),
+                    )
+                    .fix("point `[generation] comfyui` at a declared route, or set `enabled = false`"),
+                );
+            }
+        }
+        return;
+    }
+    let Some(route) = crate::comfy::GenerationRoute::from_config(cfg) else {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "generation",
+                format!("`[generation] comfyui` names `{route_name}`, which is not a declared route"),
+            )
+            .fix("declare it as `[[provider.route]]`, or clear the key to take generation out of the build"),
+        );
+        return;
+    };
+    let shown =
+        crate::config::redact_url(&route.base_url).unwrap_or_else(|| route.base_url.clone());
+    if route.base_url.trim_end_matches('/').ends_with("/v1")
+        || route.base_url.contains("/chat/completions")
+    {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "generation",
+                format!(
+                    "route `{}` (`{shown}`) looks like an OpenAI `/v1` endpoint; ComfyUI's `base_url` is its HTTP root, usually `http://127.0.0.1:8188`",
+                    route.route_name
+                ),
+            )
+            .fix("drop the `/v1` from the route's `base_url`"),
+        );
+    }
+    if !crate::vision::is_local_url(&route.base_url) && !cfg.generation.allow_cloud {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "generation",
+                format!(
+                    "route `{}` (`{shown}`) is not on this machine and `[generation] allow_cloud` is false, so every render would be refused",
+                    route.route_name
+                ),
+            )
+            .fix("set `[generation] allow_cloud = true`, or point the route at a local ComfyUI"),
+        );
+    }
+    if cfg.generation.max_bytes == 0 {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "generation",
+                "`[generation] max_bytes = 0` refuses every artifact",
+            )
+            .fix("set a ceiling in bytes (default 536870912)"),
+        );
+    }
+    if let Some(dir) = cfg.generation_output_dir(env) {
+        if !dir.is_dir() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    format!(
+                        "`[generation] output_dir = {}` is not a directory, so every artifact is fetched through `/view`",
+                        dir.display()
+                    ),
+                )
+                .fix("point it at the host side of ComfyUI's output bind mount, or leave it empty"),
+            );
+        }
+    }
+
+    // `#1853`: a hook that cannot start is a hand-off that silently does nothing, which is the
+    // failure the Hermes install shipped for weeks. The cards being free already is fine, so
+    // nothing is said about *when* a hook runs — only that the command exists.
+    for (key, argv) in [
+        ("pre_render", &cfg.generation.gpu.pre_render),
+        ("post_render", &cfg.generation.gpu.post_render),
+    ] {
+        let Some(program) = argv.first() else {
+            continue;
+        };
+        if crate::comfy::resolve_program(program).is_none() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    format!(
+                        "`[generation.gpu] {key}` starts `{program}`, which is not an executable this build can find"
+                    ),
+                )
+                .fix("write the full path, or install the command on PATH"),
+            );
+        }
+    }
+    if cfg.generation.gpu.is_configured() {
+        found.push(Finding::ok(
+            "generation",
+            format!(
+                "gpu hand-off: pre `{}`, post `{}`, {}s each",
+                crate::tools::truncate(cfg.generation.gpu.pre_render.join(" "), 80),
+                crate::tools::truncate(cfg.generation.gpu.post_render.join(" "), 80),
+                cfg.generation.gpu.timeout_secs
+            ),
+        ));
+    }
+
+    // `#1851`: the video lane is off by default and long-running, so both halves of "will this
+    // work when the operator turns it on" are said in advance rather than after an hour.
+    if cfg.generation.video.enabled {
+        if cfg.generation.comfyui.trim().is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    "`[generation.video] enabled` is on but `[generation] comfyui` is empty: the \
+                     video lane has no endpoint",
+                )
+                .fix("set `[generation] comfyui` to the route whose base_url is ComfyUI"),
+            );
+        } else {
+            let dir = cfg.generation_template_dir(env);
+            let model = cfg.generation.video.model.trim();
+            let model = if model.is_empty() {
+                crate::config::DEFAULT_VIDEO_MODEL
+            } else {
+                model
+            };
+            match crate::comfy::Template::load(&dir, "video", model) {
+                Ok(template) => {
+                    found.push(Finding::ok(
+                        "generation",
+                        format!(
+                            "video via `{model}` ({}): {}x{} at {} fps, 1..{}s per clip, {}s deadline",
+                            template.source,
+                            cfg.generation.video.width,
+                            cfg.generation.video.height,
+                            cfg.generation.video.fps,
+                            crate::config::MAX_VIDEO_SECONDS,
+                            cfg.generation.video.timeout_secs
+                        ),
+                    ));
+                }
+                Err(e) => found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "generation",
+                        format!("`[generation.video] model = {model:?}` cannot be loaded: {e}"),
+                    )
+                    .fix(format!("drop the template into `{}/video/`", dir.display())),
+                ),
+            }
+        }
+    }
+
+    // `#1852`: the music lane, checked the same way — the enabled-with-no-endpoint pair, the
+    // template file, and the mp3/opus quality the node's own COMBO has to list.
+    if cfg.generation.music.enabled {
+        if cfg.generation.comfyui.trim().is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "generation",
+                    "`[generation.music] enabled` is on but `[generation] comfyui` is empty: the \
+                     music lane has no endpoint",
+                )
+                .fix("set `[generation] comfyui` to the route whose base_url is ComfyUI"),
+            );
+        } else {
+            let dir = cfg.generation_template_dir(env);
+            let model = cfg.generation.music.model.trim();
+            let model = if model.is_empty() {
+                crate::config::DEFAULT_MUSIC_MODEL
+            } else {
+                model
+            };
+            match crate::comfy::Template::load(&dir, "music", model) {
+                Ok(template) => {
+                    // A format with no saver in the template is a render that fails at the queue:
+                    // say it here, where changing a key is free.
+                    let offered: Vec<&str> = template.savers.keys().map(String::as_str).collect();
+                    if template.savers.is_empty() {
+                        found.push(
+                            Finding::new(
+                                Level::Warn,
+                                "generation",
+                                format!(
+                                    "`[generation.music] model = {model:?}` declares no `_meta.savers`, \
+                                     so no format can be saved"
+                                ),
+                            )
+                            .fix("add a `savers` block naming the `Save…` node per format"),
+                        );
+                    } else if !template.savers.contains_key(&cfg.generation.music.format) {
+                        found.push(
+                            Finding::new(
+                                Level::Warn,
+                                "generation",
+                                format!(
+                                    "`[generation.music] format = {:?}` has no saver in `{model}` \
+                                     (it offers {})",
+                                    cfg.generation.music.format,
+                                    offered.join(", ")
+                                ),
+                            )
+                            .fix("pick one of the template's formats, or add that saver to it"),
+                        );
+                    }
+                    let quality = match cfg.generation.music.format.as_str() {
+                        "mp3" => Some(crate::tools_generation::MP3_QUALITIES),
+                        "opus" => Some(crate::tools_generation::OPUS_QUALITIES),
+                        _ => None,
+                    };
+                    if let Some(list) = quality {
+                        if !list.contains(&cfg.generation.music.quality.as_str()) {
+                            found.push(
+                                Finding::new(
+                                    Level::Warn,
+                                    "generation",
+                                    format!(
+                                        "`[generation.music] quality = {:?}` is not one this \
+                                         server's {} saver offers ({})",
+                                        cfg.generation.music.quality,
+                                        cfg.generation.music.format,
+                                        list.join(", ")
+                                    ),
+                                )
+                                .fix("pick one of the listed values"),
+                            );
+                        }
+                    }
+                    found.push(Finding::ok(
+                        "generation",
+                        format!(
+                            "music via `{model}` ({}): {} · {} · {}, up to {}s per song, {}s deadline",
+                            template.source,
+                            cfg.generation.music.format,
+                            cfg.generation.music.quality,
+                            cfg.generation.music.key,
+                            cfg.generation.music.duration_cap_s,
+                            cfg.generation.music.timeout_secs
+                        ),
+                    ));
+                }
+                Err(e) => found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "generation",
+                        format!("`[generation.music] model = {model:?}` cannot be loaded: {e}"),
+                    )
+                    .fix(format!("drop the template into `{}/music/`", dir.display())),
+                ),
+            }
+        }
+    }
+
+    // The template contract, checked before a render can find it: the file the config names, the
+    // slots it declares, and the buckets it ships.
+    let template_dir = cfg.generation_template_dir(env);
+    let image = &cfg.generation.image;
+    match crate::comfy::Template::load(&template_dir, "image", &image.model) {
+        Ok(template) => {
+            let mut note = format!(
+                "image via `{}` ({}), template `{}` from {}",
+                route.route_name, shown, image.model, template.source
+            );
+            if let Some(bucket) = image.aspect_buckets.get("landscape") {
+                note.push_str(&format!(", landscape {bucket}"));
+            }
+            found.push(Finding::ok("generation", note));
+            for (name, spec) in &image.aspect_buckets {
+                if crate::comfy::parse_bucket(spec).is_err() {
+                    found.push(
+                        Finding::new(
+                            Level::Warn,
+                            "generation",
+                            format!("`[generation.image] aspect_buckets.{name} = \"{spec}\"` is not `\"WxH->WxH\"`"),
+                        )
+                        .fix("write it as e.g. \"1376x768->3840x2160\", or delete the key to use the template's own bucket"),
+                    );
+                }
+            }
+        }
+        Err(e) => found.push(Finding::new(Level::Warn, "generation", e).fix(
+            "drop the template file into `<template_dir>/image/`, or point \
+                 `[generation.image] model` at one that exists",
+        )),
+    }
 }
 
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {

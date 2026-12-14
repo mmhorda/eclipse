@@ -345,13 +345,16 @@ fn asks_to_clear(answer: &str) -> bool {
     matches!(answer.trim(), "-" | "none")
 }
 
-fn apply_clears(text: &str, search: bool, audio: bool) -> String {
+fn apply_clears(text: &str, search: bool, audio: bool, generation: bool) -> String {
     let mut out = text.to_string();
     if search {
         out = config::toml_set_string(&out, "search", "url", "");
     }
     if audio {
         out = config::toml_set_string(&out, "audio", "transcribe", "");
+    }
+    if generation {
+        out = config::toml_set_string(&out, "generation", "comfyui", "");
     }
     out
 }
@@ -820,6 +823,73 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         }
     };
 
+    // 7b. Local image generation (`#1850`): the ComfyUI HTTP root, probed with `/system_stats`.
+    // Written only when it answers, and refused if remote without an explicit opt-in to
+    // `[generation] allow_cloud = true` — the audio question's pattern exactly.
+    let current_comfy_url = current("generation", "comfyui")
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .and_then(|name| {
+            config::parse_text(&base).ok().and_then(|c| {
+                c.declared_routes()
+                    .into_iter()
+                    .find(|r| r.name == name)
+                    .map(|r| r.config.base_url)
+            })
+        });
+    let Some(answer) = ask(
+        "\nComfyUI URL for image generation (its HTTP root, empty = keep the current one, `-` = no local generation)",
+        current_comfy_url.as_deref(),
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let comfy_url = clear_sentinel(&answer);
+    let comfy_cleared = asks_to_clear(&answer);
+    let comfy_setup: Option<(String, bool)> = if comfy_url.is_empty() {
+        None
+    } else {
+        let local = eclipse_core::vision::is_local_url(&comfy_url);
+        let allow_cloud = if local {
+            false
+        } else {
+            let Some(ok) = ask_yes_no(
+                "  That endpoint is not on this machine; allow rendering there ([generation] allow_cloud = true)?",
+                false,
+            )?
+            else {
+                return Ok(Outcome::Cancelled);
+            };
+            if !ok {
+                println!(
+                    "  keeping generation local-only; not writing `[generation]` to {}.",
+                    config_path.display()
+                );
+            }
+            ok
+        };
+        if !local && !allow_cloud {
+            None
+        } else {
+            match probe_comfy(&comfy_url).await {
+                Ok(version) => {
+                    println!(
+                        "  {comfy_url} answered /system_stats ({version}); `[generation] comfyui = \"comfy\"` will be written."
+                    );
+                    Some((comfy_url, allow_cloud))
+                }
+                Err(why) => {
+                    println!("  {comfy_url} did not answer: {why}");
+                    println!(
+                        "  not writing `[generation]`; add it to {} when ComfyUI is up.",
+                        config_path.display()
+                    );
+                    None
+                }
+            }
+        }
+    };
+
     // 8. The dashboard is a second binary; this only decides whether it is set up. It reads
     // the base config, so a profile has nothing to say about it.
     let dashboard = if target.overlay() {
@@ -834,10 +904,16 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // 8. A second endpoint as a named route (#641). Last on purpose: an install with one server
     // presses Enter here and is done, a script whose answers ended above is not cancelled by a
     // question it never knew about, and nothing already collected shifts by a line.
-    let route_names: Vec<String> = effective
+    let mut route_names: Vec<String> = effective
         .as_ref()
         .map(|c| c.declared_routes().into_iter().map(|r| r.name).collect())
         .unwrap_or_default();
+    // The generation and audio steps above may already have claimed `comfy` / `aux-audio`; the
+    // second endpoint has to refuse those names here, because two routes with one name is a file
+    // `validate_routes` rejects — after the wizard has printed what it was about to write.
+    if comfy_setup.is_some() && !route_names.iter().any(|n| n == "comfy") {
+        route_names.push("comfy".to_string());
+    }
     let second = ask_second_endpoint(&dotenv, &route_names).await?;
     if let Some(route) = &second {
         probes.push(Probe::route(
@@ -861,7 +937,10 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     if let Some((ref url, ref audio_model, allow_cloud)) = audio_setup {
         text = apply_audio_transcribe_setup(&text, url, audio_model, allow_cloud);
     }
-    text = apply_clears(&text, search_cleared, audio_cleared);
+    if let Some((ref url, allow_cloud)) = comfy_setup {
+        text = apply_generation_setup(&text, url, allow_cloud);
+    }
+    text = apply_clears(&text, search_cleared, audio_cleared, comfy_cleared);
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
         // safe to paste into a bug report.
@@ -1078,6 +1157,49 @@ fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud:
     out
 }
 
+/// Write `[[provider.route]]` (`comfy`) and `[generation] comfyui = "comfy"` into the config text
+/// when the `/system_stats` probe answered (`#1850`).
+fn apply_generation_setup(text: &str, url: &str, allow_cloud: bool) -> String {
+    let mut out = config::toml_set_string(text, "generation", "comfyui", "comfy");
+    if allow_cloud {
+        out = config::toml_set_value(&out, "generation", "allow_cloud", "true");
+    }
+    let has_route = config::parse_text(&out)
+        .ok()
+        .is_some_and(|c| c.provider.route.iter().any(|r| r.name == "comfy"));
+    if !has_route {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let q_url = serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
+        out.push_str(&format!(
+            "\n[[provider.route]]\nname = \"comfy\"\nbase_url = {q_url}\nmodel = \"comfyui\"\n"
+        ));
+    }
+    out
+}
+
+/// Ask the ComfyUI root for `/system_stats` through the production client, so the wizard proves
+/// the same path the tool will use.
+async fn probe_comfy(url: &str) -> std::result::Result<String, String> {
+    let route = eclipse_core::comfy::GenerationRoute {
+        route_name: "comfy".to_string(),
+        base_url: url.trim().trim_end_matches('/').to_string(),
+        api_key: None,
+        timeout: eclipse_core::comfy::MIN_RENDER_DEADLINE,
+    };
+    let renderer = eclipse_core::comfy::Renderer::new(
+        route,
+        eclipse_core::config::ImageGenerationConfig::default(),
+        eclipse_core::config::VideoGenerationConfig::default(),
+        eclipse_core::config::MusicGenerationConfig::default(),
+        std::path::PathBuf::new(),
+        None,
+        1,
+    )?;
+    renderer.probe().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,12 +1211,17 @@ mod tests {
     #[test]
     fn a_dash_at_the_search_and_audio_prompts_clears_the_values_the_file_holds() {
         let held = "[search]\nurl = \"http://searx.lan\"\n[audio]\ntranscribe = \"aux-audio\"\n";
-        let cleared = apply_clears(held, asks_to_clear("-"), asks_to_clear(" none "));
+        let cleared = apply_clears(held, asks_to_clear("-"), asks_to_clear(" none "), false);
         let parsed = config::parse_text(&cleared).unwrap();
         assert_eq!(parsed.search.url, "");
         assert_eq!(parsed.audio.transcribe, "");
 
-        let kept = apply_clears(held, asks_to_clear(""), asks_to_clear("http://stt.lan/v1"));
+        let kept = apply_clears(
+            held,
+            asks_to_clear(""),
+            asks_to_clear("http://stt.lan/v1"),
+            false,
+        );
         assert_eq!(
             kept, held,
             "an empty or a typed answer is not a request to clear"

@@ -90,6 +90,25 @@ fn shape_steps(section: &str) -> Vec<u32> {
         .collect()
 }
 
+/// `#1855`: a release commit resolved a merge in `CHANGELOG.md` and committed the markers. Nothing
+/// could see it — `releases()` parses `## [x.y.z]` sections and never reads the whole file — so a
+/// marker line is a plain defect here: the next editor resolves against both sides with no memory
+/// of which won.
+#[test]
+fn the_changelog_carries_no_merge_markers() {
+    let changelog = read("CHANGELOG.md");
+    for (index, line) in changelog.lines().enumerate() {
+        let trimmed = line.trim_start();
+        assert!(
+            !trimmed.starts_with("<<<<<<<")
+                && !trimmed.starts_with("=======")
+                && !trimmed.starts_with(">>>>>>>"),
+            "CHANGELOG.md line {} is a merge marker: {line:?}",
+            index + 1
+        );
+    }
+}
+
 /// Every `` `#1234` `` issue tag in the `### ` headings of one section, in order.
 fn heading_issues(section: &str) -> Vec<String> {
     section

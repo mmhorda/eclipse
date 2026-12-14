@@ -6,7 +6,220 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-<<<<<<< HEAD
+## [0.35.17] — 2026-12-14
+
+The generation epic: Eclipse draws pictures, renders clips and writes songs on a local ComfyUI, and
+hands the cards back to whatever else lives on them. The four lanes landed as four steps, ending at
+shape **32** — 29 for `[generation]` and `[generation.image]`, 30 for the hook pair, 31 for video and
+32 for music — and a file that never names `[generation]` gains none of it. An audit of the epic
+(five read-only passes over the new code) found real defects, fixed here rather than left for a
+release to discover, and two Telegram ordering bugs are on top.
+
+### The generation foundation (`#1850`)
+
+The generation foundation (`#1850`): a `[generation]` section, a ComfyUI client that submits a
+template graph and collects the artifact, and the `generate_image` tool. Video and music (`#1851`,
+`#1852`) and the GPU hand-off (`#1853`) build on it and ship in the same release.
+the config shape goes to **29**: `[generation]` and its `[generation.image]` table ship sixteen
+keys — the route, the cloud gate, the artifact ceiling, the template and output directories, and the
+image lane's knobs — and every one of them is off or inert by default, so a file that never mentions
+the section gains no behaviour and no tool.
+
+#### A graph is a template file, not Rust (`#1850`)
+
+`[generation] comfyui` names a route whose `base_url` is a ComfyUI root; an unknown name is refused
+**at load**, and a non-local endpoint needs `[generation] allow_cloud = true` first — the rule
+`[audio]` and `[vision]` already keep. The workflow a model runs lives in
+`<template_dir>/<lane>/<model>.json` in ComfyUI's API format: `{{name}}` placeholders for the
+prompt, seed, canvas, model filenames and sampler knobs, and a `_meta` block declaring the slots,
+the buckets and an optional upscale tail. The shipped `image/qwen-image-2.1.json` is embedded in the
+binary and used whenever the template directory has no file of that name. Adding a model is
+dropping a file and changing `model`; `generate_image`'s `model` enum is the stems in that
+directory, and the Rust holds no node structure of any model.
+
+`Template::fill` fails, naming the file and the slot, on a missing template, a document with no
+`_meta` or no save node, and any `{{placeholder}}` left after substitution — all before a single
+HTTP call. `Renderer::render_image` then fetches `/object_info` and refuses a graph the server
+cannot run (unknown class, missing required input, a value outside a COMBO list), naming node and
+input, so a typo no longer costs an evict-queue-interrupt cycle (`#1852` explains that cost).
+`POST /prompt` carries ComfyUI's own refusal body verbatim; the `/history` poll treats a failed
+request as transient, checks `/queue` after repeated misses so a restarted server is a named
+failure rather than a hang, and on the deadline interrupts and dequeues the job. One process-wide
+lock means one render at a time for every lane, and `RenderHook` is the before/after seam the GPU
+hand-off plugs into instead of client code.
+
+Output is collected from the host-side `output_dir` when the operator named one (a `stat`, a stale
+guard and a copy) and otherwise from `GET /view`; the `max_bytes` ceiling applies to both, because a
+host copy that skipped it would make the ceiling advisory. A `filename` or `subfolder` ComfyUI
+returns is hostile input — one leaf name, and the resolved path must stay inside `output_dir`.
+
+`generate_image` is registered only when the route is named — an empty key adds no tool and `doctor`
+says nothing — and sits under `[tools] write_file` because it writes, which is the `#780` rule.
+`path` is confined the way `speak` confines it and an existing file is never overwritten; the
+default name carries a prompt slug and a short id, so two renders in one session do not collide. The
+result names the file, the size, the prompt id and the `MEDIA:` line, and never inlines the bytes —
+a 4K PNG is 10+ MiB, and a model that wants to look can `view_image` what it drew.
+
+`[generation]`'s keys are in the settings catalogue (`generation.image` itself is a structure, its
+scalars are settings one level down), each with an `ABOUT` row, and `[generation.image]
+aspect_buckets` stays config-file-only because it is a map. `eclipse setup` asks for the ComfyUI URL
+after the audio questions and probes `/system_stats`; `doctor` checks the route shape, the cloud
+gate, the ceiling, `output_dir`, the template file and every bucket spelling.
+
+### The video lane (`#1851`)
+
+The video lane (`#1851`): `generate_video` renders a MiniMax H3 clip — joint audio and video — on
+the same local ComfyUI, from the same client, behind the same one-render-at-a-time lock.
+the config shape goes to **31**: `[generation.video]` ships twelve keys and `enabled = false`, so
+an install that never asked for video registers nothing and gains no tool that can hold the cards
+for an hour.
+
+#### The lane, and why it is a switch
+
+Every other generation lane is opt-in through the route it names. Video needs a switch on top:
+`enabled = false` means no tool at all, because a clip is the longest job on the box (a 15 s
+two-pass render runs into hours) and the failure mode of shipping it by default is a tool that
+quietly occupies the cards a resident model needs.
+
+**The graph is a file, three of them.** `minimax-h3` (text-to-video), `-i2v` (first frame) and
+`-firstlast` (motion between two frames) are extracted from the verified plugin graph and compiled
+in, so a fresh install renders without copying anything. Three near-identical files is the honest
+arrangement: the modes differ by wiring — a `LoadImage` node and a conditioning input — and a
+static graph cannot drop a node, while an empty filename is not an absent one. The turbo LoRA, the
+author's chunked low-VRAM chain and the learned two-pass upscale are **template** wiring, not
+settings: no config key turns them on, and the measured recipe is what ships.
+
+**The arithmetic is the model's.** `frames` snaps the asked duration to H3's `17n + 5` (1 s at
+24 fps is 22 frames, not 24) rather than refusing arithmetic the caller cannot see, and the
+duration range is checked before anything is staged, evicted or dialled — the lesson from the music
+plugin's unbounded duration holding a shared card until the timeout expired.
+
+**The lane's deadline is its own.** `wait_for` takes it explicitly: 5400 s measured against the
+image lane's minutes, and an expiry says the clip was still rendering rather than that it failed.
+A `SaveVideo` output is collected by shape rather than by the picture lane's `images` key, and
+conditioning frames are staged through `POST /upload/image` with a name Eclipse chooses.
+
+Reference-to-video (`ref_image`) is refused by name: it needs a `<model>-ref2v` template with the
+ref2va checkpoint and the reference conditioning node, and this build ships none. The refusal names
+the file to drop in, which is the `#1850` template contract doing its job instead of rendering with
+the wrong weights and calling it the same thing.
+
+### The music lane (`#1852`)
+
+The music lane (`#1852`): `generate_music` writes and renders a full song — vocals and
+instrumental — with YuE 2 3B on the same local ComfyUI, from the same client and behind the same
+one-render-at-a-time lock as pictures and clips. the config shape goes to **32**: `[generation.music]`
+ships fifteen keys and `enabled = false`, so an install that never asked for music registers nothing.
+
+#### One template, a saver per format
+
+`music/yue2.json` is the graph, compiled in like the video lane's three: eleven nodes, the ABC
+planner and the music node sharing one seed and one style. What is new in the engine is
+`_meta.savers`: a map of `format` → the `Save…` node that writes it (`SaveAudio` for FLAC,
+`SaveAudioMP3` / `SaveAudioOpus` with their own `quality` COMBO). The lane swaps the node by id and
+builds nothing itself, so a music model with a different saver is a template edit, not a commit, and
+a format the template does not offer is refused with the list it does.
+
+#### Everything numeric is refused before the GPU moves
+
+BPM 30..300, `duration_s` up to the smaller of 300 and `duration_cap_s`, `steps` 4..64, a key that
+matches `E major` / `C# minor`, a language code the shipped list has, and a `quality` the mp3/opus
+node lists. All of them are checked in the tool before any HTTP call, because the alternative is a
+refusal from ComfyUI after the resident model was already evicted for the render.
+
+#### The starter stopped writing multi-line strings
+
+`default_tags` and `default_lyrics` are the first settings this build ships with a newline in them,
+and `toml`'s own writer spells those as a `"""` block — whose `[Chorus]` line every reader that walks
+a config file by lines (the migration's key map, the shape fixture, `config keys`) reads as a table
+header. The starter now writes such strings escaped on one line, which is what makes the new shape
+list parseable at all.
+
+### The GPU hand-off (`#1853`)
+
+The GPU hand-off (`#1853`): `[generation.gpu]` is a `pre_render`/`post_render` argv pair that frees
+the cards before a render and hands them back after it, so the image lane runs on a box whose
+render cards are also home to a resident model — and so an unattended run can render at all.
+the config shape goes to **30**: `[generation.gpu]` ships `pre_render = []`, `post_render = []` and
+`timeout_secs = 300`, and both commands empty is the off state, so an install with no shared card
+gains no behaviour.
+
+#### The hand-off is a command pair, not a GPU driver (`#1853`)
+
+The thing sharing the cards is a container on one box, an API on another, a unit on a third; an argv
+pair is the honest abstraction, and the live box points it at the `pool_llm.py evict|handback` script
+it already has. **argv, never a shell**: no interpolation surprise, and the hook runs in its own
+process group so `timeout_secs` kills the group — a wrapper that backgrounds a worker cannot leave
+it running past the deadline (the `#1800` lesson). The pair runs inside the client's existing seam,
+between validation and submit, so the one-render-at-a-time lock covers a hand-off too and no second
+lock was added.
+
+A failing `pre_render` aborts the render before `/prompt` — the cards are not free, and starting
+anyway is the OOM — with the command and its stderr in the sentence. A failing `post_render` is a
+warning on the finished render instead: the artifact is written, the tool result says nothing was
+handed back, and the next run is told the cards may still be held. `doctor` resolves each hook's
+program the way the kernel would and warns when it cannot be found or executed, because a hand-off
+that silently does nothing is the failure the Hermes install shipped for weeks.
+
+### The generation surfaces (`#1854`)
+
+The generation surfaces (`#1854`): every key in `[generation]`, `[generation.image]` and
+`[generation.gpu]` now has a row in the settings catalogue, so it appears in `config keys`,
+`config set`, `config explain`, the TUI's `/settings` and the dashboard's settings page like every
+other setting.
+the config shape does not move, and this build ships **30**: no key is added, renamed or removed,
+so nothing here needs a migration.
+
+#### A table of settings is walked one level (`#1854`)
+
+The catalogue derives itself from `Config`, and it stopped at `section.key` — so `generation.image`
+and `generation.gpu`, being tables, were *structures* and none of their scalars could be set. They
+are tables **of settings**: the walk now descends one level, which gives
+`generation.image.model`, `generation.gpu.pre_render` and the rest a row, a description, a default
+and a working `config set` (`generation.gpu.pre_render '["python3", "hook.py"]'` round-trips as a
+list). Anything two levels down — the bucket map, a hook's own options — stays out, and
+`provider.route`'s array of tables is skipped exactly as before.
+
+The one thing that had to move with it was the "did you mean" advice: with a nested `model` in the
+catalogue, `config set web.model` had two candidates and picked the wrong one. The shallowest path
+wins, so the suggestion is still `provider.model`.
+
+### The audit pass, and `/resume` behind it (`#1865`)
+
+An audit pass over the generation epic (`#1850`–`#1854`) found real defects, fixed here rather than
+left for a release to discover. The two that would have bitten a user: a `[generation.gpu]` table
+that set the hook pair but not `timeout_secs` loaded as zero and was then refused by `validate`, so
+the file stopped loading entirely; and `String::truncate(600)` on a song's style string panicked
+mid-render whenever a multi-byte character sat on the boundary — every language the music lane
+accepts puts one there.
+
+Also fixed: the artifact is collected from the node the template named (the `@save` marker was
+written and then stripped unread, so a preview node with a lower id won); a slot value is
+substituted literally, once, so a prompt containing `{{…}}` can no longer pull another slot's value
+into itself; an oversized first frame is refused from `metadata` before it is read; a symlink in
+the output directory is not an artifact; a failed hand-back is reported even when the render failed;
+the migrator walks nested `generation.*` paths instead of looking up `image.model` as a key name;
+`config set` refuses a `[generation.*]` value the loader would reject; every optional argument is
+type-checked instead of silently ignored; and `ref_image` is gone from the video schema rather than
+advertised and always refused.
+
+Fixed on Telegram: `/resume` and the message that follows it in the same poll were handled by two
+tasks, so the move could run before `/resume` had recorded what it listed, and the next message
+could resolve the old pointer and land in a new session. `/resume` is answered in the poll loop
+now, in arrival order.
+
+### The Telegram test races (`#1864`)
+
+Two test-harness races that reddened unrelated pull requests, both fixed in the code rather than
+retried in CI. The gate-card edit registry is now scoped to the runtime that filed each edit, so a
+shutdown waits for its own and leaves a neighbour's alone — a process hosting two runtimes (one per
+`#[tokio::test]`, in parallel) previously shared one list, and `a_dropped_gate_card_edit_is_waited_for_by_the_shutdown`
+failed on a loaded runner with nothing wrong. And a test that proves a turn was filed now waits for
+the row instead of the reply: the send lands first, so reading the store straight after it was a race
+that `a_resumed_conversation_takes_the_next_message` lost on CI. Twelve saturated runs of the module
+are green, and the new `a_drain_takes_only_the_edits_this_runtime_filed` goes red against an
+unscoped drain.
+
 ## [0.35.12] — 2026-12-14
 
 The last seven findings of the `0.35.2` delta audit (`audit-0350`), one commit each and a test per fix that was watched failing against the unfixed tree: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a sentence's full stop could switch off, and a browser that was a second, ungated way out.
@@ -52,8 +265,6 @@ The `Gate`, `Models` and `NewSession` cards acted before the message was rewritt
 
 A slash command was marked done when the table answered it, before the answer was sent, so a reply the Bot API refused still left 🔥 on a message nobody answered — and nothing painted a failure at all. The mark is now painted after delivery: done when the answer reached the chat, failed when it reached none of its destinations.
 
-=======
->>>>>>> origin/main
 ## [0.35.11] — 2026-12-14
 
 Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.

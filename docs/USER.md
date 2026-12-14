@@ -3820,6 +3820,7 @@ The model can call:
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
 | `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration. Absent when `[audio] speak` is empty. |
+| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -4185,6 +4186,166 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   endpoint with a one-second silent WAV clip and writes the section only when it answers; when it
   does not, setup says so plainly and leaves the file untouched. `eclipse doctor` checks the route
   shapes offline and re-probes `/audio/transcriptions` when online.
+
+### Generation: making pictures on a local ComfyUI
+
+Generation is a client for a ComfyUI you already run, one lane at a time under `[generation]`:
+
+```toml
+[[provider.route]]
+name = "comfy"
+base_url = "http://127.0.0.1:8188"   # ComfyUI's HTTP root, NOT an OpenAI /v1 base
+model = "comfyui"                    # a label; ComfyUI itself chooses the graph
+
+[generation]
+comfyui = "comfy"          # route serving ComfyUI; empty = no generation, unknown route refused at load
+allow_cloud = false        # a render is private too; a non-local route is refused at load unless true
+max_bytes = 536870912      # ceiling on one artifact, download and host copy alike
+template_dir = ""          # "" = <config dir>/generation-templates
+output_dir = ""            # host path of ComfyUI's output mount; "" = always fetch through /view
+
+[generation.image]
+model = "qwen-image-2.1"   # template stem under <template_dir>/image/
+aspect_buckets = { landscape = "1376x768->3840x2160", portrait = "768x1376->2160x3840", square = "1024x1024->3072x3072" }
+steps = 25
+cfg_scale = 1.0
+sampler = "euler"
+scheduler = "simple"
+upscale = true
+upscale_model = "4x-UltraSharpV2.pth"
+unet = "qwen_image_2.1_int8_convrot.safetensors"
+clip = "qwen3vl_8b_int8_convrot_heretic.safetensors"
+vae = "qwen_image_2.1_vae_bf16.safetensors"
+```
+
+- **The graph is a file, not code.** Each model's workflow is a JSON template under
+  `<template_dir>/<lane>/<model>.json` in ComfyUI's **API format** (the object `POST /prompt`
+  takes), with `{{name}}` placeholders for everything the tool fills — the prompt, the seed, the
+  canvas, the model filenames, the sampler knobs. A `_meta` block declares the slots (so the
+  tool's schema and `doctor` are derived from the file), the canvas buckets, and the optional
+  upscale tail. **Adding a model is dropping a template file and changing `model`** — no rebuild,
+  no PR. `image/qwen-image-2.1.json` ships inside the binary and is used whenever the template
+  directory has no file of that name.
+- **The tool.** `generate_image {prompt, aspect?, seed?, model?, path?}` appears only when
+  `[generation] comfyui` names a route; an empty key is a build with no generation, and `doctor`
+  stays silent about it. The `model` enum is every template stem in `<template_dir>/image/`, so a
+  dropped file shows up in the schema with no code change. `aspect` defaults to `landscape`;
+  `seed` defaults to the clock (`time_ms % 2^31`), and a seed you pass reproduces the picture.
+- **What it writes.** A PNG inside `[tools] workspace_root` — `path` is confined to it exactly as
+  `speak` is, and an existing file is never overwritten — named from the prompt plus a short id so
+  two renders in one session do not collide. The result names the relative path, the size, the
+  prompt id and the `MEDIA:` line, which the chat surfaces draw as the picture. The bytes are not
+  inlined into the model's context: a 4K PNG is 10+ MiB, and a model that wants to look can
+  `view_image` the file it just made.
+- **Renders take minutes, not seconds.** The deadline is the route's `timeout_secs` with a floor
+  of 600 s; on expiry the job is interrupted and dropped from the queue so the GPU is not left
+  rendering for nobody. **One render at a time** per process, whatever lane asks: two jobs on one
+  card is how both fail, and a second call answers "a generation job is already running".
+- **Checked before the GPU is touched.** A missing or unparseable template, an undeclared
+  `{{slot}}`, an aspect the buckets do not cover, and a graph the server does not understand
+  (unknown class, missing required input, a value outside a COMBO list — from `/object_info`) all
+  fail before anything is queued, naming the file, the node and the input. ComfyUI's own refusal,
+  body and all, is surfaced verbatim.
+- **Privacy and bounds.** A non-local `comfyui` route is refused **at config load** unless
+  `[generation] allow_cloud = true`; a LAN address (`192.168.x.x`, `.lan`, a bare IP) is local. The
+  artifact ceiling applies to the `/view` download *and* to a file copied out of `output_dir`, and
+  a `filename`/`subfolder` ComfyUI returns is treated as hostile input — one leaf name, resolved
+  path kept inside `output_dir`.
+- **A shared card: evict, then hand back.** When the render cards are also home to a model (the
+  live box keeps Qwen4 35B resident for chat), a render that starts beside it runs out of VRAM.
+  `[generation.gpu]` is the command pair that fixes that, and it is **argv, not a shell**:
+
+  ```toml
+  [generation.gpu]
+  # Both empty = off (the default). Nothing stops a model behind your back unless you say so.
+  pre_render  = ["python3", "/home/me/.hermes/scripts/pool_llm.py", "evict"]
+  post_render = ["python3", "/home/me/.hermes/scripts/gpu_handback.py", "--quiet"]
+  timeout_secs = 300   # per command; the whole process group is killed at the deadline
+  ```
+
+  A failing `pre_render` **stops the render** (the cards are not free; starting anyway is the OOM),
+  and the error names the command and carries its stderr. A failing `post_render` **does not lose
+  the render** — the file is still written and the tool result carries a warning that nothing was
+  handed back. The hand-back command owns its own verification: "the container started" is not "the
+  model is serving", which is why the Hermes script ends with a one-token completion.
+
+  The two ends are not interchangeable on every box. On the live install the post command also has
+  to release the *renderer's* cache before the cards can be measured (ComfyUI keeps its diffusion
+  models resident), which is why it is `gpu_handback.py` and not the eviction script's mirror: a
+  hand-back that only restarts the model fails its own VRAM gate on the renderer's leftovers.
+- **Video is a lane with a switch.** `[generation.video] enabled = true` registers
+  `generate_video`; nothing is offered until you do, because a clip can hold the render cards for
+  the better part of an hour and an install that never wanted video should not gain a tool that
+  can. The route is the same `[generation] comfyui` — there is no second endpoint key.
+
+  ```
+  generate_video(prompt, duration_s?, image?, last_image?, ref_image?, seed?, model?, path?)
+  ```
+
+  `duration_s` is 1..15 (the model's own range; a longer piece is several clips) and a value
+  outside it is refused **before** anything is queued. The canvas is config, not an argument:
+  `width`/`height`/`fps` in `[generation.video]`, default 1344x768 at 24 fps. Modes are exclusive:
+  no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
+  clip is the motion between them. Two modes at once is a refusal, not a quiet pick. There is no
+  reference-to-video in this build: the request carries a first frame and a last frame and nothing
+  else, so `ref_image` is refused saying exactly that — no template would make it work.
+
+  One clip renders at a time (the same process-wide lock as pictures: a second H3 render OOMs the
+  first). H3 is joint audio **+ video**, so the clip carries sound it invented unless you say what
+  you want in the prompt. The deadline is `timeout_secs` (default 5400) and a timeout says the clip
+  was still rendering — not that it failed.
+
+  Two things worth knowing before you run one unattended: with `[tools] write_file = "ask"` the
+  render stops on an approval nobody is there to answer (the cron case wants `"allow"`), and
+  progress goes to stderr — which a human at a TUI sees and a cron report does not, since it
+  captures the final answer. The dashboard adds no server-side request timeout, so a long render
+  survives the HTTP call; a browser reload loses the card, not the run.
+
+- **Music is a lane with a switch too.** `[generation.music] enabled = true` registers
+  `generate_music`, which renders a full song — vocals and instrumental — with YuE 2 3B on the same
+  ComfyUI. Nothing is offered until you set it: a song is 5–15 minutes of a card, so an install that
+  never asked for music should not gain a tool that can take it.
+
+  ```
+  generate_music(prompt?, lyrics?, bpm?, key?, language?, duration_s?, format?, quality?, seed?, model?, path?)
+  ```
+
+  `prompt` is the style, in the order the model actually reads: language first, then genre, vocal
+  character, tempo, instruments (`Czech, warm female vocal, synthpop, 100 BPM, analog synths`). Leave
+  it out and the call uses `[generation.music] default_tags` — with both empty the call is refused
+  rather than rendering something nobody asked for. `language` and `quality` default to the same
+  table's keys, so a configured install answers the same way whether or not the caller repeats it.
+  BPM, key and language are *written into that string* — YuE 2 has no separate inputs for them — and
+  `bpm` outside 30..300 or `duration_s` above the smaller of 300 and `duration_cap_s` is refused
+  before anything is queued. `duration_s` is a **cap**: the model stops when the song is done, so a
+  210 s ask often returns a 90 s song. `lyrics` are section-tagged (`[Verse 1]`, `[Chorus]`);
+  passing `[Instrumental]` sends empty lyrics, which is the model's own spelling for no vocal.
+
+  `format` picks the saver: `flac` (default, lossless master), `mp3` or `opus`. `quality` is the
+  node's own list — mp3 `V0`/`128k`/`320k`, opus `64k`..`320k` — and a value outside it is refused
+  client-side, because the server would reject it after the model had already been evicted for the
+  render. The default sampler is `dpm_2` on `sgm_uniform` at 32 steps: the official template's own
+  values, measured good on this checkpoint, not a taste call.
+
+  YuE 2 is **CC-BY-NC-4.0**: the output may go into unmonetised video only, and the description has
+  to credit `Music: YuE2 (m-a-p/YuE2-3B, CC BY-NC 4.0)`.
+
+  One song renders at a time, under the same lock as every other lane: a second render would queue
+  behind the first on one card. The deadline is `timeout_secs` (default 3600), and a timeout says
+  the song was still rendering — not that it failed.
+- **Every key is a setting, including the lane's own table.** `[generation.image]`,
+  `[generation.gpu]`, `[generation.video]` and `[generation.music]` are walked one level by the
+  settings catalogue, so `eclipse config keys` lists
+  `generation.image.model`, `generation.gpu.pre_render` and the rest, `config set
+  generation.image.model flux-2` writes it, `config explain` explains it, and the TUI's `/settings`
+  and the dashboard's settings page show the same rows. `generation.image.aspect_buckets` is the
+  one exception: it is a map of canvases, so it stays a file edit.
+- **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
+  probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
+  route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
+  the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`. For the music lane it also checks that the
+  template offers a saver for the configured `format` and that `quality` is one the mp3/opus node
+  lists — both are otherwise a refusal after the model was evicted.
 
 ### What a shell command may reach
 

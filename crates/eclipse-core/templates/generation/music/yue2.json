@@ -1,0 +1,116 @@
+{
+  "_meta": {
+    "lane": "music",
+    "model": "yue2",
+    "about": "YuE 2 3B text-to-music: styled lyrics in (Language + Genre + Vocal + Tempo tags), a full song out, saved as FLAC / MP3 / Opus. Extracted from the Hermes music plugin's verified graph; the ABC planner node (24) writes the symbolic skeleton the music node (25) sings over, so the two share one seed and one mode.",
+    "slots": {
+      "prompt": "string",
+      "style": "string",
+      "lyrics": "string",
+      "seed": "integer",
+      "max_duration": "integer",
+      "steps": "integer",
+      "sampler": "string",
+      "scheduler": "string",
+      "ckpt": "string",
+      "filename_prefix": "string",
+      "quality": "string"
+    },
+    "savers": {
+      "flac": {
+        "class_type": "SaveAudio",
+        "inputs": {
+          "audio": ["9", 0],
+          "filename_prefix": "{{filename_prefix}}"
+        }
+      },
+      "mp3": {
+        "class_type": "SaveAudioMP3",
+        "inputs": {
+          "audio": ["9", 0],
+          "filename_prefix": "{{filename_prefix}}",
+          "quality": "{{quality}}"
+        }
+      },
+      "opus": {
+        "class_type": "SaveAudioOpus",
+        "inputs": {
+          "audio": ["9", 0],
+          "filename_prefix": "{{filename_prefix}}",
+          "quality": "{{quality}}"
+        }
+      }
+    }
+  },
+  "15": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": { "ckpt_name": "{{ckpt}}" }
+  },
+  "24": {
+    "class_type": "YuE2GenerateABC",
+    "inputs": {
+      "clip": ["15", 1],
+      "style": "{{style}}",
+      "lyrics": "{{lyrics}}",
+      "seed": "{{seed}}",
+      "mode": "full",
+      "max_abc_tokens": 8192,
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "top_k": 30,
+      "repetition_penalty": 1.005,
+      "penalty_window": 100
+    }
+  },
+  "25": {
+    "class_type": "YuE2GenerateMusic",
+    "inputs": {
+      "clip": ["15", 1],
+      "style": "{{style}}",
+      "lyrics": "{{lyrics}}",
+      "abc": ["24", 0],
+      "seed": "{{seed}}",
+      "mode": "full",
+      "max_duration": "{{max_duration}}",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 100,
+      "repetition_penalty": 1.2,
+      "cfg_scale": 1.0
+    }
+  },
+  "18": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": { "conditioning": ["25", 0] }
+  },
+  "5": {
+    "class_type": "EmptyYuE2LatentAudio",
+    "inputs": { "seconds": ["25", 1], "batch_size": 1 }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["15", 0],
+      "positive": ["25", 0],
+      "negative": ["18", 0],
+      "latent_image": ["5", 0],
+      "seed": "{{seed}}",
+      "steps": "{{steps}}",
+      "cfg": 1.0,
+      "sampler_name": "{{sampler}}",
+      "scheduler": "{{scheduler}}",
+      "denoise": 1.0
+    }
+  },
+  "9": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": { "samples": ["8", 0], "vae": ["15", 2] }
+  },
+  "10": {
+    "class_type": "SaveAudio",
+    "inputs": {
+      "audio": ["9", 0],
+      "filename_prefix": "{{filename_prefix}}"
+    }
+  }
+}

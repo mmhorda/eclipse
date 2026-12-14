@@ -1,0 +1,138 @@
+{
+  "_meta": {
+    "lane": "image",
+    "model": "qwen-image-2.1",
+    "about": "Qwen-Image 2.1 text-to-image: native 2K buckets, RGBA decode split from alpha, optional UltraSharp 4K tail. Extracted from the verified qwen21-t2i graph.",
+    "slots": {
+      "prompt": "string",
+      "seed": "integer",
+      "width": "integer",
+      "height": "integer",
+      "final_width": "integer",
+      "final_height": "integer",
+      "steps": "integer",
+      "cfg": "float",
+      "sampler": "string",
+      "scheduler": "string",
+      "unet": "string",
+      "clip": "string",
+      "vae": "string",
+      "upscale_model": "string"
+    },
+    "buckets": {
+      "landscape": "1376x768->3840x2160",
+      "portrait": "768x1376->2160x3840",
+      "square": "1024x1024->3072x3072"
+    },
+    "upscale_tail": {
+      "nodes": ["90", "91", "92"],
+      "save_node": "99",
+      "bypass_to": ["80", 0]
+    }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "{{unet}}",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "{{clip}}",
+      "type": "qwen_image",
+      "device": "default"
+    }
+  },
+  "2b": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+      "model": ["1", 0],
+      "device": "auto",
+      "dtype": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "{{vae}}"
+    }
+  },
+  "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": ["2", 0],
+      "prompt": "{{prompt}}",
+      "negative_prompt": "",
+      "vae": ["3", 0],
+      "resolution": 1024
+    }
+  },
+  "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": "{{width}}",
+      "height": "{{height}}",
+      "batch_size": 1
+    }
+  },
+  "6": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["2b", 0],
+      "seed": "{{seed}}",
+      "steps": "{{steps}}",
+      "cfg": "{{cfg}}",
+      "sampler_name": "{{sampler}}",
+      "scheduler": "{{scheduler}}",
+      "positive": ["4", 0],
+      "negative": ["4", 1],
+      "latent_image": ["5", 0],
+      "denoise": 1.0
+    }
+  },
+  "7": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["6", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "80": {
+    "class_type": "SplitImageWithAlpha",
+    "inputs": {
+      "image": ["7", 0]
+    }
+  },
+  "90": {
+    "class_type": "UpscaleModelLoader",
+    "inputs": {
+      "model_name": "{{upscale_model}}"
+    }
+  },
+  "91": {
+    "class_type": "ImageUpscaleWithModel",
+    "inputs": {
+      "upscale_model": ["90", 0],
+      "image": ["80", 0]
+    }
+  },
+  "92": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "image": ["91", 0],
+      "upscale_method": "lanczos",
+      "width": "{{final_width}}",
+      "height": "{{final_height}}",
+      "crop": "disabled"
+    }
+  },
+  "99": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["92", 0],
+      "filename_prefix": "eclipse_image"
+    }
+  }
+}
