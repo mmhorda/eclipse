@@ -1,0 +1,342 @@
+{
+  "_meta": {
+    "lane": "video",
+    "model": "minimax-h3-firstlast",
+    "about": "MiniMax H3 first+last-frame (FL2VA): the clip is the motion between two given frames. Same graph as i2v plus a second LoadImage; the plugin's collision \u2014 the last-frame node overwriting the low-VRAM chain \u2014 is why these nodes are 6 and 8 and the chain is 41/42.",
+    "slots": {
+      "prompt": "string",
+      "seed": "integer",
+      "width": "integer",
+      "height": "integer",
+      "final_width": "integer",
+      "final_height": "integer",
+      "frames": "integer",
+      "fps": "integer",
+      "unet": "string",
+      "clip": "string",
+      "vae_video": "string",
+      "vae_audio": "string",
+      "refine_seed": "integer",
+      "first_frame": "string",
+      "last_frame": "string"
+    }
+  },
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "{{unet}}",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "minimax_h3_taomate_fl2va_3step_ema_comfyui.safetensors",
+      "strength_model": 1.0
+    }
+  },
+  "3": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "{{clip}}",
+      "type": "minimax",
+      "device": "default"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "{{vae_video}}"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "{{vae_audio}}"
+    }
+  },
+  "12": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "res_multistep"
+    }
+  },
+  "14": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": "{{seed}}"
+    }
+  },
+  "41": {
+    "class_type": "MiniMaxLowVRAMAttention",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "head_chunks": 4
+    }
+  },
+  "42": {
+    "class_type": "MiniMaxChunkFeedForward",
+    "inputs": {
+      "model": [
+        "41",
+        0
+      ],
+      "chunks": 4,
+      "seq_threshold": 4096
+    }
+  },
+  "11": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "42",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 4,
+      "denoise": 1.0
+    }
+  },
+  "10": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ],
+      "prompt": "{{prompt}}",
+      "width": "{{width}}",
+      "height": "{{height}}",
+      "length": "{{frames}}",
+      "first_frame": [
+        "6",
+        0
+      ],
+      "last_frame": [
+        "8",
+        0
+      ]
+    }
+  },
+  "13": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "42",
+        0
+      ],
+      "conditioning": [
+        "10",
+        0
+      ]
+    }
+  },
+  "15": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "14",
+        0
+      ],
+      "guider": [
+        "13",
+        0
+      ],
+      "sampler": [
+        "12",
+        0
+      ],
+      "sigmas": [
+        "11",
+        0
+      ],
+      "latent_image": [
+        "10",
+        1
+      ]
+    }
+  },
+  "21": {
+    "class_type": "MMH3LatentUpscaleWithModelParams",
+    "inputs": {
+      "model_name": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+      "width": "{{final_width}}",
+      "height": "{{final_height}}",
+      "device": "cuda",
+      "precision": "fp16",
+      "offload_model": false
+    }
+  },
+  "22": {
+    "class_type": "MMH3TemporalSplitParams",
+    "inputs": {
+      "chunk_length": 68,
+      "temporal_overlap": 17,
+      "anchor_strength": 0.999
+    }
+  },
+  "23": {
+    "class_type": "MMH3SpatialSplitParams",
+    "inputs": {
+      "upscale_width": "{{final_width}}",
+      "upscale_height": "{{final_height}}",
+      "tile_size_mode": "rows_cols",
+      "tile_width": 384,
+      "tile_height": 384,
+      "grid_rows": 2,
+      "grid_cols": 2,
+      "spatial_w_overlap": 128,
+      "spatial_h_overlap": 128,
+      "fade_width": 64,
+      "fade_height": 64,
+      "min_tile_size": 256,
+      "overlap_mode": "earlier",
+      "overlap_blend": "smoothstep",
+      "masked_area_noise": 0.0,
+      "brightness_match": false,
+      "dynamic_fade": "off",
+      "dynamic_fade_min": 32
+    }
+  },
+  "24": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": "{{refine_seed}}"
+    }
+  },
+  "25": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "er_sde"
+    }
+  },
+  "26": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "42",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 1,
+      "denoise": 0.2
+    }
+  },
+  "30": {
+    "class_type": "MMH3UltimateUpscale",
+    "inputs": {
+      "model": [
+        "42",
+        0
+      ],
+      "conditioning": [
+        "10",
+        0
+      ],
+      "latent": [
+        "15",
+        0
+      ],
+      "noise": [
+        "24",
+        0
+      ],
+      "sampler": [
+        "25",
+        0
+      ],
+      "sigmas": [
+        "26",
+        0
+      ],
+      "cfg": 1.0,
+      "latent_upscale_param": [
+        "21",
+        0
+      ],
+      "temporal_split_param": [
+        "22",
+        0
+      ],
+      "spatial_split_param": [
+        "23",
+        0
+      ]
+    }
+  },
+  "16": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "30",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    }
+  },
+  "17": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "15",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    }
+  },
+  "18": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "16",
+        0
+      ],
+      "audio": [
+        "17",
+        0
+      ],
+      "fps": "{{fps}}"
+    }
+  },
+  "19": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "18",
+        0
+      ],
+      "filename_prefix": "eclipse/h3-firstlast",
+      "format": "auto",
+      "codec": "auto"
+    }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "{{first_frame}}"
+    }
+  },
+  "8": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "{{last_frame}}"
+    }
+  }
+}

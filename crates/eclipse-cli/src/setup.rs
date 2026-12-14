@@ -1185,6 +1185,7 @@ async fn probe_comfy(url: &str) -> std::result::Result<String, String> {
     let renderer = eclipse_core::comfy::Renderer::new(
         route,
         eclipse_core::config::ImageGenerationConfig::default(),
+        eclipse_core::config::VideoGenerationConfig::default(),
         std::path::PathBuf::new(),
         None,
         1,
