@@ -447,11 +447,13 @@ mod tests {
                 url: base.to_string(),
                 token: String::new(),
                 timeout_secs: 5,
+                allow_local: false,
             })
             .unwrap(),
             verb,
             4096,
             None,
+            false,
         )
     }
 
@@ -700,6 +702,7 @@ mod tests {
             url: server.base.clone(),
             token: String::new(),
             timeout_secs: 5,
+            allow_local: false,
         })
         .await
         .unwrap_err();
@@ -716,6 +719,7 @@ mod tests {
             url: server.base.clone(),
             token: String::new(),
             timeout_secs: 5,
+            allow_local: false,
         })
         .await
         .unwrap();
@@ -786,6 +790,7 @@ mod tests {
             url,
             token: String::new(),
             timeout_secs: 60,
+            allow_local: false,
         };
         let said = super::super::probe(&cfg)
             .await

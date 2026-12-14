@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.35.12] — 2026-12-14
+
+The last seven findings of the `0.35.2` delta audit (`audit-0350`), one commit each and a test per fix that was watched failing against the unfixed tree: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a sentence's full stop could switch off, and a browser that was a second, ungated way out.
+the config shape goes to **28**: `[browser] allow_local` is the one new key and it ships `false`, so `browser_navigate` is vetted like `fetch` until an operator says their own network is what their browser is for.
+
+### A navigation is vetted before the transport opens (`#1753`)
+
+`browser_navigate` accepted `file:`, `data:`, `about:` and any `http(s)` host with no vetting at all, so a run with a browser could read the container's own files and reach loopback, link-local and LAN endpoints that `fetch` refuses. The address is now checked before the driver is opened: `http(s)` only, then `fetch`'s own policy — an IP literal by spelling, and a name only if every address it resolves to is public. `[browser] allow_local` lifts the host half for the operator whose browser exists to reach their own dashboards.
+
+
 ## [0.35.11] — 2026-12-14
 
 Sixteen repairs from the `0.35.2` delta audit (`audit-0350`), one commit each, every fix carrying a test that was watched failing against the unfixed tree. They are the small, localised defects the audit found: a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound. Two changes have no unit test by construction — the page-side fold (`#1783`) has no JavaScript harness in this tree, and the poll note's scope (`#1777`) was made impossible to leak rather than cleared after the fact.
