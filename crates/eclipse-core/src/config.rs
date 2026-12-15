@@ -3657,9 +3657,10 @@ impl Config {
     fn chain_route_names(&self) -> Vec<String> {
         match &self.provider.fallback {
             Some(list) if !list.is_empty() => list.clone(),
-            // Without a list the chain is `default` alone, and `chain()` refuses a config that
-            // declares routes and says nothing about which to use — that error names them already.
-            None if self.provider.declares_connection() || self.provider.route.is_empty() => {
+            // Without a list (or with the empty list an overlay writes to clear it) the chain is
+            // `default` alone, and `chain()` refuses a config that declares routes and says
+            // nothing about which to use — that error names them already.
+            _ if self.provider.declares_connection() || self.provider.route.is_empty() => {
                 vec![DEFAULT_ROUTE.to_string()]
             }
             _ => Vec::new(),
@@ -3850,82 +3851,75 @@ impl Config {
                 )));
             }
         }
+        // `#1962`: an empty list is how a profile overlay clears what the base declared, so it
+        // is no longer a typo: it means "unset" — every declared route for a fan-out, `default`
+        // alone for the chain — but a name written beside it is still checked.
         if let Some(routes) = &self.flares.routes {
-            if routes.is_empty() {
-                return Err(Error::Config(
-                    "flares.routes is empty; name the routes a fan-out may use, or remove the \
-                     key to let it use every declared route"
-                        .into(),
-                ));
-            }
-            let declared = self.declared_routes();
-            let mut seen: Vec<&str> = Vec::new();
-            for name in routes {
-                if !declared.iter().any(|r| r.name == *name) {
-                    return Err(Error::Config(format!(
-                        "flares.routes names `{name}`, which is not a declared route. Declared: {}",
-                        declared
-                            .iter()
-                            .map(|r| r.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )));
+            if !routes.is_empty() {
+                let declared = self.declared_routes();
+                let mut seen: Vec<&str> = Vec::new();
+                for name in routes {
+                    if !declared.iter().any(|r| r.name == *name) {
+                        return Err(Error::Config(format!(
+                            "flares.routes names `{name}`, which is not a declared route. Declared: {}",
+                            declared
+                                .iter()
+                                .map(|r| r.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                    if seen.contains(&name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "flares.routes lists `{name}` twice; it is a set of lanes, and naming one \
+                             twice says nothing"
+                        )));
+                    }
+                    seen.push(name);
                 }
-                if seen.contains(&name.as_str()) {
-                    return Err(Error::Config(format!(
-                        "flares.routes lists `{name}` twice; it is a set of lanes, and naming one \
-                         twice says nothing"
-                    )));
-                }
-                seen.push(name);
             }
         }
         if let Some(fallback) = &p.fallback {
-            if fallback.is_empty() {
-                return Err(Error::Config(
-                    "provider.fallback is empty; name the routes to try in order, or remove the \
-                     key to use `default` alone"
-                        .into(),
-                ));
-            }
-            let declared = self.declared_routes();
-            let mut listed: Vec<&str> = Vec::new();
-            for name in fallback {
-                // A hop may be written by id or by label (`#735`); both must name a route, and
-                // two spellings of one route count as listing it twice.
-                let Some(route) = find_route(&declared, name) else {
-                    return Err(Error::Config(format!(
-                        "provider.fallback names `{name}`, which is not a route. Routes that \
+            if !fallback.is_empty() {
+                let declared = self.declared_routes();
+                let mut listed: Vec<&str> = Vec::new();
+                for name in fallback {
+                    // A hop may be written by id or by label (`#735`); both must name a route, and
+                    // two spellings of one route count as listing it twice.
+                    let Some(route) = find_route(&declared, name) else {
+                        return Err(Error::Config(format!(
+                            "provider.fallback names `{name}`, which is not a route. Routes that \
                          exist: {}",
-                        self.route_names()
-                    )));
-                };
-                if listed.contains(&route.name.as_str()) {
-                    return Err(Error::Config(format!(
-                        "provider.fallback lists `{name}` twice; each route is tried at most \
+                            self.route_names()
+                        )));
+                    };
+                    if listed.contains(&route.name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "provider.fallback lists `{name}` twice; each route is tried at most \
                          once per run"
-                    )));
+                        )));
+                    }
+                    listed.push(route.name.as_str());
                 }
-                listed.push(route.name.as_str());
-            }
-            // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
-            // is the whole chain, without it. The endpoint the user wrote down would never be
-            // called. Refused rather than run: both ways out are one word, and a chain that
-            // quietly omits the primary is the kind of thing found months later from a bill.
-            // A hop written as the label counts as listing `default`: the file says `mmnuc`, and
-            // refusing that would be asking for the id of the route the same file just named.
-            if p.declares_connection()
-                && !listed
-                    .iter()
-                    .any(|name| *name == DEFAULT_ROUTE || *name == p.label())
-            {
-                return Err(Error::Config(
-                    "`[provider]` sets a connection, but provider.fallback is the whole chain \
+                // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
+                // is the whole chain, without it. The endpoint the user wrote down would never be
+                // called. Refused rather than run: both ways out are one word, and a chain that
+                // quietly omits the primary is the kind of thing found months later from a bill.
+                // A hop written as the label counts as listing `default`: the file says `mmnuc`, and
+                // refusing that would be asking for the id of the route the same file just named.
+                if p.declares_connection()
+                    && !listed
+                        .iter()
+                        .any(|name| *name == DEFAULT_ROUTE || *name == p.label())
+                {
+                    return Err(Error::Config(
+                        "`[provider]` sets a connection, but provider.fallback is the whole chain \
                      and does not list `default`, so that endpoint would never be called. Put \
                      `default` first in `fallback`, or move the connection keys into a route \
                      and leave `[provider]` to `fallback` alone"
-                        .into(),
-                ));
+                            .into(),
+                    ));
+                }
             }
         }
         if let Some(aux) = &p.aux {
@@ -4120,7 +4114,7 @@ impl Config {
         let (routes, source) = if let Some(pin) = &self.route_pin {
             let route = find(pin).ok_or_else(|| self.unknown_route(pin))?;
             (vec![route], ChainSource::Pinned)
-        } else if let Some(fallback) = &self.provider.fallback {
+        } else if let Some(fallback) = self.provider.fallback.as_ref().filter(|l| !l.is_empty()) {
             // validate_routes proved every name is declared.
             let routes = fallback.iter().filter_map(|n| find(n)).collect();
             (routes, ChainSource::Fallback)
@@ -10021,12 +10015,15 @@ timeout_secs = 30
             .to_string()
     }
 
-    /// `#800`: a fan-out's pool is a set of lanes, so an empty list is a typo and a name is either
-    /// declared or refused by name — the same treatment `fallback` gets.
+    /// `#800`: a fan-out's pool is a set of lanes, so a name is either declared or refused by
+    /// name. `#1962`: an empty list is how a profile overlay clears what the base declared, so it
+    /// means "unset" (every declared route) rather than a typo.
     #[test]
     fn a_flare_pool_must_name_routes_that_exist_and_may_not_be_empty() {
-        let e = refusal("[flares]\nroutes = []\n");
-        assert!(e.contains("flares.routes is empty"), "{e}");
+        let c = parse("[flares]\nroutes = []\n");
+        assert_eq!(c.flares.routes.as_deref(), Some(&[][..]));
+        c.validate_routes()
+            .expect("an emptied pool loads like an unset one");
 
         let declared = "[[provider.route]]\nname = \"local\"\nbase_url=\"u\"\nmodel=\"m\"\n";
         let e = refusal(&format!("{declared}[flares]\nroutes = [\"cloud\"]\n"));

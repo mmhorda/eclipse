@@ -788,7 +788,7 @@ pub fn about(path: &str) -> &'static str {
         ("flares.max_iterations", "Default turn cap per flare when the job sets none (0 is read as 1)"),
         ("flares.total_iterations", "Total turn budget across all flares in a run (0 is read as 1; not raised to `max_iterations`)"),
         ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
-        ("flares.routes", "Ordered routes a flare fan-out may use; unset = every declared route; empty, duplicate or unknown name refused at load"),
+        ("flares.routes", "Ordered routes a flare fan-out may use; unset or empty = every declared route; duplicate or unknown name refused at load"),
         // [tools]
         ("tools.compose", "Tools one `execute_code` execution may call under its single approval card (`[]` = none); durable-state names are dropped with a sentence"),
         ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),

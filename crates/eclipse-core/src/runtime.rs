@@ -764,7 +764,7 @@ fn registry_sharing_model(
         // are applied here — once, before the tool that resolves jobs against them is built.
         let slots = crate::flares::pool(
             routes.iter().map(crate::flares::RouteSlot::of).collect(),
-            cfg.flares.routes.as_deref(),
+            cfg.flares.routes.as_deref().filter(|r| !r.is_empty()),
             pinned.as_deref(),
         );
         let store = SessionStore::new(dir);
