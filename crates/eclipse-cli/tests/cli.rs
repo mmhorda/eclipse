@@ -8496,8 +8496,8 @@ fn the_gateway_refuses_bg_too() {
         }
     }
     let addr = banner
-        .split("http://")
-        .nth(1)
+        .rsplit("http://")
+        .next()
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap_or_default()
         .to_string();
