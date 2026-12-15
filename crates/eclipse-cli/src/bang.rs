@@ -633,11 +633,16 @@ mod tests {
     fn a_character_split_at_the_cap_does_not_grow_the_kept_text() {
         let ran = tokio::runtime::Runtime::new().unwrap().block_on(run(
             // 65 535 bytes of `a`, then a two-byte character whose first byte lands on 65 536.
-            "dd if=/dev/zero bs=65535 count=1 2>/dev/null | tr '\\0' a; printf '\\303\\251'",
+            "head -c 65535 /dev/zero | tr '\\0' a; printf '\\303\\251'",
             Path::new("/tmp"),
             &Sandbox::off(),
         ));
-        assert!(ran.truncated, "the tail is missing, so it has to say so");
+        assert!(
+            ran.truncated,
+            "the tail is missing, so it has to say so: len={} refused={:?}",
+            ran.output.len(),
+            ran.refused
+        );
         assert!(
             ran.output.len() <= KEPT,
             "kept {} bytes, and the cap is {KEPT}",

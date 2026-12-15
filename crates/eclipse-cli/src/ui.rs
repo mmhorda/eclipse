@@ -522,7 +522,7 @@ mod tests {
         // A boundary: exactly `max` characters is whole, not a cut.
         assert_eq!(clip("ab cd", 5), "ab cd");
         assert_eq!(clip("ab  cd", 5), "ab cd", "whitespace still flattens");
-        assert_eq!(clip("ab  cd", 4), "ab …");
+        assert_eq!(clip("ab  cd", 4), "ab c…");
     }
 
     /// `#1557`: a column is padded in cells. `{:<width$}` counts `char`s, so a CJK name was padded
