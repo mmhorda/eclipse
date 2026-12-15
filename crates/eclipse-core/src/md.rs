@@ -539,7 +539,7 @@ fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<S
             '*' => {
                 let start = i + 1;
                 let closer = tables.em.get(start + 1).copied().unwrap_or(usize::MAX);
-                if opens(chars.get(start)) && closer != usize::MAX && closer + 1 <= to {
+                if opens(chars.get(start)) && closer != usize::MAX && closer < to {
                     let j = closer;
                     flush!();
                     let at = out.len();
@@ -558,7 +558,7 @@ fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<S
                 let open = if is_image { i + 1 } else { i };
                 if chars.get(open) == Some(&'[') {
                     if let Some((text, url, next)) =
-                        parse_link(&chars, open, &tables.brackets, &tables.parens, to)
+                        parse_link(chars, open, &tables.brackets, &tables.parens, to)
                     {
                         flush!();
                         if is_image {

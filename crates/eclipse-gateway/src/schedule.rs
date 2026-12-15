@@ -434,6 +434,7 @@ mod tests {
     #[tokio::test]
     async fn the_session_prune_starts_without_a_provider() {
         use eclipse_core::session::SessionStore;
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let state: Shared = Arc::new(eclipse_web::app::AppState::new(
@@ -463,6 +464,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_names_what_it_could_not_do_without_an_agent() {
         use eclipse_core::session::SessionStore;
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         // A file where the store's directory should be: nothing can open it.

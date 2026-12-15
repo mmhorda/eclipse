@@ -10862,10 +10862,8 @@ base_url = "https://api.example.com/v1"
 model = "big"
 "#;
         let lines: Vec<String> = before.lines().map(str::to_string).collect();
-        let names: Vec<Option<&str>> = route_spans(&lines)
-            .iter()
-            .map(|span| span.name.as_deref())
-            .collect();
+        let spans = route_spans(&lines);
+        let names: Vec<Option<&str>> = spans.iter().map(|span| span.name.as_deref()).collect();
         assert_eq!(
             names,
             vec![Some("local"), Some("cloud")],

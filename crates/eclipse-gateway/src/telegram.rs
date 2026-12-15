@@ -4065,6 +4065,7 @@ async fn press(
                 // and the same renderer, so the card comes back whole: counts, model line, and
                 // the `✖ Close` the first one had (`#1123`).
                 let (text, markup) = routes_card(&routes, &token, agent.model().as_deref());
+                let routes_back = routes.clone();
                 // `#2029`: registered only once the message took the redraw. A `Back` whose edit
                 // failed used to leave the freshly minted token in `CARDS` and in the slot while
                 // the old, dead buttons stayed on screen — a live card nobody can reach.
@@ -4078,7 +4079,7 @@ async fn press(
                                 &token,
                                 PendingCard {
                                     bot: bot.clone(),
-                                    kind: CardKind::Routes { rows },
+                                    kind: CardKind::Routes { rows: routes_back },
                                 },
                             );
                             retoken(&bot, chat, &base, &token);

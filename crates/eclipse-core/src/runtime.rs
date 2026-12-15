@@ -2955,6 +2955,7 @@ impl Agent {
     /// A mixed turn is all-or-nothing on purpose: if any waiting call is unanswered the run stops
     /// before running the others, so "did the approved half run?" never depends on which call the
     /// loop reached first.
+    #[allow(clippy::too_many_arguments)]
     async fn resume_tool_calls(
         &self,
         id: &str,
@@ -3064,6 +3065,15 @@ impl Agent {
                     calls: still,
                 }));
             }
+            // `#1946`: a write replayed here is a write this run made. The live loop records the
+            // path and attaches a pending language-server verdict; without the same two steps on
+            // this path, a `write_file` approved out of band and run on resume was never verified
+            // by the gate — even under `verify_gate = "block"` — because the ledger stayed empty.
+            if !outcome.is_error && !outcome.malformed {
+                if let Some(path) = written_path(&name, &outcome.output) {
+                    scope.writes.push(path);
+                }
+            }
             // A resumed call is the same call: the hooks run here for the same reason the live
             // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
             // a plugin, so a result that skipped this match reached the store and the event
@@ -3098,15 +3108,6 @@ impl Agent {
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
             let output = crate::tools::truncate(output, self.tools.max_output_bytes());
-            // `#1946`: a write replayed here is a write this run made. The live loop records the
-            // path and attaches a pending language-server verdict; without the same two steps on
-            // this path, a `write_file` approved out of band and run on resume was never verified
-            // by the gate — even under `verify_gate = "block"` — because the ledger stayed empty.
-            if !outcome.is_error && !outcome.malformed {
-                if let Some(path) = written_path(&name, &outcome.output) {
-                    scope.writes.push(path);
-                }
-            }
             let output = self.tools.lsp_attach(output);
             // `#1916`: the same plan `drive` applies. A replayed call's picture is stored on this
             // path too, and a picture this model cannot see would fail every later turn.

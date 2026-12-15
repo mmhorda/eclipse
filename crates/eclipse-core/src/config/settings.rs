@@ -1090,6 +1090,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
 }
 
 /// Whether this key names a provider route, in the shape the checks care about.
+#[cfg(test)]
 fn names_a_route_path(path: &str) -> bool {
     // `provider.fallback` names routes as surely as `provider.aux` does, and an unchecked write of
     // it broke every later load (#540).
