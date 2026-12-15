@@ -704,10 +704,14 @@ async fn a_pinned_run_sends_aux_to_the_pinned_route_even_when_the_config_names_a
         &[],
     );
     fx.pin(Some("big"));
+    // `big_seen` still holds the first half's requests, so the count has to be taken from here:
+    // `>= 1` would pass on those alone even if this half sent nothing anywhere.
+    let before = judge_requests(&big_seen);
     four_long_turns(&fx.agent()).await;
+    let after = judge_requests(&big_seen);
     assert!(
-        judge_requests(&big_seen) >= 1,
-        "the pinned route judged, not `cheap`"
+        after > before,
+        "the pinned route judged, not `cheap` ({before} requests before this run, {after} after)"
     );
     assert_eq!(
         cheap_seen.lock().unwrap().len(),

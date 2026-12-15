@@ -156,6 +156,18 @@ pub fn plan_with(
     let loaded = Config::from_toml_str(ours)
         .map_err(|e| format!("this file does not load, so nothing was planned: {e}"))?;
     let from = loaded.config_version;
+    // `#1932`: a file written by a *newer* build is not this build's to reshape. Without the guard
+    // `from != to`, so `Plan::is_current()` said "not current" and the plan stamped this build's
+    // older `CONFIG_VERSION` over the file and added or moved keys against an older template —
+    // silently taking a config the newer binary wrote back to a shape it no longer reads.
+    if from > super::CONFIG_VERSION {
+        return Err(format!(
+            "this file was written by a newer Eclipse (config_version {from}, while this build \
+             writes {}), so it is left exactly as it is: a newer build knows keys and shapes this \
+             one does not, and rewriting the stamp would downgrade the file",
+            super::CONFIG_VERSION
+        ));
+    }
     let our_doc: toml::Value =
         toml::from_str(ours).map_err(|e| format!("this file is not valid TOML: {e}"))?;
     let base_doc: Option<toml::Value> = match base {
@@ -594,5 +606,25 @@ mod tests {
     fn a_file_that_does_not_load_is_refused_rather_than_migrated() {
         let err = plan("this is not toml", None, &shipped()).unwrap_err();
         assert!(err.contains("does not load"), "{err}");
+    }
+
+    /// `#1932`: a file written by a *newer* build carries a version this one must not stamp away.
+    /// Without the guard `from != to`, so the plan said "not current" and rewrote `config_version`
+    /// down to this build's — against this build's older template.
+    #[test]
+    fn a_file_from_a_newer_build_is_refused_rather_than_downgraded() {
+        let base = shipped();
+        let current = super::super::CONFIG_VERSION;
+        let newer = with(
+            &base,
+            &format!("config_version = {current}\n"),
+            &format!("config_version = {}\n", current + 1),
+        );
+        let err = plan(&newer, Some(&base), &base).unwrap_err();
+        let found = format!("config_version {}", current + 1);
+        assert!(
+            err.contains(found.as_str()) && err.contains("newer"),
+            "the refusal names the version it found: {err}"
+        );
     }
 }

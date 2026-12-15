@@ -595,6 +595,13 @@ impl Approver for SerialApprover<'_> {
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
     }
+
+    /// `#1947`: a standing allowance is the front's own memory. `allowed` has a `false` default,
+    /// so a wrapper that forgets it compiles — and a `Judge` inside the wrapper then spends a
+    /// ruling on a tool the person already allowed for this run, and may deny it.
+    fn allowed(&self, tool: &str) -> bool {
+        self.inner.allowed(tool)
+    }
 }
 
 /// `#831`: the gate's answers, on the record.
@@ -645,6 +652,12 @@ impl Approver for Logging<'_> {
 
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
+    }
+
+    /// `#1947`: forwarded for the same reason as on [`SerialApprover`] — the allowance belongs to
+    /// the front the person answered, and a `Judge` wrapping this one reads it from here.
+    fn allowed(&self, tool: &str) -> bool {
+        self.inner.allowed(tool)
     }
 }
 
@@ -751,7 +764,7 @@ fn registry_sharing_model(
         // are applied here — once, before the tool that resolves jobs against them is built.
         let slots = crate::flares::pool(
             routes.iter().map(crate::flares::RouteSlot::of).collect(),
-            cfg.flares.routes.as_deref(),
+            cfg.flares.routes.as_deref().filter(|r| !r.is_empty()),
             pinned.as_deref(),
         );
         let store = SessionStore::new(dir);
@@ -944,7 +957,12 @@ fn base_registry(
     // no `Policy` key to get wrong. `allow`.
     if let Ok(dir) = cfg.sessions_dir(env) {
         registry.register(
-            Arc::new(crate::tools_plan::PlanTool::new(SessionStore::new(dir))),
+            Arc::new(
+                crate::tools_plan::PlanTool::new(SessionStore::new(dir))
+                    // `#2014`: the list is capped where it is built, at the size the model will be
+                    // given — not left to the caller's cut after the whole string was allocated.
+                    .with_max_bytes(cfg.tools.max_output_bytes),
+            ),
             crate::config::Policy::Allow,
         );
     }
@@ -966,10 +984,12 @@ fn base_registry(
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
     if let Some(root) = crate::config::home_root(env) {
         registry.register(
-            Arc::new(crate::tools_cron::CronTool::new(
-                root,
-                workspace.to_path_buf(),
-            )),
+            Arc::new(
+                crate::tools_cron::CronTool::new(root, workspace.to_path_buf())
+                    // `#2014`: same cap as the model's, so a long listing is cut here on a line
+                    // boundary rather than after the fact.
+                    .with_max_bytes(cfg.tools.max_output_bytes),
+            ),
             crate::config::Policy::Ask,
         );
     }
@@ -980,7 +1000,11 @@ fn base_registry(
     // `ToolSource::Skill` stays unused until there is an honest way for one to.
     registry.register(
         Arc::new(
-            crate::tools_skills::SkillViewTool::new(roots.clone()).with_only(parts.skills.clone()),
+            crate::tools_skills::SkillViewTool::new(roots.clone())
+                .with_only(parts.skills.clone())
+                // `#2014`: a skill body is a file the agent may have written, so the answer is capped
+                // where it is built rather than by the caller after the fact.
+                .with_max_bytes(cfg.tools.max_output_bytes),
         ),
         crate::config::Policy::Allow,
     );
@@ -1688,15 +1712,21 @@ impl Agent {
     /// says nothing usable, which is not an error: the caller keeps whatever budget it had.
     /// Asked after a model switch, because the window belongs to the model, not to the process.
     pub async fn advertised_context_window(&self, timeout: std::time::Duration) -> Option<usize> {
-        let cfg = self.selected_config()?;
+        // `#1944`: the route that will answer, not route 0. `selected_config` is `[provider]`,
+        // which after `set_route` is neither the endpoint nor the credential a run will use —
+        // sending its key to the switched route's host is the same bug `#1002` fixed in
+        // `probe_advertised_window`.
+        let (base_url, api_key, model) = self.window_probe_target()?;
+        crate::provider::advertised_context_window(&base_url, api_key.as_deref(), &model, timeout)
+            .await
+    }
+
+    /// The endpoint, credential and model a window probe must ask about: the route a run will
+    /// start from, with the model this agent will send to after `--model` or `/model`.
+    fn window_probe_target(&self) -> Option<(String, Option<String>, String)> {
+        let cfg = self.effective_cfg()?;
         let model = self.model().unwrap_or_else(|| cfg.model.clone());
-        crate::provider::advertised_context_window(
-            &cfg.base_url,
-            cfg.api_key.as_deref(),
-            &model,
-            timeout,
-        )
-        .await
+        Some((cfg.base_url, cfg.api_key, model))
     }
 
     /// Where the route chain came from.
@@ -2925,6 +2955,7 @@ impl Agent {
     /// A mixed turn is all-or-nothing on purpose: if any waiting call is unanswered the run stops
     /// before running the others, so "did the approved half run?" never depends on which call the
     /// loop reached first.
+    #[allow(clippy::too_many_arguments)]
     async fn resume_tool_calls(
         &self,
         id: &str,
@@ -2932,6 +2963,7 @@ impl Agent {
         approver: &dyn Approver,
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
         cancel: &crate::cancel::Cancel,
+        provider: &dyn ChatProvider,
         scope: &crate::tools::RunScope,
     ) -> Result<()> {
         let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
@@ -2992,20 +3024,28 @@ impl Agent {
                 name: name.clone(),
                 arguments: arguments.clone(),
             });
-            let outcome = self
-                .tools
-                .dispatch_scoped(
+            // Bound before the `select!`: `dispatch_scoped` borrows it, and a temporary created
+            // inside the macro is dropped while the future it feeds is still alive.
+            let recorder = crate::approvals::Recorded::new(&self.store, id, approver);
+            let outcome = tokio::select! {
+                biased;
+                // `#1945`: a stop that lands while an approved call is replaying drops the call's
+                // future right here, as the live loop's dispatch does. Without it the caller stayed
+                // blocked — holding the in-process session mutex — until the tool finished,
+                // whatever the tool was waiting on.
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                outcome = self.tools.dispatch_scoped(
                     &name,
                     &arguments,
-                    &crate::approvals::Recorded::new(&self.store, id, approver),
+                    &recorder,
                     Some(&call.id),
                     // The run's own scope, not a fresh one: a replayed `delegate` has to inherit
                     // the run's cancellation flag and record its child in the run's ledger, or the
                     // subagent it starts can neither be cancelled with the run nor appear in
                     // `RunResult.children` — which claims to be "the subagents this run started".
                     scope,
-                )
-                .await;
+                ) => outcome,
+            };
             // A call that deferred again has no result and no answer: appending an error and
             // clearing its row turned a waiting call into a tool failure and destroyed the only
             // thing that could answer it (#556). Its row stays, and the run stops here — in the
@@ -3024,6 +3064,15 @@ impl Agent {
                     session: id.to_string(),
                     calls: still,
                 }));
+            }
+            // `#1946`: a write replayed here is a write this run made. The live loop records the
+            // path and attaches a pending language-server verdict; without the same two steps on
+            // this path, a `write_file` approved out of band and run on resume was never verified
+            // by the gate — even under `verify_gate = "block"` — because the ledger stayed empty.
+            if !outcome.is_error && !outcome.malformed {
+                if let Some(path) = written_path(&name, &outcome.output) {
+                    scope.writes.push(path);
+                }
             }
             // A resumed call is the same call: the hooks run here for the same reason the live
             // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
@@ -3059,6 +3108,10 @@ impl Agent {
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
             let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+            let output = self.tools.lsp_attach(output);
+            // `#1916`: the same plan `drive` applies. A replayed call's picture is stored on this
+            // path too, and a picture this model cannot see would fail every later turn.
+            let (output, images) = self.keep_tool_images(output, outcome.images, provider);
             scope.turn_results.push(&name, &output);
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
@@ -3066,7 +3119,7 @@ impl Agent {
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
-            let msg = Message::tool_result_with(&call.id, output, outcome.images);
+            let msg = Message::tool_result_with(&call.id, output, images);
             self.store.append(id, &msg)?;
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
@@ -3076,6 +3129,69 @@ impl Agent {
             self.store.clear_call(id, &call.id)?;
         }
         Ok(())
+    }
+
+    /// `#1916`: the pictures a tool returned, kept only when this turn's model may be offered them.
+    ///
+    /// `sight` rewrites the request rebuilt from the transcript, so a picture the plan would refuse
+    /// must never reach the store: it failed the turn that produced it and every turn after it in
+    /// the session (`#360`). The tool's own words are kept either way, with a line saying that the
+    /// pictures were dropped and why — a silent drop would read as a result that never had one.
+    fn keep_tool_images(
+        &self,
+        mut output: String,
+        images: Vec<crate::message::ImagePart>,
+        provider: &dyn ChatProvider,
+    ) -> (String, Vec<crate::message::ImagePart>) {
+        if images.is_empty() {
+            return (output, images);
+        }
+        let model = self.model().unwrap_or_else(|| "this model".into());
+        match self.sight_plan(&model, images.len(), self.turn_sees(provider)) {
+            crate::vision::Plan::Refuse { sentence } => {
+                output.push_str(&format!(
+                    "\n\n[{} picture{} from this result {} not kept: {sentence}]",
+                    images.len(),
+                    if images.len() == 1 { "" } else { "s" },
+                    if images.len() == 1 { "was" } else { "were" }
+                ));
+                (output, Vec::new())
+            }
+            _ => (output, images),
+        }
+    }
+
+    /// `#2004`: the rail, re-checked against the request that is actually about to leave.
+    ///
+    /// [`crate::context::plan_windows`] measured the history before the handoff note, a hook's
+    /// `documents`/`history` and the describe pass were added, and any of them can push the
+    /// request back over the rail — where the provider answers with a context-length error the
+    /// loop cannot use. `sent` is what the request came to; the overrun is charged to the history
+    /// and the plan is remade, so the note and the documents are paid for out of older turns.
+    ///
+    /// `None` when the rail is off, when the request fits, or when the plan has nothing left to
+    /// give: the newest turn and the first one are never cut, and that rule is the planner's.
+    fn retrim_for_overflow(
+        &self,
+        system: &Message,
+        history: &[Message],
+        windows: crate::context::Windows,
+        spec_tokens: usize,
+        sent: usize,
+    ) -> Option<crate::context::Windows> {
+        let rail = self.context_budget();
+        if rail == 0 || sent <= rail || !windows.drops_anything() {
+            return None;
+        }
+        let tighter = crate::context::plan_windows(
+            system,
+            history,
+            rail,
+            spec_tokens.saturating_add(sent - rail),
+            self.protect_last_n,
+            self.tail_budget(),
+        );
+        (tighter.dropped.messages > windows.dropped.messages).then_some(tighter)
     }
 
     /// Compile the dropped middle into the note that replaces it.
@@ -3672,7 +3788,8 @@ Rules, and an answer that breaks them is thrown away whole:
         history: &[Message],
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
-    ) -> (String, JudgementStatus, MemoryStatus) {
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<(String, JudgementStatus, MemoryStatus)> {
         // The window, by the store's own message numbers: the counts beside them say how big the
         // drop was, not which drop it was.
         let span = span_of(history, &dropped);
@@ -3701,15 +3818,23 @@ Rules, and an answer that breaks them is thrown away whole:
                 },
                 None => JudgementStatus::Off,
             };
-            return (
+            return Ok((
                 format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed)),
                 status,
                 MemoryStatus::Reused,
-            );
+            ));
         }
         let turns = &history[dropped];
         let (status, judgement) = if self.judge {
-            match self.judge(turns).await {
+            // `#1945`: the judgement call can take its whole `judge_timeout` (20 s by default).
+            // A stop that arrives inside it drops the request here instead of holding the run —
+            // and the session lock — open for an answer nobody is waiting for.
+            let judged = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                judged = self.judge(turns) => judged,
+            };
+            match judged {
                 Ok(text) => (
                     JudgementStatus::Used {
                         bullets: text.lines().count(),
@@ -3735,11 +3860,11 @@ Rules, and an answer that breaks them is thrown away whole:
         };
         let handoff = crate::compact::compile(turns, &options);
         if handoff.trim().is_empty() {
-            return (
+            return Ok((
                 crate::context::trim_note(trimmed),
                 status,
                 MemoryStatus::NotUsed,
-            );
+            ));
         }
         // A tight rail can leave no room for the section, and then the document is what ships:
         // saying "3 bullets added" over a document that carries none is the kind of quiet lie
@@ -3770,11 +3895,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 Err(e) => MemoryStatus::SaveFailed(e.to_string()),
             };
         }
-        (
+        Ok((
             format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed)),
             status,
             memory,
-        )
+        ))
     }
 
     /// Run one user prompt to completion, continuing `session_id` if it exists
@@ -3951,7 +4076,15 @@ Rules, and an answer that breaks them is thrown away whole:
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let _session_lock = self.store.lock(&session_id, self.lock_wait).await?;
+        let _session_lock = tokio::select! {
+            biased;
+            // `#1945`: `store.lock` waits up to `lock_wait` (30 s by default) for the other
+            // process holding this session. A turn that has been stopped has nothing to do with
+            // the lock when it arrives, so the wait is raced against the cancel like the
+            // in-process queue above.
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            lock = self.store.lock(&session_id, self.lock_wait) => lock?,
+        };
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -4377,8 +4510,16 @@ impl Agent {
         // `#482`: the taint window is one run (including any resumed calls and all iterations of
         // this turn). It is the run scope's own buffer, created fresh for this run, so nothing
         // has to be cleared and no other run can empty it (`#549`).
-        self.resume_tool_calls(session_id, &mut history, approver, on_event, cancel, scope)
-            .await?;
+        self.resume_tool_calls(
+            session_id,
+            &mut history,
+            approver,
+            on_event,
+            cancel,
+            provider,
+            scope,
+        )
+        .await?;
         if !opts.resume {
             if let Some(reason) = self
                 .hooks
@@ -4492,13 +4633,17 @@ impl Agent {
         let mut cycle_warned = false;
         let mut cycle_stop: Option<(usize, usize, String)> = None;
         // How many times each call has been asked since the last write, and the ones already told
-        // about. `#1745`: the count is reset by a successful write — a model editing and re-running
+        // `#1745`: the count is reset by a successful write — a model editing and re-running
         // the same test command is doing work, and the edit is what says so. Without that, twelve
         // honest `cargo test` runs in one run would earn a sentence about polling.
+        //
+        // `#2006`: the warning already given belongs to the same epoch as the count. Keyed by the
+        // call alone, a `4x` warning from before a write suppressed the next epoch's `4x` one — and
+        // the `8x` stop then ended the run "after a warning" that had not been sent since the write.
         let mut asked: std::collections::HashMap<(String, String), (usize, u64)> =
             std::collections::HashMap::new();
         let mut write_epoch: u64 = 0;
-        let mut poll_warned: std::collections::HashSet<(String, String)> =
+        let mut poll_warned: std::collections::HashSet<((String, String), u64)> =
             std::collections::HashSet::new();
         let mut poll_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
@@ -4562,7 +4707,7 @@ impl Agent {
                 Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
                 None => system.clone(),
             };
-            let windows = if self
+            let mut windows = if self
                 .compact_forced
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -4582,29 +4727,26 @@ impl Agent {
                     self.tail_budget(),
                 )
             };
-            let trimmed = windows.dropped;
+            let mut trimmed = windows.dropped;
             let mut note = None;
             let mut memory_status = MemoryStatus::NotUsed;
             let mut judgement = JudgementStatus::Off;
             if windows.drops_anything() {
                 let (n, j, m) = self
-                    .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
-                    .await;
+                    .compiled_note(
+                        Some(session_id),
+                        &history,
+                        windows.dropped(),
+                        trimmed,
+                        cancel,
+                    )
+                    .await?;
                 judgement = j;
                 memory_status = m;
                 note = Some(n);
             }
             let mut messages =
                 crate::context::assemble(&system, &history, windows, note.as_deref());
-            if trimmed != last_trimmed && trimmed.turns > 0 {
-                on_event(AgentEvent::ContextTrimmed {
-                    turns: trimmed.turns,
-                    messages: trimmed.messages,
-                    memory: memory_status,
-                    judgement,
-                });
-            }
-            last_trimmed = trimmed;
 
             // Let the hooks shape this turn's request. A patch is not sticky: this fires again
             // on the next turn and produces a fresh answer, which is why a hook that sets
@@ -4632,33 +4774,7 @@ impl Agent {
                     }),
                 );
             }
-            if let Some(preamble) = &patch.preamble {
-                // A second system message directly after the agent's own, so the model reads
-                // its standing instructions first and this turn's note second.
-                let at = usize::from(matches!(
-                    messages.first().map(|m| m.role),
-                    Some(crate::message::Role::System)
-                ));
-                messages.insert(at, Message::system(preamble.clone()));
-            }
-            // A hook's `history` replaces the conversation for this turn; the agent's own
-            // system prompt (and a preamble already inserted) are kept. `documents` are
-            // extra messages inserted right after the system block, ahead of the conversation.
-            if let Some(history) = &patch.history {
-                let sys_count = messages
-                    .iter()
-                    .take_while(|m| matches!(m.role, crate::message::Role::System))
-                    .count();
-                messages.truncate(sys_count);
-                messages.extend(history.iter().cloned());
-            }
-            if !patch.documents.is_empty() {
-                let at = messages
-                    .iter()
-                    .take_while(|m| matches!(m.role, crate::message::Role::System))
-                    .count();
-                messages.splice(at..at, patch.documents.iter().cloned());
-            }
+            apply_patch(&mut messages, &patch);
             // `#346`: the last thing done to the request before it goes out. Everything above
             // may have added a message (a preamble, a hook's history, a document), so the picture
             // check belongs here, where nothing can slip in behind it.
@@ -4676,6 +4792,58 @@ impl Agent {
                 *turns = turn + 1;
                 return Err(refusal);
             }
+            // `#2004`: the note, the hook's patch and the describe pass all landed after
+            // `plan_windows` measured the history, and any of them can put the request back over
+            // the rail it was planned against — where the provider answers with a context-length
+            // error the loop cannot use. The request is measured here, after the last edit to it,
+            // and the overrun is charged to the history: the note and the documents are paid for
+            // out of older turns rather than out of the model's window.
+            let sent: usize = messages
+                .iter()
+                .map(crate::context::estimate_message_tokens)
+                .sum();
+            if let Some(tighter) =
+                self.retrim_for_overflow(&system, &history, windows, spec_tokens, sent)
+            {
+                let (n, j, m) = self
+                    .compiled_note(
+                        Some(session_id),
+                        &history,
+                        tighter.dropped(),
+                        tighter.dropped,
+                        cancel,
+                    )
+                    .await?;
+                windows = tighter;
+                trimmed = windows.dropped;
+                note = Some(n);
+                judgement = j;
+                memory_status = m;
+                let mut rebuilt =
+                    crate::context::assemble(&system, &history, windows, note.as_deref());
+                apply_patch(&mut rebuilt, &patch);
+                // A picture the first pass described is answered from the run's cache, so the
+                // second pass costs nothing the first one did not already pay for.
+                self.sight(
+                    Some(session_id),
+                    &mut rebuilt,
+                    &mut described,
+                    self.turn_sees(provider),
+                    false,
+                    cancel,
+                )
+                .await?;
+                messages = rebuilt;
+            }
+            if trimmed != last_trimmed && trimmed.turns > 0 {
+                on_event(AgentEvent::ContextTrimmed {
+                    turns: trimmed.turns,
+                    messages: trimmed.messages,
+                    memory: memory_status,
+                    judgement,
+                });
+            }
+            last_trimmed = trimmed;
             let turn_specs: Vec<crate::tools::ToolSpec> = match &patch.active_tools {
                 Some(names) => specs
                     .iter()
@@ -4729,9 +4897,14 @@ impl Agent {
             // second attempt, with the picture described instead. One, because a loop over a
             // refusal is a way to spend money failing slowly; the declaration was the lie, and the
             // second attempt is the same turn read the other way.
-            let mut attempt = 0;
+            //
+            // `#2005`: one retry *each*, tracked separately. Both fallbacks used to be gated on
+            // `attempt == 1`, so a turn that needed the `native` → `followup` move spent the only
+            // attempt there and the describe fallback — the answer when the backend refuses the
+            // picture in a `user` message too — was unreachable: the run errored instead.
+            let mut moved_tool_images = false;
+            let mut described_fallback = false;
             let reply = loop {
-                attempt += 1;
                 let reply = async {
                 let reply = tokio::select! {
                     biased;
@@ -4776,7 +4949,8 @@ impl Agent {
                         .and_then(|e| e.provider_failure())
                         .map(crate::vision::refuses_images)
                         .unwrap_or(false);
-                if misplaced && attempt == 1 {
+                if misplaced && !moved_tool_images {
+                    moved_tool_images = true;
                     patch.tool_images = Some(crate::config::ToolImages::Followup);
                     continue;
                 }
@@ -4790,7 +4964,8 @@ impl Agent {
                         .and_then(|e| e.provider_failure())
                         .map(crate::vision::refuses_images)
                         .unwrap_or(false);
-                if refusable && attempt == 1 {
+                if refusable && !described_fallback {
+                    described_fallback = true;
                     // The declaration lied. Remember it for the rest of the process (`#363`: the
                     // flag makes the later turns plan a description straight away instead of paying
                     // for the same 400 again), clear the guess for this turn, and retry once.
@@ -5250,6 +5425,11 @@ impl Agent {
                 // `#1621`: a language server's verdict that missed the write's own 80 ms budget is
                 // delivered here, on the next result the model reads, never as a wait.
                 let output = self.tools.lsp_attach(output);
+                // `#1916`: a picture a tool returns goes through the same plan as one the person
+                // attached. `sight` rewrites the request built from the transcript, so a picture
+                // the plan would refuse must not be stored: it failed this turn and every later
+                // one in the session (`#360`). The tool's words are kept either way.
+                let (output, images) = self.keep_tool_images(output, outcome.images, provider);
                 scope.turn_results.push(name, &output);
                 // `#1745`: what the model is about to read, as one number. A lap is only a lap if
                 // the call *and* its answer repeated — a poll whose result moves is doing work.
@@ -5278,7 +5458,7 @@ impl Agent {
                     output: output.clone(),
                     is_error: outcome.is_error,
                 });
-                let msg = Message::tool_result_with(&call.id, output, outcome.images);
+                let msg = Message::tool_result_with(&call.id, output, images);
                 self.store.append(session_id, &msg)?;
                 // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
                 // shape and carries no `is_error`, so a replayed row used to read the mark off the
@@ -5372,7 +5552,7 @@ impl Agent {
                     if times >= self.max_identical_calls.saturating_mul(POLL_STOP_MULTIPLE) {
                         poll_stop = Some((name.clone(), times));
                     } else if times == self.max_identical_calls.saturating_mul(POLL_WARN_MULTIPLE)
-                        && poll_warned.insert(key.clone())
+                        && poll_warned.insert((key.clone(), write_epoch))
                     {
                         poll_warning = Some(Message::user(format!(
                             "You have spent {times} `{name}` calls with the same arguments in \
@@ -5452,6 +5632,41 @@ impl Agent {
             return Err(Error::Stopped(sentence));
         }
         Err(Error::MaxIterations(budget))
+    }
+}
+
+/// `#2004`: a hook's patch, applied to a request.
+///
+/// Shared by the first assembly and by the one a re-planned turn rebuilds after the request went
+/// over the rail, so both carry the same shape: a preamble directly after the agent's own system
+/// message, a hook's `history` in place of the conversation, its `documents` ahead of it.
+fn apply_patch(messages: &mut Vec<Message>, patch: &crate::hooks::RequestPatch) {
+    if let Some(preamble) = &patch.preamble {
+        // A second system message directly after the agent's own, so the model reads
+        // its standing instructions first and this turn's note second.
+        let at = usize::from(matches!(
+            messages.first().map(|m| m.role),
+            Some(crate::message::Role::System)
+        ));
+        messages.insert(at, Message::system(preamble.clone()));
+    }
+    // A hook's `history` replaces the conversation for this turn; the agent's own
+    // system prompt (and a preamble already inserted) are kept. `documents` are
+    // extra messages inserted right after the system block, ahead of the conversation.
+    if let Some(history) = &patch.history {
+        let sys_count = messages
+            .iter()
+            .take_while(|m| matches!(m.role, crate::message::Role::System))
+            .count();
+        messages.truncate(sys_count);
+        messages.extend(history.iter().cloned());
+    }
+    if !patch.documents.is_empty() {
+        let at = messages
+            .iter()
+            .take_while(|m| matches!(m.role, crate::message::Role::System))
+            .count();
+        messages.splice(at..at, patch.documents.iter().cloned());
     }
 }
 
@@ -7808,6 +8023,93 @@ mod tests {
         );
     }
 
+    /// `#2006`: the poll warning belongs to the epoch its count was made in. Keyed by the call
+    /// alone, a warning given before a write suppressed the next epoch's warning at the same count,
+    /// and the run then ended at the stop threshold claiming `after a warning` when nothing had
+    /// been said since the write.
+    #[tokio::test]
+    async fn a_write_between_two_polls_earns_a_second_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut script = Vec::new();
+        let mut call = |id: &str, name: &str, arguments: String| {
+            let mut reply = Message::assistant("checking");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments,
+                },
+            }];
+            script.push(reply);
+        };
+        // Four polls, a write, then eight more: the first four earn a sentence, the write moves
+        // the world, and the next four have to earn one of their own before the eighth stops it.
+        let poll = || r#"{"command":"date +%N"}"#.to_string();
+        for n in 0..4usize {
+            call(&format!("poll_{n}"), "shell", poll());
+            call(
+                &format!("look_{n}"),
+                "read_file",
+                format!(r#"{{"path":"f{n}"}}"#),
+            );
+        }
+        call(
+            "edit",
+            "write_file",
+            r#"{"path":"out.txt","content":"v1"}"#.into(),
+        );
+        for n in 4..12usize {
+            call(&format!("poll_{n}"), "shell", poll());
+            call(
+                &format!("look_{n}"),
+                "read_file",
+                format!(r#"{{"path":"f{n}"}}"#),
+            );
+        }
+        let p = Scripted::new(script);
+        let cfg = ToolsConfig {
+            shell: Policy::Allow,
+            write_file: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let a = agent_cfg(p, dir.path(), 60, cfg).with_max_identical_calls(1);
+        let err = a
+            .run(None, "watch the build", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(
+                    reason.contains("8 `shell` calls with the same arguments in a single turn"),
+                    "{reason}"
+                );
+                assert!(reason.contains("after a warning"), "{reason}");
+            }
+            other => panic!("expected the poll guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|m| m.content.as_deref().is_some_and(
+                    |c| c.contains("4 `shell` calls with the same arguments in this turn")
+                ))
+                .count(),
+            2,
+            "the warning has to be given again after the write: {saved:#?}"
+        );
+    }
+
     #[tokio::test]
     async fn plain_reply_is_persisted() {
         let dir = tempfile::tempdir().unwrap();
@@ -8320,6 +8622,69 @@ mod tests {
         assert!(!seen[1][0].content.as_deref().unwrap().contains("[trimmed"));
     }
 
+    /// `#2004`: `plan_windows` measures the history before the handoff note, a hook's `documents`
+    /// and the describe pass are added. A request that came to more than the rail is planned again
+    /// with the overrun charged to the history; one that fits, one with no rail, and one with
+    /// nothing left to give keep the plan they had.
+    #[test]
+    fn a_request_over_the_rail_is_planned_again_against_what_it_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(Vec::new()), dir.path(), 4).with_context_budget(600);
+        let system = Message::system("sys");
+        let mut history = Vec::new();
+        for n in 0..12 {
+            history.push(Message::user(format!("question {n} {}", "x".repeat(160))));
+            history.push(Message::assistant(format!(
+                "answer {n} {}",
+                "y".repeat(160)
+            )));
+        }
+        let first = crate::context::plan_windows(
+            &system,
+            &history,
+            a.context_budget(),
+            0,
+            a.protect_last_n,
+            a.tail_budget(),
+        );
+        assert!(
+            first.drops_anything(),
+            "the history has to be over the rail"
+        );
+        let fits: usize = crate::context::assemble(&system, &history, first, None)
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        assert!(
+            fits <= a.context_budget(),
+            "the plan's own request fits, so it is the additions that overflow: {fits}"
+        );
+
+        // A hook's documents and the handoff note land after this plan, and the request is over.
+        let with_documents = fits + 400;
+        let tighter = a
+            .retrim_for_overflow(&system, &history, first, 0, with_documents)
+            .expect("a request over the rail is planned again");
+        assert!(
+            tighter.dropped.messages > first.dropped.messages,
+            "the second plan has to give up more of the history: {:?} then {:?}",
+            first.dropped,
+            tighter.dropped
+        );
+        assert!(
+            a.retrim_for_overflow(&system, &history, first, 0, fits)
+                .is_none(),
+            "a request that fits is left alone"
+        );
+        let uncapped = agent(Scripted::new(Vec::new()), dir.path(), 4);
+        assert!(
+            uncapped
+                .retrim_for_overflow(&system, &history, first, 0, with_documents)
+                .is_none(),
+            "no rail, so there is nothing to fit into"
+        );
+    }
+
     /// A capped run is warned while the warning can still change what it does; an uncapped run —
     /// the default — is told nothing, because a budget note on a run with no budget is noise in
     /// every single request.
@@ -8746,6 +9111,101 @@ mod tests {
         first.await.unwrap().unwrap();
     }
 
+    /// A tool that returns a picture, for the tests about where those pictures may go.
+    struct Shot;
+
+    #[async_trait]
+    impl crate::tools::Tool for Shot {
+        fn name(&self) -> &str {
+            "shot"
+        }
+        fn description(&self) -> &str {
+            "take a picture"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            // Never reached: a picture cannot ride in a `String`, so `call_output` is the door.
+            Ok(String::new())
+        }
+        async fn call_output(
+            &self,
+            _args: serde_json::Value,
+            _scope: &crate::tools::CallScope<'_>,
+        ) -> std::result::Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok(crate::tools::ToolOutput {
+                text: "a shot".into(),
+                images: vec![crate::message::ImagePart::new(
+                    "shot.png",
+                    "image/png",
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                )],
+            })
+        }
+    }
+
+    /// `#1916`: a picture a *tool* returned was stored without asking `sight_plan`, so on a model
+    /// that cannot see and with no describe route the image-bearing message reached the store and
+    /// every later turn in that session failed with `Error::Vision` — the `#360` poisoning, on the
+    /// path the person's own attachments already guarded.
+    #[tokio::test]
+    async fn a_tool_picture_a_model_cannot_see_never_reaches_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        let cfg = ToolsConfig::default();
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(Shot), Policy::Allow);
+
+        let provider = Scripted::new(vec![
+            tool_call("c1", "shot", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+
+        let run = a
+            .run(None, "take a picture", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes: the picture is dropped, not the run");
+        assert_eq!(run.reply, "answered");
+        let saved = a.store().load(&run.session_id).unwrap();
+        let tool = saved
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("the tool result is still stored");
+        assert!(
+            tool.images.is_empty(),
+            "a picture this model cannot see reached the store: {tool:?}"
+        );
+        assert!(
+            tool.content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not kept"),
+            "the result does not say the picture was dropped: {:?}",
+            tool.content
+        );
+        let seen = provider.seen.lock().unwrap();
+        assert!(
+            seen.last()
+                .expect("the second request")
+                .iter()
+                .all(|m| m.images.is_empty()),
+            "the picture was sent to a model that cannot read it"
+        );
+    }
+
     /// `#1190`: `native` puts a tool's picture inside the `tool` message. A 400 that names
     /// `image_url` says the backend will not read that shape — not that it cannot see — so the turn
     /// is retried once with the picture moved into a message of its own after the call. Asserted on
@@ -8923,6 +9383,166 @@ mod tests {
                 .skip(tool_at)
                 .any(|m| m.to_string().contains("image_url")),
             "the picture was dropped instead of moved: {third}"
+        );
+    }
+
+    /// `#2005`: the two image fallbacks were both gated on `attempt == 1`, so a turn that needed
+    /// the `native` → `followup` move spent the only attempt there — and when the backend refused
+    /// the moved shape too, the describe fallback (the answer `auto` is for) was unreachable and
+    /// the turn errored instead. One retry each: move, then describe, then answer.
+    #[tokio::test]
+    async fn a_route_that_refuses_the_moved_picture_falls_back_to_the_description() {
+        use crate::config::ToolImages;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const ASK: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"shot","arguments":"{}"}}]}}]}"#;
+        const ANSWERED: &str =
+            r#"{"choices":[{"message":{"role":"assistant","content":"answered"}}]}"#;
+        const REFUSAL: &str = r#"{"error":{"message":"Invalid value for 'content': unknown variant `image_url`, expected `text`","type":"invalid_request_error"}}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let request = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                seen.lock().unwrap().push(request);
+                // Ask, refuse the tool-message shape, refuse the moved shape, then answer.
+                let (status, body) = match n {
+                    0 => (200, ASK),
+                    1 | 2 => (400, REFUSAL),
+                    _ => (200, ANSWERED),
+                };
+                n += 1;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cfg = crate::config::Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"stub\"\napi_key = \"none\"\ntool_images = \"native\"\nvision = true\n"
+        ))
+        .unwrap();
+
+        let mut reg = ToolRegistry::from_config(&cfg.tools, home.join("ws"));
+        reg.register(Arc::new(Shot), Policy::Allow);
+
+        // The describe route: this process owns it, so `auto` may send a screenshot's bytes to it.
+        let describer = Scripted::new(vec![Message::assistant("a terminal showing a build")]);
+        let describe_route = AgentRoute {
+            name: "sight".into(),
+            label: "sight".into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://sight.invalid/v1".into(),
+                model: "sight".into(),
+                ..Default::default()
+            },
+            provider: Arc::clone(&describer) as Arc<dyn ChatProvider>,
+        };
+
+        let a = Agent::new(
+            Arc::new(crate::provider::OpenAiProvider::new(&cfg.provider).unwrap()),
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_images(ToolImages::Native)
+        .with_sight(
+            crate::config::VisionConfig {
+                mode: crate::config::VisionMode::Auto,
+                ..Default::default()
+            },
+            Some((
+                describe_route,
+                crate::vision::Describe {
+                    route: "sight".into(),
+                    profile: "openai".into(),
+                    sees: true,
+                    local: true,
+                },
+            )),
+        );
+
+        let id = a.store().new_id();
+        let run = a
+            .run_with(
+                Some(&id),
+                "take a picture",
+                &AllowAll,
+                &|_| {},
+                &Default::default(),
+            )
+            .await
+            .expect("the turn completes on the description, not on the second refusal");
+        assert!(run.reply.contains("answered"), "{}", run.reply);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            4,
+            "ask, refusal, moved-and-refused, described: {bodies:#?}"
+        );
+        let moved: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        let messages = moved["messages"].as_array().unwrap();
+        let tool_at = messages
+            .iter()
+            .position(|m| m["role"] == "tool")
+            .expect("the tool result survives the move");
+        assert!(
+            !messages[tool_at].to_string().contains("image_url"),
+            "the retry did not move the picture: {}",
+            messages[tool_at]
+        );
+        // The fourth request is the fallback: the picture is a description, so no image part is
+        // sent at all and the turn model reads what the describe route said.
+        let described: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert!(
+            !described.to_string().contains("image_url"),
+            "the describe fallback still sent the bytes: {described}"
+        );
+        assert!(
+            described.to_string().contains("a terminal showing a build"),
+            "the turn model never read the description: {described}"
+        );
+        assert_eq!(
+            describer.seen.lock().unwrap().len(),
+            1,
+            "the describe route was asked once"
         );
     }
 
@@ -10297,6 +10917,52 @@ mod tests {
         );
     }
 
+    /// A front with one standing allowance, which is what "Allow `read_file` for this run" leaves
+    /// behind on a real one (`#1947`).
+    struct Standing;
+
+    #[async_trait]
+    impl Approver for Standing {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
+        }
+
+        fn allowed(&self, tool: &str) -> bool {
+            tool == "read_file"
+        }
+    }
+
+    /// `#1947`: `allowed` is a trait method with a `false` default, so a wrapper that does not
+    /// forward it still compiles — and the `Judge` the loop wraps around `Logging` then reads
+    /// `false`, spends a ruling on a tool the person already allowed, and is free to deny it.
+    #[tokio::test]
+    async fn the_approver_wrappers_forward_a_standing_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = Standing;
+        let logging = Logging {
+            inner: &front,
+            store: SessionStore::new(dir.path().join("sessions")),
+            session: "s1".into(),
+        };
+        assert!(
+            Approver::allowed(&logging, "read_file"),
+            "Logging dropped the front's standing allowance"
+        );
+        assert!(
+            !Approver::allowed(&logging, "shell"),
+            "a tool the person never allowed reads as allowed"
+        );
+        let serial = SerialApprover {
+            inner: &logging,
+            gate: tokio::sync::Mutex::new(()),
+        };
+        assert!(
+            Approver::allowed(&serial, "read_file"),
+            "SerialApprover dropped the front's standing allowance"
+        );
+        assert!(!Approver::allowed(&serial, "shell"));
+    }
+
     /// `#1008`: the chain the loop builds, driven through every trait method.
     ///
     /// `#962` survived two releases because each test called one method on one wrapper, and a
@@ -10699,6 +11365,167 @@ mod tests {
         assert!(
             result.contains("[redacted"),
             "redaction replaces the secret, it does not swallow the answer: {result:?}"
+        );
+    }
+
+    /// `#1946`: a write that was deferred, approved out of band and run by `resume_tool_calls` is a
+    /// write this run made. The resume path pushed neither the path into the run's ledger nor a
+    /// pending language-server note onto the result, so `diagnostics` and the verify gate — even
+    /// under `verify_gate = "block"` — silently skipped the file the resumed call wrote.
+    #[tokio::test]
+    async fn a_write_replayed_on_resume_reaches_the_runs_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let cfg = ToolsConfig {
+            write_file: Policy::Ask,
+            ..ToolsConfig::default()
+        };
+        {
+            // First process: the write is deferred, then the process is gone.
+            let p = Scripted::new(vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"out.txt","content":"hi"}"#,
+            )]);
+            let a = agent_cfg(p, dir.path(), 4, cfg.clone());
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+        assert!(
+            !dir.path().join("ws/out.txt").exists(),
+            "nothing may have run before the resume"
+        );
+
+        // Second process: the answer arrives, the call replays, and the model asks what the run
+        // actually wrote — the one question `diagnostics` answers from the run's own ledger.
+        let p = Scripted::new(vec![
+            tool_call("c2", "diagnostics", "{}"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_cfg(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 4, cfg);
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the resumed run finishes");
+        assert!(
+            dir.path().join("ws/out.txt").exists(),
+            "the approved write did not run"
+        );
+        let seen = p.seen.lock().unwrap();
+        let last =
+            serde_json::to_string(seen.last().expect("the request after the resume")).unwrap();
+        assert!(
+            !last.contains("has not written any files"),
+            "the ledger the run reported is empty, so the gate would look at nothing: {last}"
+        );
+    }
+
+    /// `#1945`: a stop that lands while an approved call is replaying drops that call's future.
+    /// `resume_tool_calls` awaited `dispatch_scoped` with nothing racing the cancel, so a person
+    /// who pressed Stop stayed blocked — holding the session's in-process slot — until the tool
+    /// finished, however long that was.
+    #[tokio::test]
+    async fn a_cancel_during_a_replayed_call_does_not_wait_for_it() {
+        struct Slow;
+
+        #[async_trait]
+        impl crate::tools::Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "takes its time"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("late".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let cfg = ToolsConfig::default();
+        let build = |provider: Arc<dyn ChatProvider>| {
+            let mut reg = ToolRegistry::from_config(&cfg, dir.path().join("ws"));
+            reg.register(Arc::new(Slow), Policy::Ask);
+            Agent::new(
+                provider,
+                Arc::new(reg),
+                SessionStore::new(dir.path().join("sessions")),
+                "sys".into(),
+                4,
+            )
+            .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        };
+
+        {
+            // First process: the call is deferred, then the process is gone.
+            let p = Scripted::new(vec![tool_call("c1", "slow", "{}")]);
+            let a = build(Arc::clone(&p) as Arc<dyn ChatProvider>);
+            assert!(a
+                .run(Some("s1"), "wait for it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        // Second process: the approved call replays, and Stop arrives while it is still running.
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = build(p as Arc<dyn ChatProvider>);
+        let cancel = crate::cancel::Cancel::new();
+        let flag = cancel.clone();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        let run = a
+            .run_cancellable_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let elapsed = started.elapsed();
+        stopper.abort();
+        assert!(
+            matches!(run, Err(Error::Cancelled)),
+            "the replayed call was not dropped: {run:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the cancel waited for the tool to finish: {elapsed:?}"
         );
     }
 
@@ -11810,6 +12637,60 @@ memory = {memory:?}
         assert_eq!(
             agent.route_infos().first().map(|r| r.name.as_str()),
             Some("main")
+        );
+    }
+
+    /// `#1944`: the window belongs to the route that will answer. `advertised_context_window`
+    /// read `selected_config` — `[provider]` — so after `set_route` it paired route 0's endpoint
+    /// and credential with the switched route's model name: the `#1002` mismatch, on the path an
+    /// interactive `/model` takes.
+    #[test]
+    fn the_window_probe_asks_the_route_that_will_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let route = |base: &str, model: &str, key: &str| crate::config::ProviderConfig {
+            base_url: base.into(),
+            model: model.into(),
+            api_key: Some(key.into()),
+            ..Default::default()
+        };
+        let agent = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(
+                vec![AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: route("http://chain.invalid/v1", "chain-model", "chain-key"),
+                    provider: provider.clone(),
+                }],
+                crate::config::ChainSource::Pinned,
+            )
+            .with_off_chain(vec![crate::config::NamedRoute {
+                name: "ovms".into(),
+                label: "ovms".into(),
+                max_parallel: None,
+                group: None,
+                config: route("http://pinned.invalid/v1", "pinned-model", "pinned-key"),
+            }]);
+
+        assert_eq!(
+            agent.window_probe_target(),
+            Some((
+                "http://chain.invalid/v1".to_string(),
+                Some("chain-key".to_string()),
+                "chain-model".to_string()
+            )),
+            "route 0 is the answer while nothing is pinned"
+        );
+
+        agent.set_route(Some("ovms")).expect("the route exists");
+        assert_eq!(
+            agent.window_probe_target(),
+            Some((
+                "http://pinned.invalid/v1".to_string(),
+                Some("pinned-key".to_string()),
+                "pinned-model".to_string()
+            )),
+            "the pinned route's own endpoint and credential, not route 0's"
         );
     }
 

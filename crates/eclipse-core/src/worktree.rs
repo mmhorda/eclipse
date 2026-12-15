@@ -141,10 +141,16 @@ impl WorktreeRun {
     /// [`WorktreeError`] whenever `repo` is not a git repository, has no commits, has a detached
     /// `HEAD`, or any worktree fails to create (cleaning up any partial worktrees on failure).
     pub fn create(repo: &Path, run_id: &str, count: usize) -> Result<Self, WorktreeError> {
-        if !repo.exists() {
+        // `#2020`: `exists()` is true for a regular file too, and `git` then failed inside
+        // `current_dir` with ENOTDIR — reported as "git is unavailable" rather than "not a repo".
+        if !repo.is_dir() {
             return Err(WorktreeError::NotAGitRepo {
                 path: repo.to_path_buf(),
-                detail: "path does not exist".to_string(),
+                detail: if repo.exists() {
+                    "path is not a directory".to_string()
+                } else {
+                    "path does not exist".to_string()
+                },
             });
         }
         let repo_canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
@@ -554,6 +560,13 @@ fn git_run(dir: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_COMMON_DIR")
         .args(args);
+    #[cfg(unix)]
+    {
+        // `#2021`: its own process group, so a merge hook's or credential helper's grandchild can
+        // be addressed with `git` instead of outliving it on a pipe.
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     run_bounded(&mut cmd, GIT_TIMEOUT, args.join(" "))
 }
 
@@ -574,6 +587,11 @@ fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| WorktreeError::GitUnavailable(e.to_string()))?;
+    // `#2021`: the group `git_run` put the child in is ended wherever this function leaves, so a
+    // grandchild holding the pipe open cannot outlive the call — that is exactly the `collect`
+    // deadline below. Disarmed on the way out of a run that finished normally.
+    #[cfg(unix)]
+    let mut guard = crate::tools::pgroup::Guard::new(Some(child.id()));
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
@@ -585,6 +603,10 @@ fn run_bounded(
             Err(e) => return Err(WorktreeError::GitUnavailable(e.to_string())),
         }
         if Instant::now() >= deadline {
+            // `#2021`: `kill` alone left a `setsid` grandchild — and anything it started —
+            // running past `GIT_TIMEOUT`, holding the pipes this call is about to abandon.
+            #[cfg(unix)]
+            crate::tools::pgroup::kill_now(child.id());
             let _ = child.kill();
             let _ = child.wait();
             return Err(WorktreeError::TimedOut {
@@ -597,6 +619,8 @@ fn run_bounded(
 
     let stdout = collect(out, &deadline, &what, timeout)?;
     let stderr = collect(err, &deadline, &what, timeout)?;
+    #[cfg(unix)]
+    guard.disarm();
     Ok(Output {
         status,
         stdout,
@@ -723,6 +747,62 @@ mod tests {
             matches!(err, WorktreeError::NotAGitRepo { .. }),
             "expected NotAGitRepo, got: {err}"
         );
+    }
+
+    /// `#2020`: a regular file is not a repository either, and saying so by name beats a `git`
+    /// that could not even be started in it (ENOTDIR, reported as "git is unavailable").
+    #[test]
+    fn a_regular_file_is_refused_as_not_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "not a repository\n").unwrap();
+        let err = match WorktreeRun::create(&file, "r-file", 1) {
+            Ok(_) => panic!("a regular file cannot hold worktrees"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, WorktreeError::NotAGitRepo { .. }),
+            "expected NotAGitRepo, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("not a directory"),
+            "it says why: {err}"
+        );
+    }
+
+    /// `#2021`: the child's own process group is killed, not just the child. A grandchild that
+    /// keeps running past the deadline is the leak this is about, so its pid is checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_command_takes_its_grandchild_with_it() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+        ]);
+        cmd.process_group(0);
+        let err = run_bounded(&mut cmd, Duration::from_millis(300), "hang".into())
+            .expect_err("a hanging command is a timeout");
+        assert!(matches!(err, WorktreeError::TimedOut { .. }), "{err:?}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .expect("the grandchild wrote its pid before the deadline")
+            .trim()
+            .parse()
+            .unwrap();
+        // A killed process is reaped by its new parent, so the pid is probed rather than assumed.
+        let mut alive = true;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only asks whether this pid exists.
+            alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive, "the grandchild outlived the deadline");
     }
 
     #[test]

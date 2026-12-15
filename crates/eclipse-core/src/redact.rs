@@ -206,7 +206,11 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
     };
     // A name may follow a hyphen (`--token=…`, `x-api-key:`), which a word edge would refuse.
     found.or_else(|| {
-        let name_edge = after_hit || i == 0 || !is_ident(b[i - 1]);
+        // `#1940`: a name right after a `%XX` escape (`%20token=…`, `%26api_key=…`) has a hex
+        // digit in front of it, so the ident test refused it — the escape is a delimiter, the
+        // same reading `word_edge` above gives it (`#1786`).
+        let name_edge =
+            after_hit || i == 0 || !is_ident(b[i - 1]) || escape_ending_at(b, i).is_some();
         name_edge.then(|| assignment(b, i)).flatten()
     })
 }
@@ -235,6 +239,26 @@ fn escape_ending_at(b: &[u8], k: usize) -> Option<(usize, u8)> {
     }
     let hex = |c: u8| (c as char).to_digit(16).map(|digit| digit as u8);
     Some((k - 3, hex(b[k - 2])? * 16 + hex(b[k - 1])?))
+}
+
+/// The gap between a scheme word and the token behind it, walked forwards (`#1941`).
+///
+/// The mirror of [`between_back`]: whitespace, one quote or backslash, the `\r\n` a client folds
+/// a header with, and the `%20`, `%09`, `%0d`, `%0a` a URL encode leaves where one of those bytes
+/// was. `Bearer%09tok` and a header folded after the scheme are the same header as `Bearer tok`.
+fn between_forward(b: &[u8], mut k: usize) -> usize {
+    const PLAIN: &[u8] = b" \t\"'\\\r\n";
+    loop {
+        let escaped =
+            pct_byte(b, k).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+        if escaped {
+            k += 3;
+        } else if k < b.len() && PLAIN.contains(&b[k]) {
+            k += 1;
+        } else {
+            return k;
+        }
+    }
 }
 
 /// The gap between a scheme and its colon, or a colon and its name, walked backwards.
@@ -370,14 +394,14 @@ fn bearer(b: &[u8], i: usize) -> Option<Hit> {
         return None;
     };
     let after = i + len;
-    let mut gap = run(b, after, |c| c == b' ' || c == b'\t');
-    // `#1697`: a header line that survived a URL encode says `Bearer%20tok`. The `%20` is the space.
+    // `#1697`: a header line that survived a URL encode says `Bearer%20tok`. `#1941`: a client
+    // that folded the header says `Bearer\r\n tok`, and an encoded one says `Bearer%09tok` — the
+    // gap used to be one plain space, a tab or a single `%20`, so every folded or `%09`-encoded
+    // spelling kept its token in the clear. [`between_back`] has walked those bytes before the
+    // scheme since `#1786`; this is the same walk, forwards.
+    let gap = between_forward(b, after);
     if gap == after {
-        if at(b, gap, b"%20") {
-            gap += 3;
-        } else {
-            return None;
-        }
+        return None;
     }
     let mut end = run(b, gap, |c| {
         is_b64url(c) || matches!(c, b'.' | b'~' | b'+' | b'/' | b'=')
@@ -582,7 +606,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         let mut end = j;
         while end < b.len() {
             let c = b[end];
-            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=' | b'.' | b':') {
+            // `#1940`: `~` is an RFC 3986 unreserved character and an OAuth secret of this shape
+            // carries one, so a value like `abc~def0123456789` ended at the `~` and was left in
+            // the clear under the twelve-character floor.
+            if is_b64url(c) || matches!(c, b'/' | b'+' | b'=' | b'.' | b':' | b'~') {
                 end += 1;
                 continue;
             }
@@ -605,8 +632,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
     // either. The marker matters for idempotence: without `[` here, the second pass reads
     // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
-    // the pass is no longer a fixed point.
-    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(')) {
+    // the pass is no longer a fixed point. `~` is listed for the same reason the rule was written:
+    // a value that starts with one is a home-relative path, while a `~` *inside* one continues it
+    // (`#1940`), so `token=abc~def…` is a key and `token=~/notes` is not.
+    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(' | b'~')) {
         return None;
     }
     // `#1698`: `token: process.env.API_KEY` and `api_key: config.keys.signing` are the shapes a
@@ -1384,5 +1413,48 @@ mod tests {
             "clé: sk-abcdefghij0123456789 — fin",
             "clé: [redacted:api-key] — fin",
         );
+    }
+
+    /// `#1940`: a secret-named assignment behind a `%XX` escape was refused because the escape's
+    /// last byte is a hex digit, which `is_ident` read as part of a word — `%20token=…`,
+    /// `%26api_key=…` and `%3Ftoken=…` went out in the clear. And a value carrying an RFC 3986 `~`
+    /// ended at it, so a `token=abc~def…` or an OAuth `refresh_token` was missed by the floor.
+    #[test]
+    fn a_percent_escaped_name_and_a_value_with_a_tilde_are_still_assignments() {
+        fires("%20token=abcdef0123456789", "%20token=[redacted:token]");
+        fires(
+            "%26api_key=abcdef0123456789",
+            "%26api_key=[redacted:api_key]",
+        );
+        fires("%3Ftoken=abcdef0123456789", "%3Ftoken=[redacted:token]");
+        fires("?token=abc~def0123456789", "?token=[redacted:token]");
+        // A JSON key keeps its quotes, and the `~` stays inside the marker.
+        fires(
+            r#"{"api_key": "tok~1234567890"}"#,
+            r#"{"api_key": "[redacted:api_key]"}"#,
+        );
+        // A value that *starts* with the `~` is a home-relative path, not a key.
+        passes("secret_path=~/notes2024.txt");
+    }
+
+    /// `#1941`: the gap after a scheme word had to be a space, a tab or one `%20`, while
+    /// `between_back` had walked a fold and every escape before the scheme since `#1786`. A header
+    /// folded after `Bearer`, or spelled `Bearer%09…`/`Bearer%0a…`, kept its token in the clear.
+    #[test]
+    fn a_folded_or_encoded_gap_after_the_scheme_still_reaches_the_token() {
+        fires(
+            "Authorization: Bearer\n abcdef0123456789",
+            "Authorization: Bearer\n [redacted:bearer-token]",
+        );
+        fires(
+            "Authorization: Bearer%09abcdef0123456789",
+            "Authorization: Bearer%09[redacted:bearer-token]",
+        );
+        fires(
+            "Authorization: Bearer%0aabcdef0123456789",
+            "Authorization: Bearer%0a[redacted:bearer-token]",
+        );
+        // No gap at all is still a phrase, not a credential.
+        passes("Bearer, of this letter");
     }
 }

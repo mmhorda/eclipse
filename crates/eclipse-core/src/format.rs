@@ -584,7 +584,31 @@ pub async fn run(
         tokio::pin!(wait);
         match tokio::time::timeout(TIMEOUT, &mut wait).await {
             Ok((_, Ok(status))) if status.success() => {
-                let after = tokio::fs::read(path).await.unwrap_or_default();
+                // A formatter that exits 0 can still have deleted the file or emptied it, and
+                // reading it back is the only evidence either way: `unwrap_or_default()` turned a
+                // vanished file into an empty one and then reported the call as `Formatted`,
+                // losing the model's work and saying it went well (`#1935`).
+                let after = match tokio::fs::read(path).await {
+                    Ok(after) => after,
+                    Err(e) => {
+                        let _ = tokio::fs::write(path, &before).await;
+                        return Outcome::Failed {
+                            name: candidate.name.clone(),
+                            code: status.code(),
+                            why: Some(format!("the file was gone after it ran ({e})")),
+                        };
+                    }
+                };
+                // An empty result from a file that had content is a formatter that emptied it, not
+                // a format that removed everything a person wrote.
+                if after.is_empty() && before.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                    let _ = tokio::fs::write(path, &before).await;
+                    return Outcome::Failed {
+                        name: candidate.name.clone(),
+                        code: status.code(),
+                        why: Some("it emptied the file".to_string()),
+                    };
+                }
                 let lines_changed = lines_changed(
                     &String::from_utf8_lossy(&before),
                     &String::from_utf8_lossy(&after),
@@ -1569,6 +1593,40 @@ mod tests {
             "one\nINDENTED two\nthree\n",
             "the formatter's bytes are the ones on disk"
         );
+    }
+
+    /// `#1935`: a formatter that exits 0 can still have destroyed the file. Deleting it or
+    /// truncating it to nothing is a failure that restores the bytes and says so — it was read back
+    /// with `unwrap_or_default()` and reported as a successful format of an empty document.
+    #[tokio::test]
+    async fn a_formatter_that_deletes_or_empties_the_file_is_a_failure_and_the_bytes_come_back() {
+        for (name, body) in [("deleter.sh", "rm -f \"$1\""), ("emptier.sh", ": > \"$1\"")] {
+            let dir = tempfile::tempdir().unwrap();
+            let formatter = fake(dir.path(), name, body);
+            let loaded = project_with_recipe(
+                dir.path(),
+                &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+            );
+            let file = dir.path().join("x.txt");
+            fs::write(&file, "the model's bytes\n").unwrap();
+
+            let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+            let outcome = step.apply(dir.path(), Some(&loaded), &file).await;
+            assert!(
+                matches!(outcome, Outcome::Failed { .. }),
+                "{name} is not a format: {outcome:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "the model's bytes\n",
+                "{name}: what it destroyed is back on disk"
+            );
+            assert!(
+                outcome.note().unwrap().ends_with("; file left as written)"),
+                "{name}: {:?}",
+                outcome.note()
+            );
+        }
     }
 
     /// A formatter nobody has is not a failure of the edit — and not silence either.

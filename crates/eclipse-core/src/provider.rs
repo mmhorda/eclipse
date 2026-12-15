@@ -957,6 +957,21 @@ fn clip(v: &Value) -> String {
     }
 }
 
+/// The refusal for a reply that went over [`crate::stream::MAX_STREAM_BYTES`].
+///
+/// One sentence in one place (`#1423`, `#1938`, `#2001`): the stream reader, the parser's truncation
+/// check and the JSON body read all answer to the same ceiling, so `what` is the only thing that
+/// differs — a line or an event of a stream, or the body of a reply that ignored `stream: true`.
+fn over_the_ceiling(what: &str, streamed_chars: usize) -> Error {
+    Error::Provider(ProviderFailure::Truncated {
+        message: format!(
+            "{what} went over the {} MiB ceiling and the reply was refused",
+            crate::stream::MAX_STREAM_BYTES / (1024 * 1024)
+        ),
+        streamed_chars,
+    })
+}
+
 impl OpenAiProvider {
     /// POST the request, retrying while the failure is one the taxonomy calls retryable —
     /// which is `408`/`429`/`5xx` and anything that never got an answer (a refused, reset or
@@ -978,25 +993,22 @@ impl OpenAiProvider {
             if let Some(k) = &self.api_key {
                 req = req.bearer_auth(k);
             }
-            let sent = match tokio::time::timeout(wait, req.send()).await {
-                Ok(sent) => sent,
-                Err(_) => {
-                    // The server accepted the connection and said nothing for a whole budget.
-                    // That is the one wait worth giving up on.
-                    return Err(Error::Provider(ProviderFailure::Transport {
-                        url: printable_url(&self.url),
-                        message: format!("the endpoint said nothing for {} s", wait.as_secs()),
-                        sent: true,
-                    }));
-                }
-            };
-            let failure = match sent {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
-                Ok(resp) => self.classify_http(resp, body).await,
-                Err(e) => ProviderFailure::Transport {
+            let failure = match tokio::time::timeout(wait, req.send()).await {
+                Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
+                Ok(Ok(resp)) => self.classify_http(resp, body).await,
+                Ok(Err(e)) => ProviderFailure::Transport {
                     url: printable_url(&self.url),
                     message: describe_transport(&e),
                     sent: !e.is_connect(),
+                },
+                // The server accepted the connection and said nothing for a whole budget: silence
+                // after the request went out, which is the same `Transport { sent: true }` a reset
+                // mid-generation is. `#2002`: this used to return here, so `retry_after_send` never
+                // saw it and `docs/TECHNICAL.md` promised a retry the code could not make.
+                Err(_) => ProviderFailure::Transport {
+                    url: printable_url(&self.url),
+                    message: format!("the endpoint said nothing for {} s", wait.as_secs()),
+                    sent: true,
                 },
             };
             match self.wait_before_retry(retries, &failure) {
@@ -1139,8 +1151,15 @@ impl OpenAiProvider {
             .iter()
             .find(|key| mentions_field(&lower, key))
             .cloned()?;
+        // `#2000`: the wire spelling of the reply cap is `max_completion_tokens` on some backends
+        // while the config key that sets it is `provider.max_tokens` — naming the wire spelling sent
+        // the operator looking for a key that does not exist.
+        let key = match &self.profile.max_tokens_field {
+            Some(field) if *field == named => "max_tokens",
+            _ => named.as_str(),
+        };
         Some(format!(
-            "`{named}` was sent for model `{}` and this server refused it — remove provider.{named} \
+            "`{named}` was sent for model `{}` and this server refused it — remove provider.{key} \
              from the config, or send it under `[provider] extra_body` if this backend spells it \
              another way",
             self.model
@@ -1159,7 +1178,15 @@ impl OpenAiProvider {
         let mut raw = Vec::new();
         loop {
             match tokio::time::timeout(idle, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => raw.extend_from_slice(&chunk),
+                // `#1938`: the SSE path refuses a reply at `MAX_STREAM_BYTES`, and a server that
+                // ignores `stream: true` reaches this read instead — where the buffer was unbounded
+                // and a fast body grew it until the process was OOM-killed mid-turn.
+                Ok(Ok(Some(chunk))) => {
+                    if raw.len() + chunk.len() > crate::stream::MAX_STREAM_BYTES {
+                        return Err(over_the_ceiling("the reply body", raw.len()));
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => {
                     return Err(Error::Provider(ProviderFailure::Transport {
@@ -1186,7 +1213,9 @@ impl OpenAiProvider {
         let body: Value = serde_json::from_str(&text).map_err(|e| {
             Error::Provider(ProviderFailure::Response {
                 message: format!("the reply is not JSON: {e}"),
-                body: Some(text.chars().take(600).collect()),
+                // `#2000`: `docs/TECHNICAL.md` promises 300 characters for an unreadable 2xx; this
+                // kept 600, so the one sentence and the code disagreed.
+                body: Some(text.chars().take(300).collect()),
             })
         })?;
         let msg = parse_response(&body)?;
@@ -1307,12 +1336,16 @@ impl OpenAiProvider {
                     // the whole turn: a stream that was already sent and then went silent was
                     // billed, and repeating it pays twice. Nothing shown yet is not the same
                     // question as nothing sent (`#746`).
+                    //
+                    // `#1939`: only `Truncated` — a break *after* `send()` answered — is repeated
+                    // here. Every other failure already ran `send()`'s own retry loop to the end, so
+                    // repeating the turn ran it again from zero: `2 * (max_retries + 1)` requests
+                    // for a report that still said `max_retries + 1` attempts.
                     let retry = attempts == 0
                         && self.max_retries > 0
                         && shown.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        && e.provider_failure().is_some_and(|f| {
-                            f.is_retryable() && (!f.after_send() || self.retry_after_send)
-                        });
+                        && e.provider_failure()
+                            .is_some_and(|f| matches!(f, ProviderFailure::Truncated { .. }));
                     if !retry {
                         return Err(e);
                     }
@@ -1387,6 +1420,13 @@ impl OpenAiProvider {
             for event in parser.push(&chunk) {
                 acc.push_event(&event, on_delta)?;
             }
+            // `#2001`: refused the moment the parser says so, not at the end of the stream. A
+            // reply already over the ceiling used to keep delivering deltas — which marked the turn
+            // as "shown" and suppressed the one retry — and could fail on a later chunk with a
+            // non-retryable error instead of this one.
+            if parser.truncated() {
+                return Err(over_the_ceiling("a line or event of the stream", received));
+            }
         }
         for event in parser.finish() {
             acc.push_event(&event, on_delta)?;
@@ -1394,13 +1434,7 @@ impl OpenAiProvider {
         // `#1423`: a line that went over the ceiling was refused, so what assembled is not the
         // reply the server sent. Refuse it as a truncated stream rather than hand back a short one.
         if parser.truncated() {
-            return Err(Error::Provider(ProviderFailure::Truncated {
-                message: format!(
-                    "a line or event of the stream went over the {} MiB ceiling and the reply was refused",
-                    crate::stream::MAX_STREAM_BYTES / (1024 * 1024)
-                ),
-                streamed_chars: received,
-            }));
+            return Err(over_the_ceiling("a line or event of the stream", received));
         }
         let usage_body = acc.usage_body();
         let msg = acc.finish()?;
@@ -1460,7 +1494,9 @@ pub async fn list_models(
     if !status.is_success() {
         let failure = HttpFailure {
             status: status.as_u16(),
-            body: text.chars().take(300).collect(),
+            // `#2000`: a non-2xx body keeps 600 characters, which is what `docs/TECHNICAL.md` says
+            // for `HttpFailure`; this kept the 300 of an unreadable 2xx.
+            body: text.chars().take(600).collect(),
             request_id,
             retry_after_secs: None,
             hint: None,
@@ -4090,6 +4126,27 @@ mod tests {
         );
     }
 
+    /// `#2003`: a session that asked for no field (`/reasoning default`, or `/reasoning omit`) must
+    /// put nothing on the wire — the read-out says `not sent`, and the route's declared default used
+    /// to reach the body anyway because the dial answered `None`.
+    #[test]
+    fn a_session_that_asked_for_no_field_sends_no_field() {
+        use crate::reasoning::Dial;
+        let dial = std::sync::Arc::new(Dial::new(Some("medium".into())));
+        let p = OpenAiProvider::with_dial(&cfg("http://h/v1"), &[], Some(dial.clone())).unwrap();
+        assert_eq!(
+            p.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("medium"),
+            "the configured level is what an untouched session sends"
+        );
+        dial.set_session(None);
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "the session asked for no field, and the read-out says so: {body}"
+        );
+    }
+
     #[tokio::test]
     async fn a_stream_cut_before_any_text_is_retried_once_and_can_succeed() {
         // Only a usage chunk arrives before the cut: nothing was shown, so repeating the turn
@@ -4130,6 +4187,91 @@ mod tests {
         assert_eq!(server.await.unwrap(), 1, "the reader already saw the start");
     }
 
+    /// `#1939`: a `503` that outlasts `send()`'s own retries is not worth a second whole round. The
+    /// turn used to run that loop again from zero — `2 * (max_retries + 1)` requests for a report
+    /// that still said `max_retries + 1` attempts.
+    #[tokio::test]
+    async fn a_stream_whose_request_never_got_an_answer_is_not_retried_twice() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut seen = 0usize;
+            while let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+            {
+                let _ = read_request(&mut s).await;
+                seen += 1;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+                          content-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                let _ = s.flush().await;
+                drop(s);
+            }
+            seen
+        });
+        let mut c = cfg(&base);
+        c.max_retries = 1;
+        c.retry_base_delay_ms = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("2 attempts"), "{said}");
+        assert_eq!(
+            server.await.unwrap(),
+            2,
+            "one attempt and one retry, not a second whole round"
+        );
+    }
+
+    /// `#2002`: a connection that is accepted and then says nothing for the whole budget is
+    /// `Transport { sent: true }`, which `retry_after_send` governs. That branch used to return
+    /// before `wait_before_retry` was ever asked, so the operator's setting could not apply.
+    #[tokio::test]
+    async fn a_header_wait_timeout_is_retried_when_after_send_retries_are_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        // The sockets are held open and never answered: silence, not a refusal.
+        let held: Arc<Mutex<Vec<tokio::net::TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        let server = tokio::spawn(async move {
+            let mut seen = 0usize;
+            while seen < 2 {
+                let Ok(Ok((s, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    break;
+                };
+                seen += 1;
+                keep.lock().unwrap().push(s);
+            }
+            seen
+        });
+        let mut c = cfg(&base);
+        c.stream = true;
+        c.timeout_secs = 1;
+        c.max_retries = 1;
+        c.retry_after_send = true;
+        c.retry_base_delay_ms = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("said nothing"), "{said}");
+        assert_eq!(
+            server.await.unwrap(),
+            2,
+            "`retry_after_send` is what decides, and it said yes"
+        );
+    }
+
     #[test]
     fn a_field_name_is_matched_as_a_word_not_as_a_substring() {
         assert!(mentions_field("unknown field 'top_p'", "top_p"));
@@ -4137,6 +4279,36 @@ mod tests {
         assert!(!mentions_field("the stop_reason was null", "stop"));
         assert!(!mentions_field("unstoppable", "stop"));
         assert!(mentions_field("bad value for stop", "stop"));
+    }
+
+    /// `#2000`: a backend that spells the reply cap `max_completion_tokens` is still configured with
+    /// `provider.max_tokens`. The hint named the wire field, so the operator went looking for a key
+    /// the config does not have.
+    #[test]
+    fn a_refused_reply_cap_names_the_config_key_not_the_wire_field() {
+        let mut plugin = ProviderProfile::builtin("openai").unwrap();
+        plugin.name = "spelled".into();
+        plugin.max_tokens_field = Some("max_completion_tokens".into());
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("spelled".into());
+        c.max_tokens = Some(64);
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let sent = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(sent["max_completion_tokens"], json!(64), "the wire field");
+        let hint = p
+            .explain(
+                400,
+                r#"{"error":{"message":"Unsupported value: max_completion_tokens"}}"#,
+                &sent,
+                None,
+            )
+            .expect("a hint naming the field the server refused");
+        assert!(hint.contains("`max_completion_tokens`"), "{hint}");
+        assert!(hint.contains("provider.max_tokens"), "{hint}");
+        assert!(
+            !hint.contains("provider.max_completion_tokens"),
+            "the config has no such key: {hint}"
+        );
     }
 
     #[test]

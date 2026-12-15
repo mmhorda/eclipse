@@ -5891,13 +5891,13 @@ async fn real_main() -> Result<()> {
             match result {
                 Ok(_) => {}
                 Err(Error::Cancelled) => {
-                    eprintln!("{}", out.dim("[cancelled]"));
+                    eprintln!("{}", err_style.dim("[cancelled]"));
                     std::process::exit(130);
                 }
                 // Still waiting: either a call nobody answered, or one the resumed turn asked
                 // afresh. The hint names the command, which is this one.
                 Err(Error::AwaitingApproval(more)) => {
-                    eprintln!("{}", out.yellow(&more.hint()));
+                    eprintln!("{}", err_style.yellow(&more.hint()));
                     std::process::exit(3);
                 }
                 Err(e) => return Err(e.into()),
@@ -6127,8 +6127,11 @@ async fn real_main() -> Result<()> {
                     if let Some(line) = describe_children(&children) {
                         eprintln!("{}", style.dim(&line));
                     }
-                    // One-shot stays pipeable: the readout is stderr, and only on a TTY.
-                    if !samples.is_empty() && Style::for_stderr().color {
+                    // One-shot stays pipeable: the readout is stderr, and only on a TTY. Colour is
+                    // `[cli] color`, not `NO_COLOR`: the line itself is a fact about the run, so
+                    // `NO_COLOR` must silence its colour without taking the line away (#1969).
+                    let err = Style::for_stderr().with_color_pref(cfg.cli.color);
+                    if !samples.is_empty() && err.tty {
                         let budget = resolved_budget_tokens(&agent, &cfg).await;
                         let mut st = build_status(&agent, &cfg, budget);
                         // Time the whole invocation, not the moment after it.
@@ -6136,7 +6139,7 @@ async fn real_main() -> Result<()> {
                         for s in samples {
                             st.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
                         }
-                        eprintln!("{}", st.line(&Style::for_stderr()));
+                        eprintln!("{}", st.line(&err));
                     }
                 }
             };

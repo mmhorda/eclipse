@@ -2980,40 +2980,53 @@ async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Respo
         )
         .into_response();
     };
-    let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
-    let read = bot
-        .instructions
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .map(|declared| {
-            let Some(path) = st
-                .reload_config()
-                .ok()
-                .and_then(|cfg| cfg.bot_file(env, declared))
-            else {
-                return (
-                    None,
-                    format!("cannot resolve `instructions = {declared:?}`"),
-                );
+    // `#2032`: what this handler re-reads is a config parse plus a file read, done twice — once for
+    // the instructions and once for the memory file. On an async worker that holds a request slot
+    // the whole server shares (`#775`), so both go to the blocking pool, and one parse answers both.
+    let reader = {
+        let declared = bot.clone();
+        let wanted = name.clone();
+        let st = st.clone();
+        move || {
+            let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
+            let cfg = st.reload_config().ok();
+            let (instructions, why) = match declared
+                .instructions
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+            {
+                None => (serde_json::Value::Null, String::new()),
+                Some(path) => match cfg.as_ref().and_then(|cfg| cfg.bot_file(env, path)) {
+                    None => (
+                        serde_json::Value::Null,
+                        format!("cannot resolve `instructions = {path:?}`"),
+                    ),
+                    Some(path) => match std::fs::read_to_string(&path) {
+                        Ok(text) => (
+                            json!({ "path": path.display().to_string(), "body": text }),
+                            String::new(),
+                        ),
+                        Err(e) => (
+                            serde_json::Value::Null,
+                            format!("cannot read {}: {e}", path.display()),
+                        ),
+                    },
+                },
             };
-            match std::fs::read_to_string(&path) {
-                Ok(text) => (Some((path, text)), String::new()),
-                Err(e) => (None, format!("cannot read {}: {e}", path.display())),
-            }
-        });
-    let (instructions, why) = match read {
-        Some((Some((path, text)), _)) => (
-            json!({ "path": path.display().to_string(), "body": text }),
-            String::new(),
-        ),
-        Some((None, why)) => (serde_json::Value::Null, why),
-        None => (serde_json::Value::Null, String::new()),
+            let memory = cfg
+                .as_ref()
+                .and_then(|cfg| cfg.bot_memory(env, &wanted, &declared))
+                .map(|p| p.display().to_string());
+            (instructions, why, memory)
+        }
     };
-    let memory = st
-        .reload_config()
-        .ok()
-        .and_then(|cfg| cfg.bot_memory(env, &name, &bot))
-        .map(|p| p.display().to_string());
+    let Some((instructions, why, memory)) = blocking(reader).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the bot's files could not be read: the blocking pool is gone",
+        )
+        .into_response();
+    };
     Json(json!({
         "name": name,
         "instructions": instructions,
@@ -4785,17 +4798,30 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
             // `#1349`: the store's default home is now `<workspace>/attachments`, so the sibling
             // guess in `forget_beside` finds nothing. The config knows where the store is; a
             // session's files go with it, and a failure here is a warning, not a dead delete.
-            if let Ok(cfg) = st.reload_config() {
-                if let Some(dir) = cfg.attachments_dir(&eclipse_core::config::process_env) {
-                    let store =
-                        eclipse_core::attachments::Store::new(dir, cfg.attachments.max_total_bytes);
-                    if let Err(e) = store.forget(&id) {
-                        eprintln!(
-                            "warning: session {id} was deleted but its attachments were not: {e}"
-                        );
+            //
+            // `#2032`: the config parse and the store's unlink are disk work like the delete above,
+            // so they run on the blocking pool too — a request slot held across them stalls every
+            // other request, `/healthz` included.
+            let sweeper = {
+                let st = st.clone();
+                let id = id.clone();
+                move || {
+                    if let Ok(cfg) = st.reload_config() {
+                        if let Some(dir) = cfg.attachments_dir(&eclipse_core::config::process_env) {
+                            let store = eclipse_core::attachments::Store::new(
+                                dir,
+                                cfg.attachments.max_total_bytes,
+                            );
+                            if let Err(e) = store.forget(&id) {
+                                eprintln!(
+                                    "warning: session {id} was deleted but its attachments were not: {e}"
+                                );
+                            }
+                        }
                     }
                 }
-            }
+            };
+            let _ = blocking(sweeper).await;
             Json(json!({ "id": id, "deleted": true })).into_response()
         }
         // Lost the race between the check above and the delete: another process took the lock.
@@ -5082,7 +5108,13 @@ async fn set_cron_enabled(
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let now = eclipse_core::session::now_ms() as i64;
-    let state = eclipse_core::cron::load_state(&root).unwrap_or_default();
+    // `#2032`: `load_state` reads the state file — synchronous disk work that had no business on an
+    // async worker (`#425`'s rule for this file), so it goes to the blocking pool.
+    let reader = {
+        let root = root.clone();
+        move || eclipse_core::cron::load_state(&root).unwrap_or_default()
+    };
+    let state = blocking(reader).await.unwrap_or_default();
     Json(eclipse_core::cron::view(&job, &state, now)).into_response()
 }
 
@@ -5143,9 +5175,22 @@ async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Res
         Ok(root) => root,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let job = match cron_job(&root, &name) {
-        Ok(job) => job,
-        Err((status, why)) => return error(status, why).into_response(),
+    let found = {
+        let root = root.clone();
+        let name = name.clone();
+        blocking(move || cron_job(&root, &name)).await
+    };
+    let job = match found {
+        Some(Ok(job)) => job,
+        Some(Err((status, why))) => return error(status, why).into_response(),
+        // `#2032`: `cron_job` reads the jobs file; the blocking pool is where that happens.
+        None => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the jobs file could not be read: the blocking pool is gone",
+            )
+            .into_response()
+        }
     };
     // `#398`: the child resolves its own cron root from `--profile`/`--config`, and a dashboard
     // started with either as a *flag* has it nowhere in the environment it hands down. Without
@@ -5211,17 +5256,30 @@ async fn cron_logs(
         Ok(root) => root,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    if let Err((status, why)) = cron_job(&root, &name) {
-        return error(status, why).into_response();
-    }
-    // Bounded: a page that asks for a thousand runs gets six, and the CLI can still ask for more.
+    // Bounded: a page that asks for a thousand runs gets twenty, and the CLI can still ask for more.
     let limit = q.limit.unwrap_or(3).clamp(1, 20);
-    Json(json!({
-        "job": name,
-        "runs_dir": eclipse_core::cron::runs_dir(&root, &name).display().to_string(),
-        "runs": eclipse_core::cron::runs(&root, &name, limit),
-    }))
-    .into_response()
+    // `#2032`: `cron_job` reads the jobs file and `runs` reads up to `limit` run logs behind it —
+    // synchronous disk work, which is `#425`'s reason for the list and this route's too.
+    let reader = {
+        let root = root.clone();
+        move || -> Result<serde_json::Value, Refusal> {
+            cron_job(&root, &name)?;
+            let runs = eclipse_core::cron::runs(&root, &name, limit);
+            let dir = eclipse_core::cron::runs_dir(&root, &name)
+                .display()
+                .to_string();
+            Ok(json!({ "job": name, "runs_dir": dir, "runs": runs }))
+        }
+    };
+    match blocking(reader).await {
+        Some(Ok(body)) => Json(body).into_response(),
+        Some(Err((status, why))) => error(status, why).into_response(),
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the run logs could not be read: the blocking pool is gone",
+        )
+        .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -5313,9 +5371,14 @@ fn mcp_writer_error(why: String) -> (StatusCode, String) {
     (status, why)
 }
 
-/// Read `config.toml`, hand its text to one `config::mcp_*` writer, save, load back — all of it
-/// inside the `#399` write lock and on the blocking pool, exactly as `apply_setting` does. The
-/// re-read answers with what the file now says, not with what was asked for.
+/// Read `config.toml`, hand its text to one `config::mcp_*` writer, prove the edited text by
+/// loading it, save — all of it inside the `#399` write lock and on the blocking pool, exactly as
+/// `apply_setting` does. The answer is the config the loader produced from the edited text, not
+/// what was asked for.
+///
+/// `#1961`: this used to save first and load back afterwards, so an edit the loader refused left a
+/// file no run could read on disk with no rollback. The proof comes before the write, because the
+/// file on disk is the one every other reader of this process parses.
 async fn mcp_edit(
     st: &AppState,
     edit: impl FnOnce(&str) -> Result<String, (StatusCode, String)> + Send + 'static,
@@ -5341,6 +5404,33 @@ async fn mcp_edit(
             }
         };
         let edited = edit(&text)?;
+        // An overlay is not a configuration on its own — the loader merges it over the base — so an
+        // edit to one is proved by handing it both texts, and an edit to the base takes the
+        // served profile's overlay from disk.
+        let overlay = match &base {
+            Some(base_path) if *base_path != path => Some(base_path.clone()),
+            _ => None,
+        };
+        let base_text = overlay
+            .as_ref()
+            .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+        let cfg = match &overlay {
+            None => eclipse_core::config::Config::load_with_text(
+                base.as_deref(),
+                profile.as_deref(),
+                &edited,
+                None,
+                &eclipse_core::config::process_env,
+            ),
+            Some(_) => eclipse_core::config::Config::load_with_text(
+                base.as_deref(),
+                profile.as_deref(),
+                base_text.as_deref().unwrap_or_default(),
+                Some(&edited),
+                &eclipse_core::config::process_env,
+            ),
+        }
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 (
@@ -5351,14 +5441,7 @@ async fn mcp_edit(
         }
         eclipse_core::config::save_config_text(&path, &edited)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        // Read back through the loader, from the base file plus the served profile: handing it the
-        // overlay would apply the same file twice.
-        eclipse_core::config::Config::load_with_profile(
-            base.as_deref(),
-            profile.as_deref(),
-            &eclipse_core::config::process_env,
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        Ok(cfg)
     })
     .await;
     let Some(written) = written else {
@@ -5556,8 +5639,16 @@ async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpEntry>) -> Respon
         Ok(cfg) => cfg,
         Err((status, why)) => return error(status, why).into_response(),
     };
+    // `#1961`: the entry is in the file, so the live runtime is rebuilt from it — a server this
+    // write added has to be reachable by the next message, not the next process.
+    let reload_error = reload_runtime(&st, cfg.clone()).await.err();
     match mcp_row_after(cfg, &name).await {
-        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+        Ok(mut row) => {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("reload_error".to_string(), json!(reload_error));
+            }
+            (StatusCode::CREATED, Json(row)).into_response()
+        }
         Err((status, why)) => error(status, why).into_response(),
     }
 }
@@ -5680,8 +5771,15 @@ async fn update_mcp(
         Ok(cfg) => cfg,
         Err((status, why)) => return error(status, why).into_response(),
     };
+    // `#1961`: an edited entry is only real once the runtime has rebuilt from the file.
+    let reload_error = reload_runtime(&st, cfg.clone()).await.err();
     match mcp_row_after(cfg, &name).await {
-        Ok(row) => Json(row).into_response(),
+        Ok(mut row) => {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("reload_error".to_string(), json!(reload_error));
+            }
+            Json(row).into_response()
+        }
         Err((status, why)) => error(status, why).into_response(),
     }
 }
@@ -5704,8 +5802,16 @@ async fn set_mcp_enabled(
         Ok(cfg) => cfg,
         Err((status, why)) => return error(status, why).into_response(),
     };
+    // `#1961`: the switch is in the file, so the runtime is rebuilt — disabled means disabled for
+    // the next message.
+    let reload_error = reload_runtime(&st, cfg.clone()).await.err();
     match mcp_row_after(cfg, &name).await {
-        Ok(row) => Json(row).into_response(),
+        Ok(mut row) => {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("reload_error".to_string(), json!(reload_error));
+            }
+            Json(row).into_response()
+        }
         Err((status, why)) => error(status, why).into_response(),
     }
 }
@@ -5750,7 +5856,16 @@ async fn remove_mcp(State(st): State<Shared>, Path(name): Path<String>) -> Respo
     })
     .await;
     match wrote {
-        Ok(_) => Json(json!({ "name": name, "removed": true })).into_response(),
+        Ok(cfg) => {
+            // `#1961`: a removed server is gone from the runtime too, not only from the file.
+            let reload_error = reload_runtime(&st, cfg).await.err();
+            Json(json!({
+                "name": name,
+                "removed": true,
+                "reload_error": reload_error,
+            }))
+            .into_response()
+        }
         Err((status, why)) => error(status, why).into_response(),
     }
 }
@@ -7136,6 +7251,31 @@ struct RolesWrite {
     flares_routes: Option<Option<Vec<String>>>,
 }
 
+/// One route-role *list* key written into a config text (`#1962`).
+///
+/// `None` leaves the key alone, `null` clears it, and a list sets it. Under a profile overlay
+/// "cleared" is `[]`, not a commented-out key: the loader merges the overlay over the base, so a
+/// key the overlay does not mention keeps the base file's value — commenting `provider.fallback`
+/// out there let the base chain bleed back in, and the page said the chain was empty. The string
+/// roles have the same rule one arm to the left (`""` under an overlay, a comment otherwise).
+fn write_role_list(
+    text: &str,
+    section: &str,
+    key: &str,
+    value: &Option<Option<Vec<String>>>,
+    is_overlay: bool,
+) -> String {
+    match value {
+        None => text.to_string(),
+        Some(None) if is_overlay => eclipse_core::config::toml_set_value(text, section, key, "[]"),
+        Some(None) => eclipse_core::config::toml_comment_out(text, section, key),
+        Some(Some(items)) => {
+            let trimmed: Vec<String> = items.iter().map(|s| s.trim().to_string()).collect();
+            eclipse_core::config::toml_set_value(text, section, key, &toml_string_list(&trimmed))
+        }
+    }
+}
+
 /// `PUT /api/routes/roles` — one atomic edit across all route role keys (`fallback`, `aux`,
 /// `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak`,
 /// `flares.routes`), proved once and answered with configured + effective role values.
@@ -7145,23 +7285,6 @@ async fn update_route_roles(State(st): State<Shared>, Json(body): Json<RolesWrit
         move |text, base_text, _current_cfg| {
             let mut edited = text.to_string();
             let is_overlay = base_text.is_some();
-            let apply_list =
-                |edited: String, section: &str, key: &str, value: &Option<Option<Vec<String>>>| {
-                    match value {
-                        None => edited,
-                        Some(None) => eclipse_core::config::toml_comment_out(&edited, section, key),
-                        Some(Some(items)) => {
-                            let trimmed: Vec<String> =
-                                items.iter().map(|s| s.trim().to_string()).collect();
-                            eclipse_core::config::toml_set_value(
-                                &edited,
-                                section,
-                                key,
-                                &toml_string_list(&trimmed),
-                            )
-                        }
-                    }
-                };
             let apply_str = |edited: String,
                              section: &str,
                              key: &str,
@@ -7177,7 +7300,7 @@ async fn update_route_roles(State(st): State<Shared>, Json(body): Json<RolesWrit
                     },
                 }
             };
-            edited = apply_list(edited, "provider", "fallback", &body.fallback);
+            edited = write_role_list(&edited, "provider", "fallback", &body.fallback, is_overlay);
             edited = apply_str(edited, "provider", "aux", &body.aux);
             edited = apply_str(edited, "provider", "approver", &body.approver);
             edited = apply_str(edited, "provider", "title", &body.title);
@@ -7186,7 +7309,7 @@ async fn update_route_roles(State(st): State<Shared>, Json(body): Json<RolesWrit
             edited = apply_str(edited, "vision", "route", &body.vision_route);
             edited = apply_str(edited, "audio", "transcribe", &body.audio_transcribe);
             edited = apply_str(edited, "audio", "speak", &body.audio_speak);
-            edited = apply_list(edited, "flares", "routes", &body.flares_routes);
+            edited = write_role_list(&edited, "flares", "routes", &body.flares_routes, is_overlay);
             Ok((edited, ()))
         },
         |_| Ok(()),
@@ -7504,9 +7627,13 @@ fn compose_attachments(
                         "cannot attach {path:?} as a path: a path is one line, at most 512 characters"
                     ));
                 }
-                format!(
+                // `#2033`: the block is what the turn adds, so it is what the cap counts — the
+                // `text` arm counted its body above and a `file`/`audio` item is `compose_turn`'s.
+                let block = format!(
                     "--- attached path: {path} (not inlined; read it with read_file if you need it) ---"
-                )
+                );
+                added = added.saturating_add(block.chars().count());
+                block
             }
             "url" => {
                 let url = item.value.trim();
@@ -7518,7 +7645,11 @@ fn compose_attachments(
                         "cannot attach {url:?} as a link: it has to start with http:// or https:// and hold no spaces"
                     ));
                 }
-                format!("--- attached link: {url} (fetch it if you need it) ---")
+                // `#2033`: counted like the `path` block above, so eight long links cannot walk a
+                // turn past `MAX_ATTACHED_CHARS` while the same eight as `file` items are refused.
+                let block = format!("--- attached link: {url} (fetch it if you need it) ---");
+                added = added.saturating_add(block.chars().count());
+                block
             }
             // `#346`: a picture is the one kind that is neither a reference nor text, so it
             // travels as the message's own part and never as a line in the composed body. Its
@@ -7638,6 +7769,11 @@ async fn compose_turn(
     // `#1349`: files have a second, turn-wide budget of their own. They are the only kind whose
     // bytes are big enough that the request body itself is the thing to bound.
     let mut file_bytes = 0usize;
+    // `#2034`: a `file` item is validated and its note composed here, but its bytes are not written
+    // until every item of the turn has passed. Writing first meant a turn refused for its budget —
+    // or for an item after the file — left an orphan in the store, spending the quota the refusal
+    // was about.
+    let mut pending: Vec<(String, String, Vec<u8>)> = Vec::new();
     for item in items {
         match item.kind.as_str() {
             "audio" => {
@@ -7696,12 +7832,22 @@ async fn compose_turn(
                         MAX_TURN_FILE_BYTES / (1024 * 1024)
                     ));
                 }
-                let kept = store
-                    .keep_file(session, &name, &mime, &bytes)
-                    .map_err(|e| format!("{name}: {e}"))?;
+                // `#2034`: the note the turn carries names the path the store *will* give these
+                // bytes, so it is composed from a plan and the write waits with it. The note is
+                // part of the character budget too — this arm used to escape `MAX_ATTACHED_CHARS`
+                // while the `audio` and catch-all arms enforced it.
+                let kept = store.plan_file(session, &name, &mime, &bytes);
                 let note = kept.note(&name, &mime);
                 added = added.saturating_add(note.chars().count());
+                if added > MAX_ATTACHED_CHARS {
+                    return Err(format!(
+                        "the attachments add {added} characters and the limit is \
+                         {MAX_ATTACHED_CHARS}: attach a file as a path and let the agent read the \
+                         part it needs"
+                    ));
+                }
                 blocks.push(note);
+                pending.push((name, mime, bytes));
             }
             _ => {
                 let (one_block, mut one_pics) =
@@ -7719,6 +7865,16 @@ async fn compose_turn(
                 }
                 pictures.append(&mut one_pics);
             }
+        }
+    }
+    // Every item has passed, so the bytes land now — the turn is known to be composable, and a
+    // `file` that is refused never leaves a copy in the store (`#2034`). A failure here is a disk
+    // answer, and the sentence names the file it was for.
+    if let Some(store) = store.as_ref() {
+        for (name, mime, bytes) in pending {
+            store
+                .keep_file(session, &name, &mime, &bytes)
+                .map_err(|e| format!("{name}: {e}"))?;
         }
     }
     let blocks = blocks.join("\n\n");
@@ -8282,6 +8438,16 @@ async fn chat(
         }
         None => st.store.new_id(),
     };
+    // `#2034`: the slot is taken *before* the turn is composed. Composing is not free — a `file`
+    // item writes into the attachments store and an `audio` item spends a transcription — and a
+    // request that the 429 then refuses did all of it for nothing, leaving bytes in the store that
+    // spent the quota the refusal was about.
+    let Some(permit) = st.try_chat_slot() else {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many chats in progress; try again shortly",
+        ));
+    };
     let (message, pictures) = compose_turn(&st, &req.message, &req.attachments, &session_id)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
@@ -8293,13 +8459,6 @@ async fn chat(
     let agent = match st.agent() {
         Some(agent) => agent,
         None => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
-    };
-
-    let Some(permit) = st.try_chat_slot() else {
-        return Err(error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many chats in progress; try again shortly",
-        ));
     };
 
     // `#1601`: the run outlives this response.
@@ -8936,12 +9095,19 @@ async fn live_run(State(st): State<Shared>, Path(id): Path<String>) -> Response 
     if eclipse_core::session::validate_id(&id).is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
+    // `#1963`: one session can hold two hubs at once. A turn that has sent its `done` keeps its hub
+    // alive while the retain sink still holds the receiver — `is_finished()` only turns true when
+    // the last sender is gone — so a page that reattached in that window could be handed the turn
+    // that just ended, and would replay a `done` it already had. `HashMap::values` order is
+    // arbitrary, so the answer is the *newest* unfinished run: `start_seq` is the store row its own
+    // message took, and the later turn is always the later row.
     let found = st
         .hubs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .find(|hub| hub.session() == id && !hub.is_finished())
+        .filter(|hub| hub.session() == id && !hub.is_finished())
+        .max_by_key(|hub| hub.start_seq())
         .map(|hub| (hub.run_id().to_string(), hub.start_seq()));
     Json(match found {
         Some((run_id, start_seq)) => json!({ "run_id": run_id, "start_seq": start_seq }),
@@ -15463,6 +15629,53 @@ mod tests {
         );
     }
 
+    /// `#1963`: two turns of one session can be in `st.hubs` at once — the turn that has just sent
+    /// `done` keeps its hub while the retain sink holds the ring open, and `is_finished()` is only
+    /// true once the last sender is gone. `HashMap::values` order is arbitrary, so a reattaching
+    /// page could be handed the ended turn and replay a `done` it already had; the answer has to be
+    /// the newest unfinished run.
+    #[tokio::test]
+    async fn live_run_answers_with_the_newest_hub_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(30));
+        {
+            let mut hubs = st.hubs.lock().unwrap_or_else(|e| e.into_inner());
+            // Six ended turns still retaining their rings, and the one that is live. A
+            // `values().find(...)` picks whichever the hash order puts first, so it answers with an
+            // old run about six times in seven.
+            for row in 0..6 {
+                hubs.insert(
+                    format!("run-old-{row}"),
+                    Arc::new(crate::runhub::Hub::new(
+                        format!("run-old-{row}"),
+                        "two-turns".to_string(),
+                        row,
+                    )),
+                );
+            }
+            hubs.insert(
+                "run-live".to_string(),
+                Arc::new(crate::runhub::Hub::new(
+                    "run-live".to_string(),
+                    "two-turns".to_string(),
+                    9,
+                )),
+            );
+        }
+
+        let live = app
+            .oneshot(get_req("/api/sessions/two-turns/run", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        let live: serde_json::Value = serde_json::from_str(&text(live).await).unwrap();
+        assert_eq!(
+            live["run_id"], "run-live",
+            "the page reattaches to the turn that is running, not one that ended: {live}"
+        );
+        assert_eq!(live["start_seq"], 9);
+    }
+
     fn decision_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post(format!("/api/approvals/{id}"))
             .header("host", "127.0.0.1:8787")
@@ -18667,6 +18880,42 @@ mod tests {
             .contains("at most 8"));
     }
 
+    /// `#2033`: a `path` or a `url` block is characters the turn carries, so it is characters the
+    /// turn's budget counts. These two arms used to leave `added` alone, and a turn of text near the
+    /// cap could walk past it with eight links while the same eight as documents were refused.
+    #[test]
+    fn a_link_and_a_path_are_counted_against_the_turns_character_budget() {
+        // Three inlined files of just under the per-item cap: together they sit under the turn's
+        // cap, and the same set plus one legal reference does not.
+        let inlined = |n: usize| Attachment {
+            kind: "text".to_string(),
+            name: format!("trace{n}.txt"),
+            value: "x".repeat(65_500),
+        };
+        let near = vec![inlined(0), inlined(1), inlined(2)];
+        compose_attachments("", &near).expect("three inlined files sit under the turn's cap");
+
+        let mut with_link = vec![inlined(0), inlined(1), inlined(2)];
+        with_link.push(Attachment {
+            kind: "url".to_string(),
+            name: String::new(),
+            value: format!("https://example.com/{}", "a".repeat(2028)),
+        });
+        let why = compose_attachments("", &with_link)
+            .expect_err("a 2 KB link on top of that is over the turn's cap");
+        assert!(why.contains("the attachments add"), "{why}");
+
+        let mut with_path = vec![inlined(0), inlined(1), inlined(2)];
+        with_path.push(Attachment {
+            kind: "path".to_string(),
+            name: String::new(),
+            value: format!("crates/{}", "a".repeat(500)),
+        });
+        let why = compose_attachments("", &with_path)
+            .expect_err("a 512-character path counts like a link");
+        assert!(why.contains("the attachments add"), "{why}");
+    }
+
     /// `#1349`: a document dropped on the composer is kept in the store and the turn carries its
     /// path.
     ///
@@ -18777,6 +19026,56 @@ mod tests {
             !store.exists(),
             "a refused file does not leave a store behind: {store:?}"
         );
+    }
+
+    /// `#2034`: a turn that is refused writes nothing. A `file` item used to be stored as it was
+    /// walked, so a request refused for the item after it — or for the turn's own character budget —
+    /// left the valid one in the store, spending the quota the refusal was about.
+    #[tokio::test]
+    async fn a_turn_refused_for_one_item_stores_none_of_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[attachments]\ndir = \"{}\"\n", store.display()),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+        let items = vec![
+            Attachment {
+                kind: "file".into(),
+                name: "roadmap.pdf".into(),
+                value: "data:application/pdf;base64,JVBERi0xLjcgaGVsbG8=".into(),
+            },
+            // The second item is one the page has no part for, so the turn is refused after the
+            // first was already decoded.
+            Attachment {
+                kind: "spreadsheet".into(),
+                name: "q3.csv".into(),
+                value: "a,b\n1,2\n".into(),
+            },
+        ];
+
+        let why = compose_turn(&st, "", &items, "s1")
+            .await
+            .expect_err("the second chip is not a kind this page carries");
+        assert!(why.contains("spreadsheet"), "{why}");
+        assert!(
+            !store.join("s1").exists(),
+            "the valid file was written before the turn was refused: {:?}",
+            std::fs::read_dir(store.join("s1")).map(|d| d
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .collect::<Vec<_>>())
+        );
+
+        // The same turn without the refused chip stores it, which is the other half of the rule.
+        let (said, _) = compose_turn(&st, "", &items[..1], "s1")
+            .await
+            .expect("one file is a turn");
+        assert!(said.contains("--- attached file: roadmap.pdf"), "{said}");
+        assert!(store.join("s1").exists(), "the accepted turn kept it");
     }
 
     /// `#239` end to end through the router: the block the composer produced is the turn the model
@@ -21150,6 +21449,65 @@ for line in sys.stdin:
         assert_eq!(row["args"], json!([]), "{listed}");
     }
 
+    /// `#1961`: an MCP write is proved before it lands, and a write that lands rebuilds the live
+    /// runtime. The proof is `Config::load_with_text` on the edited text, so an edit the loader
+    /// refuses leaves the file exactly as it was; without the reload, `GET /api/mcp` read the new
+    /// file while `st.agent()` kept serving the servers it started with.
+    #[tokio::test]
+    async fn an_mcp_edit_is_proved_before_it_is_saved_and_rebuilds_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        // The rebuilt agent opens a session store, so the config names a temp one: a rebuild must
+        // not write fixture rows into the machine's own `~/.eclipse`.
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let workspace = toml_quote_str(&dir.path().display().to_string());
+        let before = format!(
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"m\"\n\
+             [sessions]\n\
+             dir = {sessions}\n\
+             [tools]\n\
+             workspace_root = {workspace}\n"
+        );
+        let st = mcp_state(dir.path(), &before);
+
+        // An edit no run could load: the loader's refusal is the answer, and nothing was written.
+        let why = mcp_edit(&st, |text| Ok(format!("{text}[mcp\n")))
+            .await
+            .expect_err("a broken table header does not load");
+        assert_eq!(why.0, StatusCode::BAD_REQUEST, "{why:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            before,
+            "a refused edit was saved before it was proved"
+        );
+
+        // A write that does load rebuilds the live agent from the file, and the answer says so.
+        let script = fake_mcp(dir.path());
+        let app = router(st.clone());
+        let was = st.agent().expect("a configured state has an agent");
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/mcp",
+                Some(TEST_CSRF),
+                Some(json!({"name": "docs", "command": "python3", "args": [script]})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let body = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(
+            row["reload_error"].is_null(),
+            "the runtime took the edited file: {body}"
+        );
+        assert!(
+            !Arc::ptr_eq(&was, &st.agent().expect("still an agent")),
+            "the write left the pre-edit agent serving the old servers: {body}"
+        );
+    }
+
     /// `token_env` is a field of the form now, and the value written is the *variable name*. The
     /// listing says in one word whether that variable resolves — this is where a server that
     /// cannot authenticate is visible without pressing anything.
@@ -23348,6 +23706,65 @@ model = \"small\"
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::CONFLICT);
+    }
+
+    /// `#1962`: clearing `provider.fallback` or `flares.routes` under a profile overlay writes
+    /// `[]`, not a commented-out key. The loader merges the overlay over the base, so a key the
+    /// overlay leaves out keeps the base file's list — the page said "cleared" while the next turn
+    /// still walked the base chain.
+    #[test]
+    fn clearing_a_role_list_in_an_overlay_writes_an_empty_array() {
+        let base_text = "[provider]\n\
+                         base_url = \"http://127.0.0.1:1/v1\"\n\
+                         model = \"m\"\n\
+                         fallback = [\"default\", \"backup\"]\n\
+                         \n\
+                         [flares]\n\
+                         routes = [\"default\"]\n";
+        // The overlay is written by the page, so it starts out naming the key it changes.
+        let overlay = "[provider]\nfallback = [\"default\", \"backup\"]\n";
+
+        let cleared = write_role_list(overlay, "provider", "fallback", &Some(None), true);
+        assert!(cleared.contains("fallback = []"), "{cleared}");
+
+        // The rule is proved by the loader, not by the text: the base list does not come back.
+        // A profile is what makes the second text an overlay, and `HOME` is where its directory
+        // would live — a temp one keeps the real `~/.eclipse` out of the test.
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().display().to_string();
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some(home.clone()),
+                _ => None,
+            }
+        };
+        let cfg = eclipse_core::config::Config::load_with_text(
+            None,
+            Some("work"),
+            base_text,
+            Some(&cleared),
+            &env,
+        )
+        .expect("an overlay that empties a list still loads");
+        assert_eq!(
+            cfg.provider.fallback,
+            Some(Vec::new()),
+            "the cleared overlay let the base chain through"
+        );
+
+        // And `flares.routes` is the same key with a different section.
+        let cleared = write_role_list(
+            "[flares]\nroutes = [\"default\"]\n",
+            "flares",
+            "routes",
+            &Some(None),
+            true,
+        );
+        assert!(cleared.contains("routes = []"), "{cleared}");
+
+        // Without an overlay the base file is the whole config, so a comment really is "unset".
+        let cleared = write_role_list(base_text, "flares", "routes", &Some(None), false);
+        assert!(cleared.contains("# routes ="), "{cleared}");
     }
 
     /// `#1103`: a media kind is not a tag name. `createElement('image')` builds an

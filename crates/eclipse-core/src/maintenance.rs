@@ -390,7 +390,14 @@ pub fn detach_env(verb: Verb, who: &Who, state: &Path) -> Vec<(String, String)> 
 /// so a bus that cannot be reached reads as "nothing queued" instead of blocking the verb forever.
 pub fn queued_already(state: &Path, active: impl Fn(&str) -> bool) -> Option<Pending> {
     let text = std::fs::read_to_string(pending_path(state)).ok()?;
-    let pending: Pending = serde_json::from_str(&text).ok()?;
+    let Ok(pending) = serde_json::from_str::<Pending>(&text) else {
+        // `#1937`: a marker that parses as nothing is nobody's request — a crash between the write
+        // and the link (or a disk-full truncation) used to leave one behind, and it blocked every
+        // later `/restart` and `/upgrade` until it was deleted by hand. `write_pending` now links
+        // a whole file into place, so this cannot be a live writer's half-written marker.
+        clear_pending(state);
+        return None;
+    };
     if now().saturating_sub(pending.at) > MAX_AGE_SECS || !active(&pending.unit) {
         // `#1797`: remove the file that was *read*, not whatever is at the path now. A second
         // front can replace a stale marker with its own between this read and the unlink, and an
@@ -421,8 +428,17 @@ fn clear_pending_if_unchanged(state: &Path, seen: &Pending) {
 /// `#1681`: `create_new` is the exclusivity `queued_already` only pretends to have. Two fronts can
 /// both read "nothing queued" before either writes; the loser of that race must not overwrite the
 /// winner's file and then spawn a second unit under the same name.
+///
+/// `#1937`: the marker is written to a private temporary name and only *linked* into place once it
+/// is complete. `create_new` on `maintenance.pending` itself left a zero-byte or truncated file
+/// behind whenever a crash or a full disk interrupted the write, `queued_already` could not parse
+/// it, and every later `write_pending` then failed on it — `/restart` and `/upgrade` stayed refused
+/// until somebody deleted the file by hand. The link keeps the race honest: it fails with
+/// `AlreadyExists` when another front queued first, and it can never expose half a marker, because
+/// the file it names is already whole.
 fn write_pending(state: &Path, pending: &Pending) -> Result<()> {
-    if let Some(dir) = pending_path(state).parent() {
+    let path = pending_path(state);
+    if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| {
             crate::error::Error::provider(format!(
                 "could not make {} for the pending marker: {e}",
@@ -432,19 +448,42 @@ fn write_pending(state: &Path, pending: &Pending) -> Result<()> {
     }
     let text = serde_json::to_string(pending)
         .map_err(|e| crate::error::Error::provider(format!("could not write the marker: {e}")))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(pending_path(state))
-        .map_err(|e| {
+    // The name is unique per attempt, so two writers never share a temporary file and a leftover
+    // one is never mistaken for the marker.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(
+        "{name}.{}.tmp",
+        crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        std::io::Write::write_all(&mut file, b"\n")
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(crate::error::Error::provider(format!(
+            "could not write the marker: {e}"
+        )));
+    }
+    let linked = std::fs::hard_link(&temp, &path);
+    let _ = std::fs::remove_file(&temp);
+    linked.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             // `AlreadyExists` is the race this exists for: somebody else's request is in flight.
             crate::error::Error::provider(format!(
                 "another maintenance request was queued first ({e}), so nothing was queued here"
             ))
-        })?;
-    std::io::Write::write_all(&mut file, text.as_bytes())
-        .and_then(|()| std::io::Write::write_all(&mut file, b"\n"))
-        .map_err(|e| crate::error::Error::provider(format!("could not write the marker: {e}")))
+        } else {
+            crate::error::Error::provider(format!("could not write the marker: {e}"))
+        }
+    })
 }
 
 /// `systemctl --user is-active <unit>` — the one question [`queued_already`] asks, answered the way
@@ -1093,6 +1132,48 @@ mod tests {
         // The unit is gone: the pending record is stale and must not keep refusing.
         assert!(queued_already(dir.path(), |_| false).is_none());
         assert!(queued_already(dir.path(), |_| true).is_none());
+    }
+
+    /// `#1937`: a crash or a full disk between `create_new` and the write left a zero-byte or
+    /// truncated `maintenance.pending` behind. It parsed as nothing, so `queued_already` said
+    /// "nothing queued" while `write_pending` failed on `AlreadyExists` — `/restart` and
+    /// `/upgrade` stayed refused until somebody deleted the file by hand. The marker is now
+    /// written whole into a temporary name and linked into place, and a leftover that parses as
+    /// nothing is nobody's request, so the reader drops it and the next front may queue.
+    #[test]
+    fn a_marker_that_never_finished_writing_does_not_block_the_next_request() {
+        let dir = state();
+        // The zero-byte file a crash right after `create_new` leaves.
+        std::fs::write(pending_path(dir.path()), "").unwrap();
+        assert!(queued_already(dir.path(), |_| true).is_none());
+        assert!(
+            !pending_path(dir.path()).exists(),
+            "a marker that parses as nothing has to go"
+        );
+
+        // A body cut off mid-JSON is the same: nobody's request.
+        std::fs::write(pending_path(dir.path()), "{\"unit\":\"eclipse-restart-").unwrap();
+        assert!(queued_already(dir.path(), |_| true).is_none());
+        assert!(!pending_path(dir.path()).exists());
+
+        // ...and with the corrupt file gone, the request it was blocking is queued.
+        let pending = Pending {
+            unit: "eclipse-restart-ab".into(),
+            verb: "restart".into(),
+            at: now(),
+        };
+        write_pending(dir.path(), &pending).unwrap();
+        assert_eq!(
+            queued_already(dir.path(), |_| true).map(|p| p.unit),
+            Some("eclipse-restart-ab".to_string())
+        );
+        // The temporary file the write went through is not left beside it.
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["maintenance.pending".to_string()], "{names:?}");
     }
 
     /// `#1613`: the spawn is `systemd-run` with the argv above, and a `systemd-run` that fails is a

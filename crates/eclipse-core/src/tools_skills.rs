@@ -26,6 +26,10 @@ const MAX_WRITE_BYTES: usize = 256 * 1024;
 /// The longest skill name. Names become directory names.
 const MAX_NAME_CHARS: usize = 64;
 
+/// How much of the answer the linked-file list may take, kept back from `skill_view`'s cap so a long
+/// body cannot push away the names of the files that go with it (`#2014`).
+const LINKED_RESERVE: usize = 4 * 1024;
+
 fn failed(message: String) -> ToolError {
     ToolError::Failed(message)
 }
@@ -51,16 +55,28 @@ pub struct SkillViewTool {
     /// `[bots.<name>].skills` (`#509`): the names this run may see. `None` is every root, which is
     /// the human's agent; a set list is exactly those names.
     only: Option<Vec<String>>,
+    /// How many bytes of a skill this tool will hand back (`#2014`), from `tools.max_output_bytes`.
+    max_bytes: usize,
 }
 
 impl SkillViewTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots, only: None }
+        Self {
+            roots,
+            only: None,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
     }
 
     /// Narrow this tool to the skills `only` names, or widen it back with `None`.
     pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
         self.only = only;
+        self
+    }
+
+    /// The answer's own byte cap, handed in by whoever knows the configured one (`#2014`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
         self
     }
 }
@@ -132,14 +148,14 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
             )));
         }
         match args.get("path").filter(|v| !v.is_null()) {
-            None => Ok(render_skill(found)),
+            None => Ok(render_skill(found, self.max_bytes)),
             Some(Value::String(path)) => read_linked(found, path),
             Some(_) => Err(invalid("`path` must be a string".into())),
         }
     }
 }
 
-fn render_skill(found: &Found) -> String {
+fn render_skill(found: &Found, max_bytes: usize) -> String {
     let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
     let mut out = format!(
         "# skill: {} ({}, {})\n\n{body}\n",
@@ -147,12 +163,19 @@ fn render_skill(found: &Found) -> String {
         found.source.label(),
         found.dir.display()
     );
+    // `#2014`: the body is a file the agent may have written, and the linked list is as long as the
+    // directory. Both used to be one unbounded string cut by the caller's cap, with nothing saying
+    // which tool had been cut — the room `LINKED_RESERVE` keeps back is for that list, and never more
+    // than a quarter of the cap, so a small cap still shows the body rather than only the notice.
+    let reserved = LINKED_RESERVE.min(max_bytes / 4);
+    crate::tools::cap_lines(&mut out, max_bytes.saturating_sub(reserved));
     let linked = skills::linked_files(&found.dir);
     if !linked.is_empty() {
         out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
         for file in &linked {
             out.push_str(&format!("- {file}\n"));
         }
+        crate::tools::cap_lines(&mut out, max_bytes);
     }
     out
 }
@@ -540,7 +563,21 @@ Use `patch` to change it, or choose another name",
                 )))
             }
         }
-        let updated = patch_tool::splice(&current, &locations, new);
+        // `#1954`: a relaxed (indentation-blind) match spans the file's own line start, so splicing
+        // `new` verbatim would write the caller's indentation into the file — the silent change of
+        // meaning `Patch::call` re-indents against. Same matcher, same re-indent.
+        let replacement = patch_tool::reindent(&current, &locations, old, new)?;
+        let updated = patch_tool::splice(&current, &locations, &replacement);
+        // `#2018`: `create` and `write_file` both refuse a body over `MAX_WRITE_BYTES`, and `patch`
+        // used to write a splice of any size. The bound is on what would be written, because `new`
+        // replaces `old` and can be much larger than the file it lands in.
+        if updated.len() > MAX_WRITE_BYTES {
+            return Err(invalid(format!(
+                "this patch would write {} bytes into {rel}; the limit is {MAX_WRITE_BYTES}. \
+                 Nothing was written",
+                updated.len()
+            )));
+        }
         if rel_is_skill_md {
             match skills::parse(&updated) {
                 Err(reason) if found.skill().is_some() => {
@@ -713,6 +750,19 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
         let name = args["name"].as_str().unwrap_or("?");
         let short =
             |key: &str| -> String { args[key].as_str().unwrap_or("").chars().take(60).collect() };
+        // `#1955`: `patch` reads `old_string`/`new_string` as aliases of `old`/`new` (`#1833`), so
+        // the card has to read them too — it used to show `"" -> ""` for an aliased call, hiding the
+        // replacement from the person approving it. `old` wins when both are present, as in `patch`.
+        let aliased = |key: &str, alias: &str| -> String {
+            args.get(key)
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get(alias))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect()
+        };
         match action {
             "create" => {
                 let at = skills::user_root(&self.roots)
@@ -729,8 +779,8 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
             "patch" => format!(
                 "skill_manage patch {name} {}: {:?} -> {:?}",
                 args["path"].as_str().unwrap_or(SKILL_FILE),
-                short("old"),
-                short("new")
+                aliased("old", "old_string"),
+                aliased("new", "new_string")
             ),
             "write_file" => {
                 let path = args["path"].as_str().unwrap_or("?");
@@ -953,6 +1003,37 @@ mod tests {
         );
         assert!(out.contains("- references/layout.md"), "{out}");
         assert!(out.contains("- scripts/backup.sh"), "{out}");
+    }
+
+    /// `#2014`: a skill body is a file the agent may have written, so `skill_view` caps its own answer
+    /// on a line boundary — the whole thing used to be built and then cut by the caller's cap.
+    #[tokio::test]
+    async fn a_long_skill_body_is_capped_where_it_is_built() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let body = "line of the procedure\n".repeat(2000);
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            &format!("---\nname: backup\ndescription: Run the script.\n---\n{body}"),
+        );
+        let out = SkillViewTool::new(root(tmp.path()))
+            .with_max_bytes(2048)
+            .call(json!({"name": "backup"}))
+            .await
+            .unwrap();
+        assert!(out.len() <= 2048, "{} bytes", out.len());
+        assert!(
+            out.contains("[output truncated]"),
+            "the cut is named: {out}"
+        );
+        assert!(
+            out.starts_with("# skill: backup"),
+            "the head is kept: {out}"
+        );
+        assert!(
+            out.contains("Linked files"),
+            "the list of files it links survives the body's cap: {out}"
+        );
     }
 
     #[tokio::test]
@@ -1360,5 +1441,75 @@ mod tests {
         assert_eq!(opening("a\n\n   b\t c", 40), "a b c");
         assert_eq!(opening(&"日".repeat(10), 3), "日日日…");
         assert_eq!(opening("short", 40), "short");
+    }
+
+    /// `#1954`: a relaxed match spans the file's own line start, so a splice of the caller's text
+    /// verbatim replaced the file's indentation with the caller's. The file keeps its own indent,
+    /// exactly as `Patch::call` re-indents for.
+    #[tokio::test]
+    async fn a_relaxed_patch_keeps_the_files_own_indentation() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let file = tmp.path().join("skills/backup/templates/deploy.yaml");
+        write(&file, "steps:\n  - run: echo hi\n  - run: echo bye\n");
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        // The caller quotes the block over-indented: only the indentation-blind search finds it.
+        manage
+            .call(
+                json!({"action": "patch", "name": "backup", "path": "templates/deploy.yaml",
+                         "old": "    - run: echo bye", "new": "    - run: echo done"}),
+            )
+            .await
+            .unwrap();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("  - run: echo done"), "{text}");
+        assert!(
+            !text.contains("    - run: echo done"),
+            "the file's own indentation, not the caller's: {text}"
+        );
+    }
+
+    /// `#1955`: the approval card reads the same two spellings `patch` does, so an aliased call
+    /// shows what it replaces instead of `"" -> ""`.
+    #[test]
+    fn the_approval_card_shows_an_aliased_patch_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let line = manage.describe_call(&json!({
+            "action": "patch", "name": "backup",
+            "old_string": "Run the script.", "new_string": "Run it twice."
+        }));
+        assert!(line.contains("Run the script."), "{line}");
+        assert!(line.contains("Run it twice."), "{line}");
+
+        let line = manage.describe_call(&json!({
+            "action": "patch", "name": "backup",
+            "old": "Run the script.", "new": "Run it twice."
+        }));
+        assert!(line.contains("Run the script."), "{line}");
+        assert!(line.contains("Run it twice."), "{line}");
+    }
+
+    /// `#2018`: `create` and `write_file` bound what they write; a patch whose result would be
+    /// over the limit is refused rather than written.
+    #[tokio::test]
+    async fn a_patch_that_would_write_over_the_limit_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let path = tmp.path().join("skills/backup/SKILL.md");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let message = err(manage
+            .call(json!({
+                "action": "patch", "name": "backup",
+                "old": "Run the script.", "new": "x".repeat(MAX_WRITE_BYTES + 1)
+            }))
+            .await);
+        assert!(message.contains("limit"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 }

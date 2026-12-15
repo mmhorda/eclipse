@@ -393,8 +393,17 @@ fn normalise(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
+            // A leading `..` is kept: `pop` on an empty path is a no-op, so `../shared/lib.rs`
+            // normalised to `shared/lib.rs` and matched a written `sub/shared/lib.rs` — a
+            // diagnostic from an unwritten sibling reported against the file that was written
+            // (`#1992`). A `..` that cannot climb any further stays as it is, and `components`
+            // carries it, so no suffix match can ignore it.
             Component::ParentDir => {
-                out.pop();
+                if out.as_os_str().is_empty() || out.ends_with("..") {
+                    out.push("..");
+                } else {
+                    out.pop();
+                }
             }
             other => out.push(other.as_os_str()),
         }
@@ -1159,6 +1168,26 @@ mod tests {
         // And a file this run did not write is not reported, however it is spelled.
         let other = parse("", "/etc/passwd:1:1: error: nope\n");
         assert!(only_written(other, &[file]).is_empty());
+    }
+
+    /// `#1992`: `normalise` popped a `..` off an empty path, so `../shared/lib.rs` became
+    /// `shared/lib.rs` — a subproject build's diagnostic for an unwritten sibling matched the
+    /// written `sub/shared/lib.rs` and was reported against a file that was never checked.
+    #[test]
+    fn a_leading_parent_dir_keeps_its_place_and_matches_nothing_deeper() {
+        assert_eq!(
+            normalise(Path::new("../shared/lib.rs")),
+            PathBuf::from("../shared/lib.rs"),
+            "a `..` with nothing left to climb stays where it is"
+        );
+        assert_eq!(normalise(Path::new("a/../../b")), PathBuf::from("../b"));
+
+        let wrote = vec![PathBuf::from("/w/sub/shared/lib.rs")];
+        let sibling = parse("", "../shared/lib.rs:2:1: error: boom\n");
+        assert!(
+            only_written(sibling, &wrote).is_empty(),
+            "the sibling above the build directory is not the file that was written"
+        );
     }
 
     #[test]

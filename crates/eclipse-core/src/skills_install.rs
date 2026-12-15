@@ -381,7 +381,10 @@ fn digest_dir_with(dir: &Path, limits: Limits) -> Result<String, Error> {
     for (rel, path) in walk_with(dir, limits)? {
         let mut bytes = rel.to_string_lossy().into_owned().into_bytes();
         bytes.push(0);
-        bytes.extend(std::fs::read(&path).unwrap_or_default());
+        // `#2008`: an unreadable file is an I/O error, not an empty one. Hashing it as empty bytes
+        // read as "the installed copy was edited" (or, if it really was empty, as "not dirty"), and
+        // a digest that cannot see a file is not a digest of the tree.
+        bytes.extend(std::fs::read(&path).map_err(|e| Error::io(&path, e))?);
         bytes.push(0xff);
         for byte in bytes {
             hash ^= u64::from(byte);
@@ -1774,6 +1777,29 @@ mod tests {
         // The same ceiling holds for the digest, which used to read every file whole.
         let err = digest_dir_with(&from, tiny).unwrap_err();
         assert!(err.to_string().contains("five.txt"), "{err}");
+    }
+
+    /// `#2008`: a file the digest cannot read is an I/O error naming that file. Hashing it as empty
+    /// bytes read as a local edit when the installed copy was not empty, and as untouched when it
+    /// was — either way `update` acted on a tree it had not actually measured.
+    #[cfg(unix)]
+    #[test]
+    fn a_digest_of_a_tree_with_an_unreadable_file_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp();
+        let dir = root.0.join("src/skill");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# skill\n").unwrap();
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "text nobody may read").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            // Root ignores the mode, so there is no unreadable file to make here and the assertion
+            // would be about the runner's uid rather than about the digest.
+            return;
+        }
+        let err = digest_dir(&dir).expect_err("an unreadable file is not hashed as empty");
+        assert!(err.to_string().contains("locked.txt"), "{err}");
     }
 
     /// `#1297`: file count and depth are ceilings too — a tree that is not a skill is refused

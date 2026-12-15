@@ -780,9 +780,17 @@ impl Checkpoints {
                 Before::Unknown
             };
         };
+        // An existing snapshot says nothing about a path the store *chose* to leave out: an
+        // `EXCLUDES` match or an oversize skip is missing from the snapshot by design, so a
+        // missing copy must not become the all-additions answer for a `.env` or a `.log` that was
+        // there all along (`#1923`).
+        let ignored = !self.enabled
+            || rel.split('/').any(excluded)
+            || entry.skipped.iter().any(|s| s == &rel);
         match self.copied(&dir, &entry.hash, &rel) {
             // Nothing of this path in the snapshot: the write created it.
-            Ok(false) => Before::Absent,
+            Ok(false) if !ignored => Before::Absent,
+            Ok(false) => Before::Unknown,
             Ok(true) => match self.diff(&dir, &entry.hash, Some(&rel)) {
                 Ok(text) if !text.trim().is_empty() => Before::Diff(text),
                 // The copy is there and the tree matches it: the write changed nothing. An empty
@@ -1507,7 +1515,7 @@ impl Checkpoints {
         // A temp file a killed process left behind: the drop guard cannot run when the process is
         // killed outright, and nothing else references these (#933). Only old ones, because a temp
         // belongs to a live writer for as long as its snapshot takes.
-        self.sweep_temps(&self.base, 86_400);
+        self.sweep_temps(86_400);
         if self.ready(&store) {
             return Ok(());
         }
@@ -1583,12 +1591,20 @@ impl Checkpoints {
                 .is_ok_and(|meta| meta.len() > 0)
     }
 
-    /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
-    fn sweep_temps(&self, base: &Path, max_age: u64) {
-        // `projects` too: the record is written through a temp file as well, and a killed writer
-        // leaves one behind (#973).
-        for dir in ["indexes", "ledgers", "projects"] {
-            let Ok(entries) = fs::read_dir(base.join(dir)) else {
+    /// Delete temp files older than `max_age` seconds from every directory a temp is written to.
+    fn sweep_temps(&self, max_age: u64) {
+        // `indexes/` and `ledgers/` sit under the base; the project records and the exclude file
+        // live under the *store*. Sweeping `base/projects` read a directory nothing ever creates,
+        // so a killed writer's `.project.*.tmp` in `store/projects/` was never swept (#1987).
+        let store = self.store();
+        let dirs = [
+            self.base.join("indexes"),
+            self.base.join("ledgers"),
+            store.join("projects"),
+            store.join("info"),
+        ];
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -2445,6 +2461,24 @@ mod tests {
         assert_eq!(cp.before_write(&file), Before::Unknown);
     }
 
+    /// `#1923`: a snapshot in the store does not make an ignored path knowable. `copied` answers
+    /// "not in the snapshot" for a `.log` the store refused to stage exactly as it does for a file
+    /// created this moment, and only the exclusion can tell those two apart — reading the first as
+    /// `Absent` drew an overwrite of an existing log as all additions.
+    #[test]
+    fn an_ignored_path_with_a_snapshot_stays_unknown() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-ignored-snapshot");
+        fs::write(work.0.join("a.txt"), "x\n").unwrap();
+        assert!(cp.capture_file(&work.0.join("a.txt"), "before write_file"));
+
+        let log = work.0.join("run.log");
+        fs::write(&log, "one\ntwo\n").unwrap();
+        assert_eq!(cp.before_write(&log), Before::Unknown);
+    }
+
     /// A store that is switched off knows nothing, and says so rather than answering with the
     /// empty store's "nothing was there".
     #[test]
@@ -3042,6 +3076,33 @@ mod tests {
         drop(handle);
         cp.init().expect("init");
         assert!(!stale.exists(), "an abandoned index is swept at init");
+    }
+
+    /// `#1987`: the project record's temp is written under `store/projects/`, so that is where the
+    /// sweep has to look — it scanned `base/projects/`, which nothing creates, and an orphan from a
+    /// killed `record_project` stayed there for good.
+    #[test]
+    fn an_abandoned_project_record_is_swept_from_the_store() {
+        let (_work, cp) = store_for("temp-project");
+        let projects = cp.store().join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        let orphan = projects.join(".project.1.2.3.000000000.tmp");
+        fs::write(&orphan, "{\"workdir\":\"/half").unwrap();
+        let handle = fs::File::options().write(true).open(&orphan).unwrap();
+        handle
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+            .unwrap();
+        drop(handle);
+        let record = projects.join("deadbeef.json");
+        fs::write(&record, "{}").unwrap();
+
+        cp.init().expect("init");
+
+        assert!(
+            !orphan.exists(),
+            "an abandoned project temp is swept at init"
+        );
+        assert!(record.exists(), "a finished record is not a temp");
     }
 
     /// A git failure is not "no difference". The empty stdout used to exit 0 and print that the

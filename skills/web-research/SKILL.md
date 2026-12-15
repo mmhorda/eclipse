@@ -36,8 +36,12 @@ does not log in, and refuses private, loopback and link-local addresses. So:
 - A very long page is cut at the output limit. Prefer the specific page (a commit, an issue, a
   changelog) over the whole documentation site.
 
-There is no browser tool on this install. If a task genuinely needs a real browser, that is a fact to
-state plainly, not something to work around silently.
+When `[browser]` is configured, this install also has the five `browser_*` tools
+(`browser_navigate`, `browser_click`, `browser_type`, `browser_read`, `browser_screenshot`). They
+drive a real browser, so a page that renders client-side, or a form behind a login the person gives
+you, is within reach: `browser_navigate`, then `browser_read` for what the page shows. On an install
+with no `[browser] url` those tools are not registered at all — then a task that genuinely needs a
+real browser is a fact to state plainly, not something to work around silently.
 
 ## Numbers, dates and names only from a page you read
 

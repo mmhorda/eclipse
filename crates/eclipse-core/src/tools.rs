@@ -1469,11 +1469,19 @@ impl ToolRegistry {
 /// error message and survives every redaction pass. So the cut backs up to the last separator
 /// inside a short window and drops the fragment with it. Losing one word out of a truncated output
 /// costs a reader nothing; losing the head of their key to a transcript costs them the key.
+///
+/// `#2009`: the note is counted **inside** `max`, not appended past it. The marker used to be
+/// added after the cut, so an answer could come back `max + 19` bytes — over the ceiling this
+/// function promises and `docs/TECHNICAL.md` repeats. A `max` too small to hold the marker has no
+/// room to reserve and keeps the old cut, which is a cap nobody can mean.
 pub fn truncate(mut s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut cut = max;
+    let mut cut = match max.checked_sub(TRUNCATION_MARKER.len()) {
+        Some(room) => room,
+        None => max.min(s.len()),
+    };
     while !s.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -1487,8 +1495,29 @@ pub fn truncate(mut s: String, max: usize) -> String {
         cut = floor + at;
     }
     s.truncate(cut);
-    s.push_str("\n[output truncated]");
+    s.push_str(TRUNCATION_MARKER);
     s
+}
+
+/// Cap a tool's own answer at `max` bytes, cutting on a line boundary and noting the cut.
+///
+/// `#2014`: `plan`, `cronjob_manage list` and `skill_view` build their whole answer in memory, and
+/// only the *caller's* cap stood between that string and the model — so a long list was allocated in
+/// full and then cut wherever `tools.max_output_bytes` fell, mid-line and with nothing saying which
+/// tool had been cut. This is the tool's own ceiling, on a line boundary, with the same notice a
+/// truncated answer always ends with.
+pub(crate) fn cap_lines(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = max.saturating_sub(TRUNCATION_MARKER.len()).min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // The last whole line that fits: a step or a job half-shown is a step misread.
+    let at = text[..cut].rfind('\n').unwrap_or(cut);
+    text.truncate(at);
+    text.push_str(TRUNCATION_MARKER);
 }
 
 pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -1780,10 +1809,10 @@ impl ReadFile {
     /// notice actionable — "979 lines" is the difference between paging and reporting UNVERIFIED.
     /// That walk is a buffered line read, not a second copy of the file in memory.
     async fn page(&self, path: &Path, first: u64, count: Option<u64>) -> Result<String, ToolError> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
         let file = tokio::fs::File::open(path).await.map_err(fail)?;
-        let mut lines = BufReader::new(file).lines();
+        let mut reader = BufReader::new(file);
         let mut body = String::new();
         let mut seen: u64 = 0;
         let mut taken: u64 = 0;
@@ -1792,8 +1821,38 @@ impl ReadFile {
         // it instead of calling it longer than the cap it is under.
         let mut blocked: Option<usize> = None;
         let mut full = false;
-        while let Some(line) = lines.next_line().await.map_err(fail)? {
+        // `#2010`: a line is read with a ceiling of its own. A page holds no more than `max_bytes`,
+        // and `next_line` buffered a whole line before anyone could say it did not fit — a file with
+        // no `\n` in it put hundreds of megabytes on the heap to answer "too long for a page".
+        // Anything past the cap is drained in `DRAIN_BYTES` pieces and counted, never kept.
+        let cap = self.max_bytes.saturating_add(1);
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            raw.clear();
+            let read = (&mut reader)
+                .take(cap as u64)
+                .read_until(b'\n', &mut raw)
+                .await
+                .map_err(fail)?;
+            if read == 0 {
+                break;
+            }
             seen += 1;
+            let mut len = read;
+            let mut overlong = len == cap && raw.last() != Some(&b'\n');
+            while overlong {
+                raw.clear();
+                let rest = (&mut reader)
+                    .take(DRAIN_BYTES as u64)
+                    .read_until(b'\n', &mut raw)
+                    .await
+                    .map_err(fail)?;
+                len += rest;
+                overlong = rest > 0 && raw.last() != Some(&b'\n');
+            }
+            // `lines()` used to strip the terminator; `read_until` keeps it, and both the refusal and
+            // the page arithmetic below are about the line, not about the newline that ended it.
+            let len = len - usize::from(raw.last() == Some(&b'\n'));
             if full || seen < first {
                 continue;
             }
@@ -1802,14 +1861,19 @@ impl ReadFile {
                 continue;
             }
             // The byte cap still binds: paging is not a way around it.
-            if body.len() + line.len() + 1 + PAGE_TRAILER > self.max_bytes {
+            if body.len() + len + 1 + PAGE_TRAILER > self.max_bytes {
                 if last == 0 {
-                    blocked = Some(line.len());
+                    blocked = Some(len);
                 }
                 full = true;
                 continue;
             }
-            body.push_str(&line);
+            // Only reachable for a line that fits, so `raw` still holds the whole of it: an
+            // over-long one is over `max_bytes` by construction and left the loop above `full`.
+            let text = String::from_utf8_lossy(&raw);
+            let line = text.strip_suffix('\n').unwrap_or(&text);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            body.push_str(line);
             body.push('\n');
             taken += 1;
             last = seen;
@@ -1946,6 +2010,19 @@ impl Tool for ReadFile {
 /// setting bounds what reaches the model, and a trailer that pushed the answer past it would be a
 /// page that cannot be read in the size it says it is.
 const PAGE_TRAILER: usize = 96;
+
+/// The notice a truncated answer ends with — counted inside the ceiling, not after it (`#2009`).
+const TRUNCATION_MARKER: &str = "\n[output truncated]";
+
+/// The cap a tool that builds its whole answer holds itself to when nobody handed it the configured
+/// one — `tools.max_output_bytes`'s own default, so a tool built outside the runtime (a test, a
+/// harness) is still bounded (`#2014`).
+pub(crate) const DEFAULT_OUTPUT_CAP: usize = 32 * 1024;
+
+/// How much of an over-long line a page reads at a time while walking past it (`#2010`). Nothing is
+/// kept: the refusal wants the line's length and the notice wants the file's line count, and both
+/// are counted as the bytes go by.
+const DRAIN_BYTES: usize = 64 * 1024;
 
 /// A positive line number from an optional argument, or a refusal naming the field (#1113).
 fn line_arg(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
@@ -3381,7 +3458,12 @@ impl Tool for Fetch {
                 format!("the response was cut: {e}")
             })
         })? {
-            body.extend_from_slice(&chunk);
+            // `#2011`: copy only what still fits, plus the one byte that proves it did not. A server
+            // is free to deliver a chunk far larger than the cap, and `extend_from_slice` then
+            // buffered all of it on the heap before the check below could cut it — the same
+            // bounded-copy rule `drain_into` uses for a child's output.
+            let room = (limit + 1).saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..room.min(chunk.len())]);
             if body.len() > limit {
                 break;
             }
@@ -4154,6 +4236,35 @@ mod tests {
         );
     }
 
+    /// `#2009`: the `[output truncated]` marker is counted inside the cap it announces, so a cut
+    /// answer is never longer than the `max` its own doc promises — and neither is the tool-level
+    /// cap the plan, cron and skill tools hold themselves to (`#2014`).
+    #[test]
+    fn a_truncated_answer_never_exceeds_the_cap_it_was_given() {
+        let body = format!("{}\nsecond line\n", "w".repeat(8000));
+        for max in [40usize, 512, 4096] {
+            let cut = truncate(body.clone(), max);
+            assert!(
+                cut.len() <= max,
+                "max = {max} came back {} bytes: {cut:?}",
+                cut.len()
+            );
+            assert!(cut.ends_with("[output truncated]"), "{cut:?}");
+            let mut capped = body.clone();
+            crate::tools::cap_lines(&mut capped, max);
+            assert!(
+                capped.len() <= max,
+                "cap_lines over {max}: {} bytes",
+                capped.len()
+            );
+            assert_eq!(
+                capped.matches('\n').count(),
+                1,
+                "the cut lands on a line boundary, with the notice on its own line: {capped:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_runs_allowed_tool() {
         let out = registry(Policy::Allow)
@@ -4846,6 +4957,27 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.starts_with(&fits), "the line fits and is read");
+    }
+
+    /// `#2010`: a line longer than the cap is *measured*, not buffered. `next_line` used to be handed
+    /// the whole remainder — hundreds of megabytes for a file with no `\n` — to learn it did not fit
+    /// a page. The refusal still names the real length, which is only knowable if the drain walked it.
+    #[tokio::test]
+    async fn a_line_longer_than_the_cap_is_measured_without_buffering_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 2048usize;
+        let huge = 200 * 1024;
+        std::fs::write(dir.path().join("one.txt"), "q".repeat(huge)).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = cap);
+        let out = r
+            .dispatch("read_file", r#"{"path":"one.txt","limit":1}"#, &DenyAll)
+            .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains(&format!("line 1 is {huge} bytes")),
+            "the length is the file's, not the last chunk's: {}",
+            out.output
+        );
     }
 
     /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a

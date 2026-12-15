@@ -247,22 +247,34 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
         ),
     ];
     if let Some(p) = &app.profile {
-        spans.push(Span::styled(format!(" · {p}"), Style::default().fg(DIM)));
+        // `#1975`: the profile and the session are the two fields nothing bounds — a profile name,
+        // a store id — and on a 40-cell header an untruncated one ran past the edge and took the
+        // workspace with it. What is left after the fixed head, the two ` · ` separators still to
+        // come and the two cells `short_path` needs is shared between them, in that order, and cut
+        // with an ellipsis.
+        let room = width.saturating_sub(cells_of_spans(&spans) + 3 + 3 + 2);
+        if room > 3 {
+            spans.push(Span::styled(
+                format!(" · {}", truncate(p, room - 3)),
+                Style::default().fg(DIM),
+            ));
+        }
     }
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    spans.push(Span::styled(
-        app.session.clone().unwrap_or_else(|| "new session".into()),
-        Style::default().fg(DIM),
-    ));
+    let room = width.saturating_sub(cells_of_spans(&spans) + 3 + 2);
+    if room > 0 {
+        let session = app.session.as_deref().unwrap_or("new session");
+        spans.push(Span::styled(
+            truncate(session, room),
+            Style::default().fg(DIM),
+        ));
+    }
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
     // Keep the head of the line intact and let the workspace shrink into what is left. The spend
     // is in cells (`#1466`): a CJK session id is two columns per `char`, so a `char` budget handed
     // `short_path` more room than the row had and the header ran off the edge.
-    let used: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let room = width.saturating_sub(used + 1);
+    let used = cells_of_spans(&spans);
+    let room = width.saturating_sub(used);
     // The workspace is the one field that says *where* the run is, so it is the last thing the row
     // gives up: a version string one character longer (0.35.9 → 0.35.10) used to leave exactly eight
     // cells and drop it whole. Two cells is a `…` and a letter, and `short_path` keeps the tail.
@@ -1450,12 +1462,15 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
             > width.saturating_sub(1)
         {
             // A wrapped line does not start with the separator: `, skill_view` at the left edge
-            // reads as a typo, and the indent already says the line continues.
+            // reads as a typo, and the indent already says the line continues. `#1972`: the name
+            // that starts it is cut to the pane like every other piece — an MCP tool's qualified
+            // name is longer than the pane, and an untruncated continuation line is the one way
+            // this pane can look broken.
             out.push(Line::from(Span::styled(
                 line.trim_end().to_string(),
                 Style::default().fg(DIM),
             )));
-            line = format!("    {name}");
+            line = truncate(&format!("    {name}"), width.saturating_sub(1));
             continue;
         }
         line.push_str(&piece);
@@ -1556,34 +1571,30 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut details_left = detail_rows;
+    // `#1973`: a row is one terminal line and the height above charged it as one, so a label and
+    // note wider than the box wrapped — and the wrapped rows pushed the last entries and the key
+    // line off the bottom of the box. Every row, detail line and the footer are cut to the inner
+    // width instead, the way `menu_lines` and `approval` cut theirs.
+    let inner = w.saturating_sub(2) as usize;
     for (i, item) in picker.items.iter().enumerate().skip(first).take(names) {
         let current = i == picker.cursor;
-        let mut spans = Vec::new();
+        let mut spans: Vec<(String, Style)> = Vec::new();
         if current {
-            spans.push(Span::styled("  › ", Style::default().fg(ACCENT)));
-            spans.push(Span::styled(
-                item.label(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
+            spans.push(("  › ".to_string(), Style::default().fg(ACCENT)));
+            spans.push((item.label(), Style::default().add_modifier(Modifier::BOLD)));
         } else {
-            spans.push(Span::styled(
-                format!("    {}", item.label()),
-                Style::default().fg(DIM),
-            ));
+            spans.push((format!("    {}", item.label()), Style::default().fg(DIM)));
         }
         // `current`, `pinned`: the one fact a row has beyond its name, on the same line, because a
         // line of its own is one the height maths never charged for.
         if !item.note.is_empty() {
-            spans.push(Span::styled(
-                format!("  {}", item.note),
-                Style::default().fg(FAINT),
-            ));
+            spans.push((format!("  {}", item.note), Style::default().fg(FAINT)));
         }
-        lines.push(Line::from(spans));
+        lines.push(fitting(spans, inner));
         if details_left > 0 && has_detail(picker.kind, item) {
             details_left -= 1;
             lines.push(Line::from(Span::styled(
-                format!("     {}", detail_of(picker.kind, item)),
+                truncate(&format!("     {}", detail_of(picker.kind, item)), inner),
                 Style::default().fg(FAINT),
             )));
         }
@@ -1591,17 +1602,19 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     // The line under the rows: the filter, which is always drawn because a list you can type
     // into must say so, and the keys. It was a line above the title, a blank and a keys line —
     // four rows of chrome for the same two facts.
-    let mut footer = vec![Span::styled(" filter ", Style::default().fg(FAINT))];
+    let mut footer = vec![(" filter ".to_string(), Style::default().fg(FAINT))];
     if picker.query.is_empty() {
-        footer.push(Span::styled("type to narrow", Style::default().fg(FAINT)));
+        footer.push(("type to narrow".to_string(), Style::default().fg(FAINT)));
     } else {
-        footer.push(Span::styled(picker.query.clone(), Style::default().fg(DIM)));
+        footer.push((picker.query.clone(), Style::default().fg(DIM)));
     }
-    footer.push(Span::styled(
-        " · ↑↓ choose · enter open · esc clear/close",
+    footer.push((
+        " · ↑↓ choose · enter open · esc clear/close".to_string(),
         Style::default().fg(FAINT),
     ));
-    lines.push(Line::from(footer));
+    // The keys are the last thing on the box's last line, so they are what a narrow terminal would
+    // have pushed out; `fitting` cuts them instead of letting them wrap (`#1973`).
+    lines.push(fitting(footer, inner));
 
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
@@ -2013,11 +2026,22 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(FAINT),
     ));
 
-    // Right-align by measuring: a Paragraph has no "two ends" mode.
-    let left_text: String = left.iter().map(|s| s.content.as_ref()).collect();
+    // Right-align by measuring: a Paragraph has no "two ends" mode. `#1974`: what the left end may
+    // spend is what the right end does not need, so a bar with no room left is cut on the left
+    // instead of being pushed past `width` — on a narrow terminal that wrapped the status line
+    // onto a second row and clipped its tail.
     let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
+    let room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(right_text.as_str()));
+    // The activity word is empty at rest, and `fitting` stops at a zero-width span: dropping those
+    // here keeps the queued/effort/approval fields that come after it.
+    let fits: Vec<(String, Style)> = left
+        .into_iter()
+        .map(|s| (s.content.to_string(), s.style))
+        .filter(|(text, _)| !text.is_empty())
+        .collect();
+    let mut spans: Vec<Span> = fitting(fits, room).spans;
+    let left_text: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let pad = readout_pad(&left_text, &right_text, area.width);
-    let mut spans = left;
     spans.push(Span::raw(" ".repeat(pad)));
     spans.extend(right);
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -2031,7 +2055,10 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
 /// `width` and wraps, pushing the status bar onto a second row.
 fn readout_pad(left: &str, right: &str, width: u16) -> usize {
     let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
-    (width as usize).saturating_sub(used).max(1)
+    // `#1974`: a bar already filled to `width` has no gap to spend. The `.max(1)` that used to be
+    // here inserted a cell that did not exist, so a saturated bar ran one past the pane and the
+    // terminal wrapped it onto a second row, clipping the keys at the end of it.
+    (width as usize).saturating_sub(used)
 }
 
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
@@ -2354,6 +2381,15 @@ pub(crate) fn split_at_cells(s: &str, width: usize) -> (String, String) {
         used += w;
     }
     (s.to_string(), String::new())
+}
+
+/// The cells a run of spans takes on the row — what a terminal draws in, so the unit every budget
+/// on a one-line surface is spent in (`#1466`, `#1975`).
+fn cells_of_spans(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
 }
 
 /// Cut to `width` terminal cells with an ellipsis, on a character boundary.
@@ -3070,6 +3106,40 @@ mod tests {
         );
     }
 
+    /// `#1975`: the profile and the session are the two fields nothing bounds, and on a forty-cell
+    /// header an untruncated one ran past the edge and took the workspace path with it. Both are
+    /// cut now, and the path keeps the two cells `short_path` needs.
+    #[test]
+    fn a_long_session_id_is_cut_so_a_narrow_header_keeps_its_workspace() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/mnt/sandbox/projects/eclipse",
+            None,
+        );
+        app.profile = Some("a-profile-with-a-name-nobody-bounded".into());
+        app.session = Some("2026-12-15-0123456789abcdef0123456789abcdef".into());
+        let line = header_line(&app, 40);
+        assert!(
+            cells_of(&line) <= 40,
+            "{} cells in a forty-cell header: {:?}",
+            cells_of(&line),
+            text_of(std::slice::from_ref(&line))
+        );
+        assert!(
+            line.spans.iter().any(|s| s.content.contains('…')),
+            "a field is cut with an ellipsis rather than run past the edge: {:?}",
+            text_of(std::slice::from_ref(&line))
+        );
+        assert!(
+            line.spans
+                .last()
+                .is_some_and(|s| s.content.contains('/') || s.content.starts_with('…')),
+            "the workspace is still the last thing on the row: {:?}",
+            text_of(std::slice::from_ref(&line))
+        );
+    }
+
     /// `#1466`: `wrapped_group` breaks a `source: a, b, c` line when it would pass the width, and
     /// the width is cells. Three wide names fitted a twenty-three-cell budget as twelve `char`s and
     /// drew twenty-six columns instead.
@@ -3092,6 +3162,27 @@ mod tests {
             "every name is still on the rows: {:?}",
             text_of(&out)
         );
+    }
+
+    /// `#1972`: a name longer than the pane starts its continuation line cut to the pane, not
+    /// spilling past it. A qualified MCP tool name is longer than any welcome pane is wide, and a
+    /// line running off the right edge is the one way this pane can look broken.
+    #[test]
+    fn a_continuation_line_is_cut_when_one_name_is_wider_than_the_pane() {
+        let names: Vec<String> = vec![
+            "a".into(),
+            format!("mcp__{}", "very-long-tool-name-".repeat(6)),
+        ];
+        let mut out = Vec::new();
+        wrapped_group(&mut out, "tools", &names, 20);
+        for line in &out {
+            assert!(
+                cells_of(line) < 20,
+                "{} cells in a twenty-cell pane: {:?}",
+                cells_of(line),
+                text_of(std::slice::from_ref(line))
+            );
+        }
     }
 
     /// `#1466`: the help column starts after the widest label, padded by the difference —
@@ -3146,10 +3237,11 @@ mod tests {
             "the bar is exactly the pane wide"
         );
         assert_eq!(pad, 6, "five cells of text and one, in a twelve-cell bar");
-        // Narrow text is unchanged, and the one-cell floor holds when the ends collide.
+        // Narrow text is unchanged, and a bar already filled has no gap to spend (`#1974`): the
+        // one-cell floor here used to put the line past the pane.
         assert_eq!(readout_pad("ab", "cd", 10), 6);
-        assert_eq!(readout_pad("aaaa", "bbbb", 4), 1);
-        assert_eq!(readout_pad("", "", 0), 1);
+        assert_eq!(readout_pad("aaaa", "bbbb", 4), 0);
+        assert_eq!(readout_pad("", "", 0), 0);
     }
 
     /// `#1413`: `👩\u{200d}🔬` is three `char`s drawn as one glyph — the crate measures the joined
@@ -4820,6 +4912,35 @@ mod tests {
         let names = rows.iter().filter(|l| l.contains("model-")).count();
         assert_eq!(names, 9, "twelve minus the three chrome lines:\n{screen}");
         assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
+    }
+
+    /// `#1973`: the box's height charges one row per name and one per detail line, so a label wider
+    /// than the box used to wrap onto a second terminal row and push the last entries — and the key
+    /// line under them — out of the box. Cut to the inner width, every name keeps its own row.
+    #[test]
+    fn a_picker_row_wider_than_its_box_wraps_nowhere() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let long = "a-model-name-that-is-wider-than-the-box-is".repeat(3);
+        app.open_models_from(None, (0..10).map(|i| format!("{i}-{long}")).collect());
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 16)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("↑↓ choose"),
+            "the key line is still inside the box:\n{screen}"
+        );
+        let names = rows.iter().filter(|l| l.contains("a-model-name")).count();
+        assert_eq!(
+            names, 10,
+            "a name wrapped onto a second row and hid another:\n{screen}"
+        );
     }
 
     /// `#726`: a list is drawn inside the live region and printed nowhere. Opening it, closing it

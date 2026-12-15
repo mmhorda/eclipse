@@ -941,12 +941,16 @@ impl FlareTool {
             };
             let max_iterations = match job.get("max_iterations") {
                 None | Some(Value::Null) => None,
-                Some(Value::Number(n)) => n.as_u64().map(|n| n.max(1) as usize),
-                Some(_) => {
-                    return Err(ToolError::InvalidArgs(
-                        "`max_iterations` is not a number".into(),
-                    ))
-                }
+                // `#1994`: the schema says `"minimum": 1`, so `0`, a float or a negative is a
+                // caller mistake to refuse, not to clamp the way `delegate` refuses it.
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n as usize),
+                    _ => {
+                        return Err(ToolError::InvalidArgs(format!(
+                            "`max_iterations` must be a whole number of at least 1 (got {v})"
+                        )))
+                    }
+                },
             };
             let worker = match job.get("worker") {
                 None | Some(Value::Null) => None,
@@ -961,6 +965,14 @@ impl FlareTool {
                      off. Ask for `write: true` to run it in a worktree of its own, or drop \
                      `worker` to run an agent on `route`"
                 )));
+            }
+            if let Some(name) = &worker {
+                // `#1995`: a name that is not configured can never run, and a write-capable
+                // flare would create up to sixteen worktrees and a ledger row before the child
+                // failed at `run_worker` — so the name is checked before anything is created.
+                if let Some(why) = self.runner.worker_error(name) {
+                    return Err(ToolError::InvalidArgs(why));
+                }
             }
             jobs.push(FlareJob {
                 prompt: prompt.to_string(),
@@ -2169,6 +2181,25 @@ mod tests {
         );
     }
 
+    /// A `[[worker]]` set holding the names a parse-time check should find (`#1995`), built the
+    /// way the config loader builds one so `get` answers exactly as it would in a run.
+    fn workers_named(names: &[&str]) -> Arc<crate::worker::Set> {
+        Arc::new(crate::worker::Set::from_config(
+            &names
+                .iter()
+                .map(|name| crate::worker::Spec {
+                    name: (*name).to_string(),
+                    command: vec![(*name).to_string()],
+                    protocol: crate::worker::Protocol::Jsonl,
+                    env: Vec::new(),
+                    timeout_secs: None,
+                    policy: crate::config::Policy::Ask,
+                    disabled: false,
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
     /// `#1188`: a job may name a worker beside a route, and naming one does not demand a model.
     #[test]
     fn a_flare_job_can_name_a_worker() {
@@ -2190,7 +2221,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
-            Arc::new(crate::worker::Set::default()),
+            workers_named(&["pi"]),
             (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
             crate::config::ToolImages::default(),
         ));
@@ -2251,7 +2282,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
-            Arc::new(crate::worker::Set::default()),
+            workers_named(&["pi"]),
             (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
             crate::config::ToolImages::default(),
         ));
@@ -2282,6 +2313,90 @@ mod tests {
             .parse_jobs(&[json!({"prompt": "one", "worker": "pi"})], true)
             .expect("a write-capable flare may name a worker");
         assert_eq!(jobs[0].worker.as_deref(), Some("pi"));
+    }
+
+    /// A `FlareTool` for the parse-time checks: one route, and the `pi` worker configured so a
+    /// job naming it passes the existence check (`#1995`).
+    fn parse_tool(store: &SessionStore) -> FlareTool {
+        let provider: Arc<dyn ChatProvider> = Scripted::new(&["unused"]);
+        let routes = Routes {
+            routes: vec![("local".to_string(), Arc::clone(&provider))],
+            default: "local".to_string(),
+        };
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                max_identical_calls: 0,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+            workers_named(&["pi"]),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
+        ));
+        FlareTool::new(
+            delegate,
+            store.clone(),
+            crate::config::FlaresConfig::default(),
+            vec![RouteSlot {
+                name: "local".into(),
+                parallel: 1,
+                group: None,
+            }],
+        )
+    }
+
+    /// `#1994`: `max_iterations` is the schema's `"minimum": 1`, so `0`, a negative, a float and a
+    /// string are refused with the sentence a caller can act on — not clamped to 1, and not
+    /// dropped to the configured default behind the caller's back.
+    #[test]
+    fn a_flare_refuses_a_max_iterations_below_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let tool = parse_tool(&store);
+        for bad in [json!(0), json!(-1), json!(1.5), json!("3")] {
+            let refused = tool
+                .parse_jobs(&[json!({"prompt": "x", "max_iterations": bad})], true)
+                .expect_err("a max_iterations below one is refused");
+            assert!(
+                refused.to_string().contains("at least 1"),
+                "it says what the bound is: {refused}"
+            );
+        }
+        let jobs = tool
+            .parse_jobs(&[json!({"prompt": "x", "max_iterations": 2})], true)
+            .expect("2 is a whole number of at least 1");
+        assert_eq!(jobs[0].max_iterations, Some(2));
+    }
+
+    /// `#1995`: a worker name that is not configured is refused at parse time, before a
+    /// write-capable flare creates worktrees and a ledger row for a job `run_worker` would refuse.
+    #[test]
+    fn a_flare_refuses_a_worker_that_is_not_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let tool = parse_tool(&store);
+        let refused = tool
+            .parse_jobs(&[json!({"prompt": "x", "worker": "nope"})], true)
+            .expect_err("an unknown worker is refused before a worktree is made");
+        let said = refused.to_string();
+        assert!(
+            said.contains("there is no worker `nope`"),
+            "it says the name is unknown: {said}"
+        );
+        assert!(
+            said.contains("`pi` (jsonl)"),
+            "it names the workers that exist: {said}"
+        );
+        assert!(
+            tool.parse_jobs(&[json!({"prompt": "x", "worker": "pi"})], true)
+                .is_ok(),
+            "a configured worker still parses"
+        );
     }
 
     /// The unnamed default follows the pool: the delegate route when the pool holds it, else the

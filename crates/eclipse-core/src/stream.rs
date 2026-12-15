@@ -155,14 +155,20 @@ impl SseParser {
             // `#1541`: the ceiling is on the event, not on one line. A server that never sends
             // its blank line grows this accumulator until the process dies, and every individual
             // line it sends is under the per-line check in `push`.
-            if self.data_bytes + value.len() > MAX_STREAM_BYTES {
+            //
+            // `#1949`: the count includes the line's own overhead, not only its payload. An empty
+            // `data:` line adds no payload but does add a `String` to `data`, so a server
+            // repeating them grew the accumulator with `data_bytes` stuck at 0 — the ceiling never
+            // fired. `size_of::<String>()` is what each entry costs before its bytes are counted.
+            let cost = value.len() + std::mem::size_of::<String>();
+            if self.data_bytes + cost > MAX_STREAM_BYTES {
                 self.data.clear();
                 self.data_bytes = 0;
                 self.dropping = true;
                 self.refused = true;
                 return;
             }
-            self.data_bytes += value.len();
+            self.data_bytes += cost;
             self.data.push(String::from_utf8_lossy(value).into_owned());
         }
     }
@@ -307,16 +313,20 @@ impl StreamAccumulator {
             }
         }
         if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+            // A server can stream one argument fragment at a time for as long as it likes; the
+            // assembled arguments are the same unbounded buffer as the reply text (`#1423`).
+            //
+            // `#2001`: the ceiling is checked *before* the fragment is handed on. Delivering it and
+            // then refusing marked the turn as "shown" — suppressing the one retry — and printed an
+            // argument set the parser had already decided to throw away.
+            if entry.arguments.len() + args.len() > MAX_STREAM_BYTES {
+                return Err(over_the_ceiling(&entry.arguments));
+            }
             if !args.is_empty() {
                 on_delta(Delta::ToolCallArgs {
                     index,
                     json: args.to_string(),
                 });
-            }
-            // A server can stream one argument fragment at a time for as long as it likes; the
-            // assembled arguments are the same unbounded buffer as the reply text (`#1423`).
-            if entry.arguments.len() + args.len() > MAX_STREAM_BYTES {
-                return Err(over_the_ceiling(&entry.arguments));
             }
             entry.arguments.push_str(args);
         }
@@ -572,6 +582,36 @@ mod tests {
         );
     }
 
+    /// `#1949`: `data_bytes` counted payload only, so an event made of empty `data:` lines added
+    /// nothing to it while every line still added a `String` to the accumulator — the ceiling
+    /// `#1541` installed never fired, and the parser grew until the process died.
+    #[test]
+    fn empty_data_lines_are_counted_at_the_ceiling() {
+        let mut p = SseParser::default();
+        let mut chunk = Vec::new();
+        for _ in 0..1000 {
+            chunk.extend_from_slice(b"data:\n");
+        }
+        let rounds = MAX_STREAM_BYTES / chunk.len() + 4;
+        let mut pushed = 0usize;
+        while !p.truncated() && pushed < rounds {
+            assert!(
+                p.push(&chunk).is_empty(),
+                "no blank line, so nothing is assembled yet"
+            );
+            pushed += 1;
+        }
+        assert!(
+            p.truncated(),
+            "empty data lines grew the accumulator and no ceiling fired"
+        );
+        assert_eq!(
+            p.push(b"\n"),
+            Vec::<String>::new(),
+            "the refused event is dropped whole"
+        );
+    }
+
     /// The same ceiling on the assembled reply: a server sending one short `data:` line per byte
     /// stays under the line cap and still grows the reply without limit.
     #[test]
@@ -589,6 +629,33 @@ mod tests {
         }
         let text = refused.expect("a reply over the ceiling is refused, not assembled");
         assert!(text.contains("went over the 8 MiB"), "{text}");
+    }
+
+    /// `#2001`: an argument fragment that would cross the ceiling is refused *before* it reaches the
+    /// reader. The delta went out first, so the turn counted it as "shown" and dropped the one retry
+    /// its own refusal had just made possible.
+    #[test]
+    fn an_oversized_tool_call_fragment_is_not_delivered_to_the_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = AtomicUsize::new(0);
+        let sink = |_: Delta| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut acc = StreamAccumulator::default();
+        let big = "x".repeat(MAX_STREAM_BYTES + 1);
+        let call = serde_json::json!({
+            "index": 0,
+            "id": "c1",
+            "function": {"name": "read_file", "arguments": big}
+        });
+        let err = acc
+            .push_tool_call(&call, &sink)
+            .expect_err("a fragment over the ceiling is refused");
+        assert!(
+            seen.load(Ordering::Relaxed) == 0,
+            "the fragment reached the reader before the ceiling was checked"
+        );
+        assert!(err.to_string().contains("went over the 8 MiB"), "{err}");
     }
 }
 

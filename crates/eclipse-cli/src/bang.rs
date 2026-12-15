@@ -10,10 +10,10 @@
 //! - **Only a leading bang.** `fix the bug!` is a prompt and reaches the agent untouched; a
 //!   trailing bang is prose. `!!` is one literal `!`, which is the shell's own history expansion
 //!   and the reason anyone types it.
-//! - **Only where there is a keyboard.** [`refusal`] is checked by the two interactive surfaces;
-//!   `eclipse run`, cron and the gateway never call this module at all, so a `!`-line arriving from
-//!   a caller becomes text for the model. "Run what the caller typed" would otherwise be remote
-//!   execution with a friendlier name.
+//! - **Only where there is a keyboard.** [`refusal`] is checked by the two interactive surfaces,
+//!   and `eclipse run` calls it too: a `!`-line from a caller is refused rather than forwarded, so
+//!   "run what the caller typed" never becomes remote execution with a friendlier name. Cron and
+//!   the gateway never call this module; a `!`-line there is text for the model.
 //! - **Not the model's allowlist.** `[tools] shell_allowlist` constrains what the *model* may run;
 //!   the human at the prompt is not the model, and a `!` command is not filtered by it. What does
 //!   apply is everything that protects the machine: [`risk::danger`] refuses the commands that

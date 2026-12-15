@@ -2309,9 +2309,12 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             match crate::comfy::Template::load(&dir, "music", model) {
                 Ok(template) => {
                     // A format with no saver in the template is a render that fails at the queue:
-                    // say it here, where changing a key is free.
+                    // say it here, where changing a key is free. `ok` is only emitted when none of
+                    // these fired, the way `check_audio` keeps a lane's verdict single (`#1993`).
                     let offered: Vec<&str> = template.savers.keys().map(String::as_str).collect();
+                    let mut warned = false;
                     if template.savers.is_empty() {
+                        warned = true;
                         found.push(
                             Finding::new(
                                 Level::Warn,
@@ -2324,6 +2327,7 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                             .fix("add a `savers` block naming the `Save…` node per format"),
                         );
                     } else if !template.savers.contains_key(&cfg.generation.music.format) {
+                        warned = true;
                         found.push(
                             Finding::new(
                                 Level::Warn,
@@ -2345,6 +2349,7 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     };
                     if let Some(list) = quality {
                         if !list.contains(&cfg.generation.music.quality.as_str()) {
+                            warned = true;
                             found.push(
                                 Finding::new(
                                     Level::Warn,
@@ -2361,18 +2366,21 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                             );
                         }
                     }
-                    found.push(Finding::ok(
-                        "generation",
-                        format!(
-                            "music via `{model}` ({}): {} · {} · {}, up to {}s per song, {}s deadline",
-                            template.source,
-                            cfg.generation.music.format,
-                            cfg.generation.music.quality,
-                            cfg.generation.music.key,
-                            cfg.generation.music.duration_cap_s,
-                            cfg.generation.music.timeout_secs
-                        ),
-                    ));
+                    if !warned {
+                        found.push(Finding::ok(
+                            "generation",
+                            format!(
+                                "music via `{model}` ({}): {} · {} · {}, up to {}s per song, {}s \
+                                 deadline",
+                                template.source,
+                                cfg.generation.music.format,
+                                cfg.generation.music.quality,
+                                cfg.generation.music.key,
+                                cfg.generation.music.duration_cap_s,
+                                cfg.generation.music.timeout_secs
+                            ),
+                        ));
+                    }
                 }
                 Err(e) => found.push(
                     Finding::new(
@@ -2805,6 +2813,70 @@ mod tests {
             assert_eq!(row.level, want, "{}: {}", body, row.detail);
             assert!(row.detail.contains(needle), "{}", row.detail);
         }
+    }
+
+    /// `#1993`: a music lane that warned is not also reported `ok`. The summary row is what a
+    /// person reads first, and an `ok` beside a warning that the render cannot save the format it
+    /// asks for said two things about one configuration.
+    #[test]
+    fn a_music_lane_that_warned_is_not_also_ok() {
+        let (dir, env) = temp();
+        let templates = dir.path().join("templates");
+        std::fs::create_dir_all(templates.join("music")).unwrap();
+        let config = |dir: &std::path::Path| {
+            Config::from_toml_str(&format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+                 [[provider.route]]\nname = \"comfy\"\nbase_url = \"http://127.0.0.1:8188\"\n\
+                 [generation]\ncomfyui = \"comfy\"\ntemplate_dir = \"{}\"\n\
+                 [generation.music]\nenabled = true\nmodel = \"m\"\n",
+                dir.display()
+            ))
+            .unwrap()
+        };
+        // No `_meta.savers`: the render has no way to save, which is a warning, not a summary.
+        std::fs::write(
+            templates.join("music/m.json"),
+            r#"{"_meta": {"slots": {"prompt": "string"}}, "9": {"class_type": "SaveAudio", "inputs": {}}}"#,
+        )
+        .unwrap();
+        let cfg = config(&templates);
+        let mut found = Vec::new();
+        check_generation(&cfg, &env, &mut found);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("_meta.savers")),
+            "{found:?}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.level == Level::Ok && f.detail.contains("music via")),
+            "a lane that warned is not also summarised as ok: {found:?}"
+        );
+
+        // The same lane with the saver its format names is one `ok` row and no warning at all.
+        std::fs::write(
+            templates.join("music/m.json"),
+            r#"{"_meta": {"slots": {"prompt": "string"}, "savers": {"flac": {"class_type": "SaveAudio", "inputs": {}}}}, "9": {"class_type": "SaveAudio", "inputs": {}}}"#,
+        )
+        .unwrap();
+        let cfg = config(&templates);
+        let mut found = Vec::new();
+        check_generation(&cfg, &env, &mut found);
+        let ok = found
+            .iter()
+            .find(|f| f.level == Level::Ok && f.detail.contains("music via"))
+            .unwrap_or_else(|| panic!("a healthy music lane is one ok row: {found:?}"));
+        assert!(ok.detail.contains("flac"), "{}", ok.detail);
+        // The image lane's own row is not this test's: there is no image template here, and that
+        // warning is about a different lane.
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("music")),
+            "{found:?}"
+        );
     }
 
     /// `#1003`, `#1012`: a manifest can grant its own tool `policy = "allow"`, and can replace a

@@ -661,6 +661,33 @@ fn a_judgement_becomes_a_section_of_the_document_and_is_given_up_last() {
     );
 }
 
+/// `#1925`: `trim_sections` used to give up `## Decisions & Rationale` the moment the prose was
+/// over its share — before `fit` had trimmed one log line or tried the tight marker, so the one
+/// section no later reader can reconstruct went first. It stays now; only `fit` spends it, and
+/// only after everything else has failed.
+#[test]
+fn a_prose_squeeze_keeps_the_judgement_until_the_caller_has_spent_everything_else() {
+    let bullet = "- the port moved because the old one was taken by another service";
+    let proj = Projection {
+        threads: vec!["a thread the transcript can be re-read for ".repeat(6)],
+        plan: "- [ ] a step the transcript can be re-read for".to_string(),
+        judgement: bullet.to_string(),
+        ..Projection::default()
+    };
+    // Far below the document's size: every droppable section and the verbatim block go.
+    let (work, text) = trim_sections(&proj, "s", &Limits::default(), 120, &[], 1);
+
+    assert!(
+        work.dropped_sections.contains(&"threads"),
+        "the re-derivable sections are what goes: {:?}",
+        work.dropped_sections
+    );
+    assert!(
+        text.contains(JUDGEMENT_HEADING) && text.contains(bullet),
+        "the judgement outlives the prose squeeze: {text}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // What the budget eats first. The order is a decision (2026-11-29): the Session Log is the index
 // that makes every other line recoverable, so the prose ledgers are spent before it — the same
@@ -1358,4 +1385,28 @@ fn a_pair_split_by_an_interleaved_call_goes_whole() {
     let calls = text.iter().filter(|t| t.contains('→')).count();
     let answers = text.iter().filter(|t| t.contains('←')).count();
     assert_eq!(calls, answers, "a stranded half was kept: {text:?}");
+
+    // `#1988`: an overflow that pair 0 alone pays goes to pair 0 and stops there — pair 1 stays
+    // whole, which is what makes the counts above a real assertion rather than `0 == 0`.
+    let pair_zero = (spent("[#2] → terminal: `a`") + 1 + spent("[#4] ← terminal ok: a") + 1) as i64;
+    let mut overflow = pair_zero;
+    let (kept, dropped) = trim_oldest(&lines, &mut overflow, |_, line| !line.keep);
+    let text: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(dropped, 2, "only the first pair was paid for: {text:?}");
+    assert_eq!(
+        text,
+        vec![
+            "[#1] user: go",
+            "[#3] → terminal: `b`",
+            "[#5] ← terminal ok: b",
+        ],
+        "the second pair survives intact: {text:?}"
+    );
+    let calls = text.iter().filter(|t| t.contains('→')).count();
+    let answers = text.iter().filter(|t| t.contains('←')).count();
+    assert_eq!(
+        (calls, answers),
+        (1, 1),
+        "the pair that stayed is still a pair: {text:?}"
+    );
 }

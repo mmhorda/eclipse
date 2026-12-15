@@ -354,9 +354,17 @@ impl MemoryTool {
     fn taint_hit(&self, args: &Value, results: &TurnResults) -> Option<TaintHit> {
         match args["action"].as_str() {
             Some("add") => args["text"].as_str().and_then(|t| results.find_overlap(t)),
+            // `#1917`: `patch` and `remove` were read for `text` and `old` only, while
+            // `patch_entry`/`remove_entry` also accept the harness's `new_string`/`old_string`
+            // (`#1588`). A call spelled the harness way therefore passed the `#482` gate with
+            // tainted text and edited `MEMORY.md` under `Policy::Ask` without a card.
             Some("patch") | Some("remove") => {
-                let text_hit = args["text"].as_str().and_then(|t| results.find_overlap(t));
-                let old_hit = args["old"].as_str().and_then(|o| results.find_overlap(o));
+                let text_hit = self
+                    .edit_arg(args, &["text", "new_string", "old_string"])
+                    .and_then(|t| results.find_overlap(t));
+                let old_hit = self
+                    .edit_arg(args, &["old", "old_string"])
+                    .and_then(|o| results.find_overlap(o));
                 match (text_hit, old_hit) {
                     (Some(a), Some(b)) => Some(if a.overlap_chars >= b.overlap_chars {
                         a
@@ -460,9 +468,11 @@ for anything that belongs in this session's conversation."
 
     fn describe_call(&self, args: &Value) -> String {
         let action = args["action"].as_str().unwrap_or("?");
-        let text = args["text"]
-            .as_str()
-            .or_else(|| args["old"].as_str())
+        // `#1917`: the same two spellings `patch_entry`/`remove_entry` read, so the card and the
+        // summary name the text the call will actually write.
+        let text = self
+            .edit_arg(args, &["text", "new_string", "old_string"])
+            .or_else(|| self.edit_arg(args, &["old", "old_string"]))
             .unwrap_or("");
         let shown: String = text.chars().take(60).collect();
         format!("memory {action} {shown:?}")
@@ -1058,6 +1068,18 @@ mod tests {
         ));
         assert!(t.needs_approval_scoped(&json!({"action": "remove", "text": injected}), &run));
         assert!(t.needs_approval_scoped(&json!({"action": "remove", "old": injected}), &run));
+        // `#1917`: the harness's own spellings — `new_string` for the replacement, `old_string` for
+        // the entry — are read by `patch_entry`/`remove_entry`, so they must be read by the taint
+        // gate too; a call spelled that way edited MEMORY.md under `Policy::Ask` with no card.
+        assert!(t.needs_approval_scoped(
+            &json!({"action": "patch", "old": "x", "new_string": injected}),
+            &run
+        ));
+        assert!(t.needs_approval_scoped(
+            &json!({"action": "patch", "old_string": injected, "text": "clean"}),
+            &run
+        ));
+        assert!(t.needs_approval_scoped(&json!({"action": "remove", "old_string": injected}), &run));
         assert!(!t.needs_approval_scoped(&json!({"action": "list"}), &run));
 
         // The next run has a window of its own: the same text from the previous one is not tainted

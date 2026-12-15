@@ -830,30 +830,39 @@ async fn a_picture_only_turn_asks_the_default_question() {
 
 /// A route that takes the request and never answers — the only honest way to prove a call is
 /// cancellable rather than merely quick.
-async fn spawn_silent() -> String {
+///
+/// `#2025`: the returned `Notify` fires once the request's bytes have been read, so the test
+/// cancels with the describe call genuinely in flight instead of after a wall-clock guess that a
+/// slow CI box can outrun.
+async fn spawn_silent() -> (String, Arc<tokio::sync::Notify>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&arrived);
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
+            let signal = Arc::clone(&signal);
             tokio::spawn(async move {
                 let mut chunk = [0u8; 4096];
-                while socket.read(&mut chunk).await.unwrap_or(0) > 0 {}
+                while socket.read(&mut chunk).await.unwrap_or(0) > 0 {
+                    signal.notify_one();
+                }
                 // Held open and silent until the test ends.
                 std::future::pending::<()>().await;
             });
         }
     });
-    base
+    (base, arrived)
 }
 
 /// `#386`: the describe call is cancellable. Without a `select!` on the run's flag, pressing Stop
 /// during a description waits for that route to answer or time out.
 #[tokio::test]
 async fn a_cancelled_run_does_not_wait_for_the_describe_route() {
-    let sight_base = spawn_silent().await;
+    let (sight_base, describe_arrived) = spawn_silent().await;
     let (turn_base, _turn) = spawn(|_, _| None).await;
     let home = temp_home();
     seeing_plugin(home.path());
@@ -876,10 +885,19 @@ async fn a_cancelled_run_does_not_wait_for_the_describe_route() {
 
     let cancel = eclipse_core::cancel::Cancel::new();
     let flag = cancel.clone();
-    let start = std::time::Instant::now();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Wait for the describe request itself rather than a duration: whatever the scheduler does,
+    // the Stop lands while that call is open, which is the case `#386` is about. The 30 s guard is
+    // only so a regression fails instead of hanging.
+    let stopper = tokio::spawn(async move {
+        let arrived = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            describe_arrived.notified(),
+        )
+        .await
+        .is_ok();
+        let stopped_at = std::time::Instant::now();
         flag.cancel();
+        (arrived, stopped_at)
     });
     let result = agent
         .run_cancellable_with(
@@ -894,10 +912,17 @@ async fn a_cancelled_run_does_not_wait_for_the_describe_route() {
             },
         )
         .await;
-    let elapsed = start.elapsed();
+    let (arrived, stopped_at) = stopper.await.expect("the stopper task");
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "the run waited for the describe route to answer: {elapsed:?}"
+        arrived,
+        "the describe call never reached the route, so nothing was cancelled"
+    );
+    // Measured from the Stop, not from the start: the run is supposed to be alive until the call
+    // is in flight, so only the time it takes to give up after `cancel` is a claim here.
+    let waited = stopped_at.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "the run kept waiting for the describe route after Stop: {waited:?}"
     );
     match result {
         Err(e) => assert!(

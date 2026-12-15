@@ -475,6 +475,14 @@ pub struct SessionStore {
     /// Opened on first use and kept for the life of the store. `None` until then, so
     /// constructing a store cannot fail.
     db: Arc<Mutex<Option<Db>>>,
+    /// One lock per session's *plan*, held across a read-merge-write (`#2017`).
+    ///
+    /// `plan` and `set_plan` each lock the connection for their own call, so a merge that read,
+    /// merged and wrote in three calls could lose the other writer's steps: both read the plan as it
+    /// was before either wrote. A caller that modifies what it read holds this for the whole
+    /// sequence. Apart from the session's own [`SessionLock`] on purpose — a run holds that one for
+    /// its whole turn, so taking it again here would wait out [`LOCK_WAIT`] on itself.
+    plan_locks: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
     /// Where the pictures live, when the caller knows (`#1396`).
     ///
     /// `delete` takes a session's attachments with it, and the store cannot work that root out
@@ -802,6 +810,7 @@ fn stale_locks_with(dir: &Path, can_probe: bool) -> Vec<StaleLock> {
     stale
 }
 
+#[cfg(unix)]
 fn is_locked_by_another(file: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.
@@ -909,8 +918,22 @@ impl SessionStore {
         Self {
             dir: dir.into(),
             db: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            plan_locks: std::sync::Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             attachments_root: None,
         }
+    }
+
+    /// The lock to hold across a read-merge-write of one session's plan (`#2017`).
+    ///
+    /// Two `plan` calls that name the same session merge into the same list, and each of `plan` and
+    /// `set_plan` is its own locked transaction: without this, the second write dropped what the
+    /// first had just merged in. The table never shrinks — one entry per session a process merges —
+    /// which is cheaper than a lifetime dance around the guard.
+    pub fn plan_lock(&self, session: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut table = self.plan_locks.lock().unwrap_or_else(|e| e.into_inner());
+        table.entry(session.to_string()).or_default().clone()
     }
 
     /// Tell the store where the pictures live, so `delete` can take them with it (`#1396`).

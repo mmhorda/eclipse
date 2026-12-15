@@ -476,8 +476,10 @@ Three conventions, and they are the whole file:
 
 - `key = value` — the setting is in use.
 - `key = ""` — not in use. **An empty value is the same as an absent one**, everywhere: in
-  `config.toml` a `base_url = ""` is no base URL, and in `.env` a `NAME=` line is a variable that
-  is not set. This is what lets the file be complete without being opinionated.
+  `config.toml` a `base_url = ""` is no base URL, a `workspace_root = ""` (or `sessions.dir`,
+  `plugins.dir`, `attachments.dir`) is no directory rather than the Eclipse home, and in `.env` a
+  `NAME=` line is a variable that is not set. This is what lets the file be complete without being
+  opinionated.
 - `# key =` — not in use, and no value could say so: a temperature, a token cap, a colour, an
   explicit boolean. TOML has no empty number, so absence is the spelling. `config set` turns the
   line into a real one.
@@ -1121,7 +1123,10 @@ interface's modal and in the browser's card. A card nobody answers is a refusal 
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
 a plain terminal (`eclipse run` at a TTY) has no timer: the reader is you, and Ctrl-C is the answer.
 In the browser the card counts the fuse down (`expires in 43s`), disables itself at zero and says
-what happened; a frame with `timeout_secs = 0` shows no clock at all. The model's **question** card
+what happened; a frame with `timeout_secs = 0` shows no clock at all. In the full-screen interface
+the card comes off the frame when the fuse runs out, with a note naming the tool — so a key pressed
+on a card that is no longer waiting says that it changed nothing instead of looking like an
+answer. The model's **question** card
 lapses the same way — `no answer within 120s` is a decline, and the run carries on instead of
 waiting for a person who may not be coming.
 
@@ -1404,7 +1409,10 @@ line. `eclipse config docs` marks each variable with where it belongs.
 - A profile's `.env` (`profiles/<p>/.env`) is read after the shared one and wins on a key
   clash, so one profile can use a different key without restating the file.
 - `config show` prints which `.env` files were read and redacts every value whose key looks
-  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`). `--force` on
+  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`, and an `authorization` header
+  in `extra_body`); a URL's userinfo and secret-named parameters go too, including a bare `?key=`.
+  A *table* key spelled `key` is not one of them — `[generation.music] key = "E major"` is the key
+  the song is in, and it prints as written. `--force` on
   `config init` replaces the config and **never** an existing `.env`.
 
 ### Where things live
@@ -2312,7 +2320,10 @@ item, and the agent looks at it: the picture rides in the transcript exactly as 
 does, under `[provider] tool_images`. That is what makes `examples/plugins/desktop` worth shipping —
 `desktop_screenshot` returns the screen itself, so the model describes what is there before it
 clicks. A picture over 2 MiB, or in a type the wire cannot carry, is named in the text with the
-reason rather than dropped.
+reason rather than dropped. A picture the answering model cannot see — no `[vision]` describe
+route, and a model that does not claim vision — is named in the result the same way and not kept,
+because a picture stored in a session is replayed on every later turn of it: the run continues and
+the tool's words are still there, where storing the bytes would fail the turn and every turn after.
 
 **What the agent can do with skills.** Two tools:
 
@@ -2629,7 +2640,9 @@ eclipse cron install-timer # a systemd user timer that ticks once a minute
 `list`, `run` and `logs` take `--json`, and print the same structs the dashboard's pane renders —
 `jobs` with their schedule, next fire and last outcome; a run with its answer, its text and how
 much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
-one way to ask what will fire tonight.
+one way to ask what will fire tonight. A `cron run --json` summary counts **jobs**, not the
+sub-steps inside one: a run that failed and could not write its log is one `failed`, so `failed`
+never reads higher than `ran`.
 
 **A job's record belongs to its name.** `cron remove` deletes the job's entry in `state/cron.json`
 with the job, so a job added again under the same name starts from its own schedule instead of
@@ -3064,8 +3077,10 @@ the pane draws neither control and both routes answer with a sentence naming the
 an **↑** appears in the header — it puts a file into the directory the pane is showing — and each row
 gains an **✕**. A remove never deletes: the file moves to `<state>/trash/<timestamp>/` and is still
 readable there, so a misclick costs a search rather than the file. It refuses the workspace itself,
-`.git`, a secret file and anything the reader would refuse, and a directory that is not empty only
-goes when the page passes the entry count it drew — a confirmation, not a silent `rm -r`. The **row**
+`.git` and every file inside it, a secret file and anything the reader would refuse, and a directory
+that is not empty only goes when the page passes the entry count it drew — a confirmation, not a
+silent `rm -r`. A path from outside the pane is refused even when its last segment matches a row
+here: `/link` names an entry at the root of the filesystem, not the workspace's `link`. The **row**
 is what moves: a symlink is moved as a link, never the file behind it, and a broken link is a row
 like any other. A directory that also holds entries the pane never draws — a `.env`, a path in
 `shell_isolate_hide` — needs a second word before it goes whole. And when `<state>` sits on another
@@ -4264,7 +4279,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   correlation with the source 0.076 at 0.45, 0.945 at 1.0). An edit template named through `model`
   without an `image` is refused too: an edit needs the picture it edits.
 - **What it writes.** A PNG inside `[tools] workspace_root` — `path` is confined to it exactly as
-  `speak` is, and an existing file is never overwritten — named from the prompt plus a short id so
+  `speak` is, a newline in it is refused (the result's `MEDIA:` line is one line), and an existing
+  file is never overwritten: the check that saves the render runs up front, and the write re-checks
+  it under the edit lock once the render has finished — named from the prompt plus a short id so
   two renders in one session do not collide. The result names the relative path, the size, the
   prompt id and the `MEDIA:` line, which the chat surfaces draw as the picture. The bytes are not
   inlined into the model's context: a 4K PNG is 10+ MiB, and a model that wants to look can
@@ -4379,7 +4396,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   and the dashboard's settings page show the same rows. `generation.image.aspect_buckets` is the
   one exception: it is a map of canvases, so it stays a file edit.
 - **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
-  probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
+  probes `/system_stats`, writing `[generation]` only when it answers; re-running it against a new
+  URL rewrites the `comfy` route's `base_url` and `model` and clears `[generation] allow_cloud` when
+  the endpoint is local, exactly as the audio step does. `eclipse doctor` checks the
   route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
   the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`. For the music lane it also checks that the
   template offers a saver for the configured `format` and that `quality` is one the mp3/opus node
@@ -5028,6 +5047,9 @@ The model reaches it as the `flares` tool, and it names its jobs — never a cou
 
 `merge` is `concat` (default: the answers joined in the order asked for) or `lead` (the same, with
 a note that the lead writes the merge). A job with no `route` goes where `delegate` would send it.
+`max_iterations` is a whole number of at least 1 — `0`, a negative or a fraction is refused rather
+than clamped — and a named `worker` has to be one this config declares: both are checked when the
+call is parsed, before a worktree is created for it.
 Pass `"write": true` only when you want write-capable flares behind git worktree isolation (below);
 leaving it unset keeps the run read-only.
 
@@ -5632,10 +5654,10 @@ Hand-written scanning, no regular-expression engine, tuned for few false alarms:
 | `xoxb-` `xoxp-` `xoxa-` `xoxr-` `xoxs-` + 10 or more | `[redacted:slack-token]` |
 | `AIza` + 35 of `A-Za-z0-9_-` | `[redacted:google-key]` |
 | a whole `-----BEGIN … PRIVATE KEY-----` to `-----END … PRIVATE KEY-----` block | `[redacted:private-key]` |
-| `Bearer <token>` (the word stays) | `[redacted:bearer-token]` |
+| `Bearer <token>` (the word stays; the gap before the token may be folded or a `%20`/`%09` escape) | `[redacted:bearer-token]` |
 | a JWT: `eyJ…` `.` `…` `.` `…` in base64url | `[redacted:jwt]` |
 | `scheme://user:pass@host` (the user stays) | `[redacted:password]` |
-| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=-` | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
+| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=.~:-` | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
 
 A name matches when it *ends* with one of those words, so `API_TOKEN=…` and `DB_PASSWORD=…` are
 caught; `SECRET_KEY` is not on the list. A value that is `${…}`, `$(…)`, a path, or shorter than 12
@@ -5735,8 +5757,9 @@ dropped for the rest of that process, whatever the budget says. It changes what 
 the transcript on disk: every `[#N]` row of the handoff still points at a message you can read with
 `session_search`, so a manual compaction costs you a request's worth of context, not a message.
 
-One honest edge: if the rail is so tight that the document has no room for the judgement section,
-the section is not included — and neither the status line nor the stored record claims it was.
+One honest edge: the judgement section is the very last thing given up — log rows are trimmed and
+the marker is tightened first — so a rail with no room for anything else has none for it either, and
+the section is then not included; neither the status line nor the stored record claims it was.
 
 **What a tight budget spends first.** The Session Log is the index that makes everything else
 recoverable, so it is the last thing given up rather than the first: the ledgers lose entries (and
@@ -6555,6 +6578,11 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
 
+Outside the full-screen interface, `eclipse run` writes that one line to stderr after the reply and
+only when stderr is a terminal, so a pipe or a redirect still captures just the answer. Its colour
+follows `[cli] color` and `NO_COLOR`: `NO_COLOR=1` takes the colour off the line, not the line off
+the run.
+
 `/status` prints the same information as a block, plus the split between prefill and decode
 and the session's overall cache ratio:
 
@@ -6924,7 +6952,10 @@ the top of this file).
   there is, and its `×` removes it before sending. A turn can be the attachment alone — "this is the
   file" needs no sentence. Two caps, both refused in words rather than quietly: 64 KiB per file and
   192 KiB of attachments per turn (a bigger file belongs in `path…`, where the agent reads only what
-  it needs). What the model receives is your words, then one block per item — `--- attached file:
+  it needs). The turn's cap counts the blocks as well as the text — every `path`, `link` and stored
+  `file` line is characters the model is sent — and a turn that is refused stores nothing: a file it
+  was carrying is written only once the whole turn has passed. What the model receives is your
+  words, then one block per item — `--- attached file:
   trace.txt (27 chars) ---`, the text, `--- end of trace.txt ---` — so it can tell the file from
   your sentence, and a `path` or `link` block carries the reference and says which tool owns it.
 - **A drop is routed by kind, not refused.** `#1349`: dropping a file used to reach the picture door
@@ -7252,7 +7283,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   approval card and an error keep their frame: they are a question and a verdict, not a turn.
 - **Reloading the page does not stop the run.** A reload, a navigation off the dashboard, or a
   second tab finds the run still going. The page asks `GET /api/sessions/<id>/run` which run is in
-  flight in the session it has open, draws the transcript up to the row that run's own message
+  flight in the session it has open — the newest of them, when a turn that has just ended is still
+  holding its log — draws the transcript up to the row that run's own message
   took, and then reads the run's frames from the first — the same frames, in the same order, that
   the page which sent the message was reading. So a reload mid-approval comes back to the card it
   never saw, and a refresh during a long tool call comes back to the row it was on; the status line

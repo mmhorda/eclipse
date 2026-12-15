@@ -959,6 +959,17 @@ impl DelegateTool {
         self.store.new_id()
     }
 
+    /// Why a flare job naming this worker cannot run, if it cannot (`#1995`).
+    ///
+    /// `parse_jobs` has to refuse the name before a worktree is made for it, and the message has
+    /// to be the one `delegate` would give, so it is built here rather than twice.
+    pub(crate) fn worker_error(&self, name: &str) -> Option<String> {
+        self.workers
+            .get(name)
+            .is_none()
+            .then(|| self.unknown_worker(name))
+    }
+
     /// What to say about a worker name that is not configured.
     fn unknown_worker(&self, name: &str) -> String {
         let known = self.workers.described();

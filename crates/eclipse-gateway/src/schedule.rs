@@ -46,20 +46,49 @@ async fn probe_reachable(agent: &Agent, cfg: &Config) -> bool {
     .is_some()
 }
 
+/// The config as the file says *now*, for a tick that must not ask a stale endpoint (`#2027`).
+///
+/// A route or a provider written while this process runs is applied to the agent atomically
+/// (`eclipse_web::startup`) and to the file it names; only the snapshot handed to this function at
+/// startup does not change. A load that fails is not a reason to stop probing — the startup
+/// snapshot is what this install was configured with, so it is the fallback.
+fn live_config(state: &Shared) -> Option<Config> {
+    Config::load_with_profile(
+        state.config_path.as_deref(),
+        state.profile.as_deref(),
+        &eclipse_core::config::process_env,
+    )
+    .ok()
+}
+
+/// One probe: `Some(reachable)` when there is an agent to ask, `None` when there is none.
+///
+/// The agent and the config are read here, per tick, rather than captured once at startup: a
+/// gateway that booted with no provider never probed at all — `/healthz` said nothing for ever,
+/// even after a provider was configured — and one that booted with a provider kept asking the
+/// endpoint it started with after every route change (`#2027`).
+async fn probe_once(state: &Shared, startup: &Config) -> Option<bool> {
+    let agent = state.agent()?;
+    let cfg = live_config(state).unwrap_or_else(|| startup.clone());
+    Some(probe_reachable(&agent, &cfg).await)
+}
+
 /// Probe the provider once a minute and cache the answer on the state. `/healthz` reads the
 /// cache, so a stopped model is reported as a fact rather than as a timeout inside a
 /// conversation.
-pub fn spawn_model_probe(state: Shared, cfg: Config) {
-    let Some(agent) = state.agent() else {
-        return;
-    };
+///
+/// `startup` is the config this process loaded, used only when the file cannot be read now: the
+/// probe itself asks what the live agent and the file say (`#2027`).
+pub fn spawn_model_probe(state: Shared, startup: Config) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            let reachable = probe_reachable(&agent, &cfg).await;
+            let reachable = probe_once(&state, &startup).await;
+            // No provider is not a stale answer: a removed one must stop being reported as
+            // reachable at the moment it went.
             *state.model_probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((std::time::Instant::now(), reachable));
+                reachable.map(|reachable| (std::time::Instant::now(), reachable));
         }
     });
 }
@@ -128,34 +157,48 @@ fn log_outcome(outcome: eclipse_core::update::Outcome) {
 /// stateless path through it. So each call leaves a session, tagged `api`; this deletes the ones
 /// older than `[gateway] api_session_ttl_hours`, once at startup and then hourly. A script polling
 /// the endpoint therefore reaches a steady state instead of filling the store.
-pub fn spawn_session_prune(state: Shared, cfg: Config) {
+///
+/// `false` when nothing was started — `api_session_ttl_hours = 0` is the only reason now: the
+/// sweep needs the store, not a provider, so a gateway that booted with no model configured still
+/// sweeps once one is (`#2026`).
+pub fn spawn_session_prune(state: Shared, cfg: Config) -> bool {
     let ttl = cfg.gateway.api_session_ttl_hours;
     if ttl == 0 {
-        return;
+        return false;
     }
-    let Some(agent) = state.agent() else {
-        return;
-    };
     tokio::spawn(async move {
         // The first tick is immediate: a machine that was off for a week catches up on start.
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;
-            let cutoff = eclipse_core::session::now_ms().saturating_sub(hours_as_ms(ttl));
-            // `prune_api_sessions` is synchronous SQLite behind the store mutex (#776): after
-            // downtime, or a week of a script polling `/v1`, thousands of sessions are due, and
-            // running it on a worker stalls the store for every request that waits on that mutex.
-            let store = agent.store().clone();
-            let pruned =
-                tokio::task::spawn_blocking(move || store.prune_api_sessions(cutoff)).await;
-            match pruned {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => eprintln!("[sessions] pruned {n} API session(s) older than {ttl}h"),
-                Ok(Err(e)) => eprintln!("[sessions] could not prune API sessions: {e}"),
-                Err(e) => eprintln!("[sessions] could not prune API sessions: {e}"),
+            if let Some(line) = prune_once(&state, ttl).await {
+                eprintln!("{line}");
             }
         }
     });
+    true
+}
+
+/// One sweep, as the loop runs it: the line worth writing, or `None` when nothing was due.
+///
+/// Split out for the fact this fix is about: the sweep asks `state.store` and nothing else. It
+/// used to read `state.agent()` first and return when there was none, so a gateway started
+/// without a provider never pruned anything — not even after one was configured at runtime.
+async fn prune_once(state: &Shared, ttl: u64) -> Option<String> {
+    let cutoff = eclipse_core::session::now_ms().saturating_sub(hours_as_ms(ttl));
+    // `prune_api_sessions` is synchronous SQLite behind the store mutex (#776): after downtime,
+    // or a week of a script polling `/v1`, thousands of sessions are due, and running it on a
+    // worker stalls the store for every request that waits on that mutex.
+    let store = state.store.clone();
+    let pruned = tokio::task::spawn_blocking(move || store.prune_api_sessions(cutoff)).await;
+    match pruned {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!(
+            "[sessions] pruned {n} API session(s) older than {ttl}h"
+        )),
+        Ok(Err(e)) => Some(format!("[sessions] could not prune API sessions: {e}")),
+        Err(e) => Some(format!("[sessions] could not prune API sessions: {e}")),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -292,5 +335,151 @@ mod tests {
             !seen.iter().any(|l| l.contains("default-key")),
             "the default route's key never leaves its own endpoint: {seen:?}"
         );
+    }
+
+    /// `#2027`: the probe asks what the file says *now*, not what the process started with.
+    ///
+    /// A route or a provider written while the gateway runs is what the next turn will reach, so a
+    /// `/healthz` that kept asking the startup endpoint described a model nothing would use — and
+    /// one booted with no provider described nothing at all, for ever.
+    #[tokio::test]
+    async fn the_model_probe_asks_the_config_the_file_says_now() {
+        use eclipse_core::message::Message;
+        use eclipse_core::provider::ChatProvider;
+        use eclipse_core::session::SessionStore;
+        use eclipse_core::tools::{ToolRegistry, ToolSpec};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Unused;
+        #[async_trait::async_trait]
+        impl ChatProvider for Unused {
+            async fn chat(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+            ) -> eclipse_core::error::Result<Message> {
+                Ok(Message::assistant("unused"))
+            }
+        }
+
+        // The endpoint the file is rewritten to point at *after* the first tick.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"default_generation_settings":{"n_ctx":8192}}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eclipse.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"startup\"\n",
+        )
+        .unwrap();
+        // No route config on the agent, so the *file's* `[provider]` is what a run would use.
+        let agent = Agent::new(
+            Arc::new(Unused),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        );
+        let state: Shared = Arc::new(
+            eclipse_web::app::AppState::new(
+                Some(Arc::new(agent)),
+                SessionStore::new(dir.path().join("sessions")),
+                "startup".into(),
+                None,
+                "test-token".into(),
+                Duration::from_secs(60),
+            )
+            .with_config_path(Some(path.clone()), None),
+        );
+        // The snapshot this process started with names a dead endpoint, so only a live read can
+        // find the second one.
+        let startup = Config::default();
+        assert_eq!(
+            probe_once(&state, &startup).await,
+            Some(false),
+            "the endpoint the file names is not reachable"
+        );
+
+        std::fs::write(
+            &path,
+            format!("[provider]\nbase_url = \"http://{addr}/v1\"\nmodel = \"live\"\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            probe_once(&state, &startup).await,
+            Some(true),
+            "the probe kept asking the endpoint this process started with"
+        );
+    }
+
+    /// `#2026`: the hourly sweep needs the store, not a provider.
+    ///
+    /// It used to read `state.agent()` and return when there was none, so a gateway started
+    /// without a provider never pruned anything — not even after one was configured at runtime.
+    #[tokio::test]
+    async fn the_session_prune_starts_without_a_provider() {
+        use eclipse_core::session::SessionStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state: Shared = Arc::new(eclipse_web::app::AppState::new(
+            // The whole point: no provider configured yet.
+            None,
+            SessionStore::new(dir.path().join("sessions")),
+            String::new(),
+            None,
+            "test-token".into(),
+            Duration::from_secs(60),
+        ));
+        assert!(
+            spawn_session_prune(state.clone(), Config::default()),
+            "a gateway that booted without a provider never started the sweep"
+        );
+        // A TTL of zero is still the one way to turn it off.
+        let mut off = Config::default();
+        off.gateway.api_session_ttl_hours = 0;
+        assert!(
+            !spawn_session_prune(state, off),
+            "0 hours is the off switch"
+        );
+    }
+
+    /// And the tick asks the store and nothing else: a store that cannot answer is named in the
+    /// journal rather than skipped — again with no agent anywhere in the state.
+    #[tokio::test]
+    async fn the_sweep_names_what_it_could_not_do_without_an_agent() {
+        use eclipse_core::session::SessionStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the store's directory should be: nothing can open it.
+        std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
+        let state: Shared = Arc::new(eclipse_web::app::AppState::new(
+            None,
+            SessionStore::new(dir.path().join("sessions")),
+            String::new(),
+            None,
+            "test-token".into(),
+            Duration::from_secs(60),
+        ));
+        let line = prune_once(&state, 1)
+            .await
+            .expect("a sweep that could not run says so");
+        assert!(line.contains("could not prune"), "{line}");
     }
 }

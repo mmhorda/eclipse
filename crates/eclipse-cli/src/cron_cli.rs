@@ -394,7 +394,6 @@ pub async fn run(
                 (body, false)
             }
             Err(e) => {
-                failures += 1;
                 let body = format!(
                     "# {} — failed\n\nstarted {}\n\n---\n\n{}\n",
                     job.name,
@@ -411,7 +410,6 @@ pub async fn run(
         let path = match cron::write_run(root, &job.name, started, &body) {
             Ok(path) => Some(path),
             Err(e) => {
-                failures += 1;
                 problems.push(format!("the run log could not be written: {e}"));
                 None
             }
@@ -430,7 +428,6 @@ pub async fn run(
                     .map_err(|e| format!("writing {}: {e}", target.display()))
             });
             if let Err(e) = written {
-                failures += 1;
                 problems.push(format!("the delivery to {deliver} failed: {e}"));
             }
         }
@@ -456,6 +453,11 @@ pub async fn run(
         // written is a failed run, and recording "ok" here would show a clean `cron list`
         // and an `"ok": true` for a job that broke its delivery.
         let failed = failed || !problems.is_empty();
+        // `#1967`: `failed` counts jobs, not the sub-steps that failed inside one, so the summary
+        // can never report more failures than jobs that ran.
+        if failed {
+            failures += 1;
+        }
         // `#1189`: a moment is not an interval. A `once` job writes itself disabled after it has
         // run — once, whatever the outcome — so a later tick cannot repeat it and the file says
         // what happened instead of promising a next time that will never come.
@@ -1349,7 +1351,7 @@ pub fn composer(
         ["logs", name] => log_text(root, name, DEFAULT_LOGS, style),
         ["logs", name, count, ..] => {
             let limit = count.parse::<usize>().map_err(|_| {
-                anyhow::anyhow!("`{count}` is not a number of lines; `eclipse cron logs {name} -n {count}`")
+                anyhow::anyhow!("`{count}` is not a number of runs; try `/cron logs {name} 10`")
             })?;
             log_text(root, name, limit, style)
         }
@@ -1650,7 +1652,13 @@ mod tests {
         let unparsable = composer(None, root, "logs brief nine", &style)
             .unwrap_err()
             .to_string();
-        assert!(unparsable.contains("-n nine"), "{unparsable}");
+        // `#1966`: the count is runs, not lines, and the suggestion is a command that works — the
+        // old text named the unparseable word and a `-n` flag `cron logs` does not have.
+        assert!(
+            unparsable.contains("not a number of runs")
+                && unparsable.contains("/cron logs brief 10"),
+            "{unparsable}"
+        );
     }
 
     /// `#600`: `install_timer` writes `WantedBy=timers.target`, so systemd puts the enable symlink in

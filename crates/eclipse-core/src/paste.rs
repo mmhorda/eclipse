@@ -46,10 +46,27 @@ pub fn chip_for(text: &str, index: usize) -> String {
 /// placeholder the user typed and answers about nothing.
 #[must_use]
 pub fn expand(line: &str, pastes: &[Paste]) -> String {
-    let mut out = line.to_string();
-    for paste in pastes {
-        if out.contains(&paste.chip) {
-            out = out.replacen(&paste.chip, &paste.text, 1);
+    // One left-to-right pass over `line` (`#1998`). Expanding paste by paste rewrote the string
+    // that already held the earlier pastes' text, so a chip-shaped string inside one paste's body
+    // was taken for the chip on the line and the real one was left for the model to read.
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    while at < line.len() {
+        let next = pastes
+            .iter()
+            .filter(|paste| !paste.chip.is_empty())
+            .filter_map(|paste| line[at..].find(&paste.chip).map(|off| (at + off, paste)))
+            .min_by_key(|(start, _)| *start);
+        match next {
+            Some((start, paste)) => {
+                out.push_str(&line[at..start]);
+                out.push_str(&paste.text);
+                at = start + paste.chip.len();
+            }
+            None => {
+                out.push_str(&line[at..]);
+                break;
+            }
         }
     }
     out
@@ -115,5 +132,27 @@ mod tests {
         );
         // A paste whose chip was deleted from the line is simply not in the result.
         assert_eq!(expand("nothing here", &pastes), "nothing here");
+    }
+
+    /// `#1998`: text put back for a paste is text, never a chip to expand again. Expanding paste
+    /// by paste ran `replacen` over the string that already held the first paste's body, so a body
+    /// quoting the second chip consumed it and the real chip stayed on the line for the model.
+    #[test]
+    fn a_chip_inside_a_paste_body_stays_text() {
+        let second = "second\nlines".to_string();
+        let chip2 = chip_for(&second, 2);
+        let first = format!("the docs say `{chip2}` verbatim\nand more");
+        let pastes = vec![
+            Paste {
+                chip: chip_for(&first, 1),
+                text: first.clone(),
+            },
+            Paste {
+                chip: chip2,
+                text: second.clone(),
+            },
+        ];
+        let line = format!("{} {}", pastes[0].chip, pastes[1].chip);
+        assert_eq!(expand(&line, &pastes), format!("{first} {second}"));
     }
 }

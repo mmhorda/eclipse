@@ -17,12 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.36.0**, dated **2026-12-14** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). It adds the two reference modes to the
-  generation epic 0.35.17 built: `generate_image` edits an existing picture (`image`),
-  `generate_video` keeps a subject's identity from one (`ref_image`), and
-  `eclipse generation templates` says which graph each lane runs and exports the shipped ones. No
-  config key moved.
+- **0.37.0**, dated **2026-12-15** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). It repairs the whole-tree audit's backlog:
+  133 findings across the security surface, the config family, the runtime and session loop, the
+  Telegram gateway, the dashboard, the TUI, the tools, the verification gate and the shipped docs.
+  No config key moved.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v32** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -69,41 +68,25 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
-| **0.30.0** | The front decides who answers: a Telegram lane holds a pointer per chat, `origin` becomes provenance rather than routing, and `-s` refuses an id the store does not hold |
-| **0.29.2** | `/new`'s confirmation is one row rather than a card, and the read-out that replaces it is a message with no token to delete |
-| **0.29.1** | The Telegram lane's `/new` confirmation and welcome card are drawn in the lane's own grammar, and the welcome stops offering a model step |
-| **0.29.0** | The audit sweep: 82 fixes and one critical — an upload name that could traverse, `javascript:` in a link target, a password redaction refused to parse, the parent's whole environment reaching `/bin/sh -c`, and a `[[hook]]` that ran unasked |
-| **0.28.5** | A file a turn was handed is one the agent can open; a drop is routed by kind; the store lives under the workspace; the pane previews and writes behind `[web] files_write`; a retain that times out no longer reads as an outage |
+| **0.37.0** | The whole-tree audit's 133 findings, repaired: credentials no longer print in error sentences, the risk walk closes its wrapper gaps, tool images and memory edits go through the taint/sight checks, the config family, runtime resume path, Telegram gateway, dashboard, TUI, tools and verification gate all follow their own promises — and the docs that describe them are checked against the tree |
+| **0.36.0** | The two reference modes the generation epic was missing: `generate_image` edits a picture on the source's own canvas, `generate_video` keeps a subject's identity from a `ref_image`, and `eclipse generation templates` says which graph each lane runs and exports the shipped ones |
+| **0.35.17** | The generation epic: Eclipse draws pictures, renders clips and writes songs on a local ComfyUI — four lanes, the graphs as editable template files, the GPU hand-off pair — and two Telegram ordering bugs on top |
+| **0.35.12** | The last seven findings of the `0.35.2` delta audit: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a full stop could switch off, and a browser that was a second, ungated way out |
+| **0.35.11** | Sixteen small repairs from the same delta audit, one commit each, a test per fix watched failing first — a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound |
+| **0.35.10** | Six repairs to one rule: a tool answer's byte ceiling includes the sentence that explains the cut, so a capped page no longer comes back over its own cap |
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.36.0 is released**, and it is the two reference modes the generation epic was missing plus the
-verb that makes the epic legible: a picture can now be edited rather than only drawn
-(`generate_image` with `image`, on the source's own canvas), a clip can keep a subject's identity
-from one reference picture (`generate_video` with `ref_image` on the ref2va checkpoint), and
-`eclipse generation templates` resolves each lane the way the loader will — `file` or `built in` —
-and `--export` writes the shipped graphs out to be edited. The config shape stays **32**: both modes
-ride keys that already existed, `[generation.video] unet_ref2v` stops being a surface nobody filled,
-and a new verb moves no key at all.
-
-The epic's own audit found the defects that mattered and they are fixed in the same release: a
-`[generation.gpu]` table that omitted `timeout_secs` loaded as zero and was then refused by
-`validate` (the config stopped loading); a song's style string was truncated at a byte index, which
-panics on any non-Latin language; the saved artifact is now the node the template names rather than
-the first `Save*` in id order; and a slot value is substituted once, so a prompt containing `{{…}}`
-cannot pull another slot's value into itself. `/resume` and the message behind it in one Telegram
-poll were racing, and now arrive in order.
+**0.37.0 is released**, and it is the whole-tree audit's backlog: 133 findings filed against the
+0.36.0 tree, all repaired in one sweep — the security surface first (credentials in error
+sentences, the risk walk's wrapper gaps, tool images and memory taint), then the config family,
+the runtime and resume path, the Telegram gateway, the dashboard, the TUI, the tools, the
+verification gate and the docs that describe them. No config key moved; the shape stays **32**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
 already shipped.
-
-The generation lanes now have no missing mode: text, image, first-and-last frame and reference all
-render, and the graphs behind them are files a user can read, replace and export. The weekly Joomla
-blog job's `render.py` stopgap is the migration target now that the image lane has run on the live
-box, and the music lane's remaining tail is a vocal-forward prompt recipe — a template concern
-rather than a code one, and `generation templates --export` is where it now starts.
 
 ### Later — asked for, not scheduled
 
