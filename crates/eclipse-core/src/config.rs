@@ -10270,10 +10270,16 @@ model = \"large\"
         assert!(e.contains("local, big"), "{e}");
     }
 
+    /// `#1962`: an empty fallback is how an overlay clears the base chain; it loads as unset
+    /// (`default` alone) rather than being refused.
     #[test]
     fn an_empty_fallback_is_a_typo_not_a_policy() {
-        let e = refusal("[provider]\nfallback = []\n");
-        assert!(e.contains("provider.fallback is empty"), "{e}");
+        let c = parse("[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\nfallback = []\n");
+        let chain = c
+            .chain()
+            .expect("an emptied chain falls back to default alone");
+        assert_eq!(chain.routes.len(), 1, "{:?}", chain.routes);
+        assert_eq!(chain.routes[0].name, "default");
     }
 
     #[test]
