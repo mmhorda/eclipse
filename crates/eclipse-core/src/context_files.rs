@@ -12,8 +12,10 @@
 //! (`[skills] index_budget_chars`), so it neither counts against the file budget nor is dropped by
 //! it; see [`crate::skills`].
 //!
-//! Everything here is pure: paths in, labelled text out. Nothing is written by this module
-//! except through [`crate::memory`], which owns `MEMORY.md`'s budget and lock.
+//! Reading is pure: paths in, labelled text out. The one write path is [`write_file`], and it has
+//! two arms: `MEMORY.md` goes through [`crate::memory`], which owns that file's budget and lock,
+//! while `AGENT.md` and `USER.md` are written by [`crate::atomic::write_file_atomically`] — a temp
+//! file and a rename, so a reader never sees a half-written instruction.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

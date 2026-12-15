@@ -302,7 +302,13 @@ impl Camofox {
         let path = self.at("screenshot").await;
         let (kind, body) = self
             .endpoint
-            .get_bytes(&format!("{path}?userId={USER}&fullPage={full}"))
+            .get_bytes(
+                &format!("{path}?userId={USER}&fullPage={full}"),
+                // `#2121`: the body is refused past this much, so the cap has to hold the larger of
+                // the two shapes — a JSON answer carries the same picture base64-encoded, which is
+                // a third longer, plus the envelope.
+                crate::message::MAX_PICTURE_BYTES / 3 * 4 + 4096,
+            )
             .await?;
         // A PNG comes back as the body itself (`image/png`); a container configured to answer JSON
         // wraps the same bytes in `{screenshot: {data, mimeType}}`. Both are one picture.
@@ -662,6 +668,35 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("GET /tabs/T1/screenshot")),
             "{asked:?}"
+        );
+    }
+
+    /// `#2121`: a screenshot body is read against a cap instead of being buffered whole, so an
+    /// answer one byte over the picture limit is refused by name — and nothing past the cap is
+    /// kept on the heap while it is refused.
+    #[tokio::test]
+    async fn a_screenshot_over_the_picture_cap_is_refused_by_name() {
+        let cap = crate::message::MAX_PICTURE_BYTES / 3 * 4 + 4096;
+        let over = cap + 1;
+        let server = Server::start(container(Arc::new(move |method, path| {
+            match (method, path) {
+                ("GET", p) if p.starts_with("/tabs/T1/screenshot") => Reply {
+                    status: 200,
+                    kind: "image/png",
+                    body: vec![0x89; over],
+                },
+                _ => json(404, json!({"error": "no such route"})),
+            }
+        })))
+        .await;
+        let why = tool(&server.base, Verb::Screenshot)
+            .call(json!({}))
+            .await
+            .expect_err("the body is past the picture cap");
+        let why = why.to_string();
+        assert!(
+            why.contains("larger than") && why.contains(&cap.to_string()),
+            "the cap is named rather than a byte count of what arrived: {why}"
         );
     }
 

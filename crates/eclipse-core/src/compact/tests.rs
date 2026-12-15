@@ -1147,6 +1147,71 @@ fn the_older_handoff_sits_behind_this_round() {
     assert_eq!(proj.constraints.len(), 2, "the cap keeps both at two");
 }
 
+/// `#2091`: the Session Log is "oldest first" and every trim takes from the front, so the older
+/// handoff's lines have to go *in front of* this round's. Appending them inverted the order and made
+/// `trim_oldest` drop the work the user had just done while keeping last round's.
+#[test]
+fn the_older_handoffs_log_lines_sit_in_front_of_this_rounds() {
+    let limits = Limits::default();
+    let mut proj = Projection::default();
+    proj.add_line(
+        "this round: reran the gate after the fix".to_string(),
+        Kind::Note,
+        None,
+    );
+    let previous =
+        format!("# Handoff\n\n{LOG_HEADING}\nlast round: read the config and found the port\n");
+
+    merge_previous(&previous, &mut proj, &limits, 4000);
+
+    let texts: Vec<&str> = proj.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "last round: read the config and found the port",
+            "this round: reran the gate after the fix"
+        ],
+        "the older round's line comes first, so the front of the list is the oldest: {texts:?}"
+    );
+}
+
+/// `#2092`: the last-resort `elide` cut `tight`, which was rendered before `fit` gave up the
+/// `judgement` section — so the fallback kept the one section the comment above it promises goes
+/// first and truncated the log's tail instead. Every attempt now starts from the projection
+/// `trim_sections` returned, and the tail cut is of a document the judgement has already left.
+#[test]
+fn the_last_resort_elides_a_document_the_judgement_has_left() {
+    // Log rows the trim passes are not allowed to drop (a `Note` survives the second pass, `keep`
+    // the first), so the document is over budget whatever happens to the prose.
+    let lines: Vec<Line> = (0..30)
+        .map(|i| Line {
+            text: format!(
+                "[{i}] {}",
+                "a log row the index cannot be without ".repeat(3)
+            ),
+            kind: Kind::Note,
+            keep: true,
+            pair: None,
+        })
+        .collect();
+    let proj = Projection {
+        judgement: "the port moved because the old one was taken ".repeat(160),
+        lines,
+        ..Projection::default()
+    };
+
+    let out = fit(&proj, "s", &Limits::default(), 1_500);
+    assert!(
+        out.chars().count() <= 1_500,
+        "the document is inside its budget: {} chars",
+        out.chars().count()
+    );
+    assert!(
+        !out.contains(JUDGEMENT_HEADING),
+        "the last resort kept a section it is supposed to have given up first: {out}"
+    );
+}
+
 /// `#1401`: `elide`'s budget is a count of characters, and so are the two halves it spends it on.
 /// They were handed to the byte-based boundary helpers, which is the same thing for ASCII and
 /// roughly a third of the intended excerpt for anything else.

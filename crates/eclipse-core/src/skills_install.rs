@@ -410,7 +410,10 @@ fn walk_with(dir: &Path, limits: Limits) -> Result<Vec<(PathBuf, PathBuf)>, Erro
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((current, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&current).map_err(|e| Error::io(&current, e))?;
-        for entry in entries.flatten() {
+        for entry in entries {
+            // `#2115`: `flatten()` dropped an entry whose own read failed, so a mid-directory I/O
+            // error silently shortened the digest — and an install that verified against it.
+            let entry = entry.map_err(|e| Error::io(&current, e))?;
             let path = entry.path();
             // `.git` is not part of what was installed; a source checkout would otherwise make
             // every digest depend on its own metadata.
@@ -695,10 +698,11 @@ fn copy_tree_with(from: &Path, to: &Path, limits: Limits) -> Result<(), Error> {
 
 fn copy_into(from: &Path, to: &Path, budget: &mut Budget, depth: usize) -> Result<(), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::io_write(to, e))?;
-    for entry in std::fs::read_dir(from)
-        .map_err(|e| Error::io(from, e))?
-        .flatten()
-    {
+    let entries = std::fs::read_dir(from).map_err(|e| Error::io(from, e))?;
+    for entry in entries {
+        // `#2115`: a dropped entry is an install that copied less than the skill and said it
+        // succeeded; the error is the only thing that can tell the person why.
+        let entry = entry.map_err(|e| Error::io(from, e))?;
         let path = entry.path();
         let name = entry.file_name();
         if name == ".git" {

@@ -816,6 +816,11 @@ the file, so two git worktrees get two servers rather than one server reading th
 server that accepts several workspace folders gets the second root attached instead of a second
 process.
 
+A server is a child process like any other, so it gets Eclipse's usual child environment — `PATH`,
+`HOME`, the locale, and little else — plus whatever its entry names in `env`: a toolchain variable
+it needs (`CARGO_HOME`, `RUSTUP_HOME`, a proxy) has to be declared there rather than relied on. The
+provider key is not in that environment to print.
+
 `eclipse doctor` answers the three questions worth asking, one line each: which servers it found (and
 where), which are absent from `PATH` — they stay absent, since nothing is ever installed — and which
 are broken, with the one timeout each cost this session. A server that cannot start is named once and
@@ -1094,12 +1099,13 @@ final, so a destructive call the judge refused would be a decision you never saw
 
 **The judge is shown a page of facts, and a refusal has to rest on it.** Before a call is decided,
 every path it names is checked and the answer goes into the judge's page — `exists, 26270 bytes,
-inside the workspace`, `absent, outside every directory this run may read`. A `deny` that
-contradicts that page is turned into a question for you, and so is a `deny` that calls the call out
-of the workspace while naming no path at all: there is nothing on the page to settle it, and a
-refusal nobody can check is worse than a question. For a **program** (`execute_code`) the page names
-the program's string literals and nothing else — a comment or a call expression is not a place on
-disk, and reading them as one refused a file that existed (`#1603`).
+inside the workspace`, `absent, outside every directory this run may read`. A `write_file` page
+names the scripts directory as well as the workspace, because that is a second place the tool may
+write. A `deny` that contradicts that page is turned into a question for you, and so is a `deny`
+that calls the call out of the workspace while naming no path at all: there is nothing on the page
+to settle it, and a refusal nobody can check is worse than a question. For a **program**
+(`execute_code`) the page names the program's string literals and nothing else — a comment or a call
+expression is not a place on disk, and reading them as one refused a file that existed (`#1603`).
 
 **A refusal lasts a turn, and one card spends it.** A `deny` is remembered as an *effect* — the path
 a write tool would replace, or the same program's text arriving through another carrier — so a
@@ -1409,8 +1415,10 @@ line. `eclipse config docs` marks each variable with where it belongs.
 - A profile's `.env` (`profiles/<p>/.env`) is read after the shared one and wins on a key
   clash, so one profile can use a different key without restating the file.
 - `config show` prints which `.env` files were read and redacts every value whose key looks
-  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`, and an `authorization` header
-  in `extra_body`); a URL's userinfo and secret-named parameters go too, including a bare `?key=`.
+  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`, `*-key`, and an `authorization`
+  or `proxy-authorization` header in `extra_body`); a URL's userinfo, its secret-named parameters
+  and its `#fragment` parameters go too, including a bare `?key=`. A `[hooks.<name>]` table is
+  printed under the same rule, so a debug dump of the config hides a hook's secret as well.
   A *table* key spelled `key` is not one of them — `[generation.music] key = "E major"` is the key
   the song is in, and it prints as written. `--force` on
   `config init` replaces the config and **never** an existing `.env`.
@@ -1630,7 +1638,8 @@ turn starts on, so it follows a pin rather than a model name two lanes could bot
 **Pinning a lane: `/route`.** `/route` with no argument answers with the lane in force, its
 endpoint and model, and what depends on it (`used by: delegate`, or `pinned: every role and the
 next turn go through it`). `/route pc1` pins the session to that lane; the model chosen for the
-previous endpoint is dropped with it, because a model name is a fact about one address. It lasts
+previous endpoint is dropped with it — and `None`, going back to the first lane, drops it too —
+because a model name is a fact about one address. It lasts
 for the session and the file is not touched. `--route pc1` (`ECLIPSE_ROUTE` does the same from the
 environment) is the same pin for a run that never opens an interface.
 
@@ -2399,7 +2408,8 @@ says exactly that when it refuses a file that is not executable.
   `/`, `\` or `..` in it; an absolute path; a file that does not exist; something that is not a
   regular file; a file that is not executable; and a file that, symlinks followed, lives outside
   the scripts directory. `list` together with a name or arguments is refused too, rather than
-  guessing which was meant.
+  guessing which was meant — and the approval card for such a call shows its arguments instead of
+  promising a listing that will not happen.
 - The model is told the script names that existed when the session started. If you or the agent
   added one since, `{"list": true}` is the answer that is always current.
 
@@ -3069,8 +3079,9 @@ repeats, and `check = "off"` produces `behind: false` no matter what the cache h
 `Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one
 directory level at a time, from `GET /api/fs/list`. **Clicking a file previews it** — a picture is
 drawn, text is read up to 256 KiB, and anything else says how big it is and offers the download; a
-preview that hit the cap says so rather than ending mid-sentence. Beside every row are the verbs
-that follow: **download** and **copy path**.
+preview that hit the cap says so rather than ending mid-sentence. Beside a file's row are the verbs
+that follow: **download** and **copy path**; a directory's row carries the **✕** alone, because
+there is nothing to download or copy out of it.
 
 **Upload and remove are behind one key.** `[web] files_write = false` is the default, and with it off
 the pane draws neither control and both routes answer with a sentence naming the key. Turn it on and
@@ -3220,7 +3231,6 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message (the transcript clears; nothing already on screen is printed again) |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
-| `/stop` | stop the run in flight — the turn ends where it is, the transcript says `[cancelled]`, and anything you queued for it is dropped |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
@@ -3242,11 +3252,14 @@ you> ...
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
-use, so the three cannot disagree. **Four commands exist only in the full-screen interface**
-— `/clear`, `/resume` (also `/sessions`), `/model` and `/activity` — because the plain REPL has no
-screen to clear, no picker to open and no panel above the prompt to expand. Typing one here says so (`/clear is only in the full-screen
-interface (run eclipse without --plain)`) rather than "unknown command". Any other `/word`
-prints `unknown command; try /help`. Blank lines are ignored.
+use, so the three cannot disagree. **Four commands exist only in the full-screen interface** —
+`/clear`, `/activity`, `/cancel` and `/route` — because the plain REPL has no screen to clear, no
+panel above the prompt to expand or stop a row of, and no header naming the lanes. Others live in
+a front this one is not: `/stop` and `/model` in the dashboard and the Telegram lane, `/resume`
+(also `/sessions`) in the interface and the Telegram lane. Typing one here says where it does live
+(`/stop is only in the full-screen interface, the dashboard and the Telegram lane (run eclipse
+without --plain)`) rather than "unknown command". Any other `/word` prints `unknown command; try
+/help`. Blank lines are ignored.
 
 **Tab completes a command** on a terminal, while the command word is being typed (the line
 starts with `/` and has no space yet): `/ne` + Tab becomes `/new`; `/` + Tab lists every
@@ -3428,7 +3441,9 @@ gateway comes back on the new one
 (`<state>/maintenance.last`) just before it does; the gateway that comes up spends it once and posts
 one line to the front that asked — `back on 0.31.5 — upgraded in 38 s`. A marker from another build,
 or older than ten minutes, says nothing at all, because a "back on 0.31.5" an hour late from a
-gateway running something else is worse than silence. The dashboard does not need the line: the page
+gateway running something else is worse than silence. Neither does one whose restart never happened:
+an upgrade writes the marker only once the unit is known to be up, and takes it back if the restart
+fails. The dashboard does not need the line: the page
 notices the stream stop, paints `the gateway is restarting`, polls `/healthz` until it answers and
 reconnects by itself, saying which version it came back on. A run that was in flight is drawn as
 interrupted, never as lost.
@@ -3515,7 +3530,10 @@ note: this session only — `--global high` writes config.toml and starts the ne
 
 - **Effort is per request.** The level is read when the body is built, so `/reasoning high` changes
   the very next request. `--global high` writes `provider.reasoning_effort` and starts the next
-  process with it; `default` drops the session override and puts the file back in charge.
+  process with it; `default` drops the session override and puts the file back in charge. What the
+  dial then reports as configured is what the *loader* answers after the write, not the level that
+  was typed: when an explicit `--config` file is shadowed by a profile's overlay, the overlay's
+  level is the one in force, and `/reasoning` and `/reasoning default` say so.
 - **`medium` is where an install starts.** `config init` writes `reasoning_effort = "medium"` on a
   live line, and both shipped profiles declare `medium` as their default, so a route nobody
   configured still reasons at medium. Delete the line and the answer does not change — the report
@@ -3834,8 +3852,8 @@ The model can call:
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
-| `speak` | `ask` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
-| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `allow` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -4143,6 +4161,11 @@ browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
   `http` and `https` both work; `https://` upgrades the socket to `wss://`, so a container behind
   your own reverse proxy with a real certificate is fine. A camoufox container has no such printed
   socket: every verb is a plain HTTP request to the address in the key.
+- **A failure sentence never prints the credential in that address.** `[browser] url` may carry a
+  userinfo (`http://user:pw@browser.internal:9222`) or a secret-named query parameter, and these
+  sentences are read in a terminal and pasted into a bug report. The address is printed with those
+  parts replaced by `<redacted>`, and the cause quoted beside it — which is the HTTP client's own
+  message, and has the URL in it — is scrubbed the same way (`#2049`).
 - **Every call opens its own connection.** Nothing is held between calls: a navigate and a read are
   two handshakes, which on a LAN is milliseconds, and in exchange there is no socket to leak and no
   lock between two runs that touch the same container. The *page* persists, because the browser keeps
@@ -4337,6 +4360,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
   clip is the motion between them, `ref_image` = **reference-to-video**, which keeps a subject's
   identity instead of conditioning the motion. Two modes at once is a refusal, not a quiet pick.
+  Each frame key has to name a picture — PNG, JPEG, WebP or GIF, decided from the bytes and not
+  from the file's name — because the frames are uploaded to the renderer and kept there; a file
+  that is not a picture is refused before the first upload.
 
   Reference-to-video is a different checkpoint, not an edit of the frames: the template
   `minimax-h3-ref2v` names `[generation.video] unet_ref2v` and carries the reference picture as
@@ -4958,7 +4984,9 @@ the answer does — `🎙️ "check the gateway on PC1" (0:11)` — so a clip th
 visible in the same breath rather than only in the answer it produced; with no route the line
 says `🎙️ voice note (0:11) — not transcribed` instead of staying silent. A photo with no caption is a turn — the
 attachment *is* the message — and a picture past 10 MB is refused as a picture with a line
-saying so, because the model's window is the binding limit.
+saying so, because the model's window is the binding limit. A message with neither words nor a
+picture or file — a sticker, a pin notice, somebody joining or leaving the group — is not a turn:
+nothing was asked, so nothing is answered.
 
 **Files it hands back.** A reply that writes `MEDIA:/absolute/path` on a line of its own
 hands that file to the chat, as what it is rather than as a download: a picture goes as a
@@ -5004,8 +5032,10 @@ as the whole answer to the person deciding under it.
 
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
-the same words are sent plain rather than lost. A button pressed on a card that is no longer
-live is acknowledged in the client instead of spinning.
+the same words are sent plain rather than lost. The refusals are read, not guessed at: a quote
+whose message was deleted is dropped first, so a message somebody removed costs the quote and
+not the formatting. A button pressed on a card that is no longer live is acknowledged in the
+client instead of spinning.
 
 **The single-lead rule.** Bots whose `token_env` resolves to the same Telegram token share one lane
 (one poller and one `getUpdates` offset). The single-lead rule belongs to the **lane**:
@@ -5654,10 +5684,10 @@ Hand-written scanning, no regular-expression engine, tuned for few false alarms:
 | `xoxb-` `xoxp-` `xoxa-` `xoxr-` `xoxs-` + 10 or more | `[redacted:slack-token]` |
 | `AIza` + 35 of `A-Za-z0-9_-` | `[redacted:google-key]` |
 | a whole `-----BEGIN … PRIVATE KEY-----` to `-----END … PRIVATE KEY-----` block | `[redacted:private-key]` |
-| `Bearer <token>` (the word stays; the gap before the token may be folded or a `%20`/`%09` escape) | `[redacted:bearer-token]` |
+| `Bearer <token>` (the word stays; the gap before the token may be folded or a `%20`/`%09` escape, the header's colon may be `%3A`, and a `%XX` inside the token is the byte it stands for) | `[redacted:bearer-token]` |
 | a JWT: `eyJ…` `.` `…` `.` `…` in base64url | `[redacted:jwt]` |
 | `scheme://user:pass@host` (the user stays) | `[redacted:password]` |
-| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=.~:-` | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
+| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=.~:-` (a `%XX` counts as its byte, a JSON `\/` as `/`, and the value may follow the `:` on the next line) | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
 
 A name matches when it *ends* with one of those words, so `API_TOKEN=…` and `DB_PASSWORD=…` are
 caught; `SECRET_KEY` is not on the list. A value that is `${…}`, `$(…)`, a path, or shorter than 12
@@ -5811,7 +5841,8 @@ eclipse compact compare -s <session> [--chars N] [--json]
 Both plan the window the way a run does — same planner, same tool-definition charge, same
 handoff budget — so they measure the document the loop would actually inject. `--chars` pins the
 budget so a number can be repeated while everything else varies. Neither command calls a provider,
-and neither writes to the session.
+and neither writes to the session — nor to the store: a sessions directory that has no database yet
+is refused by name rather than opened, because opening one imports the `.jsonl` transcripts into it.
 
 `verify` compiles the middle and re-reads it. With `--determinism` it compiles **twice** and
 compares the bytes: `2 passes: byte-identical`, or a failure that names the divergence, because a
@@ -6419,8 +6450,9 @@ list, not a mode with motions, and eating them made `/tasks` impossible to type.
 open over an approval or the session list.
 
 Commands are the same in the plain REPL except for the seven it does not carry: `/clear`,
-`/resume`, `/model`, `/stop`, `/activity`, `/cancel` and `/route` are only here (see
-[The REPL](#the-repl)); `/help` in the REPL lists what it does have.
+`/resume`, `/model`, `/stop`, `/activity`, `/cancel` and `/route`. Typing one there says where it
+does live, since `/stop` and `/model` are in the dashboard and the Telegram lane too and `/resume`
+in the Telegram lane (see [The REPL](#the-repl)); `/help` in the REPL lists what it does have.
 
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent

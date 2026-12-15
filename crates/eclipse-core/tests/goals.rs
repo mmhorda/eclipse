@@ -9,7 +9,7 @@
 
 use eclipse_core::config::Config;
 use eclipse_core::goals::{self, State, Verdict};
-use eclipse_core::runtime::RunOptions;
+use eclipse_core::message::Role;
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,9 +328,30 @@ async fn a_run_with_no_goal_is_unchanged_and_judges_nothing() {
     drop(fx.dir);
 }
 
-/// The `RunOptions` a front uses for a goal turn: not a title, not a schema.
-#[test]
-fn the_default_run_options_are_what_a_goal_turn_uses() {
-    let opts = RunOptions::default();
-    assert!(!opts.resume);
+/// The `RunOptions` a goal turn runs under, read where they show (#2134).
+///
+/// `resume: false` is the whole of the store's half: a continuation is a question of its own, so
+/// every goal turn leaves a user row behind and a restart replays a history that holds it. The
+/// previous version of this test asserted `!RunOptions::default().resume` and never reached a
+/// goal turn at all — it could not fail on the behaviour it named. A front that built its own
+/// options with `resume: true` would store none of these rows, and this is the assertion that
+/// catches it.
+#[tokio::test]
+async fn a_goal_turn_is_its_own_question_in_the_store() {
+    let fx = fixture(&["continue", "continue", "done"]).await;
+    goals::manage(fx.agent.store(), "s1", "ship the release", 0).unwrap();
+    let prompts = drive(&fx, "s1", 10).await;
+    assert_eq!(prompts.len(), 3, "three turns, no more: {prompts:?}");
+    let rows = fx.agent.store().load_records("s1").unwrap();
+    let asked: Vec<&str> = rows
+        .iter()
+        .filter(|record| record.message.role == Role::User)
+        .filter_map(|record| record.message.content.as_deref())
+        .collect();
+    assert_eq!(
+        asked,
+        prompts.iter().map(String::as_str).collect::<Vec<_>>(),
+        "a goal turn that resumed would have stored no question of its own"
+    );
+    drop(fx.dir);
 }

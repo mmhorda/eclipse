@@ -11,7 +11,7 @@
 
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::Config;
-use eclipse_core::loops::{self, Ended, Outcome, Owner, Status, Tick};
+use eclipse_core::loops::{self, Ended, Owner, Status, Tick};
 use eclipse_core::runtime::RunOptions;
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;
@@ -28,9 +28,14 @@ fn answer(text: &str) -> String {
         .to_string()
 }
 
+/// Where a probe is taken, and what it saw: the loop's root, and the `fired` counts read out of
+/// the record on disk at each `--until` check (`#2135`).
+type Probe = (Arc<Mutex<Option<std::path::PathBuf>>>, Arc<Mutex<Vec<u32>>>);
+
 /// A stub endpoint that records every request body. A body carrying a `CONDITION:` (the `--until`
-/// check) is answered with [`CONDITION_ANSWER`]; anything else with [`TICK_REPLY`].
-async fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
+/// check) is answered with [`CONDITION_ANSWER`]; anything else with [`TICK_REPLY`]. When a
+/// [`Probe`] is given, the record on disk is read the moment that check arrives.
+async fn serve(probe: Probe) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -41,6 +46,7 @@ async fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 break;
             };
             let log = Arc::clone(&log);
+            let probe = probe.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let body = loop {
@@ -64,6 +70,23 @@ async fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                     }
                 };
                 let is_check = body.contains("CONDITION:");
+                if is_check {
+                    // `#2135`: read the record from outside the run, at the instant the check is
+                    // asked. This is the moment a crash would lose the tick, so this is where the
+                    // count has to already be on disk.
+                    let fired = probe
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .and_then(|root| loops::load(&root, "s1").ok().flatten())
+                        .map(|state| state.fired);
+                    probe
+                        .1
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(fired.unwrap_or(u32::MAX));
+                }
                 log.lock().unwrap().push(body);
                 let reply = if is_check {
                     answer(CONDITION_ANSWER)
@@ -92,12 +115,22 @@ struct Fixture {
 /// An install with a session in it, and an `aux` route on the same stub so the `--until` check has
 /// somewhere to go.
 async fn fixture(aux: bool) -> Fixture {
-    let (base, seen) = serve().await;
+    fixture_with(
+        aux,
+        (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new()))),
+    )
+    .await
+}
+
+/// The same install, with a [`Probe`] pointed at its loop records.
+async fn fixture_with(aux: bool, probe: Probe) -> Fixture {
+    let (base, seen) = serve(probe.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let ws = dir.path().join("ws");
     let eclipse = home.join(".eclipse");
     std::fs::create_dir_all(&eclipse).unwrap();
+    *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(eclipse.clone());
     std::fs::create_dir_all(&ws).unwrap();
     let routes = if aux {
         format!(
@@ -642,20 +675,40 @@ async fn a_stop_that_lands_before_a_skipped_tick_is_not_written_back_by_it() {
     drop(fx.dir);
 }
 
+/// `#2135`: the record reaches disk *before* the `--until` check is asked, so a tick lost inside
+/// that check is still counted when the next process reads the file. The test used to call
+/// `state.record` and `loops::save` itself, which exercised `save` and `load` and never
+/// `loop_tick_end`; the check is now observed from outside the run, at the instant it arrives.
 #[tokio::test]
 async fn the_record_is_written_before_the_until_check_so_a_crash_still_counts_the_tick() {
-    let fx = fixture(true).await;
+    let root = Arc::new(Mutex::new(None));
+    let fired_at_check = Arc::new(Mutex::new(Vec::new()));
+    let fx = fixture_with(true, (Arc::clone(&root), Arc::clone(&fired_at_check))).await;
     let mut state = start(&fx.root, "s1", "2m go --until it is green", 0);
-    state.next_due_ms = 120_000;
-    assert!(fx
-        .agent
-        .loop_tick_begin(&fx.root, &mut state, 120_000)
-        .unwrap());
-    // The tick ran; the check has not been asked yet. What is on disk is what a reader finds.
-    state.record(120_000, Outcome::Ran);
-    loops::save(&fx.root, &state).unwrap();
+    assert_eq!(state.fired, 0, "nothing has run yet");
+
+    fx.agent
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            120_000,
+            Tick::Ran(Some(TICK_REPLY.to_string())),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fired_at_check.lock().unwrap().clone(),
+        vec![1],
+        "the check was asked before the tick was on disk, so a crash there loses the count"
+    );
+    // And the same file, read after the check, still counts the tick once.
     let reread = loops::load(&fx.root, "s1").unwrap().unwrap();
     assert_eq!(reread.fired, 1);
-    assert_eq!(reread.status, Status::Running);
+    assert_eq!(
+        reread.status,
+        Status::Ended,
+        "the check answered yes, so the loop is over: {reread:?}"
+    );
     drop(fx.dir);
 }

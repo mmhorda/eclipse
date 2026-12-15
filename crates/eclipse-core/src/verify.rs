@@ -995,6 +995,9 @@ fn serve(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
+            // `#2129`: the log was made before the shell, and every way out of this function owns
+            // its removal — nothing else ever opens this name.
+            let _ = std::fs::remove_file(&log);
             return (
                 outcome(
                     Verdict::Unverified,
@@ -1003,7 +1006,7 @@ fn serve(
                     format!("could not start a shell: {e}"),
                 ),
                 None,
-            )
+            );
         }
     };
 
@@ -1034,7 +1037,7 @@ fn serve(
         }
         // A server that died has nothing left to poll. Its output is the whole diagnosis.
         if let Ok(Some(status)) = child.try_wait() {
-            let tail = tail_of(&log);
+            let tail = tail_and_remove(&log);
             return (
                 outcome(
                     Verdict::Fail,
@@ -1053,7 +1056,7 @@ fn serve(
         }
         if Instant::now() >= deadline {
             end_group(&mut child);
-            let tail = tail_of(&log);
+            let tail = tail_and_remove(&log);
             return (
                 outcome(
                     Verdict::Fail,
@@ -1072,7 +1075,7 @@ fn serve(
         // cancelled run stops waiting for it.
         if opts.stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
             end_group(&mut child);
-            let tail = tail_of(&log);
+            let tail = tail_and_remove(&log);
             return (
                 outcome(
                     Verdict::Unverified,
@@ -1107,6 +1110,17 @@ fn answering(port: u16, path: Option<&str>) -> bool {
         Ok(n) => n >= 5 && head.starts_with(b"HTTP/"),
         Err(_) => false,
     }
+}
+
+/// The tail of a start log, and then the log itself.
+///
+/// `#2129`: the file [`fresh_temp_file`] made belongs to this run alone, and every path out of
+/// [`serve`] or [`teardown`] is its last chance to remove it — otherwise each `start` phase left an
+/// `eclipse-verify-start-*.log` in the temp directory for good.
+fn tail_and_remove(path: &Path) -> String {
+    let tail = tail_of(path);
+    let _ = std::fs::remove_file(path);
+    tail
 }
 
 /// The last [`TAIL_BYTES`] of a file, which is where a server's own explanation lives.
@@ -1199,6 +1213,8 @@ fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
             "{note} (answered after {ready_ms}ms on port {port})"
         ));
     }
+    // `#2129`: the note is the last reader this log has — the run is over either way.
+    let _ = std::fs::remove_file(&log);
 }
 
 #[cfg(unix)]
@@ -1586,6 +1602,55 @@ mod tests {
             report.verdict,
             Verdict::Unverified,
             "a start phase this build cannot run must not read as a pass"
+        );
+    }
+
+    /// `#2129`: the log a `start` phase made belongs to that run. `teardown` reads its tail into the
+    /// note and is the last thing that ever opens it — before this, every run that started a server
+    /// left an `eclipse-verify-start-*.log` in the temp directory for good.
+    #[test]
+    fn teardown_removes_the_start_log_it_read() {
+        let (log, mut sink) = fresh_temp_file("eclipse-verify-start-", ".log").unwrap();
+        std::io::Write::write_all(&mut sink, b"the start command said this\n").unwrap();
+        drop(sink);
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("true")
+            .spawn()
+            .unwrap();
+        // Reaped here, so `teardown` takes the "already exited" path and reads the log's tail.
+        let _ = child.wait();
+        let mut phases = vec![PhaseOutcome {
+            phase: Phase::Start,
+            command: Some("true".into()),
+            verdict: Verdict::Pass,
+            exit_code: None,
+            duration_ms: 1,
+            output_tail: String::new(),
+            note: Some("answered on 127.0.0.1:9".into()),
+        }];
+        teardown(
+            Server {
+                child,
+                log: log.clone(),
+                port: 9,
+                ready_ms: 1,
+            },
+            &mut phases,
+        );
+        assert!(
+            phases[0]
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("port 9"),
+            "the note was written from the tail: {:?}",
+            phases[0].note
+        );
+        assert!(
+            !log.exists(),
+            "the start log outlived the run that made it: {}",
+            log.display()
         );
     }
 

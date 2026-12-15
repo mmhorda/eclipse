@@ -457,7 +457,14 @@ impl Docs {
         // `#1764`: the sentence that says how many lines answer the query and did not fit is part of
         // the page, so its widest form is reserved before the first row is measured — appended after
         // the rows, it was the bytes that took a `max_bytes` answer over its budget.
-        let widest = format!("\n… {} more line(s) answer it; narrow the query.\n", found);
+        //
+        // `#2122`: the widest form is the one with `` raise `limit` `` in it. Reserving the short
+        // sentence and then appending the long one put a `docs search` answer 15 bytes over the cap
+        // in exactly the band where the page still fit without that clause.
+        let widest = format!(
+            "\n… {} more line(s) answer it; raise `limit` or narrow the query.\n",
+            found
+        );
         for (index, hit) in chosen.iter().enumerate() {
             // A heading is already the breadcrumb of the rows under it, so a heading that is the hit
             // does not print itself twice.
@@ -1071,6 +1078,44 @@ mod tests {
             out.len()
         );
         assert!(out.contains("smaller batches"), "the cut is named: {out}");
+    }
+
+    /// `#2122`: the "n more line(s) answer it" sentence is reserved in its **widest** form before
+    /// the rows are measured. Reserving `narrow the query.` and then appending
+    /// `raise \`limit\` or narrow the query.` put the answer up to 15 bytes over `max_bytes` in
+    /// exactly the band where the page fitted without that clause — so the band is swept, not one
+    /// budget guessed.
+    #[tokio::test]
+    async fn a_search_never_ends_over_its_byte_budget_across_the_notice_band() {
+        let files: Vec<(String, String)> = (0..12)
+            .map(|i| {
+                (
+                    format!("docs/f{i:02}.md"),
+                    format!("# Doc {i}\n\nthe needle is here in doc {i}\n"),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let dir = tree(&refs);
+        let sources = Sources {
+            install_docs: Some(dir.path().join("docs")),
+            checkout: None,
+        };
+        for max_bytes in 200..=1000 {
+            let docs = Docs::new(sources.clone(), "0.0.0-test", max_bytes);
+            let out = docs
+                .call(json!({"action": "search", "query": "needle"}))
+                .await
+                .unwrap();
+            assert!(
+                out.len() <= max_bytes,
+                "{max_bytes}-byte budget, {} bytes returned: {out}",
+                out.len()
+            );
+        }
     }
 
     /// A citation that is off by a few lines still tells the person where the words are, rather

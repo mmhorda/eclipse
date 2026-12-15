@@ -298,14 +298,28 @@ fn what_is_next_names_this_release_and_no_shipped_issue() {
 /// It stopped at `0.30.0` while the same file's header said `0.36.0`, so a reader onboarding from
 /// the table saw six releases' worth of work as "what is recent". The table is a claim about the
 /// newest release, and the newest release is the one this crate compiles as.
+///
+/// `#2133`: the claim is about the **first data row**, not about the word appearing anywhere in
+/// the section. `contains` passed while an older release sat at the top and this one was a row
+/// lower down, which is exactly the staleness the test exists to catch.
 #[test]
 fn the_recent_releases_table_starts_at_this_release() {
     let todo = read("docs/TODO.md");
     let recent = section(&todo, "Recent releases");
     let version = env!("CARGO_PKG_VERSION");
+    // The table's own lines in order: the header row, the `---` separator, then the newest entry.
+    let rows: Vec<&str> = recent
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+        .collect();
     assert!(
-        recent.contains(&format!("**{version}**")),
-        "the newest row of Recent releases is not {version}: {recent}"
+        rows.len() >= 3 && rows[1].contains("---"),
+        "Recent releases has no header, separator and row to read: {recent}"
+    );
+    let newest = rows[2];
+    assert!(
+        newest.contains(&format!("**{version}**")),
+        "the newest row of Recent releases is not {version}: {newest}"
     );
 }
 

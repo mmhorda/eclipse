@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.1] — 2026-12-15
+
+The whole-tree audit that followed 0.37.0 filed 112 findings, and every one of them is repaired
+here: the runtime guard and rail accounting, the dashboard's page script and run lifecycle, the
+Telegram gateway's card and turn paths, the config family, the tools and the skill store, the
+verification gate, the CLI/TUI surfaces and the prose that describes them. It is a bug-fix release:
+the config shape does not move, and this build ships **32**.
+
+### Audit-0370: every finding repaired (`#2049`–`#2160`)
+
+The runtime's cycle guard, rail re-check and cancellation path follow their own promises
+(`#2060`, `#2061`, `#2106`–`#2111`); the dashboard no longer repeats copied paths, retries a
+failed root list in a loop, drops a queued steer or hijacks a pane, and replay draws words before
+tool calls (`#2062`–`#2064`, `#2142`–`#2152`); the Telegram gateway keeps markdown after a
+deleted quote, stops stale cards overwriting a slot, corrects an `allowed` card when the run
+stopped waiting, and does not spend a turn on a sticker (`#2136`–`#2141`); config redacts URL
+fragments and `*-key` headers, parses interpolations in `parse_text` and inserts a new key above
+sub-table headers (`#2051`–`#2054`, `#2093`–`#2095`); tools cap responses, validate UTF-8 on paged
+reads, prove a directory inside the workspace before creating it, and show a refused `script` call
+as malformed (`#2049`, `#2118`–`#2129`); the risk walk reads quoted and attached flag values and
+redaction catches percent-encoded and next-line assignments (`#2055`–`#2059`, `#2100`, `#2105`);
+the verify gate names the held recipe, and skills, LSP, MCP, compact, sandbox, setup and the
+CLI/TUI tests follow the contracts their comments state (`#2055`, `#2090`–`#2141`, `#2153`–`#2160`).
+Every fix carries a sentence-named test where a seam exists and the prose in `docs/USER.md` and
+`docs/TECHNICAL.md` was corrected to match.
+
 ## [0.37.0] — 2026-12-15
 
 The whole-tree audit that followed 0.36.0 filed 133 findings, and every one of them is repaired
@@ -94,7 +120,7 @@ present says `done` (`#1999`); setup-record writes are locked (`#2007`); an unre
 is an error (`#2008`); worktrees pre-flight a non-directory and kill the process group at the
 deadline (`#2020`, `#2021`); the orientation skill stops claiming the filesystem is hidden
 (`#2036`); attachment docs match the store (`#2039`); hook docs state the chain order (`#2041`);
-`docs/TECHNICAL.md` names 0.36.0 and every module (`#2044`); and the recent-releases table starts at
+`docs/TECHNICAL.md` names 0.37.0 and every module (`#2044`); and the recent-releases table starts at
 this release (`#2045`).
 
 ## [0.36.0] — 2026-12-14

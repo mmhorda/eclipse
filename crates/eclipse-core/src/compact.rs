@@ -1824,22 +1824,28 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                 }
             }
             LOG_HEADING => {
+                // `#2091`: the older round's lines go *in front of* this round's. The section is
+                // "oldest first" and every trim takes from the front (`trim_oldest` drops
+                // `lines[0]`), so appending here inverted the order and made the budget pressure
+                // drop the work the user had just done while keeping last round's.
+                let mut older: Vec<Line> = Vec::new();
                 for line in body.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with(LOG_MARKER) || line.starts_with('(') {
                         continue;
                     }
                     // Re-add as a note so a merge keeps the order it had and stays deduped.
-                    let text = line.to_string();
-                    if proj.seen_lines.insert(format!("merged:{text}")) {
-                        proj.lines.push(Line {
-                            text,
+                    if proj.seen_lines.insert(format!("merged:{line}")) {
+                        older.push(Line {
+                            text: line.to_string(),
                             kind: Kind::Note,
                             keep: false,
                             pair: None,
                         });
                     }
                 }
+                older.append(&mut proj.lines);
+                proj.lines = older;
             }
             _ => {}
         }
@@ -2551,11 +2557,16 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         return text;
     }
 
-    let (_, trimmed) = trim_sections(&working, session_id, limits, budget, &working.lines, 1);
+    // `#2092`: the projection `trim_sections` returns is the one every later attempt must start
+    // from. The trimmed *text* was the only thing kept, so `tight`/`lean` re-rendered the untrimmed
+    // sections and the last-resort `elide` cut the end of a document that still carried a
+    // `judgement` block the comment below promises is given up first.
+    let (mut working, trimmed) =
+        trim_sections(&working, session_id, limits, budget, &working.lines, 1);
     if spent(&trimmed) <= budget {
         return trimmed;
     }
-    let tight = render_with(&working, session_id, limits, &working.lines, true);
+    let mut tight = render_with(&working, session_id, limits, &working.lines, true);
     if spent(&tight) <= budget {
         return tight;
     }
@@ -2564,12 +2575,13 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     // droppable sections and the verbatim block are gone, and even the tight marker did not fit.
     if has_section(&working, "judgement") {
         drop_section(&mut working, "judgement");
-        let lean = render_with(&working, session_id, limits, &working.lines, true);
-        if spent(&lean) <= budget {
-            return lean;
+        tight = render_with(&working, session_id, limits, &working.lines, true);
+        if spent(&tight) <= budget {
+            return tight;
         }
     }
-    // Last resort, and it says so by cutting on a word boundary rather than mid-token.
+    // Last resort, and it says so by cutting on a word boundary rather than mid-token. What is cut
+    // is the tight rendering of a projection the judgement block has already left.
     elide(&tight, budget)
 }
 

@@ -95,12 +95,16 @@ impl Endpoint {
         if base.is_empty() {
             return Err("`[browser] url` is empty, so no browser tool exists".to_string());
         }
+        // `#2049`: both refusals are printed — by `probe`, by `doctor`, by a bug report pasted
+        // from either — so the address they quote is the redacted one, the same rule every other
+        // sentence in this module follows.
         let url = reqwest::Url::parse(&base)
-            .map_err(|e| format!("`[browser] url` is not a URL ({base:?}): {e}"))?;
+            .map_err(|e| format!("`[browser] url` is not a URL ({:?}): {e}", shown(&base)))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!(
-                "`[browser] url` is {base:?}: a browser endpoint is reached over http(s) (its \
+                "`[browser] url` is {:?}: a browser endpoint is reached over http(s) (its \
                  debugging socket is derived from it), not `{}`",
+                shown(&base),
                 url.scheme()
             ));
         }
@@ -163,9 +167,13 @@ impl Endpoint {
                 self.timeout.as_secs()
             )
         } else {
+            // `#2049`: `HttpError`'s detail is `reqwest::Error`'s Display, which ends in
+            // `for url (<the address it was handed>)` — the raw `[browser] url`, userinfo and
+            // query token included. `shown` above is not enough while the cause repeats it.
             format!(
-                "{}: could not be reached ({e}) — is the container running and its port published?",
-                shown(&self.base)
+                "{}: could not be reached ({}) — is the container running and its port published?",
+                shown(&self.base),
+                quiet(&e.to_string())
             )
         }
     }
@@ -210,7 +218,12 @@ impl Endpoint {
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let (raw, response) = self.send(reqwest::Method::GET, path, None, None).await?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| format!("{raw}: {e}"))?;
+        // `#2049`: a body error is a `reqwest::Error` too, and it carries the address it was
+        // reading — so it is quoted through `quiet`, not verbatim.
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?;
         if !status.is_success() {
             return Err(format!(
                 "{raw} answered {status} — {}. A container that is up but not debugging answers \
@@ -236,7 +249,10 @@ impl Endpoint {
             )
             .await?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| format!("{raw}: {e}"))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
             // A container states its refusals as JSON with the sentence in `error` (camoufox
@@ -256,8 +272,14 @@ impl Endpoint {
     }
 
     /// One `GET` whose body is bytes, with the content type it arrived as.
-    async fn get_bytes(&self, path: &str) -> Result<(String, Vec<u8>), String> {
-        let (raw, response) = self.send(reqwest::Method::GET, path, None, None).await?;
+    ///
+    /// `#2121`: the body is read in chunks against `cap` instead of being buffered whole and
+    /// measured afterwards — a container answering a screenshot with a hundred megabytes had all
+    /// of it on this process's heap before `camofox::screenshot` compared it with
+    /// `MAX_PICTURE_BYTES`. A refusal is a sentence, so its body is read to a paragraph and no
+    /// further.
+    async fn get_bytes(&self, path: &str, cap: usize) -> Result<(String, Vec<u8>), String> {
+        let (raw, mut response) = self.send(reqwest::Method::GET, path, None, None).await?;
         let status = response.status();
         let kind = response
             .headers()
@@ -265,15 +287,30 @@ impl Endpoint {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let bytes = response
-            .bytes()
+        let limit = if status.is_success() { cap } else { 200 };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut over = false;
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| format!("{raw}: {e}"))?
-            .to_vec();
+            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                over = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             return Err(format!(
                 "{raw} answered {status} — {}",
                 clip(&String::from_utf8_lossy(&bytes), 200)
+            ));
+        }
+        if over {
+            return Err(format!(
+                "{raw}: the answer is larger than the {cap} bytes this call reads — ask for a \
+                 smaller viewport or read the page instead"
             ));
         }
         Ok((kind, bytes))
@@ -1454,6 +1491,35 @@ fn shown(url: &str) -> String {
     crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
 }
 
+/// A `reqwest` detail with every URL inside it redacted (`#2049`).
+///
+/// `reqwest::Error`'s `Display` ends in `for url (…)` with the address the client was handed, so a
+/// sentence that quoted one repeated the raw `[browser] url` — its userinfo and query token
+/// included — beside a redacted copy of the same address. The detail is scanned rather than
+/// trusted, because `reqwest` writes the URL's own spelling and this module cannot assume it is
+/// byte-for-byte the string it passed in.
+fn quiet(text: &str) -> String {
+    /// Where a URL ends in prose: whitespace, the punctuation a sentence wraps it in.
+    fn ends(c: char) -> bool {
+        c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | '<' | '>' | ',' | ';')
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        // The scheme is the run of URL characters before `://`; everything from there to the first
+        // character that cannot be part of a URL is one address.
+        let start = rest[..at].rfind(ends).map_or(0, |i| i + 1);
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(ends).unwrap_or(tail.len());
+        let (url, after) = tail.split_at(end);
+        out.push_str(&shown(url));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1942,6 +2008,33 @@ mod tests {
         .await
         .expect_err("nothing answers there");
         assert!(why.contains(&base), "{why}");
+    }
+
+    /// `#2049`: `[browser] url` may carry a userinfo or a query token, and `reqwest`'s own Display
+    /// repeats the address it was handed. A probe failure is read in a terminal and pasted into a
+    /// bug report, so neither copy may survive with the credential in it.
+    #[tokio::test]
+    async fn a_probe_failure_never_prints_the_credential_in_the_configured_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let why = probe(&BrowserConfig {
+            url: format!("http://user:hunter2@127.0.0.1:{port}/?token=sekrit"),
+            token: String::new(),
+            timeout_secs: 2,
+            allow_local: false,
+        })
+        .await
+        .expect_err("nothing answers there");
+        assert!(!why.contains("hunter2"), "the password was printed: {why}");
+        assert!(
+            !why.contains("sekrit"),
+            "the query token was printed: {why}"
+        );
+        assert!(
+            why.contains(&format!("127.0.0.1:{port}")),
+            "the address is still named so it can be acted on: {why}"
+        );
     }
 
     #[test]

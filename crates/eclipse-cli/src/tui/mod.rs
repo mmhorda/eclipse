@@ -48,6 +48,23 @@ const CANCELLED_RUN: &str = "cancelled";
 /// times — the section and the count come from one answer, so they cannot disagree.
 const FLARE_ROWS: usize = 10;
 
+/// `#2078`: what the loop record said, asked for on a blocking thread.
+///
+/// `loops_cli::due` opens the session's loop record, and `loop_tick_begin` queries the store to see
+/// whether a run is in flight and then writes the record. All of that ran on the thread that owns
+/// the terminal — once a second, while a turn streamed — so a contended store lock or a slow disk
+/// held keys and paints behind it. This is the answer that comes back.
+pub enum TickDue {
+    /// Nothing is due.
+    Nothing,
+    /// Due, and the record is written: this tick's run is the loop's to start.
+    Start(std::path::PathBuf, LoopState),
+    /// Due, but the store said a run is already in flight, so the record says the tick was skipped.
+    Skipped,
+    /// The record could not be read or written.
+    Failed(String),
+}
+
 /// Everything the loop can wake up for.
 pub enum UiEvent {
     Key(KeyEvent),
@@ -109,6 +126,9 @@ pub enum UiEvent {
         asked: eclipse_core::question::Asked,
         reply: tokio::sync::oneshot::Sender<eclipse_core::question::Answer>,
     },
+    /// `#2078`: the loop record's answer — read, and written when the tick was due, off the loop
+    /// thread.
+    LoopTick(TickDue),
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -558,6 +578,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // store could otherwise stack a hundred of them behind the clock; the flag clears when the
     // answer arrives, whatever it says.
     let mut flares_inflight = false;
+    // `#2078`: one loop-record read in flight at a time, for the same reason. The tick's record is
+    // read and written on a blocking thread now, so the next tick has to wait for the answer.
+    let mut tick_inflight = false;
 
     // The header is printed once, above the live region, and then scrolls away like any other
     // line: a fact about the session does not need repainting, and the readout still names the
@@ -642,37 +665,74 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // file, and a file read four times a second to answer "is it due" is a poll no
                 // loop needs. The run is submitted exactly as typed input is, so the transcript,
                 // the spinner and the approval modal take the same path they always take.
-                if app.ticks.is_multiple_of(10) && !app.running && ticking.is_none() {
+                //
+                // `#2078`: the record is read — and, when a tick is due, written — on a blocking
+                // thread. It is a file read plus a store query every second, and on the terminal
+                // thread a contended store lock stopped keys and paints while a turn streamed.
+                // `tick_inflight` is the one-at-a-time guard `flares_inflight` is, because the
+                // answer now arrives a tick later than the question.
+                if app.ticks.is_multiple_of(10)
+                    && !app.running
+                    && ticking.is_none()
+                    && !tick_inflight
+                {
                     if let (Some(id), Some(root)) = (
                         app.session.clone(),
                         app.place.as_ref().and_then(|p| p.home.clone()),
                     ) {
+                        tick_inflight = true;
                         let now = eclipse_core::session::now_ms() as i64;
-                        if let Some(mut state) = loops_cli::due(&root, &id, now) {
-                            match l.agent.loop_tick_begin(&root, &mut state, now) {
-                                Ok(true) => {
-                                    let prompt = state.prompt.clone();
-                                    let n = state.fired + 1;
-                                    app.note(
-                                        NoteKind::Info,
-                                        format!("loop tick {n} · {}", state.interval),
-                                    );
-                                    ticking = Some((root.clone(), state));
-                                    submit(&l, &mut app, &mut running, prompt, &yolo);
+                        let agent = Arc::clone(&l.agent);
+                        let tx = l.tx.clone();
+                        l.handle.spawn_blocking(move || {
+                            let answer = match loops_cli::due(&root, &id, now) {
+                                None => TickDue::Nothing,
+                                Some(mut state) => {
+                                    match agent.loop_tick_begin(&root, &mut state, now) {
+                                        Ok(true) => TickDue::Start(root, state),
+                                        Ok(false) => TickDue::Skipped,
+                                        Err(why) => TickDue::Failed(format!("{why:#}")),
+                                    }
                                 }
-                                Ok(false) => {
-                                    app.note(
-                                        NoteKind::Warn,
-                                        "loop tick skipped: a run is in flight",
-                                    );
-                                }
-                                Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
-                            }
-                        }
+                            };
+                            let _ = tx.send(UiEvent::LoopTick(answer));
+                        });
                     }
                 }
                 // Only worth a repaint when something is actually moving.
                 redraw = redraw || app.busy() || app.approval.is_some() || app.asking.is_some();
+            }
+            Ok(UiEvent::LoopTick(answer)) => {
+                // `#2078`: a tick the record was asked about off the loop thread. A run that started
+                // while that read was in flight takes this one's place, which is the same answer the
+                // record gives when the store is already busy.
+                tick_inflight = false;
+                match answer {
+                    TickDue::Nothing => {}
+                    TickDue::Start(root, state) => {
+                        if app.running || ticking.is_some() {
+                            app.note(NoteKind::Warn, "loop tick skipped: a run is in flight");
+                        } else {
+                            let prompt = state.prompt.clone();
+                            let n = state.fired + 1;
+                            app.note(
+                                NoteKind::Info,
+                                format!("loop tick {n} · {}", state.interval),
+                            );
+                            ticking = Some((root, state));
+                            submit(&l, &mut app, &mut running, prompt, &yolo);
+                        }
+                        redraw = true;
+                    }
+                    TickDue::Skipped => {
+                        app.note(NoteKind::Warn, "loop tick skipped: a run is in flight");
+                        redraw = true;
+                    }
+                    TickDue::Failed(why) => {
+                        app.note(NoteKind::Warn, why);
+                        redraw = true;
+                    }
+                }
             }
             Ok(UiEvent::Agent(e)) => {
                 // `#657`: a `plan` result is the list changing, so the panel above the prompt is
@@ -889,6 +949,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Ok(UiEvent::Paste(text)) => {
                 // `#870`: the composer is not on screen while a card, a question or a picker is up,
                 // so a paste landed in a line nobody could see. It is refused with a note instead.
+                //
+                // `#2079`: and the note needs a frame. This arm used to `continue` past the
+                // `redraw` every other arm sets, and `Tick` does not paint when nothing is busy, so
+                // the sentence explaining the refusal stayed invisible until an unrelated keystroke.
                 if app.approval.is_some()
                     || app.asking.is_some()
                     || app.picker.is_some()
@@ -898,9 +962,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         NoteKind::Info,
                         "a paste arrived while a dialog was open — nothing was inserted",
                     );
-                    continue; // the arms below set `redraw` for the frame
+                } else {
+                    app.take_paste(&text);
                 }
-                app.take_paste(&text);
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -1941,13 +2005,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             if !live {
                 // Everything else belongs to the sentence being written. Movement is swallowed
                 // rather than typed into it (`#996`), and an Alt sequence is not a letter (`#870`).
+                // `#2077`: it goes in at the cursor, the way typing does — pushed onto `input`, a
+                // letter landed at the end of a line whose cursor was in the middle of it.
                 if let KeyCode::Char(c) = key.code {
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && !c.is_control()
                     {
-                        app.input.push(c);
+                        app.insert(c);
                     }
                 }
                 return Action::None;
@@ -2039,14 +2105,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::Quit;
             }
             // Type-ahead is not dropped: every other printable key lands in the composer, so the
-            // words typed at a card are still there to send once it is answered.
+            // words typed at a card are still there to send once it is answered — at the cursor,
+            // like every other keystroke (`#2077`).
             KeyCode::Char(c)
                 if !c.is_control()
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                app.input.push(c);
+                app.insert(c);
                 return Action::None;
             }
             _ => return Action::None,
@@ -2929,6 +2996,9 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // default because it is read on a different screen.
         "/reasoning" => {
             let control = app.reasoning_control.clone();
+            // `#2103`: the address decides which off switch the dial sends, so the sentences this
+            // arm prints are built with it.
+            let endpoint = app.status.endpoint.clone();
             let dial = app.reasoning.as_ref().map(|live| live.dial.clone());
             let said = match (&dial, app.reasoning.as_mut()) {
                 (Some(dial), Some(live)) => {
@@ -2936,11 +3006,21 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     // moves (`#276`): the route's declared default included, so `/reasoning` on a
                     // fresh install answers `medium` and not `not sent`.
                     let report = |dial: &std::sync::Arc<eclipse_core::reasoning::Dial>| {
-                        eclipse_core::reasoning::report_for(dial, control.as_ref())
+                        eclipse_core::reasoning::report_for(
+                            dial,
+                            control.as_ref(),
+                            Some(endpoint.as_str()),
+                        )
                     };
                     live.apply(
                         arg,
-                        &|level| eclipse_core::reasoning::sentence(control.as_ref(), level),
+                        &|level| {
+                            eclipse_core::reasoning::sentence(
+                                control.as_ref(),
+                                level,
+                                Some(endpoint.as_str()),
+                            )
+                        },
                         &|| report(dial),
                     )
                 }
@@ -3955,6 +4035,30 @@ mod tests {
                 "{case}: the wrong surface owns the keyboard afterwards"
             );
         }
+    }
+
+    /// `#2077`: a letter typed at an approval card is type-ahead for the composer, so it goes in at
+    /// the cursor like every other keystroke. Pushed onto `input` it landed at the end of the line
+    /// while `cursor` stayed put — the next key then went in *before* the letter just typed.
+    #[test]
+    fn type_ahead_at_a_card_lands_at_the_composer_cursor() {
+        // Before the card settles, the key belongs to the sentence being written (`#855`).
+        let mut a = app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "ls".into(), tx));
+        a.input = "helo".into();
+        a.cursor = 3;
+        assert_eq!(act(&mut a, key(KeyCode::Char('l'))), Action::None);
+        assert_eq!(a.input, "hello", "the letter goes in where the cursor is");
+        assert_eq!(a.cursor, 4, "and the cursor moves with it");
+
+        // And once it has settled, where a printable key that is not an answer is type-ahead too.
+        let mut b = over(Overlay::Approval);
+        b.input = "helo".into();
+        b.cursor = 3;
+        assert_eq!(act(&mut b, key(KeyCode::Char('l'))), Action::None);
+        assert_eq!(b.input, "hello");
+        assert_eq!(b.cursor, 4);
     }
 
     /// `#1414`: a question and a list do not keep the quit keys. Both used to answer a Ctrl-C with

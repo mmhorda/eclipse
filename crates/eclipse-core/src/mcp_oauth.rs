@@ -829,6 +829,11 @@ pub async fn refresh_token(
     if let Some(secret) = &file.client_secret {
         pairs.push(("client_secret".into(), secret.clone()));
     }
+    // `#2099`: the file on disk is not a source of truth about the scheme. `discover` refused a
+    // plaintext endpoint when it was learned (RFC 8414 §2), but a hand-edited or legacy file is
+    // re-read here, on a 401, with the refresh token and the client secret in the body — so the
+    // same rule is enforced at the point the POST is about to leave.
+    require_https("`token_endpoint`", &file.token_endpoint)?;
     let body: Vec<(&str, &str)> = pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1234,5 +1239,49 @@ mod tests {
             token_state_at(&path),
             TokenState::Ready(file) if file.access_token == "AT"
         ));
+    }
+
+    /// `#2099`: the scheme is checked again at the point the POST leaves. `discover` refuses a
+    /// plaintext `token_endpoint` when it is learned (RFC 8414 §2), but a refresh re-reads the file
+    /// from disk on a 401 and puts the refresh token and the client secret in the body — so a
+    /// hand-edited or legacy file had a path around the check.
+    #[tokio::test]
+    async fn a_refresh_never_posts_secrets_to_a_plaintext_token_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ha.json");
+        write_token_file(
+            &path,
+            &TokenFile {
+                access_token: "old".into(),
+                refresh_token: Some("r-1".into()),
+                expires_at: None,
+                token_endpoint: "http://as.example/token".into(),
+                client_id: "cid".into(),
+                client_secret: Some("shhh".into()),
+                scope: None,
+                issuer: None,
+                authorized_at: None,
+                resource: String::new(),
+            },
+        )
+        .unwrap();
+
+        let why = refresh_token(&reqwest::Client::new(), &path, "old")
+            .await
+            .expect_err("a plaintext token endpoint is refused, not used");
+        assert!(why.contains("not https"), "{why}");
+        assert!(
+            why.contains("token_endpoint"),
+            "the refusal names what it refused: {why}"
+        );
+        // Nothing was spent: the credential is exactly as it was.
+        assert_eq!(
+            read_token_file(&path)
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("r-1")
+        );
     }
 }

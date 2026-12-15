@@ -28,6 +28,15 @@ use std::time::{Duration, Instant};
 /// shell waiting for a terminal cannot hold a tool call.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The most of `env`'s answer that is read, in bytes.
+///
+/// `env` prints every exported variable, and on a host with a large environment that is a few
+/// hundred kilobytes — well past any pipe buffer, which is why it is drained while the child runs.
+/// It is not unbounded, though: the writer of the largest answer is the shell's own rc file, and a
+/// read that only it can size is an allocation nobody chose (`#2097`). A megabyte is far more than
+/// the 200 KiB the widest test host prints and far less than a runaway `yes` loop would take.
+const MAX_ENV_BYTES: u64 = 1 << 20;
+
 /// The command run *inside* the login shell, so the answer does not depend on that shell's own
 /// quoting: in `fish`, `"$PATH"` is a space-joined list and `printf %s "$PATH"` would answer
 /// something no `PATH` parser accepts. `env` prints the colon-joined variable it exported.
@@ -179,10 +188,15 @@ fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
     // larger than the pipe buffer: `env` on a runner with a big environment blocks on write, never
     // exits, and the ask ends at the deadline with the answer sitting in the pipe (CI measured the
     // whole three seconds and a backgrounded command looked like it held the composer).
-    let mut pipe = child.stdout.take()?;
+    //
+    // `#2097`: bytes, not a `String`, and bounded. `env` prints whatever the person exported, and
+    // one variable that is not UTF-8 used to fail `read_to_string` and throw the whole answer away
+    // — the `PATH` in it included, so every child fell back to the service `PATH`. The cap is the
+    // other half: the only thing that can size this read is the shell's own rc file.
+    let pipe = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = pipe.read_to_string(&mut out);
+        let mut out = Vec::new();
+        let _ = pipe.take(MAX_ENV_BYTES).read_to_end(&mut out);
         out
     });
     let deadline = Instant::now() + timeout;
@@ -225,20 +239,21 @@ fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
 /// so anything they print beginning `PATH=` lands earlier in the output and shadowed the real
 /// answer. Nothing is trimmed either — a directory may legitimately hold a space. `env -0`'s
 /// NUL-separated form is read the same way, so a future change of [`QUERY`] cannot break the parse.
-fn parse_env(out: &str) -> Option<OsString> {
-    let value = if out.contains('\0') {
-        out.split('\0')
-            .filter_map(|entry| entry.strip_prefix("PATH="))
-            .next_back()?
-    } else {
-        out.lines()
-            .filter_map(|line| line.strip_prefix("PATH="))
-            .next_back()?
-    };
+///
+/// `#2097`: the answer is read as bytes, because `env` holds whatever the person exported and one
+/// variable that is not UTF-8 is not a reason to lose the `PATH` beside it. Only the value is
+/// decoded — lossily, since an `OsString` is what the caller wants and a `PATH` has no other
+/// spelling here.
+fn parse_env(out: &[u8]) -> Option<OsString> {
+    let separator = if out.contains(&0) { 0 } else { b'\n' };
+    let value = out
+        .split(|byte| *byte == separator)
+        .filter_map(|entry| entry.strip_prefix(&b"PATH="[..]))
+        .next_back()?;
     if value.is_empty() {
         return None;
     }
-    Some(OsString::from(value))
+    Some(OsString::from(String::from_utf8_lossy(value).into_owned()))
 }
 
 /// `#1109`: warn when the `PATH` a child would get omits a directory that exists and holds
@@ -558,21 +573,46 @@ mod tests {
     /// is not trimmed.
     #[test]
     fn the_last_path_line_is_the_one_the_shell_exported() {
-        let out = "PATH=/shadowed/by/rc\nEDITOR=vi\nPATH=/opt/my dir/bin:/usr/bin\n";
+        let out = b"PATH=/shadowed/by/rc\nEDITOR=vi\nPATH=/opt/my dir/bin:/usr/bin\n";
         assert_eq!(
             parse_env(out).map(|p| p.to_string_lossy().to_string()),
             Some("/opt/my dir/bin:/usr/bin".into())
         );
         // The NUL-separated form `env -0` would answer, read the same way.
         assert_eq!(
-            parse_env("PATH=/shadowed\0FOO=1\0PATH=/real/bin\0")
+            parse_env(b"PATH=/shadowed\0FOO=1\0PATH=/real/bin\0")
                 .map(|p| p.to_string_lossy().to_string()),
             Some("/real/bin".into())
         );
         assert_eq!(
-            parse_env("PATH=\n"),
+            parse_env(b"PATH=\n"),
             None,
             "an empty value is not an answer"
+        );
+    }
+
+    /// `#2097`: `env` answers bytes — whatever the person exported — and one variable that is not
+    /// UTF-8 used to fail the read and discard the whole answer, `PATH` and all, so every child
+    /// fell back to the service `PATH`. Asserted both on the parse and through a real shell.
+    #[test]
+    fn a_non_utf8_variable_does_not_discard_the_path() {
+        assert_eq!(
+            parse_env(b"JUNK=\xff\xfe\nPATH=/opt/bin:/usr/bin\n")
+                .map(|p| p.to_string_lossy().to_string()),
+            Some("/opt/bin:/usr/bin".into()),
+            "a variable beside the PATH decided the PATH"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(
+            dir.path(),
+            "printf 'JUNK=\\377\\376\\nPATH=/odd/env/bin:/usr/bin\\n'",
+        );
+        assert_eq!(
+            resolve_with(shell.as_os_str(), Duration::from_secs(3))
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string()),
+            Some("/odd/env/bin:/usr/bin".into()),
+            "a non-UTF-8 variable threw away the login PATH"
         );
     }
 

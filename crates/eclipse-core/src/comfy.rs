@@ -115,6 +115,15 @@ const LOST_AFTER_MISSES: u32 = 10;
 /// A job whose output file is older than this before the job started is somebody else's file.
 const STALE_SLACK: Duration = Duration::from_secs(10);
 
+/// Ceiling on a ComfyUI JSON or error body read into memory (`#2090`).
+///
+/// `/object_info` on a full install is megabytes — every class type and every COMBO list — so the
+/// cap is generous. What it stops is the other shape: a misconfigured endpoint or a proxy in front
+/// of one answering `/system_stats`, `/prompt`, `/history/<id>` or `/queue` with an unbounded body,
+/// which `resp.text()` allocated whole before a 400- or 2000-character snippet was taken from it.
+/// The binary lanes (`/view`, `audio.rs`) already stream under a byte ceiling of their own.
+const JSON_READ_CAP: usize = 16 * 1024 * 1024;
+
 /// One render at a time, for the whole process and every lane: two jobs on one card is how both
 /// fail. `#1851`/`#1852` share this lock; there is deliberately no per-lane one.
 static RENDER_LOCK: Mutex<()> = Mutex::const_new(());
@@ -1061,6 +1070,24 @@ impl Renderer {
         req
     }
 
+    /// A JSON or error body, read a chunk at a time under [`JSON_READ_CAP`] (`#2090`).
+    ///
+    /// `resp.text()` allocated the whole answer before the caller looked at it — for a body whose
+    /// only use is a 400-character snippet or a `prompt_id`. A read that breaks off, and a body
+    /// over the ceiling, are both `Err`: the callers that only want a snippet keep their old
+    /// `unwrap_or_default`, and `is_lost` keeps refusing to read a partial answer as "the job is
+    /// gone".
+    async fn body_text(mut resp: reqwest::Response) -> Result<String, ()> {
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| ())? {
+            if raw.len() + chunk.len() > JSON_READ_CAP {
+                return Err(());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
     /// `/system_stats`, for `setup` and `doctor`: the ComfyUI version it answers with.
     pub async fn probe(&self) -> Result<String, String> {
         let resp = self
@@ -1075,7 +1102,7 @@ impl Renderer {
                 )
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = Self::body_text(resp).await.unwrap_or_default();
         if !status.is_success() {
             return Err(format!(
                 "`{}` answered HTTP {status}: {}",
@@ -1111,7 +1138,7 @@ impl Renderer {
                 )
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = Self::body_text(resp).await.unwrap_or_default();
         if !status.is_success() {
             return Err(format!("/object_info answered HTTP {status}"));
         }
@@ -1517,7 +1544,7 @@ impl Renderer {
                 )
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = Self::body_text(resp).await.unwrap_or_default();
         if !status.is_success() {
             return Err(format!(
                 "`{}` refused the upload of `{filename}` (HTTP {status}): {}",
@@ -1597,7 +1624,7 @@ impl Renderer {
                 )
             })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = Self::body_text(resp).await.unwrap_or_default();
         if !status.is_success() {
             return Err(format!(
                 "ComfyUI refused the graph (HTTP {status}): {}",
@@ -1635,7 +1662,7 @@ impl Renderer {
             let path = format!("/history/{prompt_id}");
             match self.request(reqwest::Method::GET, &path).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = Self::body_text(resp).await.unwrap_or_default();
                     if let Ok(value) = serde_json::from_str::<Value>(&text) {
                         if let Some(entry) = value.get(prompt_id) {
                             let status = entry
@@ -1698,7 +1725,7 @@ impl Renderer {
         if !resp.status().is_success() {
             return false;
         }
-        let Ok(text) = resp.text().await else {
+        let Ok(text) = Self::body_text(resp).await else {
             return false;
         };
         !text.contains(prompt_id)
@@ -1822,7 +1849,7 @@ impl Renderer {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = Self::body_text(resp).await.unwrap_or_default();
             return Err(format!(
                 "`/view` answered HTTP {status} for `{filename}`: {}",
                 crate::tools::truncate(body.trim().to_string(), 400)
@@ -2320,6 +2347,29 @@ mod tests {
         );
         assert!(read_host_output(&dir, "", "shot.png", now, 2).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2090`: a JSON or error body is read under a byte ceiling. Before this, `resp.text()` in
+    /// `probe`, `object_info`, `upload_image`, `submit`, `wait_for`, `is_lost` and the `/view` error
+    /// path allocated whatever a misconfigured endpoint — or a proxy in front of one — answered
+    /// with, before a 400-character snippet was taken from it.
+    #[tokio::test]
+    async fn a_body_over_the_json_ceiling_is_refused_instead_of_buffered() {
+        let over = "x".repeat(JSON_READ_CAP + 1024);
+        let base = serve(vec![("/big".into(), 200, over)], 1).await;
+        let resp = reqwest::get(format!("{base}/big")).await.unwrap();
+        assert!(
+            Renderer::body_text(resp).await.is_err(),
+            "a body past the ceiling is refused rather than buffered whole"
+        );
+
+        let small = serve(vec![("/small".into(), 200, "{\"system\":{}}".into())], 1).await;
+        let resp = reqwest::get(format!("{small}/small")).await.unwrap();
+        assert_eq!(
+            Renderer::body_text(resp).await.unwrap(),
+            "{\"system\":{}}",
+            "an ordinary body still arrives whole"
+        );
     }
 
     /// One HTTP request/response over a real socket, routed by path: `(path, status, body)`.

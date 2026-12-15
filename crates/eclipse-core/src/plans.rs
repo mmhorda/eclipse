@@ -54,7 +54,7 @@ impl Status {
         }
     }
 
-    /// `[ ]`, `[▸]`, `[x]`, `[-]` — one column, so a list reads down the left edge.
+    /// `[ ]`, `[~]`, `[x]`, `[-]` — one column, so a list reads down the left edge.
     pub fn mark(self) -> &'static str {
         match self {
             Self::Pending => "[ ]",

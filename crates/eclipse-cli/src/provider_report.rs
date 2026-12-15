@@ -208,7 +208,9 @@ pub fn report(cfg: &Config) -> Report {
                 .clone()
                 .or_else(|| std::env::var("ECLIPSE_REASONING_EFFORT").ok());
             report.effort = configured.clone();
-            report.reasoning = policy.describe(configured.as_deref());
+            // `#2103`: with the route's address in hand, the sentence names the switch this
+            // endpoint actually sends — `think` on a local Ollama, `reasoning_effort` on the cloud.
+            report.reasoning = policy.describe_at(configured.as_deref(), Some(&base_url));
             // What it will do for the asks people actually type, so the clamp is visible rather
             // than inferred from the level list.
             // Every ask that lands somewhere, plus every ask the manifest renames: `xhigh → max`
@@ -224,7 +226,7 @@ pub fn report(cfg: &Config) -> Report {
                 }
             }
             for level in &asked {
-                let line = policy.describe(Some(level));
+                let line = policy.describe_at(Some(level), Some(&base_url));
                 let rest = line
                     .strip_prefix("sends ")
                     .or_else(|| line.split_once("→ sends ").map(|(_, to)| to));

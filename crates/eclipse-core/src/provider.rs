@@ -1167,9 +1167,14 @@ impl OpenAiProvider {
     }
 
     /// Read a reply body and what the server said it cost.
+    ///
+    /// `started` is when the request was made, not when the headers arrived: `TurnUsage::latency_ms`
+    /// is documented as the whole call, so the body's transfer time is part of it (#2102). Taking
+    /// the elapsed time before the read made a slowly-streamed body free, which inflated
+    /// `tokens_per_sec()` on a backend that reports no `predicted_ms`.
     async fn read_json_reply_timed(
         mut resp: reqwest::Response,
-        started_ms: u64,
+        started: std::time::Instant,
         idle: Duration,
     ) -> Result<(Message, TurnUsage)> {
         // Read the body a chunk at a time, for the same reason the stream reads a chunk at a time:
@@ -1219,7 +1224,11 @@ impl OpenAiProvider {
             })
         })?;
         let msg = parse_response(&body)?;
-        Ok((msg, TurnUsage::from_body(&body, started_ms)))
+        // Measured after the body is in hand, so the download is inside `latency_ms` (#2102).
+        Ok((
+            msg,
+            TurnUsage::from_body(&body, started.elapsed().as_millis() as u64),
+        ))
     }
 
     /// Remember what the last call cost. A poisoned lock is not worth failing a turn over:
@@ -1240,9 +1249,7 @@ impl ChatProvider for OpenAiProvider {
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;
-        let (msg, usage) =
-            Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64, self.idle)
-                .await?;
+        let (msg, usage) = Self::read_json_reply_timed(resp, started, self.idle).await?;
         self.record_usage(usage);
         Ok(msg)
     }
@@ -1263,9 +1270,7 @@ impl ChatProvider for OpenAiProvider {
             let resp = self
                 .send(&self.request_body_with(messages, tools, patch))
                 .await?;
-            let (msg, usage) =
-                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64, self.idle)
-                    .await?;
+            let (msg, usage) = Self::read_json_reply_timed(resp, started, self.idle).await?;
             return Ok((msg, Some(usage)));
         }
         self.stream_with(messages, tools, on_delta, patch).await
@@ -1372,12 +1377,7 @@ impl OpenAiProvider {
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
         if !is_sse {
             // The server ignored `stream: true` and sent an ordinary reply.
-            return Self::read_json_reply_timed(
-                resp,
-                started.elapsed().as_millis() as u64,
-                self.idle,
-            )
-            .await;
+            return Self::read_json_reply_timed(resp, started, self.idle).await;
         }
         let mut parser = SseParser::default();
         let mut acc = StreamAccumulator::default();
@@ -2542,6 +2542,56 @@ mod tests {
         h.await.unwrap();
     }
 
+    /// Headers at once, then the body one piece at a time (`#2102`): a reply whose download is
+    /// real time the call spends, unlike `serve_json_after` where the whole body lands at once.
+    async fn serve_json_body_trickled(
+        gap: Duration,
+        pieces: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_request(&mut s).await;
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"slow body"}}]}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let step = body.len().div_ceil(pieces.max(1)).max(1);
+            for piece in body.as_bytes().chunks(step) {
+                tokio::time::sleep(gap).await;
+                let _ = s.write_all(piece).await;
+            }
+        });
+        (base, h)
+    }
+
+    /// `#2102`: `latency_ms` is "wall time of the whole call", so pulling the body is inside it.
+    /// It was read before the body arrived, which made a slow non-SSE reply look faster than it
+    /// was and inflated `tokens_per_sec()` on a backend that reports no `predicted_ms`.
+    #[tokio::test]
+    async fn a_slow_body_is_inside_the_latency_of_a_non_streamed_reply() {
+        let (base, h) = serve_json_body_trickled(Duration::from_millis(120), 3).await;
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let reply = p
+            .chat(&[Message::user("x")], &[])
+            .await
+            .expect("a body that trickles in is still a whole reply");
+        assert_eq!(reply.content.as_deref(), Some("slow body"));
+        let usage = p
+            .take_usage()
+            .expect("a non-streamed call records its usage");
+        assert!(
+            usage.latency_ms >= 240,
+            "three 120 ms pieces took at least 240 ms to arrive and latency_ms said {} ms",
+            usage.latency_ms
+        );
+        h.await.unwrap();
+    }
+
     #[test]
     fn a_non_streamed_request_gets_a_generation_budget_and_a_streamed_one_the_silence_budget() {
         let mut c = cfg("http://127.0.0.1:9/v1");
@@ -3080,6 +3130,11 @@ mod tests {
             "http://my-ollama.lan:8080/v1",
             "http://gpu.ollama.internal/v1",
             "http://OLLAMA.LOCAL/v1",
+            // `#2104`: `.arpa` is the reserved tree for a home network, and the single-label
+            // `PRIVATE` array could never see it — no label from `split('.')` contains a dot.
+            "http://ollama.arpa/v1",
+            "http://gpu.ollama.corp.arpa/v1",
+            "http://ollama.home.arpa/v1",
         ] {
             assert!(
                 looks_like_ollama(url),

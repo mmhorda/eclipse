@@ -237,7 +237,9 @@ pub struct ServerSpec {
     pub command: Vec<String>,
     /// The extensions this server answers for, with or without the dot (`.rs`, `rs`).
     pub extensions: Vec<String>,
-    /// Extra environment for the child process, verbatim.
+    /// Extra environment for the child process, verbatim — set *on top of*
+    /// [`crate::childenv`]'s allowlist (`#2055`), so this names what the server needs and never
+    /// restores what Eclipse keeps to itself.
     pub env: BTreeMap<String, String>,
     /// `initializationOptions`, passed through **verbatim**: options are server-specific
     /// (`rust-analyzer` wants `cargo.features`, `clangd` wants `compileFlags`) and the client has

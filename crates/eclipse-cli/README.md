@@ -29,7 +29,7 @@ eclipse --plain                  # the line-based REPL instead
 eclipse run "hello"              # one turn, print the reply, exit ("-" reads stdin)
 eclipse -c                       # pick up the most recently used session
 eclipse --session <id>           # a specific one
-eclipse web                      # set the dashboard's sign-in (a username and a password)
+eclipse web passwd               # set the dashboard's sign-in (a username and a password)
 ```
 
 Inside the interface, `/help` lists the commands: `/model`, `/reasoning`, `/compress`,
