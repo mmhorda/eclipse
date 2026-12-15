@@ -403,9 +403,24 @@ fn bearer(b: &[u8], i: usize) -> Option<Hit> {
     if gap == after {
         return None;
     }
-    let mut end = run(b, gap, |c| {
-        is_b64url(c) || matches!(c, b'.' | b'~' | b'+' | b'/' | b'=')
-    });
+    let mut end = gap;
+    // `#2105`: a header that survived a URL encode spells the bytes of its token as well —
+    // `Bearer abc%2Bdef`, `Bearer abc%3D` — and the run stopped on the `%`, so the marker covered
+    // only the prefix in front of it and the rest of the credential went out in the clear. A `%XX`
+    // is stepped over like the byte it stands for, and one that closes a value ends the token the
+    // way the byte itself would (`#1533`'s rule, read forwards from the scheme).
+    while end < b.len() {
+        let c = b[end];
+        if is_b64url(c) || matches!(c, b'.' | b'~' | b'+' | b'/' | b'=') {
+            end += 1;
+            continue;
+        }
+        match pct_byte(b, end) {
+            Some(byte) if closes_value(byte) => break,
+            Some(_) => end += 3,
+            None => break,
+        }
+    }
     // A full stop closes a sentence far more often than it ends a token.
     while end > gap && b[end - 1] == b'.' {
         end -= 1;
@@ -432,10 +447,16 @@ fn after_authorization(b: &[u8], i: usize) -> bool {
     // The gap the scheme word followed, plus one quote and one escape on either side of the colon —
     // and a fold or a `%20`/`%09`/`%0d`/`%0a` where one of those bytes would have been (`#1786`).
     let k = between_back(b, i);
-    if !(k > 0 && matches!(b[k - 1], b':' | b'=')) {
-        return false;
-    }
-    let k = between_back(b, k - 1);
+    // `#2105`: a header that survived a URL encode spells its colon `%3A`, so the byte in front of
+    // the scheme is the escape's last digit — a letter or a digit to `between_back` — and the
+    // header was not recognised. The token then had to clear the headerless floor, so a
+    // URL-encoded header's credential went out in the clear.
+    let k = match escape_ending_at(b, k) {
+        Some((start, byte)) if matches!(byte, b':' | b'=') => start,
+        _ if k > 0 && matches!(b[k - 1], b':' | b'=') => k - 1,
+        _ => return false,
+    };
+    let k = between_back(b, k);
     const NAME: &[u8] = b"authorization";
     if k < NAME.len() {
         return false;
@@ -545,7 +566,11 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         return None;
     }
     let label = secret_name(&b[i..name_end])?;
-    let blank = |c: u8| c == b' ' || c == b'\t';
+    // `#2056`: a pretty-printed JSON or YAML dump puts the value on the line after the colon —
+    // `"api_key":\n  "…"` — and a blank that was only a space or a tab stopped there, so every
+    // secret in a multi-line dump went out in the clear. The same bytes [`between_forward`] and
+    // [`between_back`] step over, for the same reason.
+    let blank = |c: u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
     // `#415`: inside an escaped JSON string the bytes are `\"password\": \"…\"` — the backslash
     // before each quote is part of the text, so a check that only looks for the quote sees `\` and
     // gives up. Skip one escape before each quote; in plain text this is a no-op.
@@ -569,6 +594,12 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         return None;
     }
     j = quoteless(b, run(b, j, blank));
+    // `#2105`: a query value that survived a URL encode spells the space after `=` as `%20`, so
+    // the value began at the escape and read as the empty run in front of it —
+    // `?token=%20abcdef…` redacted nothing at all.
+    while pct_byte(b, j).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+        j += 3;
+    }
     // A password is a password whatever it looks like: `hunter2` and `Sup3r$ecret!` are the shapes
     // a `cat .env` actually produces, and both were missed because the value was scanned as a
     // base64url run (the `$` and `!` ended it after five characters) and then held to a twelve
@@ -611,6 +642,13 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
             // the clear under the twelve-character floor.
             if is_b64url(c) || matches!(c, b'/' | b'+' | b'=' | b'.' | b':' | b'~') {
                 end += 1;
+                continue;
+            }
+            // `#2056`: a JSON value escapes its slashes (`{"refresh_token": "1\/0abcdef…"}`), and
+            // the backslash ended the run after the first character — a slash-escaped OAuth token
+            // was left in the clear. `\/` is the `/` this run already reaches through.
+            if c == b'\\' && b.get(end + 1) == Some(&b'/') {
+                end += 2;
                 continue;
             }
             match pct_byte(b, end) {
@@ -1456,5 +1494,44 @@ mod tests {
         );
         // No gap at all is still a phrase, not a credential.
         passes("Bearer, of this letter");
+    }
+
+    /// `#2056`: the blank between a name and its value was a space or a tab, so a pretty-printed
+    /// JSON or YAML dump — the colon ending the line and the value starting the next — and a
+    /// slash-escaped OAuth token both went out in the clear.
+    #[test]
+    fn a_value_on_the_next_line_or_with_an_escaped_slash_is_still_an_assignment() {
+        fires(
+            "{\n  \"api_key\":\n    \"abcdef0123456789\"\n}",
+            "{\n  \"api_key\":\n    \"[redacted:api_key]\"\n}",
+        );
+        // YAML, folded with CRLF: the same value on the next line.
+        fires(
+            "password:\r\n  hunter2scout",
+            "password:\r\n  [redacted:password]",
+        );
+        // A JSON value escapes its slashes, and `\/` is the `/` the run reaches through.
+        fires(
+            "{\"refresh_token\": \"1\\/0abcdef01234567\"}",
+            "{\"refresh_token\": \"[redacted:token]\"}",
+        );
+    }
+
+    /// `#2105`: `bearer` and `after_authorization` read a header and a token as bytes a URL encode
+    /// had not touched. `Authorization%3A%20Bearer%20…` was not a header at all, and a token whose
+    /// own bytes were escaped (`%2B`, `%2F`, `%3D`) ended at the `%` — the marker covered a prefix
+    /// and the rest of the credential went out in the clear.
+    #[test]
+    fn a_percent_encoded_header_and_token_are_redacted_whole() {
+        fires(
+            "Authorization%3A%20Bearer%20abcdef0123456789",
+            "Authorization%3A%20Bearer%20[redacted:bearer-token]",
+        );
+        fires(
+            "Authorization: Bearer abcdef0123456789%3D%3D",
+            "Authorization: Bearer [redacted:bearer-token]",
+        );
+        // A query value that spells the space after `=` as `%20`.
+        fires("?token=%20abcdef0123456789", "?token=%20[redacted:token]");
     }
 }

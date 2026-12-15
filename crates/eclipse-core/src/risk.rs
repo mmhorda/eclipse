@@ -241,21 +241,27 @@ fn program_position(words: &[&str]) -> Option<usize> {
 /// `env -iu`, `xargs -0n` — and [`value_flag`] reads the cluster. `#1085`/`#1915`: a wrapper's
 /// flags can also come *after* its operand (`flock /tmp/l -w 5 rm …`), so the two walks repeat
 /// until neither moves.
+///
+/// `#2057`: the flag is read bare, because the shell takes a quote or a backslash off it —
+/// `nice \-n 5 rm …` and `env '-S' '…'` are `nice -n 5 rm …` and `env -S '…'` to it. Read raw,
+/// an escaped token is not a flag, the walk broke on it, and the command behind the wrapper was
+/// never classified.
 fn after_wrapper(words: &[&str], at: usize, name: &str) -> usize {
     let mut i = at + 1;
     let mut own = wrapper_operands(name);
     loop {
         while i < words.len() {
             let next = words[i];
-            if name == "env" && next.contains('=') && !next.starts_with('-') {
+            let bare = unescape(next);
+            if name == "env" && bare.contains('=') && !bare.starts_with('-') {
                 i += 1;
                 continue;
             }
-            if value_flag(name, next) {
+            if value_flag(name, &bare) {
                 i += 2;
                 continue;
             }
-            if next.starts_with('-') {
+            if bare.starts_with('-') {
                 i += 1;
                 continue;
             }
@@ -404,6 +410,13 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
 /// short flag read as a boolean — `HOME` or `1` came back as the program and the command behind it
 /// was never classified. A cluster is a run of boolean letters with at most one value-taking flag,
 /// which is the last letter when it is there at all; `-0n` is `-0 -n`, and the `n` takes the value.
+///
+/// `#2058`: that value flag can carry its value *inside* the cluster — `timeout -k5s 10 rm …` is
+/// `-k 5s 10 rm …`, `xargs -Ia rm …` is `-I a`, `env -uFOO` is `-u FOO`. Reading only the cluster's
+/// last letter saw the value's own `s`/`a`/`u` as a second value flag and consumed the following
+/// word — `10`, or the command itself — as another value. So the walk stops at the first
+/// value-taking letter: if it ends the cluster, the next word is the value; if anything follows it,
+/// that rest *is* the value and no word is taken.
 fn value_flag(wrapper: &str, token: &str) -> bool {
     let flags = value_flags(wrapper);
     if flags.contains(&token) {
@@ -415,10 +428,12 @@ fn value_flag(wrapper: &str, token: &str) -> bool {
     if cluster.is_empty() || cluster.starts_with('-') {
         return false;
     }
-    let Some(last) = cluster.chars().last() else {
-        return false;
-    };
-    flags.contains(&format!("-{last}").as_str())
+    for (at, letter) in cluster.char_indices() {
+        if flags.contains(&format!("-{letter}").as_str()) {
+            return at + letter.len_utf8() == cluster.len();
+        }
+    }
+    false
 }
 
 /// The flags whose next word is a *command line* the wrapper runs, not a value it consumes.
@@ -459,10 +474,15 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
         let mut own = wrapper_operands(&name);
         while j < words.len() {
             let token = words[j];
-            if !token.starts_with('-') {
+            // `#2057`: the shell strips a quote or a backslash from around a flag, so `flock /tmp/l
+            // '-c' 'rm -rf build'` hands `flock` the same two words as the unquoted spelling. Read
+            // raw, the quoted flag is not a flag at all: the walk counted it as the operand, then
+            // broke, and the payload it carries was never classified.
+            let bare = unescape(token);
+            if !bare.starts_with('-') {
                 // `#1914`: `env FOO=bar -S'…'` puts an assignment where the walk stopped, so the
                 // command flag behind it was never reached.
-                if name == "env" && token.contains('=') {
+                if name == "env" && bare.contains('=') {
                     j += 1;
                     continue;
                 }
@@ -473,13 +493,13 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
                 }
                 break;
             }
-            let head = match glued_payload(token, flags) {
+            let head = match glued_payload(&bare, flags) {
                 Some(glued) => Some(glued),
-                None if flags.contains(&token) => Some(""),
+                None if flags.contains(&bare.as_str()) => Some(""),
                 None => None,
             };
             let Some(head) = head else {
-                j += if value_flag(&name, token) { 2 } else { 1 };
+                j += if value_flag(&name, &bare) { 2 } else { 1 };
                 continue;
             };
             let rest = &words[j + 1..];
@@ -582,7 +602,12 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
         // A word with no leading dash is the script file (`bash script.sh`) or a wrapper's
         // value — not a flag, so this one is skipped rather than ending the search: `bash -o
         // pipefail -c '…'` used to return `None` here and leave the payload unclassified.
-        let Some(flags) = word.strip_prefix('-') else {
+        //
+        // `#2057`: the shell takes a quote or a backslash off a flag, so `bash '-c' 'rm -rf build'`
+        // and `bash \-c 'rm -rf build'` are `bash -c 'rm -rf build'` to it. Read raw, neither token
+        // starts with a dash, the search skipped it, and the payload behind it was never classified.
+        let bare = unescape(word);
+        let Some(flags) = bare.strip_prefix('-') else {
             continue;
         };
         if flags.starts_with('-') {
@@ -595,9 +620,17 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
             continue;
         }
         let mut parts: Vec<&str> = Vec::new();
-        let glued = &flags[letters.len()..];
-        if !glued.is_empty() {
-            parts.push(glued);
+        // A payload glued to the flag is taken from the word as it was written: `-c"rm -rf out"`
+        // is one word to the shell, and reading the unescaped text first would fold the quote
+        // into the letter run and lose the payload behind it.
+        if let Some(written) = word.strip_prefix('-') {
+            let end = written
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(written.len());
+            let glued = &written[end..];
+            if !glued.is_empty() {
+                parts.push(glued);
+            }
         }
         parts.extend_from_slice(&rest[i + 1..]);
         let payload = parts.join(" ");
@@ -614,19 +647,29 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
 ///
 /// Only `push` counts, and only after a `git` in the same segment, so `echo +main` and a `+` in an
 /// unrelated argument are not a reason to stop.
+///
+/// `#2059`: the segments were flattened into one word list and only the *first* `push` was read, so
+/// an earlier segment that merely mentioned the word (`echo push && git push origin +main`,
+/// `cd push; git push origin +main`) sent the `git` search into that segment, found none, and the
+/// forced refspec behind the separator went unclassified. Each segment is read on its own, the way
+/// [`programs_into`] reads them.
 fn forced_refspec(lower: &str) -> Option<&'static str> {
-    let words: Vec<&str> = lower
-        .split(|c: char| c.is_whitespace() || ";|&()<>`".contains(c))
-        .filter(|word| !word.is_empty())
-        .collect();
-    let push = words.iter().position(|word| *word == "push")?;
-    if !words[..push].contains(&"git") {
-        return None;
+    for segment in lower.split(|c: char| ";|&()<>`\n".contains(c)) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(push) = words.iter().position(|word| *word == "push") else {
+            continue;
+        };
+        if !words[..push].contains(&"git") {
+            continue;
+        }
+        if words[push + 1..]
+            .iter()
+            .any(|word| word.starts_with('+') && word.len() > 1)
+        {
+            return Some("rewrites published history");
+        }
     }
-    words[push + 1..]
-        .iter()
-        .any(|word| word.starts_with('+') && word.len() > 1)
-        .then_some("rewrites published history")
+    None
 }
 
 /// The programs whose mere presence earns a question, and the reason to show.
@@ -1062,6 +1105,71 @@ mod tests {
         }
         // ...and the same spellings over ordinary work are still not a reason to stop.
         for cmd in ["e\\nv true", "l\\s -la"] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2057`: the shell takes a quote or a backslash off a flag, so `nice \-n 5 rm …`,
+    /// `env '-S' '…'`, `flock /tmp/l '-c' '…'` and `bash '-c' '…'` hand the wrapper the same flags
+    /// as their unquoted spellings. The walks tested the raw token, so an escaped flag read as the
+    /// program and the `rm` behind the wrapper ran with no approval card.
+    #[test]
+    fn a_quoted_or_escaped_flag_does_not_hide_the_program() {
+        for cmd in [
+            "nice \\-n 5 rm -rf build",
+            "env '-S' 'rm -rf build'",
+            "flock /tmp/l '-c' 'rm -rf build'",
+            "bash '-c' 'rm -rf build'",
+            "bash \\-c 'rm -rf build'",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and the same spellings over ordinary work are still not a reason to stop.
+        for cmd in [
+            "nice \\-n 5 true",
+            "env '-S' 'echo hi'",
+            "flock /tmp/l '-c' 'cargo fmt --all'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2058`: a short flag's attached value can end in a letter that is itself a value flag —
+    /// `timeout -k5s` is `-k 5s`, `xargs -Ia` is `-I a`, `env -uFOO_u` is `-u FOO_u`. Reading only
+    /// the cluster's last letter took the following word as a second value, so the duration and
+    /// then the command were both swallowed and the `rm` ran with no approval card.
+    #[test]
+    fn a_short_flag_with_an_attached_value_does_not_swallow_the_program() {
+        for cmd in [
+            "timeout -k5s 10 rm -rf build",
+            "echo build | xargs -Ia rm -rf a",
+            "env -uFOO_u rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // A standalone value flag still takes the next word, and so does a cluster that *ends* in
+        // one — the fix is about where the value sits, not about ignoring the flag.
+        for cmd in ["timeout -k 5s 10 rm -rf build", "env -iu HOME rm -rf build"] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        for cmd in ["timeout -k5s 10 true", "env -uFOO_u true"] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2059`: a forced refspec is read per segment. Flattening the command put an earlier
+    /// segment's `push` in front of the `git` search, so the `git push origin +main` behind the
+    /// separator — `-f` spelled another way — was never classified.
+    #[test]
+    fn a_forced_refspec_behind_another_segment_that_mentions_push_still_stops() {
+        for cmd in [
+            "echo push && git push origin +main",
+            "cd push; git push origin +main",
+        ] {
+            assert_eq!(danger(cmd), Some("rewrites published history"), "{cmd}");
+        }
+        // Mentioning the words is still not doing it.
+        for cmd in ["echo push && git push origin main", "cd push; git status"] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
     }

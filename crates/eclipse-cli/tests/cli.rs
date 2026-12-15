@@ -289,7 +289,7 @@ fn run_prints_streamed_reply_incrementally() {
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let (release, released) = mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = accept_within(&listener);
         let mut req = Vec::new();
         let mut chunk = [0u8; 4096];
         // Read the whole request, not just up to the flag: a request larger than one read left
@@ -1847,18 +1847,32 @@ fn a_broken_plugin_warns_but_does_not_stop_a_run() {
     let home = tempfile::tempdir().unwrap();
     write_plugin(home.path(), "bad", "name = \"bad\"\napi = 7\n");
     write_config(home.path(), "[plugins]\nenabled = [\"bad\"]\n");
+    // A server that answers, so the assertion is about the run *reaching* the model: pointing
+    // this at a closed port made the warning the only thing the test could see, and a run that
+    // stopped after the warning would have passed it (`#2084`).
+    let (base, server) = serve_one_reply("ok");
     let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_BASE_URL", &base)
         .env("ECLIPSE_MODEL", "m")
         .output()
         .unwrap();
+    server.join().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("plugin:"), "the failure is reported: {err}");
     assert!(err.contains("api 7"), "{err}");
+    // …and the warning is a warning: the run went on and printed the model's reply.
+    assert!(
+        out.status.success(),
+        "the run stopped at the warning: {out:?}"
+    );
+    assert!(
+        stdout(&out).contains("ok"),
+        "the run never reached the model: {out:?}"
+    );
 }
 
 #[test]
@@ -3042,7 +3056,7 @@ fn setup_writes_the_audio_section_only_when_the_silent_clip_probe_answers() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = accept_within(&listener);
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
             let mut content_len: Option<usize> = None;
@@ -3865,6 +3879,28 @@ fn a_context_file_over_the_total_budget_is_dropped_and_said_so() {
     );
 }
 
+/// How many tools a plain config registers, and how many of them it offers to the model: the
+/// `tools list --json` counts with nothing configured. The `tools list` tests assert their numbers
+/// as a delta from this, so adding a built-in moves one baseline instead of breaking a hardcoded
+/// integer in every listing test (`#2086`).
+#[cfg(unix)]
+fn plain_tool_counts() -> (usize, usize) {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+    let out = run(home.path(), &["tools", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let described: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let rows = described.as_array().expect("a list of descriptors");
+    let offered = rows
+        .iter()
+        .filter(|row| row.get("advertised").and_then(|v| v.as_bool()) == Some(true))
+        .count();
+    (rows.len(), offered)
+}
+
 #[cfg(unix)]
 #[test]
 fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() {
@@ -3926,11 +3962,18 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question`, `#1190` added `view_image`, `#1620` added `diagnostics` and `#1729` added `docs`,
-    // so every count here moved by one each time.
-    // `shell` is disabled in this config and so is not in the offered set.
-    assert!(listed.contains("21 offered to the model"), "{listed}");
+    // The counts are a delta from a plain config, not a number to edit whenever a built-in is
+    // added: the plugin contributes one tool of its own, and `shell` is disabled here and so
+    // leaves the offered set — the two cancel out (`#2086`).
+    let (tools, offered) = plain_tool_counts();
+    assert!(
+        listed.contains(&format!(
+            "{} tools, {} offered to the model",
+            tools + 1,
+            offered
+        )),
+        "{listed}"
+    );
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -3988,9 +4031,16 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Twenty-one built-ins, of which one is deferred, plus the three that reach it.
+    // One built-in is deferred and the three tools that reach it are registered: the deferred one
+    // leaves the offered set and the bridge joins it, so the deltas against a plain config are +3
+    // registered and +2 offered (`#2086`).
+    let (tools, offered) = plain_tool_counts();
     assert!(
-        listed.contains("24 tools, 23 offered to the model"),
+        listed.contains(&format!(
+            "{} tools, {} offered to the model",
+            tools + 3,
+            offered + 2
+        )),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -4005,11 +4055,12 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question`, `#1190` added `view_image`, `#1620` added `diagnostics` and `#1729` added `docs`;
-    // every count here moved by one each time, and with nothing deferred there is no bridge to add
-    // three more.
-    assert!(listed.contains("21 offered to the model"), "{listed}");
+    // With nothing deferred there is no bridge to add, so the plain config's own counts — derived
+    // from the same `--json` document — appear unchanged (`#2086`).
+    assert!(
+        listed.contains(&format!("{tools} tools, {offered} offered to the model")),
+        "{listed}"
+    );
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.
@@ -5693,7 +5744,7 @@ fn serve_a_reader() -> (String, std::thread::JoinHandle<Vec<String>>) {
     let server = std::thread::spawn(move || {
         let mut bodies = Vec::new();
         for _ in 0..2 {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = accept_within(&listener);
             let mut req = Vec::new();
             let mut chunk = [0u8; 8192];
             let body = loop {
@@ -8398,6 +8449,89 @@ fn a_run_a_cron_job_and_the_gateway_refuse_bg() {
     );
 }
 
+/// The third surface the sentence names: a gateway `/v1` caller has no composer to return to
+/// either, and a regression that answered `/bg` as a question would have been invisible to a test
+/// of `run` and `cron` alone (`#2087`). The gateway is asked over HTTP, the way a caller asks it.
+#[cfg(unix)]
+#[test]
+fn the_gateway_refuses_bg_too() {
+    use std::io::BufRead;
+
+    require_gateway_binary();
+    // The token a real install has is 32 random hex characters; this one is a longer, obviously
+    // test-shaped phrase, because the same value has to be written into the config and into the
+    // request below.
+    let token = "the-suite-shared-test-token-0001";
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nmax_retries = 0\n\
+             [web]\nhost = \"127.0.0.1\"\nport = 0\nauth_token = \"{token}\"\n"
+        ),
+    );
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    let mut child = Command::new(bin)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // `port = 0` and the banner, never a `:0` bind that is dropped again: the port this process
+    // actually got is the only one no parallel test can take from it (`#329`).
+    let mut banner = String::new();
+    {
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        for _ in 0..20 {
+            let mut line = String::new();
+            if lines.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if line.contains("http://") {
+                banner = line;
+                break;
+            }
+        }
+    }
+    let addr = banner
+        .split("http://")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !addr.is_empty(),
+        "the gateway never said where it listens: {banner:?}"
+    );
+
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"/bg count the files\"}]}";
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
+    // A deadline, so a gateway that answers and then keeps the socket open fails this test instead
+    // of hanging the binary the way an untimed `accept()` used to (`#1979`).
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\
+         authorization: Bearer {token}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    assert!(
+        resp.contains("/bg") && resp.contains("the gateway"),
+        "the gateway did not refuse it in the shared sentence: {resp}"
+    );
+}
+
 /// `#226`: `/yolo on` is a mode this *process* enters, and the assertion is the tool outcome —
 /// `read_file` is under `ask`, so with no keyboard it would be declined; under `/yolo on` it runs
 /// and the model is sent its output.
@@ -9255,11 +9389,22 @@ fn mcp_add_refuses_a_duplicate_and_an_entry_that_makes_no_sense() {
 #[cfg(unix)]
 #[test]
 fn a_server_that_exits_instantly_is_a_failed_row_not_a_dead_process() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = tempfile::tempdir().unwrap();
+    // A program written here, not `/usr/bin/true`: a non-FHS host or a minimal CI image need not
+    // have that path, and what this test is about is a server that exits at once, not where
+    // `true` is installed (`#2088`).
+    let dies = home.path().join("dies");
+    std::fs::write(&dies, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&dies, std::fs::Permissions::from_mode(0o755)).unwrap();
     write_config(
         home.path(),
-        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
-         [[mcp]]\nname = \"dies\"\ncommand = \"/usr/bin/true\"\n",
+        &format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+             [[mcp]]\nname = \"dies\"\ncommand = \"{}\"\n",
+            dies.display()
+        ),
     );
     for attempt in 0..10 {
         let out = run(home.path(), &["mcp", "list"]);

@@ -1094,12 +1094,13 @@ final, so a destructive call the judge refused would be a decision you never saw
 
 **The judge is shown a page of facts, and a refusal has to rest on it.** Before a call is decided,
 every path it names is checked and the answer goes into the judge's page — `exists, 26270 bytes,
-inside the workspace`, `absent, outside every directory this run may read`. A `deny` that
-contradicts that page is turned into a question for you, and so is a `deny` that calls the call out
-of the workspace while naming no path at all: there is nothing on the page to settle it, and a
-refusal nobody can check is worse than a question. For a **program** (`execute_code`) the page names
-the program's string literals and nothing else — a comment or a call expression is not a place on
-disk, and reading them as one refused a file that existed (`#1603`).
+inside the workspace`, `absent, outside every directory this run may read`. A `write_file` page
+names the scripts directory as well as the workspace, because that is a second place the tool may
+write. A `deny` that contradicts that page is turned into a question for you, and so is a `deny`
+that calls the call out of the workspace while naming no path at all: there is nothing on the page
+to settle it, and a refusal nobody can check is worse than a question. For a **program**
+(`execute_code`) the page names the program's string literals and nothing else — a comment or a call
+expression is not a place on disk, and reading them as one refused a file that existed (`#1603`).
 
 **A refusal lasts a turn, and one card spends it.** A `deny` is remembered as an *effect* — the path
 a write tool would replace, or the same program's text arriving through another carrier — so a
@@ -1409,8 +1410,10 @@ line. `eclipse config docs` marks each variable with where it belongs.
 - A profile's `.env` (`profiles/<p>/.env`) is read after the shared one and wins on a key
   clash, so one profile can use a different key without restating the file.
 - `config show` prints which `.env` files were read and redacts every value whose key looks
-  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`, and an `authorization` header
-  in `extra_body`); a URL's userinfo and secret-named parameters go too, including a bare `?key=`.
+  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`, `*-key`, and an `authorization`
+  or `proxy-authorization` header in `extra_body`); a URL's userinfo, its secret-named parameters
+  and its `#fragment` parameters go too, including a bare `?key=`. A `[hooks.<name>]` table is
+  printed under the same rule, so a debug dump of the config hides a hook's secret as well.
   A *table* key spelled `key` is not one of them — `[generation.music] key = "E major"` is the key
   the song is in, and it prints as written. `--force` on
   `config init` replaces the config and **never** an existing `.env`.
@@ -1630,7 +1633,8 @@ turn starts on, so it follows a pin rather than a model name two lanes could bot
 **Pinning a lane: `/route`.** `/route` with no argument answers with the lane in force, its
 endpoint and model, and what depends on it (`used by: delegate`, or `pinned: every role and the
 next turn go through it`). `/route pc1` pins the session to that lane; the model chosen for the
-previous endpoint is dropped with it, because a model name is a fact about one address. It lasts
+previous endpoint is dropped with it — and `None`, going back to the first lane, drops it too —
+because a model name is a fact about one address. It lasts
 for the session and the file is not touched. `--route pc1` (`ECLIPSE_ROUTE` does the same from the
 environment) is the same pin for a run that never opens an interface.
 
@@ -2399,7 +2403,8 @@ says exactly that when it refuses a file that is not executable.
   `/`, `\` or `..` in it; an absolute path; a file that does not exist; something that is not a
   regular file; a file that is not executable; and a file that, symlinks followed, lives outside
   the scripts directory. `list` together with a name or arguments is refused too, rather than
-  guessing which was meant.
+  guessing which was meant — and the approval card for such a call shows its arguments instead of
+  promising a listing that will not happen.
 - The model is told the script names that existed when the session started. If you or the agent
   added one since, `{"list": true}` is the answer that is always current.
 
@@ -3069,8 +3074,9 @@ repeats, and `check = "off"` produces `behind: false` no matter what the cache h
 `Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one
 directory level at a time, from `GET /api/fs/list`. **Clicking a file previews it** — a picture is
 drawn, text is read up to 256 KiB, and anything else says how big it is and offers the download; a
-preview that hit the cap says so rather than ending mid-sentence. Beside every row are the verbs
-that follow: **download** and **copy path**.
+preview that hit the cap says so rather than ending mid-sentence. Beside a file's row are the verbs
+that follow: **download** and **copy path**; a directory's row carries the **✕** alone, because
+there is nothing to download or copy out of it.
 
 **Upload and remove are behind one key.** `[web] files_write = false` is the default, and with it off
 the pane draws neither control and both routes answer with a sentence naming the key. Turn it on and
@@ -4143,6 +4149,11 @@ browser_type {"selector": "#email", "text": "me@example.com", "submit": true}
   `http` and `https` both work; `https://` upgrades the socket to `wss://`, so a container behind
   your own reverse proxy with a real certificate is fine. A camoufox container has no such printed
   socket: every verb is a plain HTTP request to the address in the key.
+- **A failure sentence never prints the credential in that address.** `[browser] url` may carry a
+  userinfo (`http://user:pw@browser.internal:9222`) or a secret-named query parameter, and these
+  sentences are read in a terminal and pasted into a bug report. The address is printed with those
+  parts replaced by `<redacted>`, and the cause quoted beside it — which is the HTTP client's own
+  message, and has the URL in it — is scrubbed the same way (`#2049`).
 - **Every call opens its own connection.** Nothing is held between calls: a navigate and a read are
   two handshakes, which on a LAN is milliseconds, and in exchange there is no socket to leak and no
   lock between two runs that touch the same container. The *page* persists, because the browser keeps
@@ -4337,6 +4348,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   no image = text-to-video, `image` = the clip starts from that frame, `image` + `last_image` = the
   clip is the motion between them, `ref_image` = **reference-to-video**, which keeps a subject's
   identity instead of conditioning the motion. Two modes at once is a refusal, not a quiet pick.
+  Each frame key has to name a picture — PNG, JPEG, WebP or GIF, decided from the bytes and not
+  from the file's name — because the frames are uploaded to the renderer and kept there; a file
+  that is not a picture is refused before the first upload.
 
   Reference-to-video is a different checkpoint, not an edit of the frames: the template
   `minimax-h3-ref2v` names `[generation.video] unet_ref2v` and carries the reference picture as
@@ -4958,7 +4972,9 @@ the answer does — `🎙️ "check the gateway on PC1" (0:11)` — so a clip th
 visible in the same breath rather than only in the answer it produced; with no route the line
 says `🎙️ voice note (0:11) — not transcribed` instead of staying silent. A photo with no caption is a turn — the
 attachment *is* the message — and a picture past 10 MB is refused as a picture with a line
-saying so, because the model's window is the binding limit.
+saying so, because the model's window is the binding limit. A message with neither words nor a
+picture or file — a sticker, a pin notice, somebody joining or leaving the group — is not a turn:
+nothing was asked, so nothing is answered.
 
 **Files it hands back.** A reply that writes `MEDIA:/absolute/path` on a line of its own
 hands that file to the chat, as what it is rather than as a download: a picture goes as a
@@ -5004,8 +5020,10 @@ as the whole answer to the person deciding under it.
 
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
-the same words are sent plain rather than lost. A button pressed on a card that is no longer
-live is acknowledged in the client instead of spinning.
+the same words are sent plain rather than lost. The refusals are read, not guessed at: a quote
+whose message was deleted is dropped first, so a message somebody removed costs the quote and
+not the formatting. A button pressed on a card that is no longer live is acknowledged in the
+client instead of spinning.
 
 **The single-lead rule.** Bots whose `token_env` resolves to the same Telegram token share one lane
 (one poller and one `getUpdates` offset). The single-lead rule belongs to the **lane**:
@@ -5654,10 +5672,10 @@ Hand-written scanning, no regular-expression engine, tuned for few false alarms:
 | `xoxb-` `xoxp-` `xoxa-` `xoxr-` `xoxs-` + 10 or more | `[redacted:slack-token]` |
 | `AIza` + 35 of `A-Za-z0-9_-` | `[redacted:google-key]` |
 | a whole `-----BEGIN … PRIVATE KEY-----` to `-----END … PRIVATE KEY-----` block | `[redacted:private-key]` |
-| `Bearer <token>` (the word stays; the gap before the token may be folded or a `%20`/`%09` escape) | `[redacted:bearer-token]` |
+| `Bearer <token>` (the word stays; the gap before the token may be folded or a `%20`/`%09` escape, the header's colon may be `%3A`, and a `%XX` inside the token is the byte it stands for) | `[redacted:bearer-token]` |
 | a JWT: `eyJ…` `.` `…` `.` `…` in base64url | `[redacted:jwt]` |
 | `scheme://user:pass@host` (the user stays) | `[redacted:password]` |
-| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=.~:-` | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
+| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=.~:-` (a `%XX` counts as its byte, a JSON `\/` as `/`, and the value may follow the `:` on the next line) | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
 
 A name matches when it *ends* with one of those words, so `API_TOKEN=…` and `DB_PASSWORD=…` are
 caught; `SECRET_KEY` is not on the list. A value that is `${…}`, `$(…)`, a path, or shorter than 12

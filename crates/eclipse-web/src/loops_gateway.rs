@@ -356,6 +356,9 @@ async fn record_ended_once(root: PathBuf, state: State, why: String) {
 /// what counts towards `MAX_CONSECUTIVE_FAILURES` and ends a loop after
 /// three in a row. A loop whose session has no agent will not acquire one by being asked again every
 /// five seconds, so ending it is the truthful destination as well as the cheap one.
+///
+/// `#2150`: a `Schedule::Once` is ended here rather than failed, because there is no next moment to
+/// arm it for — see the branch below.
 async fn record_unrun(root: PathBuf, state: State, now: i64, why: String) {
     // `#1390`: read the record again at the write, not at the sweep. The copy this tick was spawned
     // with was read before the turn was set up, and a `/loop stop` typed since is the later word —
@@ -372,7 +375,16 @@ async fn record_unrun(root: PathBuf, state: State, now: i64, why: String) {
             Some(stored) => stored,
             None => state,
         };
-        state.record(now, loops::Outcome::Failed(why));
+        // `#2150`: a one-shot has no next moment to be armed for. Recorded as `Failed` it stayed
+        // `Running` with `next_due_ms` at the `Once` instant — already in the past — so the sweep
+        // re-fired the same prompt every five seconds until three failures ended it. A tick that
+        // could not start is the loop's last moment, not a retry of it.
+        if state.is_once() {
+            state.end(loops::Ended::Once);
+            state.note = Some(why);
+        } else {
+            state.record(now, loops::Outcome::Failed(why));
+        }
         // The write is a file, so it goes to the blocking pool like every other record in this
         // module — this whole closure is that pool.
         loops::save(&root, &state)
@@ -608,6 +620,60 @@ mod tests {
             stored.next_due_ms > now,
             "the record was not re-armed, so the next sweep fires it again: {} <= {now}",
             stored.next_due_ms
+        );
+    }
+
+    /// `#2150`: a one-shot whose tick cannot start has no next moment to be armed for.
+    /// `Outcome::Failed` put `next_due_ms` back at the `Once` instant — already in the past — so the
+    /// sweep re-fired the same prompt every five seconds until three failures ended it.
+    #[tokio::test]
+    async fn a_once_loop_whose_tick_cannot_start_is_ended_rather_than_re_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = SessionStore::new(root.join("sessions"));
+        // No agent at all: the tick cannot start, which is the arm under test.
+        let st: Shared = Arc::new(AppState::new(
+            None,
+            store.clone(),
+            "stub-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        ));
+        store.begin_bot("bot-conv-3", "ghost").unwrap();
+        let now = eclipse_core::session::now_ms() as i64;
+        let spec = loops::Spec {
+            prompt: "the one thing".into(),
+            schedule: Schedule::Once { at_ms: now - 1_000 },
+            times: None,
+            until: None,
+        };
+        let mut state = State::start("bot-conv-3", spec, Owner::Gateway, now - 2_000);
+        state.next_due_ms = now - 1_000;
+        loops::save(&root, &state).unwrap();
+
+        tick(Arc::clone(&st), root.clone(), state, now).await;
+
+        let stored = loops::load(&root, "bot-conv-3")
+            .expect("the record")
+            .expect("it is still there");
+        assert_eq!(
+            stored.status,
+            Status::Ended,
+            "a one-shot whose tick could not start was left running: {stored:?}"
+        );
+        assert_eq!(stored.ended, Some(loops::Ended::Once), "{stored:?}");
+        assert!(
+            !stored.due(now + 60_000),
+            "and the sweep does not fire it again: {stored:?}"
+        );
+        assert!(
+            stored
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("could not start"),
+            "the reason travels with the record: {stored:?}"
         );
     }
 

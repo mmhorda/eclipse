@@ -59,12 +59,12 @@ pub(crate) fn shown(s: &config::Setting) -> String {
 /// which is the rule `config set` follows because the two share `parse_value`.
 ///
 /// Nothing is written until the edited text has *loaded*. `set_in_text` proves the text it produces
-/// with `parse_text`, which runs every check the loader runs (`#2040`) — but it cannot apply the
-/// environment, interpolate `${VAR}` or merge the profile's overlay, so the proof that matters is
-/// the loader's own, from a copy. Without it an edit the next start would refuse was saved over the
-/// file that worked, and the refusal arrived as "written, but the file no longer loads" with the
-/// working config already gone (`#596`, `#540`). The guard that cannot go stale is the loader
-/// itself.
+/// with `parse_text`, which interpolates `${VAR}` and runs every check the loader runs (`#2040`,
+/// `#2054`) — but it cannot apply the `ECLIPSE_*` overrides or merge the profile's overlay, so the
+/// proof that matters is the loader's own, from a copy. Without it an edit the next start would
+/// refuse was saved over the file that worked, and the refusal arrived as "written, but the file no
+/// longer loads" with the working config already gone (`#596`, `#540`). The guard that cannot go
+/// stale is the loader itself.
 pub fn set_one(
     path: &Path,
     profile: Option<&str>,

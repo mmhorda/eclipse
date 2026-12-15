@@ -2154,9 +2154,12 @@ impl Agent {
                     format!("no route `{name}`; configured: {}", known.join(", "))
                 }));
             }
-            if let Ok(mut slot) = self.model_override.lock() {
-                *slot = None;
-            }
+        }
+        // `#2060`: the model chosen for the previous route goes with it either way. The doc above
+        // promises `None` clears it too, and a name that outlived its route is a request for a
+        // model the endpoint that answers next may not serve.
+        if let Ok(mut slot) = self.model_override.lock() {
+            *slot = None;
         }
         if let Ok(mut slot) = self.route_override.lock() {
             *slot = name.map(str::to_string);
@@ -3078,17 +3081,33 @@ impl Agent {
             // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
             // a plugin, so a result that skipped this match reached the store and the event
             // stream verbatim. A `Stop` stops the run before anything is committed.
-            let output = match self
-                .hooks
-                .outcome(
+            //
+            // `#2110`: raced against the flag, because this path also holds both session locks.
+            // The call has *run*, so its row is spent before the run returns: left behind, the
+            // next resume would run it a second time. The sentence stands in for the output
+            // because the hook that would have redacted it never answered.
+            let action = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let msg = Message::tool_result(
+                        &call.id,
+                        "the call ran, but the run was cancelled before its result was read",
+                    );
+                    self.store.append(id, &msg)?;
+                    self.store
+                        .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    self.store.clear_call(id, &call.id)?;
+                    return Err(Error::Cancelled);
+                }
+                action = self.hooks.outcome(
                     id,
                     &name,
                     &outcome.output,
                     outcome.is_error,
                     outcome.malformed,
-                )
-                .await
-            {
+                ) => action,
+            };
+            let output = match action {
                 crate::hooks::OutcomeAction::Proceed => outcome.output,
                 crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
                 crate::hooks::OutcomeAction::Stop(reason) => {
@@ -3180,7 +3199,10 @@ impl Agent {
         sent: usize,
     ) -> Option<crate::context::Windows> {
         let rail = self.context_budget();
-        if rail == 0 || sent <= rail || !windows.drops_anything() {
+        // `#2061`: a plan that dropped nothing is exactly the case a late addition can break —
+        // the history fitted when it was measured, and the note or a hook's documents are what
+        // took the request over. The comparison below is what says there is nothing left to give.
+        if rail == 0 || sent <= rail {
             return None;
         }
         let tighter = crate::context::plan_windows(
@@ -4627,10 +4649,20 @@ impl Agent {
         //   a cycle by that test and must not be called one — an honest wait looks exactly like
         //   it. What is wrong there is the rate: one command asked over and over in one turn.
         let mut cycle_history: Vec<(String, String, u64)> = Vec::new();
-        // One note per run, not one per lap: the stop follows a few laps later, and a transcript
-        // that repeats the same sentence every lap is its own kind of noise.
+        // `#2111`: the cap follows the configured threshold. A period-4 cycle needs four entries
+        // per lap and the stop is `2 * max_identical_tool_calls` laps, so a fixed 64 made the stop
+        // unreachable for any threshold past 8 — the history was shorter than the laps it counts.
+        let cycle_cap = cycle_capacity(self.max_identical_calls);
+        // One note per cycle per write epoch, not one per run: the stop follows a few laps later,
+        // and a transcript that repeats the same sentence every lap is its own kind of noise.
+        //
+        // `#2106`: keyed by the cycle's own calls and the epoch, like `poll_warned`. A single
+        // flag let the first frozen cycle suppress the warning for a *different* one, or for the
+        // same one after a write moved the world — and `cycle_stop` then ended that run
+        // "after a warning" that had never been sent for it.
         let mut cycle_warning: Option<Message> = None;
-        let mut cycle_warned = false;
+        let mut cycle_warned: std::collections::HashSet<(Vec<(String, String)>, u64)> =
+            std::collections::HashSet::new();
         let mut cycle_stop: Option<(usize, usize, String)> = None;
         // How many times each call has been asked since the last write, and the ones already told
         // `#1745`: the count is reset by a successful write — a model editing and re-running
@@ -4798,10 +4830,11 @@ impl Agent {
             // error the loop cannot use. The request is measured here, after the last edit to it,
             // and the overrun is charged to the history: the note and the documents are paid for
             // out of older turns rather than out of the model's window.
-            let sent: usize = messages
-                .iter()
-                .map(crate::context::estimate_message_tokens)
-                .sum();
+            //
+            // `#2107`: the measurement includes the tool specs, because they ride in this request
+            // too. Charged to `plan_windows` and left out here, an overrun smaller than one spec
+            // block read as fitting and nothing was re-trimmed.
+            let sent = request_tokens(&messages, spec_tokens);
             if let Some(tighter) =
                 self.retrim_for_overflow(&system, &history, windows, spec_tokens, sent)
             {
@@ -5030,11 +5063,20 @@ impl Agent {
                 context_tokens,
                 budget_tokens: self.context_budget(),
             });
-            match self
-                .hooks
-                .model_turn_finished(session_id, turn + 1, &reply)
-                .await
-            {
+            let action = tokio::select! {
+                biased;
+                // `#2110`: the hook is outside code and the run holds both session locks here, so
+                // a stop has to reach it. Awaited inline, a hook that never returned kept the
+                // session locked until it did.
+                _ = cancel.cancelled() => {
+                    *turns = turn + 1;
+                    return Err(Error::Cancelled);
+                }
+                action = self
+                    .hooks
+                    .model_turn_finished(session_id, turn + 1, &reply) => action,
+            };
+            match action {
                 crate::hooks::TurnAction::Proceed => {
                     if let Err(e) = self.store.set_last_cost(session_id, &cost) {
                         tracing::debug!(error = %e, "a turn's cost was not recorded");
@@ -5095,6 +5137,11 @@ impl Agent {
                         });
                         *turns = turn + 1;
                         return Err(Error::Unparsed { error, reply: text });
+                    } else {
+                        // `#2109`: the retry validated, so the miss it answered is spent. Held
+                        // over, it outranked a gate sentence further down and turned a run that
+                        // failed its recipe into a parse error about a reply nothing rejects now.
+                        schema_miss = None;
                     }
                 }
                 // `#1229` part B: a run that wrote into a workspace with a recipe is not
@@ -5231,6 +5278,10 @@ impl Agent {
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
+            // `#2108`: the names this turn's `active_tools` allow-list withheld. Their schemas are
+            // already absent from the request, so a call naming one — the model guessing, or a
+            // repair moving it there — must not run either.
+            let mut withheld: std::collections::HashSet<String> = std::collections::HashSet::new();
             // Which files this run wrote is recorded below, once each call has actually run: the
             // argument is what the model asked for, not what the tool did with it (`#1272`).
             for call in &mut calls {
@@ -5238,11 +5289,19 @@ impl Agent {
                     *turns = turn + 1;
                     return Err(Error::Cancelled);
                 }
-                match self
-                    .hooks
-                    .dispatch(session_id, &call.function.name, &call.function.arguments)
-                    .await
-                {
+                let dispatched = tokio::select! {
+                    biased;
+                    // `#2110`: a hook is outside code, and a stop has to reach the run through it.
+                    // Awaited inline, a slow hook held both session locks until it returned.
+                    _ = cancel.cancelled() => {
+                        *turns = turn + 1;
+                        return Err(Error::Cancelled);
+                    }
+                    dispatched = self
+                        .hooks
+                        .dispatch(session_id, &call.function.name, &call.function.arguments) => dispatched,
+                };
+                match dispatched {
                     Ok(Some(repair)) => {
                         // The hook rewrote the call to something the tool can actually use;
                         // the event below reports what actually runs.
@@ -5254,6 +5313,14 @@ impl Agent {
                         *turns = turn + 1;
                         return Err(Error::Stopped(reason));
                     }
+                }
+                // Checked after the repair, not before: it is the call that would run that the
+                // turn's allow-list has to cover.
+                let withheld_by_turn = patch.active_tools.as_ref().is_some_and(|names| {
+                    !names.iter().any(|offered| offered == &call.function.name)
+                });
+                if withheld_by_turn {
+                    withheld.insert(call.id.clone());
                 }
                 on_event(AgentEvent::ToolCall {
                     call_id: call.id.clone(),
@@ -5276,6 +5343,7 @@ impl Agent {
             let pending = futures_util::future::join_all(calls.iter().map(|call| {
                 let gate = Arc::clone(&gate);
                 let serial = &serial;
+                let withheld = &withheld;
                 let trace_content = self.trace_content;
                 async move {
                     // The semaphore is never closed, so this cannot fail; if it somehow did,
@@ -5288,6 +5356,14 @@ impl Agent {
                     let name = call.function.name.clone();
                     let args = call.function.arguments.clone();
                     let id = call.id.clone();
+                    // `#2108`: the turn's allow-list withheld this tool's schema, so the call is
+                    // refused here rather than dispatched. Nothing runs, and the model reads why.
+                    if withheld.contains(&id) {
+                        return crate::tools::ToolOutcome::unusable(format!(
+                            "`{name}` was not offered to you this turn, so it did not run. Use one \
+                             of the tools you were given, or answer with what you have."
+                        ));
+                    }
                     let span = tracing::info_span!(
                         "execute_tool",
                         "gen_ai.tool.name" = %name,
@@ -5400,17 +5476,25 @@ impl Agent {
                 // A hook may rewrite what the model will read. Redaction and repair are the
                 // same mechanism, and the original is gone: a hook that wants both has to
                 // include what it wants to keep.
-                let output = match self
-                    .hooks
-                    .outcome(
+                //
+                // `#2110`: raced against the flag like every other hold in this loop. The batch
+                // has already run, so a stop here commits nothing and the next resume answers the
+                // dangling calls instead of replaying half a turn.
+                let action = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        *turns = turn + 1;
+                        return Err(Error::Cancelled);
+                    }
+                    action = self.hooks.outcome(
                         session_id,
                         name,
                         &outcome.output,
                         outcome.is_error,
                         outcome.malformed,
-                    )
-                    .await
-                {
+                    ) => action,
+                };
+                let output = match action {
                     crate::hooks::OutcomeAction::Proceed => outcome.output,
                     crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
                     crate::hooks::OutcomeAction::Stop(reason) => {
@@ -5503,7 +5587,7 @@ impl Agent {
                 // stopped the poll loop at its sixth lap instead of its 154th call.
                 if !outcome.malformed {
                     cycle_history.push((key.0.clone(), key.1.clone(), result_fingerprint));
-                    let excess = cycle_history.len().saturating_sub(CYCLE_HISTORY);
+                    let excess = cycle_history.len().saturating_sub(cycle_cap);
                     if excess > 0 {
                         cycle_history.drain(..excess);
                     }
@@ -5527,16 +5611,28 @@ impl Agent {
                             .max(warn_at.saturating_add(1));
                         if laps >= stop_at {
                             cycle_stop = Some((period, laps, name.clone()));
-                        } else if laps >= warn_at && !cycle_warned {
-                            cycle_warned = true;
-                            cycle_warning = Some(Message::user(format!(
-                                "You have now run the same {period} calls {laps} times over, and \
-                                 every lap returned exactly what the lap before it returned. That \
-                                 is a loop, not work: another lap cannot tell you anything the \
-                                 last one did not. Change the approach — a different argument, a \
-                                 different tool — or, if this is the answer you have, use it and \
-                                 answer."
-                            )));
+                        } else if laps >= warn_at {
+                            // The cycle as the detector sees it: its last `period` calls. Two
+                            // different cycles of the same period are two different loops, and
+                            // each earns its own sentence once per epoch.
+                            let start = cycle_history.len().saturating_sub(period);
+                            let mut lap: Vec<(String, String)> = cycle_history[start..]
+                                .iter()
+                                .map(|(call, arguments, _)| (call.clone(), arguments.clone()))
+                                .collect();
+                            // Sorted, so the same lap seen from either end is one key: a rotation
+                            // would otherwise warn again on every other call of a period-2 loop.
+                            lap.sort();
+                            if cycle_warned.insert((lap, write_epoch)) {
+                                cycle_warning = Some(Message::user(format!(
+                                    "You have now run the same {period} calls {laps} times over, and \
+                                     every lap returned exactly what the lap before it returned. That \
+                                     is a loop, not work: another lap cannot tell you anything the \
+                                     last one did not. Change the approach — a different argument, a \
+                                     different tool — or, if this is the answer you have, use it and \
+                                     answer."
+                                )));
+                            }
                         }
                     }
                     // `#1745`, second shape: one command asked over and over while its answer
@@ -5633,6 +5729,19 @@ impl Agent {
         }
         Err(Error::MaxIterations(budget))
     }
+}
+
+/// `#2107`: what a request costs against the rail — the assembled messages and the tool specs
+/// that ride in the same body.
+///
+/// `plan_windows` is charged for the specs; the re-check after the note and a hook's documents
+/// used to measure the messages alone, so an overrun smaller than one spec block read as fitting.
+fn request_tokens(messages: &[Message], spec_tokens: usize) -> usize {
+    messages
+        .iter()
+        .map(crate::context::estimate_message_tokens)
+        .sum::<usize>()
+        .saturating_add(spec_tokens)
 }
 
 /// `#2004`: a hook's patch, applied to a request.
@@ -5734,9 +5843,18 @@ fn call_identity(name: &str, arguments: &str) -> (String, String) {
 /// that the call history gets too long to be worth the false positives.
 const CYCLE_MAX_PERIOD: usize = 4;
 
-/// Enough room for [`CYCLE_MAX_PERIOD`] laps at the stop threshold `max_identical_tool_calls`
-/// allows, plus slack, so a detector at the edge still counts the laps it can see.
+/// The floor for the cycle detector's history: [`CYCLE_MAX_PERIOD`] laps at the *default* stop
+/// threshold, plus slack.
+///
+/// `drive` sizes the real cap from the run's own `max_identical_tool_calls` (`#2111`): a period-4
+/// cycle at a threshold of 9 needs 72 entries, and a fixed 64 made `cycle_stop` unreachable.
 const CYCLE_HISTORY: usize = 64;
+
+/// `#2111`: how many observations the cycle detector may keep — [`CYCLE_MAX_PERIOD`] laps of the
+/// stop threshold, and [`CYCLE_HISTORY`] when that is smaller.
+fn cycle_capacity(max_identical_calls: usize) -> usize {
+    CYCLE_HISTORY.max(CYCLE_MAX_PERIOD.saturating_mul(max_identical_calls.saturating_mul(2)))
+}
 
 /// `#1745`: one call asked this many times over in one turn earns a sentence, and eight times the
 /// same over ends the turn. Both are multiples of `max_identical_tool_calls` rather than keys of
@@ -7189,6 +7307,119 @@ mod tests {
         );
     }
 
+    /// `#2108`: a tool held out of a turn by `active_tools` is absent from the request, so a call
+    /// naming it has to be refused too. The allow-list narrowed the schemas and nothing else: the
+    /// model could name a withheld tool — or a repair could move a call into one — and `drive`
+    /// ran it under a turn that had never offered it.
+    #[tokio::test]
+    async fn a_tool_withheld_for_the_turn_does_not_run() {
+        struct OnlyReading;
+        #[async_trait]
+        impl crate::hooks::LoopHook for OnlyReading {
+            async fn on_completion_call(
+                &self,
+                _ev: crate::hooks::CallEvent<'_>,
+            ) -> crate::hooks::CallAction {
+                crate::hooks::CallAction::Patch(crate::hooks::RequestPatch {
+                    active_tools: Some(vec!["read_file".into()]),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("shell-ran.txt");
+        let command = serde_json::json!({ "command": format!("touch {}", marker.display()) });
+        let p = Scripted::new(vec![
+            tool_call("c1", "shell", &command.to_string()),
+            Message::assistant("done"),
+        ]);
+        let a = agent_cfg(
+            p,
+            dir.path(),
+            4,
+            ToolsConfig {
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(OnlyReading)]));
+        let r = a.run(None, "clean up", &DenyAll, &|_| {}).await.unwrap();
+        assert!(!marker.exists(), "the withheld tool ran anyway");
+        let saved = a.store().load(&r.session_id).unwrap();
+        assert!(
+            saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("`shell` was not offered to you this turn"))),
+            "the model has to read why it did not run: {saved:#?}"
+        );
+    }
+
+    /// `#2110`: a hook runs with both session locks held — the in-process mutex and the
+    /// cross-process `flock` — so a stop has to reach the run through it. Awaited inline, a slow
+    /// `dispatch` kept the run, and the session, blocked until the hook returned, whatever the
+    /// person had pressed.
+    #[tokio::test]
+    async fn a_stop_reaches_the_run_while_a_hook_is_running() {
+        struct SlowDispatch;
+        #[async_trait]
+        impl crate::hooks::LoopHook for SlowDispatch {
+            async fn on_dispatch(
+                &self,
+                _ev: crate::hooks::Dispatch<'_>,
+            ) -> crate::hooks::DispatchAction {
+                // Long enough that the test can only pass by the stop, never by the hook ending.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                crate::hooks::DispatchAction::Proceed
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("ran.txt");
+        let command = serde_json::json!({ "command": format!("touch {}", marker.display()) });
+        let p = Scripted::new(vec![
+            tool_call("c1", "shell", &command.to_string()),
+            Message::assistant("done"),
+        ]);
+        let a = agent_cfg(
+            p,
+            dir.path(),
+            4,
+            ToolsConfig {
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(SlowDispatch)]));
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = a
+            .run_cancellable(None, "clean up", &DenyAll, &|_| {}, &cancel)
+            .await;
+        let took = started.elapsed();
+        match outcome {
+            Err(Error::Cancelled) => {}
+            Err(other) => panic!("the stop is the answer, not the hook: {other:?}"),
+            Ok(_) => panic!("the run finished while the hook was still running"),
+        }
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "the stop waited out the hook: {took:?}"
+        );
+        assert!(!marker.exists(), "the call the hook was gating ran anyway");
+    }
+
     // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------
 
     const FAKE_KEY: &str = "sk-ant-api03-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
@@ -8110,6 +8341,104 @@ mod tests {
         );
     }
 
+    /// `#2106`: the cycle warning belongs to one cycle, not to the run. A single flag let the
+    /// first frozen pair keep the sentence from ever being sent for the *next* one, and
+    /// `cycle_stop` then ended that run "after a warning" that had never been written.
+    #[tokio::test]
+    async fn a_second_frozen_cycle_earns_its_own_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for (name, body) in [
+            ("a.txt", "A"),
+            ("b.txt", "B"),
+            ("c.txt", "C"),
+            ("d.txt", "D"),
+        ] {
+            std::fs::write(ws.join(name), body).unwrap();
+        }
+        let mut script = Vec::new();
+        let mut read = |n: usize, path: &str| {
+            let mut reply = Message::assistant("looking");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path":"{path}"}}"#),
+                },
+            }];
+            script.push(reply);
+        };
+        // A,B twice — that is the first warning — then the model settles on a different pair. The
+        // second cycle has to earn a sentence of its own before its fourth lap ends the run.
+        for n in 0..4 {
+            read(n, if n % 2 == 0 { "a.txt" } else { "b.txt" });
+        }
+        for n in 4..12 {
+            read(n, if n % 2 == 0 { "c.txt" } else { "d.txt" });
+        }
+        let p = Scripted::new(script);
+        let a = agent(p, dir.path(), 40).with_max_identical_calls(2);
+        let err = a
+            .run(None, "watch it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(reason.contains("laps of the same 2 tool calls"), "{reason}");
+                assert!(reason.contains("after a warning"), "{reason}");
+            }
+            other => panic!("expected the cycle guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("run the same 2 calls"))
+                })
+                .count(),
+            2,
+            "one sentence per cycle: {saved:#?}"
+        );
+    }
+
+    /// `#2111`: the detector's history has to hold the laps the stop threshold asks for. A fixed
+    /// 64 could not see a period-4 cycle at `max_identical_tool_calls >= 9` — 4 × 18 entries — so
+    /// `cycle_stop` was unreachable however long the model looped.
+    #[test]
+    fn the_cycle_history_holds_the_laps_the_stop_threshold_asks_for() {
+        assert_eq!(
+            cycle_capacity(3),
+            CYCLE_HISTORY,
+            "the default keeps its floor"
+        );
+        let laps = 2 * 9;
+        let history: Vec<(String, String, u64)> = (0..laps * CYCLE_MAX_PERIOD)
+            .map(|n| {
+                let call = n % CYCLE_MAX_PERIOD;
+                (format!("tool{call}"), format!("{{\"n\":{call}}}"), 7)
+            })
+            .collect();
+        assert_eq!(history.len(), cycle_capacity(9), "nine laps of four calls");
+        assert_eq!(
+            trailing_cycle(&history),
+            Some((CYCLE_MAX_PERIOD, laps)),
+            "the stop the threshold asks for is visible in the history the cap allows"
+        );
+    }
+
     #[tokio::test]
     async fn plain_reply_is_persisted() {
         let dir = tempfile::tempdir().unwrap();
@@ -8682,6 +9011,96 @@ mod tests {
                 .retrim_for_overflow(&system, &history, first, 0, with_documents)
                 .is_none(),
             "no rail, so there is nothing to fit into"
+        );
+    }
+
+    /// `#2061`: a plan that dropped nothing is not proof the request fits — the handoff note, a
+    /// hook's `documents` and the describe pass all land after it, and they are exactly what can
+    /// push a previously fitting history over the rail. The re-plan has to happen anyway; that
+    /// nothing more can be dropped is what the comparison after it says.
+    #[test]
+    fn a_request_over_the_rail_is_planned_again_even_when_the_first_plan_dropped_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(Vec::new()), dir.path(), 4).with_context_budget(600);
+        let system = Message::system("sys");
+        let history: Vec<Message> = (0..10)
+            .map(|n| Message::user(format!("q{n} {}", "x".repeat(40))))
+            .collect();
+        let cost: usize = history
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        assert!(
+            cost + 10 < a.context_budget(),
+            "the history has to fit the rail on its own: {cost}"
+        );
+        let first = crate::context::plan_windows(
+            &system,
+            &history,
+            a.context_budget(),
+            0,
+            a.protect_last_n,
+            a.tail_budget(),
+        );
+        assert!(
+            !first.drops_anything(),
+            "the first plan dropped nothing, which is the case this is about"
+        );
+        // Over by more than the history's own headroom, so the re-plan has a turn to give up.
+        let sent = a.context_budget() + (a.context_budget() - cost) + 50;
+        let tighter = a
+            .retrim_for_overflow(&system, &history, first, 0, sent)
+            .expect("a request over the rail is planned again");
+        assert!(
+            tighter.dropped.messages > 0,
+            "and the overrun is paid for out of the history: {:?}",
+            tighter.dropped
+        );
+    }
+
+    /// `#2107`: the re-check measures the request, and the tool specs ride in that request. Only
+    /// the messages were counted, so an overrun smaller than one spec block read as fitting and
+    /// nothing was re-trimmed.
+    #[test]
+    fn a_request_is_measured_with_the_tool_specs_it_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(Vec::new()), dir.path(), 4).with_context_budget(600);
+        let system = Message::system("sys");
+        let history: Vec<Message> = (0..12).map(|n| Message::user(format!("q{n}"))).collect();
+        let windows = crate::context::plan_windows(
+            &system,
+            &history,
+            a.context_budget(),
+            0,
+            a.protect_last_n,
+            a.tail_budget(),
+        );
+        let messages = crate::context::assemble(&system, &history, windows, None);
+        let messages_only: usize = messages
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        assert!(
+            !windows.drops_anything(),
+            "the history fits the rail that was planned against"
+        );
+        let specs = a.tool_spec_tokens();
+        assert!(specs > 0, "the built-in registry advertises specs");
+        assert_eq!(
+            request_tokens(&messages, 0),
+            messages_only,
+            "with no specs the request costs its messages"
+        );
+        let sent = request_tokens(&messages, specs);
+        assert_eq!(sent, messages_only + specs, "and with them, both");
+        assert!(
+            messages_only <= a.context_budget() && sent > a.context_budget(),
+            "the messages fit and the request they ride in does not: {messages_only} + {specs}"
+        );
+        assert!(
+            a.retrim_for_overflow(&system, &history, windows, specs, sent)
+                .is_some(),
+            "a request over the rail by its own specs is planned again"
         );
     }
 
@@ -12632,8 +13051,17 @@ memory = {memory:?}
         );
 
         // Back to the chain: the pin is gone and so is its dial.
+        //
+        // `#2060`: and so is the model picked for it. The doc comment always promised that
+        // `None` clears the override; it only cleared it when a name was given, so route 2's
+        // model name stayed on route 0's endpoint and the next run failed with a 404.
+        *agent.model_override.lock().unwrap() = Some("ovms-model".into());
         agent.set_route(None).expect("back to the first route");
-        assert_eq!(agent.model().as_deref(), Some("chain-model"));
+        assert_eq!(
+            agent.model().as_deref(),
+            Some("chain-model"),
+            "the previous route's model went with the route"
+        );
         assert_eq!(
             agent.route_infos().first().map(|r| r.name.as_str()),
             Some("main")
@@ -12983,6 +13411,73 @@ memory = {memory:?}
             "the budget is not what went wrong: {message}"
         );
         assert!(!matches!(err, Error::MaxIterations(_)));
+    }
+
+    /// `#2109`: the schema miss is spent by the retry that validated. Held over, it outranked the
+    /// gate's sentence, so a run that failed its recipe was reported as a parse error about a
+    /// reply nothing rejects any more — and a `schema_rejected {retrying: false}` that never
+    /// happened went with it.
+    #[tokio::test]
+    async fn a_retry_that_validates_does_not_mask_the_gates_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/environment.json"),
+            r#"{"version":1,"recipe":{"name":"fixture","build":["true"],
+                "test":["echo broken-assertion && exit 1"]}}"#,
+        )
+        .unwrap();
+        let args = serde_json::json!({ "path": "index.html", "content": "<p>x</p>" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                // Turn 1 misses the schema (`steps` is required), turn 2 answers it and then
+                // fails the recipe: the turn that retry asks for does not exist.
+                Message::assistant(r#"{"goal": "ship M15"}"#),
+                Message::assistant(r#"{"goal":"ship it","steps":["write","verify"]}"#),
+            ]),
+            dir.path(),
+            3,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let events = std::sync::Mutex::new(Vec::new());
+        let outcome: Result<Typed<Plan>> = a
+            .run_typed(
+                Some("t9"),
+                "plan it",
+                plan_schema(),
+                &DenyAll,
+                &|e| events.lock().unwrap().push(e),
+                &RunOptions {
+                    max_iterations: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match outcome {
+            Err(Error::Stopped(reason)) => assert!(
+                reason.contains("does not pass"),
+                "the failing recipe is the answer, not a parse error: {reason}"
+            ),
+            other => panic!("expected the gate's sentence, got {other:?}"),
+        }
+        let events = events.into_inner().unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SchemaRejected {
+                    retrying: false,
+                    ..
+                }
+            )),
+            "nothing was rejected at the end: {events:?}"
+        );
     }
 
     /// The other half: no gate sentence pending, no change. A run that never reached the gate still

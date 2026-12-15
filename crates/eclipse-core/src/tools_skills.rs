@@ -149,7 +149,7 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
         }
         match args.get("path").filter(|v| !v.is_null()) {
             None => Ok(render_skill(found, self.max_bytes)),
-            Some(Value::String(path)) => read_linked(found, path),
+            Some(Value::String(path)) => read_linked(found, path, self.max_bytes),
             Some(_) => Err(invalid("`path` must be a string".into())),
         }
     }
@@ -180,7 +180,7 @@ fn render_skill(found: &Found, max_bytes: usize) -> String {
     out
 }
 
-fn read_linked(found: &Found, path: &str) -> Result<String, ToolError> {
+fn read_linked(found: &Found, path: &str, max_bytes: usize) -> Result<String, ToolError> {
     let refuse = |why: String| failed(format!("skill {:?}: refused {path:?}: {why}", found.name));
     let resolved = skills::resolve_inside(&found.dir, path).map_err(refuse)?;
     let meta = std::fs::metadata(&resolved).map_err(|e| {
@@ -204,7 +204,12 @@ fn read_linked(found: &Found, path: &str) -> Result<String, ToolError> {
     }
     let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
-    Ok(format!("# skill: {} — {path}\n\n{text}", found.name))
+    let mut out = format!("# skill: {} — {path}\n\n{text}", found.name);
+    // `#2127`: this answer had no ceiling of its own, so a `references/` file past
+    // `tools.max_output_bytes` was built in full and then cut by the caller's cap wherever it
+    // fell — mid-line, with nothing saying which tool had been cut (`#2014`'s shape, one verb on).
+    crate::tools::cap_lines(&mut out, max_bytes);
+    Ok(out)
 }
 
 /// `skill_search`: the fourth verb, for the skills the index could not fit (`#350`).
@@ -396,6 +401,22 @@ impl SkillManageTool {
                 "unknown action {other:?}: use create, patch or write_file"
             ))),
         }
+    }
+
+    /// The file a `patch` call would write, resolved the way `patch` resolves it (`#2128`).
+    ///
+    /// The edit lock is keyed on the file, so the path has to be known before the read it protects
+    /// — `patch` itself cannot take the lock, because it runs on the blocking pool where an async
+    /// mutex cannot be awaited.
+    fn patch_target(&self, args: &Value) -> Result<PathBuf, ToolError> {
+        let name = str_arg(args, "name")?;
+        let rel = match args.get("path").filter(|v| !v.is_null()) {
+            None => SKILL_FILE,
+            Some(Value::String(rel)) => rel.as_str(),
+            Some(_) => return Err(invalid("`path` must be a string".into())),
+        };
+        let (_, target) = self.writable(name, rel)?;
+        Ok(target)
     }
 
     fn create(&self, args: &Value) -> Result<String, ToolError> {
@@ -809,8 +830,39 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         // `#779`: every action here walks the skill library and then writes, all of it synchronous.
         // One hop to the blocking pool, so a slow disk cannot hold the runtime a TUI frame shares.
+        //
+        // `#2128`: `patch` is a read-modify-write, and two of them on one file both read the
+        // pre-edit text, so the second rename dropped the first patch while both answered
+        // "patched". The lock `Patch::call` takes is taken here, on the async side, and moved into
+        // the blocking hop so it is held from before the read to after the rename. `create` and
+        // `write_file` need none: they write a whole file and read nothing first.
+        let edit = match args.get("action").and_then(Value::as_str) {
+            Some("patch") => {
+                let probe = self.clone();
+                let probe_args = args.clone();
+                let resolved =
+                    tokio::task::spawn_blocking(move || probe.patch_target(&probe_args)).await;
+                let target = match resolved {
+                    Ok(Ok(target)) => target,
+                    // The refusal `patch` would have given; nothing was read or written.
+                    Ok(Err(e)) => return Err(e),
+                    Err(e) => {
+                        return Err(failed(format!(
+                            "the skill library could not be written: {e}"
+                        )))
+                    }
+                };
+                Some(crate::tools::lock_for_edit(&target).await)
+            }
+            _ => None,
+        };
         let this = self.clone();
-        match tokio::task::spawn_blocking(move || this.dispatch(&args)).await {
+        match tokio::task::spawn_blocking(move || {
+            let _held = edit;
+            this.dispatch(&args)
+        })
+        .await
+        {
             Ok(result) => result,
             Err(e) => Err(failed(format!(
                 "the skill library could not be written: {e}"
@@ -1115,6 +1167,37 @@ mod tests {
         assert!(message.contains("backup"), "names the skill: {message}");
     }
 
+    /// `#2127`: a linked file past `tools.max_output_bytes` was built whole and cut by the caller —
+    /// mid-line, with nothing saying which tool had been cut. It is capped where it is built, the
+    /// way the skill body already is (`#2014`).
+    #[tokio::test]
+    async fn a_linked_file_past_the_cap_is_capped_where_it_is_built() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        write(
+            &tmp.path().join("skills/backup/references/layout.md"),
+            &"a line of the reference\n".repeat(400),
+        );
+        let out = SkillViewTool::new(root(tmp.path()))
+            .with_max_bytes(1024)
+            .call(json!({"name": "backup", "path": "references/layout.md"}))
+            .await
+            .unwrap();
+        assert!(out.len() <= 1024, "{} bytes", out.len());
+        assert!(
+            out.contains("[output truncated]"),
+            "the cut is named: {out}"
+        );
+        assert!(
+            out.starts_with("# skill: backup"),
+            "the head is kept: {out}"
+        );
+        assert!(
+            out.contains("a line of the reference\n"),
+            "cut on a line boundary, not inside one: {out:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_argument_of_the_wrong_type_is_an_error_rather_than_a_silent_default() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1269,6 +1352,43 @@ mod tests {
             .call(json!({"action": "patch", "name": "backup", "old": "absent", "new": "z"}))
             .await);
         assert!(message.contains("does not occur"), "{message}");
+    }
+
+    /// `#2128`: `skill_manage patch` held no edit lock, so two concurrent patches of one file both
+    /// read the pre-edit text and the second rename silently dropped the first, while both answered
+    /// "patched". It takes the same lock `Patch::call` takes, from before its read to after its
+    /// rename — so here it waits, and writes nothing, until the lock is free.
+    #[tokio::test]
+    async fn a_skill_patch_waits_for_the_edit_lock_of_its_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let target = tmp.path().join("skills/backup/SKILL.md");
+        let args = json!({"action": "patch", "name": "backup",
+                          "old": "Run the script.", "new": "Run it twice."});
+
+        let held = crate::tools::lock_for_edit(&target).await;
+        let patience = std::time::Duration::from_millis(200);
+        let waited = tokio::time::timeout(patience, manage.call(args.clone())).await;
+        assert!(
+            waited.is_err(),
+            "the patch ran while the file's edit lock was held by another edit"
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Run the script."),
+            "nothing was written while the lock was held"
+        );
+
+        drop(held);
+        manage.call(args).await.unwrap();
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Run it twice."),
+            "and once the lock is free the patch lands"
+        );
     }
 
     #[tokio::test]

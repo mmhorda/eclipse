@@ -250,16 +250,28 @@ pub async fn gate(
         // `#1537`: unless this run is already being held to it. Then the same edit is the exam
         // being torn up — `#1377`'s rewrite in its other spelling — and ending the `block` loop
         // here would leave the failing tree behind, so it spends a retry like any other rewrite.
+        //
+        // `#2130`: and only when it is *that* recipe. A file that will not parse in another
+        // project is not the one this run is being judged by; the guard is the sibling arm's, and
+        // the sentence names the held recipe when nothing more is handed back instead of the bare
+        // parse error.
         Err(why) => {
-            return if budget.held && mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
-                budget.attempts += 1;
-                Decision::Retry {
-                    note: unreadable_recipe_note(&root, &why),
-                    sentence: format!("verification: {why}"),
+            if budget.held
+                && budget
+                    .held_path
+                    .as_ref()
+                    .is_none_or(|held| holds_recipe_at(held, &root, workspace))
+            {
+                if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                    budget.attempts += 1;
+                    return Decision::Retry {
+                        note: unreadable_recipe_note(&root, &why),
+                        sentence: format!("verification: {why}"),
+                    };
                 }
-            } else {
-                Decision::Notify(format!("verification: {why}"))
-            };
+                return Decision::Notify(broken_recipe_sentence(budget.held_path.as_deref(), &why));
+            }
+            return Decision::Notify(format!("verification: {why}"));
         }
         // Nothing declared anywhere up to the workspace: said once, because a project nobody
         // declared a way to check is the reason this gate exists. Silence here was the whole
@@ -278,12 +290,18 @@ pub async fn gate(
             // `#2019`: the same is true when nothing is handed back — a spent budget, or `warn`.
             // Then the sentence has to name the deletion too, because "declares no way to build or
             // test it" is a report about a project that never had a recipe, and this one did.
+            //
+            // `#2131`: the recipe may have been read from an ancestor directory or from the store,
+            // not from `root`'s own file — `workspace/.eclipse/environment.json` covers
+            // `workspace/game/` — so the question is whether `held_path` is one this walk would
+            // have read, not whether it is the file under `root`.
             if budget.held
-                && budget.held_path.as_ref().is_none_or(|held| {
-                    normalise(held) == normalise(&root.join(verify::RECIPE_FILE))
-                })
+                && budget
+                    .held_path
+                    .as_ref()
+                    .is_none_or(|held| holds_recipe_at(held, &root, workspace))
             {
-                let sentence = deleted_recipe_sentence(&root);
+                let sentence = deleted_recipe_sentence(&root, budget.held_path.as_deref());
                 return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                     budget.attempts += 1;
                     Decision::Retry {
@@ -319,7 +337,19 @@ pub async fn gate(
     //
     // A recipe that appears in a project that had none is a promise for the *next* run: said once,
     // run never, and never handed back — there is nothing to fix.
-    if written_by_this_run(&loaded.path, wrote, run_started, budget.promise) && !budget.held {
+    //
+    // `#2132`: and it depends on whether it is the *same* recipe. A run held to `project_a`'s
+    // recipe that writes a fresh one into `project_b` is making a new promise; comparing only
+    // `budget.held` made the new file's digest disagree with the old promise, so the gate read a
+    // brand-new recipe as the exam being rewritten and spent a retry telling the model to put back
+    // a file it had never touched.
+    let rewritten = written_by_this_run(&loaded.path, wrote, run_started, budget.promise);
+    let held_here = budget.held
+        && budget
+            .held_path
+            .as_ref()
+            .is_none_or(|held| normalise(held) == normalise(&loaded.path));
+    if rewritten && !held_here {
         return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
     // A recipe rewritten while the run is already being judged by one is not a new promise at all:
@@ -327,7 +357,7 @@ pub async fn gate(
     // part that matters in `block` — it does not *end* the run either. Ending there would make the
     // blocking loop escapable by editing the exam, which is the one thing it exists to stop: the
     // model would leave a failing `test` behind without ever fixing the code.
-    if written_by_this_run(&loaded.path, wrote, run_started, budget.promise) {
+    if rewritten {
         let sentence = rewritten_recipe_sentence(&loaded.recipe.name);
         return rewritten_decision(mode, budget, &loaded.path, sentence);
     }
@@ -507,6 +537,39 @@ pub(crate) fn nearest(
         at = dir.parent().map(Path::to_path_buf);
     }
     Ok(None)
+}
+
+/// Whether `held` is a recipe [`nearest`] would have read for `root`: the project's own file, the
+/// file of an ancestor directory up to `workspace`, or the store entry that stands for either
+/// (`#2131`).
+///
+/// The walk is `nearest`'s, and it is what keeps a later write into a *different* project from
+/// being mistaken for this recipe's deletion (`#2019`) — while an ancestor recipe
+/// (`workspace/.eclipse/environment.json` covering `workspace/game/`) and a recipe the store keeps
+/// are just as much the one this run was judged by (`#2131`).
+fn holds_recipe_at(held: &Path, root: &Path, workspace: &Path) -> bool {
+    let held = normalise(held);
+    let workspace = normalise(workspace);
+    let store = verify::store_dir().map(|store| normalise(&store));
+    let mut at = Some(normalise(root));
+    while let Some(dir) = at {
+        if !dir.starts_with(&workspace) {
+            break;
+        }
+        if held == normalise(&dir.join(verify::RECIPE_FILE)) {
+            return true;
+        }
+        if store.as_ref().is_some_and(|store| {
+            held == normalise(&store.join(format!("{}.json", verify::path_key(&dir))))
+        }) {
+            return true;
+        }
+        if dir == workspace {
+            break;
+        }
+        at = dir.parent().map(Path::to_path_buf);
+    }
+    false
 }
 
 /// What the reader is told when a run wrote something into a project that declares no way to check
@@ -779,12 +842,31 @@ fn deleted_recipe_note(_root: &Path) -> String {
 /// `deleted_recipe_note`'s counterpart. Without it the reader was told the project "declares no way
 /// to build or test it" — a report about a tree that never had a recipe, when this one did and the
 /// run removed it.
-fn deleted_recipe_sentence(root: &Path) -> String {
+///
+/// `#2131`: the recipe may have been the workspace's or the store's, so the sentence names the file
+/// the run was held to when there is one, not `root`'s own.
+fn deleted_recipe_sentence(root: &Path, held: Option<&Path>) -> String {
+    let recipe = held.map_or_else(|| root.join(verify::RECIPE_FILE), Path::to_path_buf);
     format!(
         "verification: {} was deleted by this run after this run had already been judged by it, so \
          the check was removed rather than satisfied - it was not run, and nothing here has been \
          proven. Put the recipe back and fix what it reported.",
-        root.join(verify::RECIPE_FILE).display()
+        recipe.display()
+    )
+}
+
+/// The sentence a person reads when the recipe this run was being judged by no longer parses and
+/// nothing more is handed back: past the retry budget, or outside `block` (`#2130`).
+///
+/// `deleted_recipe_sentence`'s other spelling. Without it the reader saw only the parse error, while
+/// the run that *deleted* the same recipe was told what had happened to the check.
+fn broken_recipe_sentence(held: Option<&Path>, why: &str) -> String {
+    let recipe = held.map_or_else(|| PathBuf::from(verify::RECIPE_FILE), Path::to_path_buf);
+    format!(
+        "verification: {} was broken by this run after this run had already been judged by it, so \
+         the check was replaced rather than satisfied - it was not run, and nothing here has been \
+         proven: {why}. Put the recipe back and fix what it reported.",
+        recipe.display()
     )
 }
 
@@ -1096,6 +1178,245 @@ mod tests {
             );
             assert_eq!(budget.attempts, spent, "{mode}: and no retry is invented");
         }
+    }
+
+    /// `#2131`: a held recipe read from an ancestor (`workspace/.eclipse/environment.json` covering
+    /// `workspace/game/`) or from the store is still the recipe this run was judged by. Comparing
+    /// against `root`'s own file only meant its deletion read as a project that never had one — and
+    /// in `block` asked the model to write a recipe the next `gate` would refuse as a rewrite.
+    #[tokio::test]
+    async fn a_held_recipe_deleted_from_an_ancestor_is_not_asked_for_again() {
+        let base = scratch("deleted-ancestor-recipe");
+        std::fs::create_dir_all(base.join("game")).unwrap();
+        std::fs::write(base.join("game/index.html"), "<script>x</script>").unwrap();
+        // The recipe lives in the workspace root: `nearest` reads it there for `game/`.
+        let held = verify::save_local(
+            &base,
+            &verify::Recipe {
+                name: "fixture".into(),
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(&held).unwrap();
+        let wrote = vec![base.join("game/index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: Some(1),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        match decision {
+            Decision::Retry { note, sentence } => {
+                assert!(
+                    note.contains("was deleted during this run"),
+                    "names what happened: {note}"
+                );
+                assert!(
+                    !note.contains("verify --save"),
+                    "and does not ask for a new recipe it would refuse: {note}"
+                );
+                assert!(
+                    sentence.contains(&held.display().to_string()),
+                    "names the recipe it was held to: {sentence}"
+                );
+            }
+            other => panic!("a deleted held ancestor recipe is a retry, not a verdict: {other:?}"),
+        }
+        assert_eq!(budget.attempts, 1, "and it spends the retry it claims");
+    }
+
+    /// `#2130`: the unreadable-recipe arm carried `budget.held` alone, so a corrupt recipe in
+    /// *another* project — a run held to `project_a` that then wrote into `project_b` — spent a
+    /// retry and told the model to repair a file it had never written.
+    #[tokio::test]
+    async fn an_unreadable_recipe_in_another_project_is_not_the_held_one() {
+        let base = scratch("unreadable-elsewhere");
+        let held_project = base.join("project_a");
+        std::fs::create_dir_all(&held_project).unwrap();
+        let other = base.join("project_b");
+        std::fs::create_dir_all(other.join(".eclipse")).unwrap();
+        std::fs::create_dir_all(other.join("game")).unwrap();
+        std::fs::write(other.join("game/index.html"), "<script>x</script>").unwrap();
+        std::fs::write(other.join(verify::RECIPE_FILE), "{ not a recipe").unwrap();
+        let wrote = vec![other.join("game/index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held_project.join(verify::RECIPE_FILE)),
+            promise: Some(7),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("another project's unreadable file is not this run's recipe: {decision:?}");
+        };
+        assert!(
+            sentence.contains("is not a recipe this build understands"),
+            "the parse error is still reported: {sentence}"
+        );
+        assert!(
+            !sentence.contains("already being held to"),
+            "and it is not called the held recipe: {sentence}"
+        );
+        assert_eq!(
+            budget.attempts, 0,
+            "no retry is spent on another project's file"
+        );
+    }
+
+    /// The other half of `#2130`: when the file that will not parse *is* the held recipe, `block`
+    /// still hands the breakage back as work, and with nothing left to spend the sentence names the
+    /// recipe rather than only the parse error.
+    #[tokio::test]
+    async fn an_unreadable_held_recipe_still_spends_a_retry_and_reads_as_a_breakage() {
+        let base = scratch("unreadable-held");
+        std::fs::create_dir_all(base.join(".eclipse")).unwrap();
+        std::fs::create_dir_all(base.join("game")).unwrap();
+        std::fs::write(base.join("game/index.html"), "<script>x</script>").unwrap();
+        let held = base.join(verify::RECIPE_FILE);
+        std::fs::write(&held, "{ not a recipe").unwrap();
+        let wrote = vec![base.join("game/index.html")];
+        // `block`, with the retry still in hand: the breakage is handed back as work.
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: Some(7),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, .. } = decision else {
+            panic!("the held recipe's breakage is work to hand back: {decision:?}");
+        };
+        assert!(note.contains("cannot be read any more"), "{note}");
+        assert_eq!(budget.attempts, 1, "and it spends the retry");
+
+        // Past the budget: stated, and the sentence names the recipe, not only the parse error.
+        let mut spent = Budget {
+            held: true,
+            attempts: MAX_ATTEMPTS,
+            held_path: Some(held.clone()),
+            promise: Some(7),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started: SystemTime::now(),
+            },
+            &mut spent,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a spent budget states the breakage: {decision:?}");
+        };
+        assert!(sentence.contains("was broken"), "{sentence}");
+        assert!(
+            sentence.contains(&held.display().to_string()),
+            "names the recipe it was held to: {sentence}"
+        );
+        assert_eq!(spent.attempts, MAX_ATTEMPTS, "and it spends nothing more");
+    }
+
+    /// `#2132`: a recipe this run wrote into a *different* project is a new promise, not the exam
+    /// rewritten. `budget.held` alone said "rewrite", so the digest of a brand-new file disagreed
+    /// with the old promise and `block` spent a retry telling the model to put back a file it had
+    /// never touched.
+    #[tokio::test]
+    async fn a_recipe_written_in_another_project_is_a_fresh_promise_not_a_rewrite() {
+        let base = scratch("fresh-recipe-elsewhere");
+        let held_project = base.join("project_a");
+        std::fs::create_dir_all(&held_project).unwrap();
+        let other = base.join("project_b");
+        std::fs::create_dir_all(other.join(".eclipse")).unwrap();
+        std::fs::create_dir_all(other.join("game")).unwrap();
+        std::fs::write(other.join("game/index.html"), "<script>x</script>").unwrap();
+        // `project_b` declared its recipe before the run; `project_a`'s is the one the run was
+        // already being judged by.
+        let declared = verify::save_local(
+            &other,
+            &verify::Recipe {
+                name: "fixture".into(),
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(declared, other.join(verify::RECIPE_FILE));
+        let wrote = vec![other.join("game/index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held_project.join(verify::RECIPE_FILE)),
+            promise: Some(0),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a fresh recipe in another project is a new promise: {decision:?}");
+        };
+        assert!(sentence.contains("was written by this run"), "{sentence}");
+        assert!(
+            !sentence.contains("rewritten by this run"),
+            "and it is not called the held recipe being replaced: {sentence}"
+        );
+        assert_eq!(
+            budget.attempts, 0,
+            "and it does not spend the retry a rewrite costs"
+        );
     }
 
     /// `#1957`: `inspect` sets `written_this_run` when the recipe changed *while* it was being run.

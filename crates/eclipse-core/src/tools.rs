@@ -1655,6 +1655,44 @@ fn folded(key: PathBuf) -> PathBuf {
     }
 }
 
+/// Create `dir` and any missing parents, refusing when the nearest ancestor that already exists
+/// resolves outside `root` (`#2120`).
+///
+/// `create_dir_all` walks down from the first missing component and follows symlinks on the way, so
+/// a directory swapped for a link to somewhere else during a long network call (`speak`'s request,
+/// a render) left the new subdirectories on the far side — and the `canonicalize` that ran
+/// afterwards only *reported* the escape, after the directories existed. Checking the deepest
+/// existing ancestor first closes that window: nothing is created until the ground it would be
+/// created on has been proved to be inside the root. The caller still re-resolves the parent
+/// afterwards for the write itself; this is the check that has to come before the mkdir.
+pub(crate) async fn create_dir_all_confined(dir: &Path, root: &Path) -> Result<(), String> {
+    let mut existing = dir;
+    while tokio::fs::symlink_metadata(existing).await.is_err() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            // Nothing on this path exists, not even `/`: the create below will say why.
+            None => break,
+        }
+    }
+    match tokio::fs::canonicalize(existing).await {
+        Ok(resolved) if resolved.starts_with(root) => {}
+        Ok(resolved) => {
+            return Err(format!(
+                "its directory `{}` resolves to `{}`, outside `{}`",
+                existing.display(),
+                resolved.display(),
+                root.display()
+            ))
+        }
+        // The ancestor exists but cannot be resolved: the create that follows is where this
+        // belongs, and it names the same path.
+        Err(_) => {}
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
 /// one and a crash leaves no half-written file. `patch` and `skill_manage` both edit in place;
 /// one implementation, so neither can be the one that truncates on a full disk.
@@ -1870,8 +1908,15 @@ impl ReadFile {
             }
             // Only reachable for a line that fits, so `raw` still holds the whole of it: an
             // over-long one is over `max_bytes` by construction and left the loop above `full`.
-            let text = String::from_utf8_lossy(&raw);
-            let line = text.strip_suffix('\n').unwrap_or(&text);
+            //
+            // `#2118`: a page is the same read with a window, so it answers what the unpaged
+            // read above answers — a file that is not UTF-8 is an error, not `U+FFFD`. Lossy
+            // decoding was worse than ugly here: one invalid byte became three, so the byte
+            // arithmetic that decided the line fit (`len`, what was read) no longer described
+            // the page that was built, and the answer could leave the cap by 3×.
+            let text = std::str::from_utf8(&raw)
+                .map_err(|_| ToolError::Failed(format!("{}: not valid UTF-8", path.display())))?;
+            let line = text.strip_suffix('\n').unwrap_or(text);
             let line = line.strip_suffix('\r').unwrap_or(line);
             body.push_str(line);
             body.push('\n');
@@ -2345,7 +2390,17 @@ impl Tool for WriteFile {
     }
 
     fn facts(&self, args: &Value) -> Vec<String> {
-        crate::tools::path_facts(&self.root, args.get("path"))
+        // `#2119`: `resolve` sends a path the workspace refuses into the scripts directory, so the
+        // page the judge reads has to name that directory too. Testing `self.root` alone described
+        // a write the tool performs as `outside every directory this run may read`, and the judge
+        // (`judge.rs`) reads exactly this line to decide.
+        match &self.scripts {
+            Some(dir) => {
+                let roots = [self.root.clone(), normalize(dir)];
+                crate::tools::path_facts_in(&roots, args.get("path"))
+            }
+            None => crate::tools::path_facts(&self.root, args.get("path")),
+        }
     }
     fn description(&self) -> &str {
         &self.description
@@ -4862,6 +4917,47 @@ mod tests {
         );
     }
 
+    /// `#2118`: a page is the same read with a window, so it answers what the unpaged read
+    /// answers — a file that is not UTF-8 is named as such, never returned as `U+FFFD`. Lossy
+    /// decoding also turned one invalid byte into three, so the page could leave the cap it had
+    /// just measured itself against.
+    #[tokio::test]
+    async fn a_paged_read_of_a_file_that_is_not_utf8_is_named_rather_than_lossy() {
+        let dir = tempfile::tempdir().unwrap();
+        // A Latin-1 word: one byte that is not UTF-8 at all.
+        let mut bytes = b"caf".to_vec();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(b" au lait\n");
+        std::fs::write(dir.path().join("latin1.txt"), &bytes).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 4096);
+        let plain = r
+            .dispatch("read_file", r#"{"path":"latin1.txt"}"#, &DenyAll)
+            .await;
+        assert!(
+            plain.is_error,
+            "the unpaged read refuses it: {}",
+            plain.output
+        );
+        assert!(plain.output.contains("not valid UTF-8"), "{}", plain.output);
+        for args in [
+            r#"{"path":"latin1.txt","offset":1}"#,
+            r#"{"path":"latin1.txt","limit":10}"#,
+        ] {
+            let paged = r.dispatch("read_file", args, &DenyAll).await;
+            assert!(paged.is_error, "{args}: {}", paged.output);
+            assert!(
+                paged.output.contains("not valid UTF-8"),
+                "a page says what the whole read says — {args}: {}",
+                paged.output
+            );
+            assert!(
+                !paged.output.contains('\u{FFFD}'),
+                "no replacement characters — {args}: {}",
+                paged.output
+            );
+        }
+    }
+
     /// `#1113`: a call with neither argument is exactly the read it always was.
     #[tokio::test]
     async fn a_call_with_no_offset_is_the_read_it_always_was() {
@@ -5581,6 +5677,37 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(workspace.join("notes/a.txt").is_file());
         assert!(!scripts.exists(), "a workspace write must not create it");
+    }
+
+    /// `#2119`: a write into the scripts directory is a write this run may perform, so the page the
+    /// judge reads says that — not `outside every directory this run may read`, which is what
+    /// testing the workspace alone said about a call that succeeds.
+    #[test]
+    fn the_facts_name_the_scripts_directory_a_write_file_may_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("cfg/scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let r = writer(&workspace, &scripts);
+        let target = scripts.join("backup.sh");
+        let page = r.facts(
+            "write_file",
+            &json!({"path": target.display().to_string(), "content": "#!/bin/sh\n"}),
+        );
+        assert!(
+            page.iter()
+                .any(|f| f.contains("backup.sh")
+                    && f.contains("inside a directory this run may read")),
+            "{page:?}"
+        );
+        assert!(
+            !page.iter().any(|f| f.contains("outside every directory")),
+            "a path `resolve` accepts cannot be described as outside: {page:?}"
+        );
+        let inside = r.facts("write_file", &json!({"path": "notes/a.txt", "content": ""}));
+        assert!(
+            inside.iter().any(|f| f.contains("inside the workspace")),
+            "the workspace is still the workspace: {inside:?}"
+        );
     }
 
     /// `#1619`: a write of unformatted Rust lands formatted, and the sentence names the formatter

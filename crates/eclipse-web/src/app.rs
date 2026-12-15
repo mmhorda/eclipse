@@ -3965,7 +3965,12 @@ pub(crate) async fn apply_model(
     };
     // The route first: a model name is validated against the endpoint that will serve it, and
     // setting it the other way round would check the name against the route being left (#641).
-    if let Some(name) = route.as_deref().filter(|n| !n.trim().is_empty()) {
+    // `#2142`: the pin the agent came in with is kept, because a model the endpoint refuses must
+    // not leave the next turn pointed at a route nobody successfully picked — the body named both,
+    // and the 400 says neither was taken.
+    let previous = agent.pinned_route();
+    let repinned = route.as_deref().filter(|n| !n.trim().is_empty());
+    if let Some(name) = repinned {
         if let Err(e) = agent.set_route(Some(name)) {
             return Err((StatusCode::BAD_REQUEST, e.to_string()));
         }
@@ -3997,7 +4002,17 @@ pub(crate) async fn apply_model(
                     .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
             }))
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        // `#2142`: the route was moved for this pick, and the pick was refused, so the pin goes
+        // back to the one the agent came in with. `previous` was a pin this agent already held, so
+        // restoring it cannot name a route the chain does not have.
+        Err(e) => {
+            if repinned.is_some() {
+                if let Err(why) = agent.set_route(previous.as_deref()) {
+                    eprintln!("could not restore the pinned route: {why}");
+                }
+            }
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
     }
 }
 
@@ -4370,9 +4385,14 @@ async fn get_session(
                                 // `#812`: the same rule the live result applies — the file a call
                                 // produced, only when the call worked, so a reloaded row offers
                                 // exactly what the run did.
+                                // `#2143`: and the same two doors, argued in the order the live
+                                // frame argues them — the arguments of the tools whose argument is a
+                                // path, then the file a tool *named* in its own result (`speak`). A
+                                // reload that read only the first dropped the card the run drew.
                                 if state == calls::Outcome::Ok {
                                     if let Some(file) =
                                         calls::deliverable(&c.function.name, &c.function.arguments)
+                                            .or_else(|| calls::written(text))
                                     {
                                         row["file"] = serde_json::Value::String(file);
                                     }
@@ -8448,30 +8468,24 @@ async fn chat(
             "too many chats in progress; try again shortly",
         ));
     };
-    let (message, pictures) = compose_turn(&st, &req.message, &req.attachments, &session_id)
-        .await
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     // `#1494`, reversing `#509` on purpose: **the front decides who answers**, and `origin` is
     // provenance — who wrote the row, not who may continue it. This is the dashboard, so the
     // dashboard's agent answers, whichever transcript the person opened; a row a lane wrote still
     // says so in the sidebar (`origin` draws the badge) and the Bots tab still groups by it. The
     // other half of the same rule is the lane, which always answers on its own bot's agent.
+    //
+    // Asked before the run is registered (`#2144`): the refusal below has nothing to clean up, and
+    // this is the only other way to leave between taking the slot and spawning the run.
     let agent = match st.agent() {
         Some(agent) => agent,
         None => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
     };
-
-    // `#1601`: the run outlives this response.
-    //
-    // What the page reads is the run's own frame log: every event with a monotonic seq, kept until
-    // the run's senders are gone. A reload, a navigation or a dropped connection now costs the page
-    // its socket and nothing else — the run keeps going, and the page that comes back attaches to
-    // the same log and replays what it missed. `#851` cancelled on hang-up because nothing could
-    // reattach, and `#643` before it let the run continue with no way to stop it; this is the
-    // version where both are true, because the log is addressable by session as well as by run.
-    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
-    let sid = session_id.clone();
-    let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
+    // `#2144`: the run is registered *before* the turn is composed, not after. Composing is not
+    // free — a `file` item writes into the attachments store and an `audio` item spends a
+    // transcription — and `delete_session` decides what may go by looking here and at the store's
+    // lock. A run that appeared in `cancels` only once composing was done left that window open:
+    // the delete succeeded, the attachments were wiped, and the run then wrote its first row into
+    // a session that no longer existed — `#751` arrived at from the other side.
     // The browser gets this id in the first frame and stops the run with
     // `POST /api/runs/<run_id>/cancel`, whichever page it is by then.
     let run_id = eclipse_core::token::random_hex(16)
@@ -8491,6 +8505,30 @@ async fn chat(
         },
     );
     let run_token = run_id.clone();
+    // A refusal here composed nothing a run could finish, so its registration goes with it: an
+    // entry left behind would outlive the request and make the session look busy for ever.
+    let (message, pictures) =
+        match compose_turn(&st, &req.message, &req.attachments, &session_id).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                st.cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&run_id);
+                return Err(error(StatusCode::BAD_REQUEST, e));
+            }
+        };
+    // `#1601`: the run outlives this response.
+    //
+    // What the page reads is the run's own frame log: every event with a monotonic seq, kept until
+    // the run's senders are gone. A reload, a navigation or a dropped connection now costs the page
+    // its socket and nothing else — the run keeps going, and the page that comes back attaches to
+    // the same log and replays what it missed. `#851` cancelled on hang-up because nothing could
+    // reattach, and `#643` before it let the run continue with no way to stop it; this is the
+    // version where both are true, because the log is addressable by session as well as by run.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
+    let sid = session_id.clone();
+    let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
     // The budget this run gets, decided once: the body's override, else the agent's own.
     // It is reported in the `session` frame so the dashboard never has to guess.
     let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
@@ -9637,6 +9675,52 @@ mod tests {
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#2143`: the live frame reads two doors for the file a call produced — the arguments of the
+    /// tools whose argument is a path, then the file a tool *named* in its own result (`speak`).
+    /// The reload read only the first, so a session opened again dropped a card the run had drawn.
+    #[tokio::test]
+    async fn a_replayed_row_reads_the_file_a_tool_named_in_its_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("say it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "speak".into(),
+                            arguments: r#"{"text":"hello"}"#.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("c1", "wrote `out/voice-reply.mp3` (565580 bytes, 11.8s)"),
+            )
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            body[1]["calls"][0]["file"], "out/voice-reply.mp3",
+            "the reloaded row carries the file the tool's own words named"
+        );
     }
 
     /// `#812`: a write that did not work offers nothing. "Here is your file" over a refusal is a
@@ -12342,6 +12426,149 @@ mod tests {
         assert!(
             page.contains("may also hold entries this pane never draws"),
             "and the person is told about them in words before it goes"
+        );
+    }
+
+    /// `#2149`: the ✕ was built only for files, so `removeEntry`'s `dir` branch — the entry count
+    /// and the hidden-entry consent the server demands — could never run, and a directory could
+    /// not be moved to the trash at all. The row hands over its own `li` so the count is that
+    /// directory's children, not those of any row sharing its basename.
+    #[test]
+    fn a_directory_row_carries_the_remove_verb_and_counts_its_own_children() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("removeEntry(path_, entry.name, entry.kind, li)"),
+            "a directory row cannot reach the branch that removes a directory"
+        );
+        assert!(
+            !page.contains("[...tree.querySelectorAll('li')].find"),
+            "the row is the one the ✕ was drawn on, not the first `li` with that basename"
+        );
+        assert!(
+            page.contains("li.querySelectorAll(':scope > ul > li > .entry').length"),
+            "the count is the rows the listing drew, and the `… N more` line is not a row"
+        );
+    }
+
+    /// `#2064`: `copyPath` joins what it is given, and the row passed the already-joined path, so
+    /// every copy said `src/main.rs/main.rs`.
+    #[test]
+    fn a_copied_path_is_the_one_the_row_names() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("copyPath(path, entry.name)"),
+            "the copy verb must hand `copyPath` the parent directory it joins"
+        );
+        assert!(
+            !page.contains("copyPath(path_, entry.name)"),
+            "an already-joined path is joined a second time"
+        );
+    }
+
+    /// `#2063`: a failed `/api/fs/list` for the root was answered by calling `reloadRoot()` again
+    /// immediately, which wiped the tree and asked again for as long as the tab stayed open.
+    #[test]
+    fn a_failed_root_listing_is_drawn_and_not_retried_in_a_loop() {
+        let page = include_str!("index.html");
+        assert!(
+            !page.contains("if (!ok) reloadRoot();"),
+            "an immediate recursive retry is a request loop, not a retry"
+        );
+        assert!(
+            page.contains("err.textContent = 'could not list '"),
+            "the failure is `load`'s own line, which is what the pane draws"
+        );
+    }
+
+    /// `#2062`: a message typed as an attached run settled was drawn as a `.queued` bubble and
+    /// then wiped by the `clearLog()` in `loadSession`, while its words stayed in `steerQueue`.
+    /// `attachRun`'s `finally` strikes the same bargain `submit()` does.
+    #[test]
+    fn a_message_queued_as_the_attached_run_settles_starts_the_next_turn() {
+        let page = include_str!("index.html");
+        assert_eq!(
+            2,
+            page.matches("if (!runStopped && steerQueue.length) {").count(),
+            "both ends of a run — the one this tab sent and the one it attached to — flush the queue"
+        );
+        assert_eq!(
+            2,
+            page.matches(
+                "add('notice', 'the run had finished — that message starts the next turn');"
+            )
+            .count(),
+            "and both say where the words went"
+        );
+    }
+
+    /// `#2147`: `submit()` waited for the display mode before setting `busy`, so two presses inside
+    /// that window both got past `if (busy)` and opened a turn each on the same session.
+    #[test]
+    fn a_second_press_while_the_first_waits_cannot_start_a_second_turn() {
+        let page = include_str!("index.html");
+        let claimed = concat!(
+            "if (submitting) return;\n    submitting = true;\n    await displayReady;\n",
+            "    disownRead();\n    busy = true;\n    submitting = false;"
+        );
+        assert!(
+            page.contains(claimed),
+            "the press claims the turn before it waits for the display mode, and frees the claim \
+             once the run — not the press — owns the pane"
+        );
+    }
+
+    /// `#2148`: the probe for a live run is a round trip and `openSession` had no token across it,
+    /// so a slow answer drew session A over a pane the person had already moved to B.
+    #[test]
+    fn a_slow_run_probe_cannot_take_the_pane_back() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const seq = ++sessionSeq;\n    const live = await liveRun(id);"),
+            "the click owns the pane before the probe, not after it"
+        );
+        assert!(
+            page.contains("if (!drawn || drawn !== sessionSeq || busy) return;"),
+            "the attachment is spent by any newer read of the pane"
+        );
+        assert!(
+            page.contains("    return seq;\n  }\n\n  list.addEventListener"),
+            "`loadSession` hands back the number its paint claimed"
+        );
+    }
+
+    /// `#2145`: a stored assistant row can carry both its commentary and a tool call (`#1042`), and
+    /// the live stream paints the words first. Replay drew the call row above them.
+    #[test]
+    fn a_replayed_reply_draws_its_words_before_its_calls() {
+        let page = include_str!("index.html");
+        let words = page.find("if (both) drawWords();").expect("the commentary");
+        let calls = page
+            .find("(m.tool_calls || []).forEach((c, i) => {")
+            .expect("the calls");
+        assert!(
+            words < calls,
+            "the commentary a call was introduced with is drawn above it"
+        );
+        assert!(
+            page.contains("if (!both) drawWords();"),
+            "and a row with no call of its own still draws its words"
+        );
+    }
+
+    /// `#2146`: a write whose before-state nobody kept shows a preview and says it is not a diff
+    /// (`#1611`). Live draws that sentence with the result; replay drew the box without it.
+    #[test]
+    fn a_replayed_write_with_no_diff_says_it_is_a_preview() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("if (row.dataset.name === 'write_file') notePreview(row);"),
+            "the replayed result never asks for the sentence"
+        );
+        assert!(
+            page.contains(
+                "if (info.state && !info.change && known.row.dataset.name === 'write_file') {"
+            ),
+            "a replayed result that lands after its row says so too — once it has landed"
         );
     }
 
@@ -16704,6 +16931,65 @@ mod tests {
         );
     }
 
+    /// `#2142`: a body that names a route and a model the route cannot build is refused as a
+    /// whole. The pin used to move first and stay moved, so a 400 left the next turn pointed at a
+    /// provider nobody had successfully picked — the refusal said the pick did not happen and the
+    /// agent said otherwise.
+    #[tokio::test]
+    async fn a_pick_the_route_cannot_build_leaves_the_pin_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = |base: &str| eclipse_core::config::ProviderConfig {
+            base_url: base.to_string(),
+            model: "main-model".to_string(),
+            ..Default::default()
+        };
+        let main = cfg("http://127.0.0.1:9/v1");
+        // A route declared with no address. `Agent::set_model` builds the route's provider to
+        // prove the name, so this is a route a model cannot be picked on; the handle it carries is
+        // only what `with_routes` holds, and nothing here dials it.
+        let broken = cfg("");
+        let route = |name: &str, config: &eclipse_core::config::ProviderConfig| {
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: config.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&main).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default", &main), route("aux", &broken)],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store,
+            "main-model",
+            None,
+        )));
+
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "aux-model", "route": "aux" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{}", text(r).await);
+        assert_eq!(
+            agent.pinned_route(),
+            None,
+            "the refused pick left the agent pinned to the route it named"
+        );
+    }
+
     #[tokio::test]
     async fn choosing_a_model_changes_the_next_turn_and_leaves_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -16838,6 +17124,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// `#2144`: the run is registered before the turn is composed, so a compose that refuses takes
+    /// its registration with it. An entry left behind outlives the request, and the session then
+    /// looks busy for ever — `DELETE` answers 409 with nothing running.
+    #[tokio::test]
+    async fn a_chat_whose_turn_cannot_be_composed_leaves_no_run_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let app = router(st.clone());
+        let r = app
+            .oneshot(chat_req(json!({
+                "message": "look at this",
+                "attachments": [{ "kind": "image", "name": "shot.png", "value": "AAAA" }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            st.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a refused turn left a live run registered"
+        );
     }
 
     /// The SSE body of a command's answer, as `(event, json)` pairs.

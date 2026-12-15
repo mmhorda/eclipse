@@ -888,13 +888,13 @@ fn the_notice_asks_once_across_two_runs_and_prints_one_line_once() {
 #[test]
 fn the_notice_is_silent_and_never_blocks_a_run_when_the_server_is_down() {
     let i = Install::new();
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/latest", l.local_addr().unwrap())
-    };
+    // Port 1, not a `:0` bind that is dropped again: a dropped ephemeral port is free for a
+    // parallel test's server to take between the drop and the request, and then this "closed"
+    // URL answers instead of refusing (`#329`). Nothing in the suite binds port 1.
+    let closed = "http://127.0.0.1:1/latest";
     let model = model_server();
     for _ in 0..2 {
-        let out = run_with_notice(&i, &closed, &model);
+        let out = run_with_notice(&i, closed, &model);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(text(&out.stdout), "ok\n");
         assert!(!text(&out.stderr).contains("eclipse upgrade"), "{out:?}");

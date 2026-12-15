@@ -1983,16 +1983,26 @@ impl App {
 
     /// `#1921`: take the card whose gate stopped waiting for it off the frame.
     ///
-    /// Only the card the run gave up on goes: a queued card belongs to a gate that is still
-    /// waiting, and `show_next_card` puts it up. A card for another tool is another gate's, and a
-    /// card whose receiver is still open has not timed out at all. Answers whether anything moved.
+    /// Only the cards the run gave up on go: a card whose receiver is still open has not timed out
+    /// at all, and a card for another tool is another gate's. `#2075`: the timeout names the call,
+    /// not the card, so *every* waiting card of that call goes — the one on the frame and any queued
+    /// behind it. Answers whether anything moved.
     pub fn expire_approval(&mut self, tool: &str) -> bool {
+        // `#2075`: a queued card left behind here would be put up by `show_next_card` with a
+        // receiver that is already gone, and every key pressed on it would say it changed nothing.
+        let queued = self.pending_approvals.len();
+        self.pending_approvals
+            .retain(|a| a.tool != tool || !a.reply.is_closed());
+        let drained = self.pending_approvals.len() != queued;
         let expired = self
             .approval
             .as_ref()
             .is_some_and(|a| a.tool == tool && a.reply.is_closed());
         if !expired {
-            return false;
+            if drained {
+                self.show_next_card();
+            }
+            return drained;
         }
         self.approval = None;
         self.note(
@@ -2032,7 +2042,17 @@ impl App {
         }
         // Approvals go first: a call is waiting on that answer, and a question asked after it
         // cannot make the call happen.
-        if let Some(next) = self.pending_approvals.pop_front() {
+        //
+        // `#2075`: a card whose gate gave up while it waited is thrown away rather than put up —
+        // its receiver is gone, so the key pressed on it would report that it changed nothing.
+        // `#2076`: and a card starts its grace window when it reaches the frame, not when it was
+        // queued, or one that waited longer than 300 ms behind another arrived already settled and
+        // took the first keystroke of type-ahead the `#855` guard keeps away from an answer.
+        while let Some(mut next) = self.pending_approvals.pop_front() {
+            if next.reply.is_closed() {
+                continue;
+            }
+            next.opened = std::time::Instant::now();
             self.approval = Some(next);
             return;
         }
@@ -2773,6 +2793,67 @@ mod tests {
         a.offer_approval(Approval::new("shell".into(), "ls".into(), tx));
         assert!(!a.expire_approval("shell"), "an open card is not expired");
         assert!(a.approval.is_some(), "and it is still on the frame");
+    }
+
+    /// `#2075`: the timeout names the call, not the card, and a call can have two — one on the
+    /// frame, one queued behind it. The queued one's gate went with the same timeout, so it has to
+    /// go too: left in the queue, the next `show_next_card` put up a card whose receiver was gone,
+    /// and the key pressed on it said it changed nothing.
+    #[test]
+    fn a_timed_out_card_is_taken_out_of_the_queue_as_well() {
+        let mut a = app();
+        let (first_tx, mut first_rx) = tokio::sync::oneshot::channel();
+        let mut first = Approval::new("shell".into(), "rm -rf /".into(), first_tx);
+        first.backdate();
+        a.offer_approval(first);
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        drop(second_rx);
+        let mut second = Approval::new("shell".into(), "rm -rf build".into(), second_tx);
+        second.backdate();
+        a.offer_approval(second);
+        assert_eq!(a.pending_approvals.len(), 1, "the second card is queued");
+
+        assert!(a.expire_approval("shell"), "the queued card came off too");
+        assert!(
+            a.pending_approvals.is_empty(),
+            "a dead call's card is not waiting its turn"
+        );
+        assert!(
+            a.approval.is_some(),
+            "the live card is still the one on the frame"
+        );
+
+        a.answer_approval(Choice::Once);
+        assert_eq!(
+            first_rx.try_recv().expect("the live card was answered"),
+            Choice::Once
+        );
+        assert!(a.approval.is_none(), "and nothing dead took the frame next");
+    }
+
+    /// `#2076`: a card's grace window starts when it reaches the frame. One that waited in the
+    /// queue behind another arrived already `settled()`, so it took the first keystroke of
+    /// type-ahead instead of letting it reach the sentence being written (`#855`).
+    #[test]
+    fn a_queued_card_gets_its_grace_window_when_it_is_shown() {
+        let mut a = app();
+        let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+        a.offer_question(Asking::new(asked(), question_tx));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "ls".into(), tx);
+        // It has been queued longer than the settle window.
+        card.backdate();
+        a.offer_approval(card);
+
+        a.answer_asking(eclipse_core::question::Answer::Declined("not now".into()));
+        let up = a
+            .approval
+            .as_ref()
+            .expect("the queued card takes the frame");
+        assert!(
+            !up.settled(),
+            "the card's first frame is not settled: a letter typed now belongs to the sentence"
+        );
     }
 
     /// `#1971`: the store is read on a blocking thread now, so an answer can land after the pane

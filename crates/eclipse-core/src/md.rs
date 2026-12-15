@@ -25,6 +25,7 @@
 //! a run was live than after a reload.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A language a fenced block can be coloured in.
 ///
@@ -263,25 +264,6 @@ fn header(line: &str) -> Option<(u8, &str)> {
     Some((level as u8, text))
 }
 
-/// Position of the first run of exactly `n` backticks at or after `from`.
-fn find_backtick_run(chars: &[char], from: usize, n: usize) -> Option<usize> {
-    let mut i = from;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            let start = i;
-            while i < chars.len() && chars[i] == '`' {
-                i += 1;
-            }
-            if i - start == n {
-                return Some(start);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
 /// Matching closer for every bracket on the line, in one pass.
 ///
 /// `parse_link` used to scan to the end of the line for *every* unmatched `[` and every unmatched
@@ -427,13 +409,15 @@ fn is_strong_closer(chars: &[char], j: usize) -> bool {
 /// The closer tables one line's inline scan needs, built once and shared by every nested span.
 ///
 /// `em`/`strong` index the first legal closer at or after each position; `brackets`/`parens` the
-/// matching closer of every `[` and `(`. A nested span used to rebuild all four over its own
-/// substring, so a line nested a thousand deep rebuilt a thousand tables (`#1997`).
+/// matching closer of every `[` and `(`; `ticks` the start of every backtick run by its length. A
+/// nested span used to rebuild all of them over its own substring, so a line nested a thousand
+/// deep rebuilt a thousand tables (`#1997`).
 struct Tables {
     em: Vec<usize>,
     strong: Vec<usize>,
     brackets: Vec<usize>,
     parens: Vec<usize>,
+    ticks: BTreeMap<usize, Vec<usize>>,
 }
 
 impl Tables {
@@ -460,12 +444,44 @@ impl Tables {
         } else {
             (Vec::new(), Vec::new())
         };
+        // `#2100`: a code span is closed by a run of exactly `n` backticks, and an unmatched run
+        // used to rescan to the end of the span looking for one — on a line of runs of distinct
+        // lengths that is `O(N·√N)`, while every other marker was indexed. One pass records where
+        // each run of a given length starts; only on a line that holds a backtick at all.
+        let ticks = if chars.contains(&'`') {
+            let mut ticks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut i = 0;
+            while i < n {
+                if chars[i] == '`' {
+                    let start = i;
+                    while i < n && chars[i] == '`' {
+                        i += 1;
+                    }
+                    ticks.entry(i - start).or_default().push(start);
+                } else {
+                    i += 1;
+                }
+            }
+            ticks
+        } else {
+            BTreeMap::new()
+        };
         Self {
             em,
             strong,
             brackets,
             parens,
+            ticks,
         }
+    }
+
+    /// The first run of exactly `n` backticks at or after `from`, ending at or before `to`.
+    ///
+    /// The run has to fit inside the span: a closer past `to` belongs to an enclosing one.
+    fn backtick_closer(&self, from: usize, n: usize, to: usize) -> Option<usize> {
+        let starts = self.ticks.get(&n)?;
+        let at = starts.partition_point(|&start| start < from);
+        starts.get(at).copied().filter(|&start| start + n <= to)
     }
 }
 
@@ -502,7 +518,7 @@ fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<S
         match c {
             '`' => {
                 let n = chars[i..to].iter().take_while(|&&c| c == '`').count();
-                if let Some(end) = find_backtick_run(&chars[..to], i + n, n) {
+                if let Some(end) = tables.backtick_closer(i + n, n, to) {
                     let code: String = chars[i + n..end].iter().collect();
                     flush!();
                     // CommonMark's rule, not a trim: one space comes off each end, and only when both
@@ -1087,6 +1103,30 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(3),
             "20 000 unmatched `(` took {elapsed:?}, which is not linear"
+        );
+    }
+
+    /// `#2100`: every unmatched backtick run rescanned to the end of the line for a run of its own
+    /// length, so a line of runs of distinct lengths cost `O(N·√N)` while `*` and `[` were indexed
+    /// (`#1057`, `#1403`). Each length appears exactly once here, so no run can close, and the
+    /// scan must not walk the tail again for each of them.
+    #[test]
+    fn a_line_of_unmatched_backtick_runs_parses_in_linear_time() {
+        let line: String = (1..=2000)
+            .map(|n| "`".repeat(n))
+            .collect::<Vec<_>>()
+            .join("a");
+        let started = std::time::Instant::now();
+        let parsed = Parser::default().line(&line);
+        let elapsed = started.elapsed();
+        assert_eq!(parsed.text(), line, "every run stays literal text");
+        assert!(
+            !parsed.spans.iter().any(|span| span.kind == Kind::Code),
+            "no length appears twice, so no run may close"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "an unmatched-backtick line took {elapsed:?}, which is not linear"
         );
     }
 

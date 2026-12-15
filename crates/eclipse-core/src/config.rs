@@ -1702,7 +1702,7 @@ impl Track {
 /// `order` is the composition order, and the only list: a hook that is not named in it does
 /// not run, and a settings table for a hook that is not named in it is refused at load rather
 /// than quietly never used. Absent, it is `["redact-secrets"]`; `order = []` runs nothing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HooksConfig {
     pub order: Vec<String>,
@@ -1721,6 +1721,28 @@ impl Default for HooksConfig {
                 .collect(),
             settings: BTreeMap::new(),
         }
+    }
+}
+
+impl fmt::Debug for HooksConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `settings` is loose TOML for `[hooks.<name>]`, and a hook's table can hold a secret
+        // (`api_key`, a `headers.Authorization`). `Config` derives `Debug`, so one `{cfg:?}` in a
+        // panic message or a failing assertion would print it verbatim — the same reason
+        // [`Dotenv`] writes its own — so every value goes through `redact` first (`#2051`).
+        let settings: BTreeMap<&String, toml::Value> = self
+            .settings
+            .iter()
+            .map(|(name, table)| {
+                let mut table = table.clone();
+                redact(&mut table);
+                (name, table)
+            })
+            .collect();
+        f.debug_struct("HooksConfig")
+            .field("order", &self.order)
+            .field("settings", &settings)
+            .finish()
     }
 }
 
@@ -2255,7 +2277,8 @@ pub struct ContextPolicyConfig {
     pub protect_last_tokens: Option<usize>,
     /// Ask one model one bounded question about *why* the dropped turns went the way they did,
     /// and take its answer only if every name in it appears in the digest it was written from.
-    /// Off by default: it is the one part of compaction that spends a provider request.
+    /// On by default — it is the one part of compaction that spends a provider request, and the
+    /// shipped default pays it; `judge = false` is how a config keeps compaction deterministic.
     pub judge: bool,
     /// How long that one call may take before the deterministic handoff ships without it.
     pub judge_timeout_secs: u64,
@@ -4373,7 +4396,13 @@ impl Config {
             .filter(|path| path.exists());
         Where {
             profile: self.profile.clone(),
-            config: loaded.map(Path::to_path_buf).or_else(|| config_path(env)),
+            // `#2094`: the default path is only the base file the process read when there is one.
+            // Filling it in unconditionally named `~/.eclipse/config.toml` to callers — and to
+            // `Where::write_target`'s `#1705` rule — on a fresh profile session where no such file
+            // exists, contradicting this field's own doc and reporting a file nothing read.
+            config: loaded
+                .map(Path::to_path_buf)
+                .or_else(|| config_path(env).filter(|path| path.exists())),
             overlay,
             home: home_root(env),
             sessions: self.sessions_dir(env).ok(),
@@ -4615,7 +4644,8 @@ fn redact(value: &mut toml::Value) {
 /// spelling that *is* a secret in a query string — `https://gw/v1?key=…` — is recognised by
 /// [`is_secret_query`], which is only ever asked about a URL parameter. `authorization` is here
 /// because `extra_body.headers` is a table of header names, and `Authorization = "Bearer …"` in it
-/// was printed verbatim.
+/// was printed verbatim. `proxy-authorization` and a `*-key` spelling (`X-Access-Key`) are here for
+/// the same reason (`#2051`): a header name is hyphenated, not underscored.
 pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     if k.ends_with("_env") {
@@ -4643,11 +4673,15 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     // none of them matched `api_key` or a `*_key` suffix — so `https://gw/v1?apikey=SECRET` printed
     // unchanged and read as a URL with nothing to hide. A bare `key` is the same story in a query
     // and a different story in a table (`#1929`), which is [`is_secret_query`]'s business.
+    //
+    // `#2051`: a header name is hyphenated, so `Proxy-Authorization` and `X-Access-Key` in
+    // `extra_body.headers` matched none of the underscore spellings and printed their values.
     matches!(
         k.as_str(),
-        "apikey" | "api-key" | "x-api-key" | "x-apikey" | "authorization"
+        "apikey" | "api-key" | "x-api-key" | "x-apikey" | "authorization" | "proxy-authorization"
     ) || k == "api_key"
         || k.ends_with("_key")
+        || k.ends_with("-key")
         || k.contains("token")
         || k.contains("secret")
         || k.contains("password")
@@ -4657,6 +4691,30 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
 /// query string means as one (`#1905`, `#1929`).
 fn is_secret_query(name: &str) -> bool {
     name.eq_ignore_ascii_case("key") || is_secret_key(name)
+}
+
+/// The `name=value` pairs of a query string or a fragment, with the secret-named ones masked.
+///
+/// The second answer is whether anything changed, so [`redact_url`] can still answer `None` for a
+/// URL that carries no credential at all rather than rewriting it. A fragment is parsed as
+/// parameters for the same reason a query is (`#2051`): an OAuth implicit-flow token arrives as
+/// `#access_token=…`, and it was the one credential spelled like a URL parameter that still
+/// printed verbatim.
+fn scrub_pairs(params: &str) -> (String, bool) {
+    let mut changed = false;
+    let pairs: Vec<String> = params
+        .split('&')
+        .map(|pair| {
+            let name = pair.split_once('=').map(|(n, _)| n).unwrap_or(pair);
+            if !name.is_empty() && is_secret_query(name) {
+                changed = true;
+                format!("{name}=<redacted>")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    (pairs.join("&"), changed)
 }
 
 /// A key whose value is a URL the user wrote. Those are printed as they are — a base URL is how you
@@ -4710,19 +4768,17 @@ pub fn redact_url(text: &str) -> Option<String> {
     };
 
     let query = query.map(|q| {
-        let pairs: Vec<String> = q
-            .split('&')
-            .map(|pair| {
-                let name = pair.split_once('=').map(|(n, _)| n).unwrap_or(pair);
-                if !name.is_empty() && is_secret_query(name) {
-                    changed = true;
-                    format!("{name}=<redacted>")
-                } else {
-                    pair.to_string()
-                }
-            })
-            .collect();
-        pairs.join("&")
+        let (scrubbed, hit) = scrub_pairs(q);
+        changed |= hit;
+        scrubbed
+    });
+
+    // `#2051`: the fragment carries parameters too (`#access_token=…`), so it is judged by the
+    // same rule as the query rather than copied through.
+    let fragment = fragment.map(|f| {
+        let (scrubbed, hit) = scrub_pairs(f);
+        changed |= hit;
+        scrubbed
     });
 
     if !changed {
@@ -4735,7 +4791,7 @@ pub fn redact_url(text: &str) -> Option<String> {
     }
     if let Some(f) = fragment {
         out.push('#');
-        out.push_str(f);
+        out.push_str(&f);
     }
     Some(out)
 }
@@ -5511,10 +5567,22 @@ fn splice_block_diff(
             None => rebuilt.extend(block[first..i].iter().cloned()),
         }
     }
+    // A key the entry did not have before is inserted *above* the block's first sub-table
+    // header, not at the end of `rebuilt`: TOML reads every line after `[mcp.policies]` as a key
+    // of that sub-table, so appending `disabled = true` there put it on the wrong table and
+    // `readback_mcp` / `readback_route` refused the save (`#2052`).
+    let mut added: Vec<String> = Vec::new();
     for (key, line) in &new_order {
         if !seen.contains(key) {
-            rebuilt.push(line.clone());
+            added.push(line.clone());
         }
+    }
+    if !added.is_empty() {
+        let at = rebuilt
+            .iter()
+            .position(|line| is_table_header(line.trim()))
+            .unwrap_or(rebuilt.len());
+        rebuilt.splice(at..at, added);
     }
     lines.splice(start..end, rebuilt);
 }
@@ -6087,8 +6155,8 @@ pub fn route_add(text: &str, route: &RouteConfig) -> std::result::Result<String,
 /// `change` is handed the route the file currently declares so keys a surface does not display are
 /// never silently cleared. Only lines whose rendered value changed are rewritten: unchanged keys
 /// keep their exact original bytes (including multi-line values and inline comments), cleared keys
-/// leave the block, and new keys are appended at the block's end. Renaming is refused because a
-/// rename is a remove and an add.
+/// leave the block, and new keys are written above any sub-table header so they stay part of the
+/// entry (`#2052`). Renaming is refused because a rename is a remove and an add.
 pub fn route_update(
     text: &str,
     name: &str,
@@ -6484,6 +6552,11 @@ pub(crate) enum Header<'a> {
 
 /// `[section]` → `section`; `[[table]]` → an array header; anything else is not a header. `[a.b]`
 /// is its own name, not `a`.
+///
+/// A header may carry a trailing comment (`[tools] # sandbox`), and `#1930` fixed the same rule in
+/// [`header_path`]: the name ends at the closing `]`, and only whitespace or a `#` comment may
+/// follow it. Requiring the `]` at end-of-line made `header_state` answer `None`, so an edit in the
+/// section above bled past the header and `place_line` appended a second `[tools]` (`#2053`).
 pub(crate) fn classify(trimmed: &str) -> Header<'_> {
     if trimmed.starts_with("[[") {
         return Header::Array;
@@ -6491,9 +6564,14 @@ pub(crate) fn classify(trimmed: &str) -> Header<'_> {
     let Some(rest) = trimmed.strip_prefix('[') else {
         return Header::Other;
     };
-    let Some(name) = rest.strip_suffix(']') else {
+    let Some(end) = rest.find(']') else {
         return Header::Other;
     };
+    let name = &rest[..end];
+    let after = rest[end + 1..].trim_start();
+    if !after.is_empty() && !after.starts_with('#') {
+        return Header::Other;
+    }
     if name.contains(['[', ']']) || name.trim() != name || name.is_empty() {
         return Header::Other;
     }
@@ -6579,9 +6657,30 @@ pub fn set_and_prove(
 /// runs is run here, in the same order. It used to run `hooks::validate` alone, which let
 /// `route_remove` delete a route still named in `provider.fallback`: the edit parsed, was written,
 /// and the *next* start refused the file the writer had just proved.
+///
+/// `#2054`: the loader substitutes `${VAR}` *before* it validates, so this does too — with the
+/// same lookup (the process environment over the `.env` chain, where an empty value is a gap).
+/// Without it, every config that keeps a secret in `.env` failed to prove an edit it had just
+/// made, while a `${MISSING}` in an unchecked field proved fine here and refused the next start.
 pub fn parse_text(text: &str) -> Result<Config> {
-    let cfg: Config =
+    // The loader takes the profile name from `ECLIPSE_PROFILE` when no argument names one, and the
+    // `.env` chain follows that name — so a profile's own secret resolves here too.
+    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())?;
+    let lookup = |key: &str| {
+        process_env(key).or_else(|| {
+            dotenv
+                .values
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+    };
+    let mut parsed: toml::Value =
         toml::from_str(text).map_err(|e| Error::Config(format!("invalid config: {e}")))?;
+    crate::interpolate::in_value(&mut parsed, Path::new("<text>"), &lookup)?;
+    let cfg: Config = parsed
+        .try_into()
+        .map_err(|e: toml::de::Error| Error::Config(format!("invalid config: {e}")))?;
     cfg.validate_routes()?;
     cfg.memory.validate()?;
     cfg.context.validate()?;
@@ -7239,6 +7338,44 @@ model = "qwen-3.6-35b-a3b"
         assert!(redact_url("https://gw/v1?window_tokens=1000").is_none());
         assert!(redact_url("https://gw/v1?OPENAI_API_KEY_env=1").is_none());
         assert!(redact_url("https://gw/v1?token_budget_tokens=5").is_none());
+    }
+
+    /// `#2051`: a fragment carries parameters as a query does (`#access_token=…`), and a header
+    /// name is hyphenated (`Proxy-Authorization`, `X-Access-Key`), so both spellings printed their
+    /// values verbatim. `HooksConfig` is the third door: it holds loose TOML and `Config` derives
+    /// `Debug`.
+    #[test]
+    fn a_fragment_and_a_hyphenated_header_are_redacted_too() {
+        for raw in [
+            "https://gw.example/v1#access_token=SECRETVALUE",
+            "https://gw.example/cb#state=keep&access_token=SECRETVALUE",
+        ] {
+            let shown = redact_url(raw).unwrap_or_else(|| panic!("{raw} was not redacted"));
+            assert!(!shown.contains("SECRETVALUE"), "{shown}");
+            assert!(shown.contains("access_token=<redacted>"), "{shown}");
+        }
+        // A fragment with nothing secret in it is still left alone.
+        assert!(redact_url("https://gw.example/v1#banks").is_none());
+
+        for name in ["Proxy-Authorization", "X-Access-Key"] {
+            assert!(is_secret_key(name), "{name} is a credential header");
+        }
+
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "redact-secrets".to_string(),
+            toml::from_str("api_key = \"SECRETVALUE\"\n").unwrap(),
+        );
+        let hooks = HooksConfig {
+            order: vec!["redact-secrets".into()],
+            settings,
+        };
+        let printed = format!("{hooks:?}");
+        assert!(!printed.contains("SECRETVALUE"), "{printed}");
+        assert!(
+            printed.contains("api_key"),
+            "the key's name is what makes the printout useful: {printed}"
+        );
     }
 
     /// `#1929`: `is_secret_key` matched a bare `key`, so `config show` printed the music lane's
@@ -9152,6 +9289,23 @@ timeout_secs = 900
 
         // What the loader accepts, this accepts.
         parse_text("[provider]\nmodel = \"m\"\n").expect("a plain file still parses");
+    }
+
+    /// `#2054`: the loader substitutes `${VAR}` before it validates, so the proof a writer runs
+    /// does too. Without it, a config naming its secret in `.env` could not be edited at all, and
+    /// an unset `${MISSING}` in an unchecked field passed here and refused the next start.
+    #[test]
+    fn parse_text_resolves_interpolations_like_the_loader() {
+        // `:-` needs no environment, and the value is only valid *after* substitution.
+        let cfg = parse_text("[agent]\nmax_iterations = \"${ECLIPSE_AUDIT_UNSET:-3}\"\n")
+            .expect("a `${VAR:-default}` is a value the loader reads");
+        assert_eq!(cfg.agent.max_iterations, 3);
+
+        // An unset variable with no fallback is the load error it is, not a string a writer saves.
+        let err = parse_text("[provider]\nmodel = \"${ECLIPSE_AUDIT_UNSET}\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ECLIPSE_AUDIT_UNSET"), "{err}");
     }
 
     #[test]
@@ -11356,6 +11510,70 @@ policy = "allow"
         );
     }
 
+    /// `#2052`: a key the entry did not have before belongs to the `[[mcp]]` entry, so it goes
+    /// above the block's first sub-table header. Appended after `[mcp.policies]`, TOML reads it as
+    /// a policy called `disabled`, the readback sees a different entry and the save is refused.
+    #[test]
+    fn an_edit_puts_a_new_key_above_the_blocks_sub_table() {
+        let text = "[[mcp]]\nname = \"box\"\ncommand = \"x\"\n\n\
+                    [mcp.policies]\n\"read text\" = \"deny\"\n";
+        let out = mcp_update(text, "box", |entry| entry.disabled = true).unwrap();
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is missing:\n{out}"))
+        };
+        assert!(
+            at("disabled = true") < at("[mcp.policies]"),
+            "the new key is written above the sub-table header:\n{out}"
+        );
+        assert!(
+            out.contains("\"read text\" = \"deny\""),
+            "the sub-table itself is untouched:\n{out}"
+        );
+        assert!(
+            parse_text(&out).unwrap().mcp[0].disabled,
+            "the key lands on the entry:\n{out}"
+        );
+    }
+
+    /// `#2053`: TOML lets a header carry a trailing comment, the rule `header_path` already
+    /// followed (`#1930`). Read as "not a header", `header_state` never left the section above, so
+    /// a key was appended under a duplicate `[tools]` — a file that no longer parses.
+    #[test]
+    fn a_section_header_with_a_trailing_comment_still_ends_the_section() {
+        assert!(matches!(
+            classify("[tools] # sandbox"),
+            Header::Section("tools")
+        ));
+        assert!(matches!(classify("[tools]   "), Header::Section("tools")));
+        assert!(matches!(classify("[[mcp]] # note"), Header::Array));
+        assert!(matches!(classify("[tools] sandbox"), Header::Other));
+
+        let text = "[agent]\nmax_iterations = 3\n\n[tools] # sandbox\nshell = \"allow\"\n";
+        assert_eq!(toml_value(text, "tools", "shell").as_deref(), Some("allow"));
+        let out = toml_set_value(text, "tools", "read_file", "\"allow\"");
+        assert_eq!(
+            out.matches("[tools]").count(),
+            1,
+            "no duplicate header:\n{out}"
+        );
+        assert!(
+            out.contains("[tools] # sandbox\nread_file = \"allow\""),
+            "the key goes under the header it names:\n{out}"
+        );
+        // ...and a key for the section above stays above the commented header.
+        let out = toml_set_value(text, "agent", "trace_content", "true");
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle}:\n{out}"))
+        };
+        assert!(
+            at("trace_content = true") < at("[tools]"),
+            "the edit stayed in `[agent]`:\n{out}"
+        );
+        assert!(parse_text(&out).unwrap().agent.trace_content);
+    }
+
     /// A rename is a remove and an add, and the writer says so rather than doing half of one.
     #[test]
     fn an_edit_refuses_a_rename_and_names_what_the_file_declares() {
@@ -11648,5 +11866,28 @@ mod audit_867 {
             ..profiled
         };
         assert_eq!(plain.write_target(&|_| None), None);
+    }
+
+    /// `#2094`: `Where::config` is the base file this process *read* — naming a path nobody has
+    /// written yet contradicted the field's own doc and read as "a file was loaded" to `/profile`
+    /// and `doctor`. Once the file exists, the default path is what the loader reads, so it is
+    /// named again.
+    #[test]
+    fn where_am_i_names_no_base_file_when_there_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.where_am_i(&env, None).config,
+            None,
+            "no config.toml was read, so none is named"
+        );
+
+        let path = home.join(".eclipse/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(cfg.where_am_i(&env, None).config, Some(path));
     }
 }

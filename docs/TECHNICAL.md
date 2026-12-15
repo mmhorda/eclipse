@@ -243,6 +243,8 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   appended past it (`#2009`). A tool that builds a list of its own — `plan`, `cronjob_manage`'s
   `list`, `skill_view` — caps it on a line boundary at the same size before the registry ever sees
   it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`).
+  `skill_view` caps both halves of its answer this way: the body it renders and the linked file a
+  `path` names (`#2127`).
 - **A turn's calls are gated, not raced.** At most `tools.concurrency` of them (default
   `1`, `0` read as `1`) run at once through a `tokio::Semaphore`, but the results are
   committed strictly in the order the model emitted the calls — completion order would
@@ -294,7 +296,10 @@ tool_choice, an active-tools allow-list, arbitrary provider params, extra `docum
 after the system block, and a `history` replacement for the conversation) or stop.
 `model_turn_finished` may repeat the turn, retry it with a feedback message, or stop.
 `dispatch` may stop a tool before it runs, or return a repair — the name and arguments the call
-should run with instead — and the call runs with the rewritten call. `outcome` may replace what the model will read.
+should run with instead — and the call runs with the rewritten call. A tool an `active_tools`
+allow-list withheld is absent from the request *and* refused at dispatch: a model that names it
+anyway, or a repair that moves a call into it, reads an error instead of running what the turn
+never offered (`#2108`). `outcome` may replace what the model will read.
 `run_settled` is notification only.
 
 **A patch is not sticky.** The event fires every turn and produces a fresh answer, so a hook
@@ -310,7 +315,10 @@ be consulted about a turn that will not happen.
 **Hooks are awaited inline, so they must be cheap.** A hook runs in the way of the next model
 call; anything that blocks is latency on every turn. A hook that needs to shell out, call a
 network service or take its time is a plugin (`plugins.rs`), which has its own process, its own
-timeouts and no access to the loop's memory.
+timeouts and no access to the loop's memory. A stop still reaches the run while one is in flight:
+`model_turn_finished`, `dispatch` and `outcome` — the three that run with both session locks held —
+are raced against the cancellation flag, so a hook that never returns cannot keep the session
+locked past a stop (`#2110`).
 
 **Shipped hooks are named in config** (see [Reachability](#reachability-hooks-and-from_config)): the loop itself still ships none of its
 own, and `[hooks] order` is how a user gets `redact-secrets`.
@@ -335,12 +343,15 @@ the streak counter to 0, so the guard reported nothing for two and a half minute
 burned its budget. Three tests now sit in the loop, and they are three because the shapes want
 opposite answers:
 
-- **A cycle, frozen.** The last `CYCLE_HISTORY` (64) observations are kept as
+- **A cycle, frozen.** The last `cycle_capacity` observations — `CYCLE_HISTORY` (64) by default,
+  and four entries per lap of the configured stop threshold when that asks for more, because a
+  history shorter than the laps it counts makes the stop unreachable (`#2111`) — are kept as
   `(call identity, result digest)` triples and `trailing_cycle` looks for the shortest period
   2..=`CYCLE_MAX_PERIOD` (4) whose trailing laps are all identical to the final one. Identical means
   the *call* and its *answer* both repeated: a lap that returns what the lap before returned cannot
-  tell the model anything. One sentence at `max_identical_tool_calls` laps, the end of the run at
-  twice that — the streak guard's own pair of numbers, because it is the same judgement about a
+  tell the model anything. One sentence at `max_identical_tool_calls` laps — once for that cycle,
+  and again for a different one or after a write moved the world (`#2106`) — the end of the run at
+  twice that: the streak guard's own pair of numbers, because it is the same judgement about a
   longer unit.
 - **A poll, moving.** The same two calls with an answer that changes every lap (a file growing, a
   log advancing) is not a cycle by that test and must not be called one — an honest wait looks
@@ -835,7 +846,10 @@ touching the disk and must find the same name and description in it. The name is
 at most 64, so it cannot name a path. `create_dir` is the atomic step: it fails if the directory
 exists, and the check for an existing skill of that name (broken ones included) comes with the
 path and a suggestion to `patch`. `patch` needs `old` to match exactly once, re-parses a patched
-`SKILL.md` and refuses a result that is broken or renamed, and writes by temp file plus rename.
+`SKILL.md` and refuses a result that is broken or renamed, and writes by temp file plus rename —
+under the same `lock_for_edit` guard `patch` and `write_file` take, held from the read to the
+rename, so two concurrent patches of one file cannot both read the pre-edit text and lose one
+another (`#2128`).
 `write_file` is limited to `SKILL.md` (through `patch` only) and paths under `references/`,
 `scripts/` and `templates/`, refuses to write through a symlink, and caps content at 256 KiB.
 A plugin's skills are never written. Both tools are registered in `runtime::registry_for`
@@ -968,10 +982,14 @@ status check:
   as an ordinary JSON completion (so servers that ignore `stream` still work).
 - `SseParser` accepts chunk boundaries anywhere (mid-line, mid-UTF-8-sequence), `\n` and
   `\r\n`, `:` comment lines and multi-line `data:`; `finish()` flushes an unterminated
-  tail.
+  tail. A line refused over the 8 MiB ceiling (`#1423`) drops the event it belonged to
+  (`#2117`): the `data:` lines already read are discarded and the rest of the event is
+  dropped at its blank line, so a truncated event is never handed to the accumulator.
 - `StreamAccumulator` concatenates `delta.content`, and assembles tool calls from
   fragments keyed by `index` (if `index` is absent, a new id starts a new call; empty ids
-  become `call_N`). Chunks with no `choices` (e.g. usage-only) are ignored. A chunk with
+  become `call_N`). A reused `index` with a different id is a second call, relocated to a
+  free slot, and the id-less fragments after it follow the wire index to that slot (`#770`,
+  `#2116`) — otherwise they were appended to the first call and broke its JSON. Chunks with no `choices` (e.g. usage-only) are ignored. A chunk with
   an `error` field, or malformed JSON, is an error. A stream that ends without `[DONE]`
   or a `finish_reason` is an error (a cut stream is never treated as a complete reply).
 - Each text fragment is forwarded as an `AgentEvent::Delta` as it arrives.
@@ -1487,8 +1505,9 @@ returned in milliseconds. The phase runs in its own process group, and a timeout
 down with the same `end_group` helper the `start` phase uses: killing the shell alone leaves the
 `cargo` or `npm` it spawned running, holding the inherited pipe, and the gate hangs instead of
 failing. And the output is bounded *while it runs* — each drain keeps a ring of 4 KiB, the start log
-is read from a seek to its end, and the report is the last 4 KiB: the failing line is the last thing
-written, and a phase that printed a gigabyte must not cost a gigabyte of memory to say so.
+is read from a seek to its end and then removed (`#2129`), and the report is the last 4 KiB: the
+failing line is the last thing written, and a phase that printed a gigabyte must not cost a gigabyte
+of memory to say so.
 
 Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
 `1` fail, `2` unverified, `4` no recipe. `--save` and `--detect-only` answer `2` as well: they write
@@ -2089,7 +2108,9 @@ error and continues, which spends one turn of the run's budget. A second failure
 `Error::Unparsed { error, reply }`: the reply is carried because "invalid JSON" alone sends you
 re-running the whole prompt to find out what it said. `AgentEvent::SchemaRejected` reports both
 attempts (`retrying: true` then `false`) so the CLI readout, the TUI note and the dashboard's
-`schema_rejected` event all say why a run took two turns.
+`schema_rejected` event all say why a run took two turns. A retry that validates **spends** the
+miss (`#2109`): the `false` belongs to a run that ends on the parse, so a gate sentence further
+down is reported as itself rather than as an older parse error about a reply nothing rejects.
 
 **Two deliberate omissions.** No schema *validation* — the build does not implement JSON Schema
 dialects, and a half-implementation would be a third opinion between the model and the parser. And
@@ -2357,10 +2378,13 @@ stated window leaves the rail less than a tenth free.
 - **The rail is re-checked after everything that grows the request (`#2004`)**: `plan_windows`
   measures the history, and the handoff note, a hook's `preamble`/`documents`/`history` and the
   describe pass all land after it. So `drive` measures the assembled request once more — after
-  `sight`, the last edit to it — and when it is over `context_budget()` the overrun is charged to
-  the history and the plan is remade (`Agent::retrim_for_overflow`): the note and the documents
-  are paid for out of older turns rather than out of the model's window, and the note is
-  recompiled for the wider drop so its `compiled N older turns` line stays true. The newest turn
+  `sight`, the last edit to it — with the turn's tool specs counted in (`#2107`), and when it is
+  over `context_budget()` the overrun is charged to the history and the plan is remade
+  (`Agent::retrim_for_overflow`): the note and the documents are paid for out of older turns rather
+  than out of the model's window, and the note is recompiled for the wider drop so its
+  `compiled N older turns` line stays true. A first plan that dropped nothing is no exception —
+  it is the case a late addition breaks (`#2061`) — and the second plan is taken only when it
+  drops more than the first, which is what says there is nothing left to give. The newest turn
   and the first one are still never cut — that rule stays in `plan`, which is why the answer is a
   second plan and not a slice of `messages`.
 - **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
@@ -2677,6 +2701,7 @@ thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` /
 `mcp_set_disabled` / `mcp_update` find the block spans (header to the next header), edit only the one
 they were asked about, and hand the result to the same guard `settings::set_in_text` uses:
 `parse_text`, then read the entry back and refuse if it is not what was asked. `parse_text` runs
+`${VAR}` interpolation with the loader's own `.env`-over-environment lookup (`#2054`) and then
 every check `Config::load` runs (`#2040`) — the route table, memory, context, audio, generation,
 tools, lsp and the bots — because a writer's proof that is weaker than the loader's is a proof that
 saves a file the next start refuses.
@@ -2686,11 +2711,13 @@ that would re-format a hand-written entry and delete the comments inside it. The
 entry the file declares, hands it to the caller's `change` closure, renders *both* specs through
 `render_mcp_entry`, and then compares them key by key — an unchanged key keeps the file's own line
 byte for byte, a changed one is replaced in place, a key cleared to its default loses its line, and a
-new key is appended in the renderer's order. A multi-line value (an `args = [` array written one item
-per line) is one group, found by bracket depth, so it is replaced whole or not at all. A line that
-names no key — a comment, a blank, a continuation — is never dropped. The caller's closure starts
-from the file's entry, which is what keeps a key the form does not show (`disabled`, `env`,
-`policies`) from being cleared by a surface that has no input for it.
+new key is inserted in the renderer's order above the block's first sub-table header (`#2052`) —
+written after `[mcp.policies]`, TOML would read it as a key of that table, not of the entry. A
+multi-line value (an `args = [` array written one item per line) is one group, found by bracket
+depth, so it is replaced whole or not at all. A line that names no key — a comment, a blank, a
+continuation — is never dropped. The caller's closure starts from the file's entry, which is what
+keeps a key the form does not show (`disabled`, `env`, `policies`) from being cleared by a surface
+that has no input for it.
 
 **The dashboard's MCP pane is a second surface on these same writers** (`#352`). `GET /api/mcp`
 lists through `mcp_report` — the very load `eclipse mcp list` performs, so a row on the page is
@@ -3247,6 +3274,13 @@ lock for the length of a turn. So a tick that cannot take it has landed on a run
 record gets `skipped` and the next tick still fires on schedule, counted from this one rather than
 from the one before, so a long run does not owe a backlog. `--times` counts ticks that ran, not
 ticks that were dropped.
+
+**A tick that could not start is a failed tick, and on a one-shot it is the last one.** The record
+is written as `Outcome::Failed` — counted towards `MAX_CONSECUTIVE_FAILURES` and re-armed — except
+on a `Schedule::Once`, which has no next moment to be armed for: re-armed it would sit `Running` at
+the past `Once` instant and be re-fired every five seconds until three failures ended it. So the
+one-shot is ended with the reason in `note` instead (`#2150`). A turn that *ran* on a one-shot whose
+record then failed to write is ended the same way (`#1684`).
 
 **`--until` is one yes/no call on the aux route** (`Agent::until_reached`), made after the tick's
 record is saved and asked in `loops::until_prompt`'s words. Three answers, not two: `yes`,
@@ -4063,8 +4097,11 @@ the newest row, which is why a page's heading names rows it printed and its `old
 first row it did not; `tools_search`'s `page_room` subtracts the notices a page cannot drop
 (`cap_notice`, `stopped_notice`) from `max_bytes` and `with_notices` adds the optional ones —
 "more may remain", the skip counts, the file counter — only while they fit; `tools_docs`'
-`index` and `check` end on a line through `cap_lines`, which measures its own notice first. The
-registry's `[output truncated]` is the failure mode all of this exists to keep out of the answer.
+`index` and `check` end on a line through `cap_lines`, which measures its own notice first, and
+`search` reserves its widest `more line(s) answer it` sentence — the one with `` raise `limit` ``
+in it — before the first row is measured, so the shorter form it may print instead cannot be the
+one that took the answer over. The registry's `[output truncated]` is the failure mode all of this
+exists to keep out of the answer.
 
 `window_for_budget` sizes a read-around to the budget instead (`#1728`): it starts at
 `default_window` rows either side, then grows older-first while the rows still fit, measuring each
@@ -4268,13 +4305,19 @@ The wrapper walk is a loop rather than a fixed sequence, because a wrapper's own
 in front of the program. `flock /tmp/l -w 5 rm …` puts flags after the operand (`#1915`),
 `env FOO=bar -u HOME rm …` puts an assignment before them (`#1914`), and a bundled short flag is
 several flags to the wrapper — `flock -nc`, `env -iS`, `env -iu`, `xargs -0n` read as clusters, with
-a value flag allowed to end the cluster (`#1915`). So the flags walk and the operand walk repeat
-until neither moves. Each miss was a destructive command behind a wrapper that read as harmless.
+a value flag ending the cluster: the rest of the token after it is its attached value, so
+`timeout -k5s 10 rm …` is `-k 5s` and the `10` is the duration, not a second value (`#1915`,
+`#2058`). A flag is read with the shell's quotes and backslashes off, because `nice \-n 5 rm …` and
+`env '-S' 'rm -rf build'` are the same words to it (`#2057`). So the flags walk and the operand walk
+repeat until neither moves. Each miss was a destructive command behind a wrapper that read as
+harmless.
 
 Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
 `of=/dev/sda`, `chmod -R 777 /`, `-delete`/`--delete` wherever it appears (`find . -delete` and
 `rsync -a --delete` were unremarked while only `find / -delete` was named), and a forced refspec —
-`git push origin +main` is `-f` spelled another way, and matched none of the flag shapes.
+`git push origin +main` is `-f` spelled another way, and matched none of the flag shapes. The
+refspec is read per segment, after a `git` in the *same* one, so an earlier `echo push &&` does not
+send the search into the wrong half of the command (`#2059`).
 Deliberately absent: `cargo`, `npm`, `git status`, and a plain
 `>` redirect — building, inspecting and writing inside the workspace are the job, and redirect
 targets are what `shell_isolate = "fs"` is for.
@@ -5481,7 +5524,9 @@ answered inline in the poll loop ahead of a turn already spawned, and two messag
 could open and resolve a session in either order. The poll loop still never waits for a turn
 (`#868`) — queueing is a lock and a send. `/stop` is the one line that does not queue: it is sent
 to end the turn a FIFO would put *ahead* of it, so the command runs in the poll loop and only its
-answer goes through the queue, behind that turn's own last message.
+answer goes through the queue, behind that turn's own last message. A turn that is still queued
+when a shutdown is signalled is dropped where it stands (`#2141`): the lane thread that owns the
+poll loop is already gone, so nothing it painted or downloaded could be waited for.
 
 **A lane holds a pointer, not a derivation (`#1494`).** `lane_pointers(bot, chat, session, at_ms)`
 is `(bot, chat) → session id` — the key the standing grants already use (`(bot, chat, tool)`), so a
@@ -5514,7 +5559,10 @@ empty line nobody ever talks in — the tab used to leave one behind on every op
 `origin = bot:<this bot>`. Pointed at a person's `native` row, `/new` drops the pointer and archives
 nothing — no card, because there is nothing to confirm — and the grants for the chat go, since
 "for this session" was answered about a conversation the chat is leaving. Its own row still takes
-the `#1462` card, and the press drops the pointer with the row it filed.
+the `#1462` card, and the press drops the pointer with the row it filed. Its own row with **no
+messages in it** is the same kind of pointer (`#2138`): nothing is filed, but the pointer is dropped
+and the grants go, because a `/new` that only promised a new session left the next message back in
+that empty row with its approvals still armed.
 
 **Membership (`#1095`).** `getUpdates` also subscribes to `my_chat_member`, and every such
 update becomes one log line and never a turn: `membership_note` says whether the chat may be
@@ -5529,7 +5577,10 @@ the network; the card carries the outcome afterwards. A press is never treated a
 429 used to be a plain failure for all three. `SendMessagePayload` carries `message_thread_id`, so a forum topic
 gets its answer in the topic, and `parse_mode = Markdown`, which is dropped and retried when
 Telegram answers `400 can't parse entities`: a parse failure costs the formatting, never the
-reply.
+reply. Which field a `400` costs is read from its description (`#2136`): a deleted `reply_to`
+(`message to be replied not found`) drops the quote and keeps the markdown, because clearing the
+mode first spent the retry on a field that was never wrong and left the next attempt quoting a
+message that no longer exists.
 
 **Cards and presses (`#1095`).** A reply is a `LaneAnswer`: words, or words with an inline
 keyboard. A card that expects a press registers a `PendingCard` under a short random token
@@ -5981,7 +6032,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `PUT /api/routes/roles` | login + CSRF | One atomic edit across `fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak` and `flares.routes`, proved once, written `0600`, rebuilding the live runtime and answering with both configured and `effective` role values. Under a profile overlay a cleared list is written as `[]`, not as a commented-out key: the loader merges the overlay over the base, so a missing key would let the base's chain back in (`#1962`) |
 | `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
-| `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
+| `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider, and a 400 moves nothing: a body that also names a `route` puts the pin back where it was, so a refused pick cannot leave the next turn on an endpoint nobody chose (`#2142`); nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
 | `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
 | `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
 | `POST /api/chat` | login | SSE stream (below). A line the command table serves for `Front::Web` never reaches the model (#254): it is parsed first, executed, and answered with one `notice` then `done` — no run, so no session lock, no chat slot, no tokens. A real command this surface does not have is a `notice` with `kind: "refusal"` carrying the table's own sentence; a line starting with `/` that is not a command is refused the way the terminal refuses it (`unknown command; try /help`) rather than sent as prose; everything else is a prompt, unchanged |
@@ -6013,8 +6064,10 @@ plus `Config::validate_routes` before `save_config_text` writes mode `0600`.
 immediately — never across an `.await`. After `apply_setting` writes a key whose `Applies` is
 `NextRun` or after any `/api/routes*` write succeeds, `reload_runtime` runs on the blocking pool
 to rebuild `Agent::from_config_reporting` and `Bots::build` (without re-running startup's
-`probe_advertised_window`) and swaps the `Runtime` atomically. A failed rebuild keeps the previous
-runtime in place so the dashboard stays up and reports the reason in `reload_error`; an in-flight
+`probe_advertised_window`, which runs on a task of its own so that `serve` binds the listener
+whatever the provider is doing — `#2152`) and swaps the `Runtime` atomically. A failed rebuild
+keeps the previous runtime in place so the dashboard stays up and reports the reason in
+`reload_error`; an in-flight
 turn keeps the `Arc<Agent>` it began with, and the next message gets the new one. `[web]` and
 `[gateway]` keys (`Applies::RestartProcess`) skip reload and still require restarting the process.
 The MCP pane's four writes take the same path (`#1961`), so a `[[mcp]]` edit is live for the next
@@ -6447,7 +6500,11 @@ does not hold is refused with **404** before the turn is composed (`#1510`).
 Concurrency is a `tokio` semaphore of **4** (`MAX_CONCURRENT_CHATS`); the permit is held
 until the run ends, and it is taken *before* the turn is composed — a `file` chip writes into the
 attachments store and an `audio` chip spends a transcription, so a request the 429 refuses must have
-done neither (`#2034`). A fifth concurrent request gets **429**. The run is a spawned task
+done neither (`#2034`). The run is registered in `AppState::cancels` before the turn is composed for
+the same kind of reason: `DELETE /api/sessions/:id` refuses a session with a live run, and a run
+that appeared there only after composing left a window in which the session could be deleted and
+its attachments wiped while the turn was being built — after which the run re-created the row
+(`#2144`). A fifth concurrent request gets **429**. The run is a spawned task
 that emits events over a channel, streamed as SSE. Event names and payloads:
 
 | Event | Payload |
