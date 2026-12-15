@@ -672,7 +672,7 @@ mod tests {
                 .note
                 .as_deref()
                 .unwrap_or_default()
-                .contains("could not start"),
+                .contains("no agent to run the tick"),
             "the reason travels with the record: {stored:?}"
         );
     }
