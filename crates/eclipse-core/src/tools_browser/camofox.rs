@@ -693,6 +693,7 @@ mod tests {
             .call(json!({}))
             .await
             .expect_err("the body is past the picture cap");
+        let why = why.to_string();
         assert!(
             why.contains("larger than") && why.contains(&cap.to_string()),
             "the cap is named rather than a byte count of what arrived: {why}"

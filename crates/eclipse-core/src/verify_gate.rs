@@ -1334,7 +1334,6 @@ mod tests {
             attempts: MAX_ATTEMPTS,
             held_path: Some(held.clone()),
             promise: Some(7),
-            ..Budget::default()
         };
         let decision = gate(
             Gate::Block,

@@ -11,7 +11,7 @@
 
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::Config;
-use eclipse_core::loops::{self, Ended, Outcome, Owner, Status, Tick};
+use eclipse_core::loops::{self, Ended, Owner, Status, Tick};
 use eclipse_core::runtime::RunOptions;
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;

@@ -294,7 +294,10 @@ mod tests {
         let mut cfg = Config::default();
         cfg.sessions.dir = Some(sessions.clone());
 
-        let refused = window(&cfg, "s1", None).unwrap_err().to_string();
+        let refused = window(&cfg, "s1", None)
+            .err()
+            .expect("a sessions dir without a store is refused")
+            .to_string();
         assert!(
             refused.contains(&sessions.display().to_string()),
             "{refused}"

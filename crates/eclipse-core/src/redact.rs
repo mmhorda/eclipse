@@ -452,7 +452,7 @@ fn after_authorization(b: &[u8], i: usize) -> bool {
     // header was not recognised. The token then had to clear the headerless floor, so a
     // URL-encoded header's credential went out in the clear.
     let k = match escape_ending_at(b, k) {
-        Some((start, byte)) if matches!(byte, b':' | b'=') => start,
+        Some((start, b':' | b'=')) => start,
         _ if k > 0 && matches!(b[k - 1], b':' | b'=') => k - 1,
         _ => return false,
     };

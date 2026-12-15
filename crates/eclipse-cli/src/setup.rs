@@ -1772,10 +1772,6 @@ mod tests {
         assert_eq!(cfg.generation.comfyui, "comfy");
     }
 
-    /// `#1896`: the second-endpoint prompt must refuse `aux-audio` when the audio step claimed it in
-    /// this run — `route_names` used to be seeded from the file alone, so a first run could pick the
-    /// name twice and `validate_routes` rolled the whole run back afterwards.
-
     /// `#2074`: the same rule for generation. Answering `-` at the ComfyUI prompt clears
     /// `[generation] comfyui` *and* the `comfy` route `setup` wrote, so a generation-only endpoint
     /// stops being listed as a chat route by the picker and checked for reachability by `doctor`. A
@@ -1802,6 +1798,9 @@ mod tests {
         assert_eq!(config::parse_text(&kept).unwrap().generation.comfyui, "");
     }
 
+    /// `#1896`: the second-endpoint prompt must refuse `aux-audio` when the audio step claimed it in
+    /// this run — `route_names` used to be seeded from the file alone, so a first run could pick the
+    /// name twice and `validate_routes` rolled the whole run back afterwards.
     #[test]
     fn the_second_endpoint_refuses_the_names_this_run_claimed() {
         let names = seeded_route_names(Vec::new(), false, true);
