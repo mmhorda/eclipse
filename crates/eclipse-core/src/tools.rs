@@ -1678,7 +1678,7 @@ pub(crate) async fn create_dir_all_confined(dir: &Path, root: &Path) -> Result<(
         Ok(resolved) if resolved.starts_with(root) => {}
         Ok(resolved) => {
             return Err(format!(
-                "its directory `{}` resolves to `{}`, outside `{}`",
+                "its directory `{}` resolves to `{}`, outside workspace `{}`",
                 existing.display(),
                 resolved.display(),
                 root.display()

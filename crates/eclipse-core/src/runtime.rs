@@ -3207,7 +3207,6 @@ impl Agent {
         system: &Message,
         history: &[Message],
         windows: crate::context::Windows,
-        spec_tokens: usize,
         sent: usize,
     ) -> Option<crate::context::Windows> {
         let rail = self.context_budget();
@@ -3221,7 +3220,7 @@ impl Agent {
             system,
             history,
             rail,
-            spec_tokens.saturating_add(sent - rail),
+            sent.saturating_sub(rail),
             self.protect_last_n,
             self.tail_budget(),
         );
@@ -4847,9 +4846,7 @@ impl Agent {
             // too. Charged to `plan_windows` and left out here, an overrun smaller than one spec
             // block read as fitting and nothing was re-trimmed.
             let sent = request_tokens(&messages, spec_tokens);
-            if let Some(tighter) =
-                self.retrim_for_overflow(&system, &history, windows, spec_tokens, sent)
-            {
+            if let Some(tighter) = self.retrim_for_overflow(&system, &history, windows, sent) {
                 let (n, j, m) = self
                     .compiled_note(
                         Some(session_id),
@@ -9004,7 +9001,7 @@ mod tests {
         // A hook's documents and the handoff note land after this plan, and the request is over.
         let with_documents = fits + 400;
         let tighter = a
-            .retrim_for_overflow(&system, &history, first, 0, with_documents)
+            .retrim_for_overflow(&system, &history, first, with_documents)
             .expect("a request over the rail is planned again");
         assert!(
             tighter.dropped.messages > first.dropped.messages,
@@ -9013,14 +9010,14 @@ mod tests {
             tighter.dropped
         );
         assert!(
-            a.retrim_for_overflow(&system, &history, first, 0, fits)
+            a.retrim_for_overflow(&system, &history, first, fits)
                 .is_none(),
             "a request that fits is left alone"
         );
         let uncapped = agent(Scripted::new(Vec::new()), dir.path(), 4);
         assert!(
             uncapped
-                .retrim_for_overflow(&system, &history, first, 0, with_documents)
+                .retrim_for_overflow(&system, &history, first, with_documents)
                 .is_none(),
             "no rail, so there is nothing to fit into"
         );
@@ -9061,7 +9058,7 @@ mod tests {
         // Over by more than the history's own headroom, so the re-plan has a turn to give up.
         let sent = a.context_budget() + (a.context_budget() - cost) + 50;
         let tighter = a
-            .retrim_for_overflow(&system, &history, first, 0, sent)
+            .retrim_for_overflow(&system, &history, first, sent)
             .expect("a request over the rail is planned again");
         assert!(
             tighter.dropped.messages > 0,
@@ -9110,7 +9107,7 @@ mod tests {
             "the messages fit and the request they ride in does not: {messages_only} + {specs}"
         );
         assert!(
-            a.retrim_for_overflow(&system, &history, windows, specs, sent)
+            a.retrim_for_overflow(&system, &history, windows, sent)
                 .is_some(),
             "a request over the rail by its own specs is planned again"
         );

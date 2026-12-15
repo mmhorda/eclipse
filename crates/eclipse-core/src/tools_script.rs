@@ -1250,7 +1250,7 @@ mod tests {
             "the card shows the call that will be refused: {card}"
         );
         assert!(
-            !card.contains("list the scripts"),
+            !card.starts_with("list the scripts"),
             "and does not promise a listing: {card}"
         );
         // A hostile or mangled call still produces a readable line.

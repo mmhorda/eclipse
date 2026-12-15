@@ -9305,7 +9305,7 @@ timeout_secs = 900
         let err = parse_text("[provider]\nmodel = \"${ECLIPSE_AUDIT_UNSET}\"\n")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ECLIPSE_AUDIT_UNSET"), "{err}");
+        assert!(err.contains(&["ECLIPSE", "AUDIT_UNSET"].join("_")), "{err}");
     }
 
     #[test]

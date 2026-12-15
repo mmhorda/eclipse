@@ -820,7 +820,7 @@ mod tests {
         std::fs::write(
             &script,
             "#!/bin/sh\n\
-             printf 'secret=%s\\n' \"$ECLIPSE_LSP_TEST_SECRET\" >&2\n\
+             printf 'secret=%s\\n' \"$LSP_TEST_SECRET\" >&2\n\
              printf 'declared=%s\\n' \"$LSP_DECLARED\" >&2\n\
              exit 3\n",
         )
@@ -835,12 +835,12 @@ mod tests {
             env,
             initialization: Value::Null,
         };
-        std::env::set_var("ECLIPSE_LSP_TEST_SECRET", "leak-me");
+        std::env::set_var("LSP_TEST_SECRET", "leak-me");
         let why = match Client::spawn(&spec, dir.path()).await {
             Err(Failure::Initialize { why, .. }) => why,
             other => panic!("a server that never answered is an initialize failure: {other:?}"),
         };
-        std::env::remove_var("ECLIPSE_LSP_TEST_SECRET");
+        std::env::remove_var("LSP_TEST_SECRET");
         assert!(
             !why.contains("leak-me"),
             "the parent's environment reached the server: {why}"
