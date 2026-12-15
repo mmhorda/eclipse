@@ -180,7 +180,12 @@ fn confine_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
             // question here; the callers that need the target (the reader, and the upload) resolve
             // it themselves and refuse there.
             let (dir, name) = match asked.rsplit_once('/') {
-                Some((dir, name)) => (if dir.is_empty() { "." } else { dir }, name),
+                Some((dir, name)) if !dir.is_empty() => (dir, name),
+                // `#2035`: an absolute path of one component (`/link`) names an entry at the root
+                // of the filesystem, not in the workspace. Reading it as `<root>/link` because a
+                // link of that name sits here moved an entry a request from outside named, so an
+                // empty directory part is a refusal like any other path above the root.
+                Some(_) => return Err(outside()),
                 // A row at the top of the workspace is a name, not a path: its directory is the
                 // root, which is the one thing `confine` never has to resolve.
                 None => (".", asked),
@@ -1001,8 +1006,11 @@ fn remove_path(
         return Err("that is the workspace itself, not something in it".to_string());
     }
     // The repository's own metadata is not one person's file: moving `.git` costs every branch in
-    // the tree, and nothing this pane offers is worth that (`#1350`).
-    if target.file_name().map(|n| n == ".git").unwrap_or(false) {
+    // the tree, and nothing this pane offers is worth that (`#1350`). `#1964`: every component, not
+    // the last one — `.git/HEAD` and `.git/config` are the metadata too, and moving one corrupts
+    // the repository just as thoroughly as moving the directory.
+    let inside = target.strip_prefix(&scope.root).unwrap_or(&target);
+    if inside.components().any(|c| c.as_os_str() == ".git") {
         return Err(
             "`.git` is the repository's own metadata, and the pane will not move it".to_string(),
         );
@@ -1891,6 +1899,48 @@ mod tests {
             root.path().join(".env").exists()
                 && std::fs::symlink_metadata(root.path().join("sneaky.txt")).is_ok(),
             "the refused remove took something with it"
+        );
+    }
+
+    /// `#1964`: the metadata is the directory *and* everything under it. A remove that named
+    /// `.git/HEAD` had a `file_name` of `HEAD`, slipped past the check and moved a repository file
+    /// into the trash.
+    #[test]
+    fn a_remove_refuses_a_file_inside_the_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_for(dir.path());
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/develop\n").unwrap();
+
+        let why = remove_path(&scope, ".git/HEAD", &RemoveBody::default(), trash.path())
+            .expect_err("a repository file");
+        assert!(why.contains(".git"), "{why}");
+        assert!(
+            dir.path().join(".git/HEAD").exists(),
+            "the repository is still a repository"
+        );
+    }
+
+    /// `#2035`: an absolute path of one component names the root of the filesystem, not a row of
+    /// this workspace — `/link` used to remove the same-named link here when `confine` refused it
+    /// and the empty directory part was read as `.`.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_path_of_one_component_does_not_name_a_workspace_link() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        symlink("nowhere-at-all.txt", root.path().join("link")).unwrap();
+
+        let why = remove_path(&scope, "/link", &RemoveBody::default(), trash.path())
+            .expect_err("a path above the root");
+        assert!(why.contains("outside the workspace"), "{why}");
+        assert!(
+            std::fs::symlink_metadata(root.path().join("link")).is_ok(),
+            "the workspace link named by a path from outside was moved"
         );
     }
 

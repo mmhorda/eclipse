@@ -1067,20 +1067,26 @@ impl Renderer {
             .request(reqwest::Method::GET, "/system_stats")
             .send()
             .await
-            .map_err(|e| format!("`{}` did not answer: {e}", self.route.base_url))?;
+            .map_err(|e| {
+                format!(
+                    "`{}` did not answer: {}",
+                    shown_url(&self.route.base_url),
+                    redacted_error(&e)
+                )
+            })?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(format!(
                 "`{}` answered HTTP {status}: {}",
-                self.route.base_url,
+                shown_url(&self.route.base_url),
                 crate::tools::truncate(text, 400)
             ));
         }
         let value: Value = serde_json::from_str(&text).map_err(|e| {
             format!(
                 "`{}` answered something that is not JSON: {e}",
-                self.route.base_url
+                shown_url(&self.route.base_url)
             )
         })?;
         let version = value
@@ -1097,7 +1103,13 @@ impl Renderer {
             .request(reqwest::Method::GET, "/object_info")
             .send()
             .await
-            .map_err(|e| format!("`{}` did not answer /object_info: {e}", self.route.base_url))?;
+            .map_err(|e| {
+                format!(
+                    "`{}` did not answer /object_info: {}",
+                    shown_url(&self.route.base_url),
+                    redacted_error(&e)
+                )
+            })?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -1499,8 +1511,9 @@ impl Renderer {
             .await
             .map_err(|e| {
                 format!(
-                    "uploading `{filename}` to `{}` failed: {e}",
-                    self.route.base_url
+                    "uploading `{filename}` to `{}` failed: {}",
+                    shown_url(&self.route.base_url),
+                    redacted_error(&e)
                 )
             })?;
         let status = resp.status();
@@ -1508,7 +1521,7 @@ impl Renderer {
         if !status.is_success() {
             return Err(format!(
                 "`{}` refused the upload of `{filename}` (HTTP {status}): {}",
-                self.route.base_url,
+                shown_url(&self.route.base_url),
                 crate::tools::truncate(text.trim().to_string(), 400)
             ));
         }
@@ -1578,8 +1591,9 @@ impl Renderer {
             .await
             .map_err(|e| {
                 format!(
-                    "queueing the render on `{}` failed: {e}",
-                    self.route.base_url
+                    "queueing the render on `{}` failed: {}",
+                    shown_url(&self.route.base_url),
+                    redacted_error(&e)
                 )
             })?;
         let status = resp.status();
@@ -1671,10 +1685,19 @@ impl Renderer {
     }
 
     /// The TOCTOU guard: present in `/queue` (running or pending) means keep waiting.
+    ///
+    /// `#1924`: only a *successful* `/queue` answer can say the job is gone. A 5xx from ComfyUI or
+    /// a reverse proxy in front of it — a restart in progress, a gateway timing out — answered
+    /// without the `prompt_id` and was read as "the server forgot it", so a render that was still
+    /// running was aborted and `/interrupt` + `/queue delete` cancelled it. A non-2xx answer is
+    /// transient by definition here and says nothing about the job.
     async fn is_lost(&self, prompt_id: &str) -> bool {
         let Ok(resp) = self.request(reqwest::Method::GET, "/queue").send().await else {
             return false;
         };
+        if !resp.status().is_success() {
+            return false;
+        }
         let Ok(text) = resp.text().await else {
             return false;
         };
@@ -1791,10 +1814,12 @@ impl Renderer {
             ("type", kind),
         ]);
         req = req.timeout(self.route.timeout);
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("fetching `{filename}` from ComfyUI failed: {e}"))?;
+        let mut resp = req.send().await.map_err(|e| {
+            format!(
+                "fetching `{filename}` from ComfyUI failed: {}",
+                redacted_error(&e)
+            )
+        })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -1804,11 +1829,12 @@ impl Renderer {
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("`{filename}` was cut off mid-download: {e}"))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            format!(
+                "`{filename}` was cut off mid-download: {}",
+                redacted_error(&e)
+            )
+        })? {
             bytes.extend_from_slice(&chunk);
             if bytes.len() > self.max_bytes {
                 return Err(format!(
@@ -1823,6 +1849,27 @@ impl Renderer {
         }
         Ok(bytes)
     }
+}
+
+/// The route as a failure sentence may print it (`#1913`).
+///
+/// A `[generation] comfyui` route's `base_url` can carry a userinfo (`http://user:pw@comfy:8188`)
+/// or a secret-named query parameter, and these sentences are read in a terminal, a dashboard pane
+/// or a bug report pasted from either. The redactor takes a string, so a sentence is redacted the
+/// same way a config printout is: the shape stays, the credential does not. The audio lane learned
+/// this first (`#1702`); ComfyUI's errors formatted the field straight into the sentence.
+fn shown_url(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
+/// `reqwest`'s own message, with any credential in it taken out (`#1913`).
+///
+/// The endpoint is redacted by the caller, but a transport error carries the URL it failed on in
+/// its own sentence — `error sending request for url (…)` — so redacting only the placeholder left
+/// the secret one clause later, in the same line.
+fn redacted_error(e: &reqwest::Error) -> String {
+    let said = e.to_string();
+    crate::config::redact_url(&said).unwrap_or(said)
 }
 
 fn insert_str(values: &mut BTreeMap<String, Value>, key: &str, value: &str) {
@@ -2347,6 +2394,68 @@ mod tests {
             4096,
         )
         .unwrap()
+    }
+
+    // ---- `#1913` / `#1924`: redacted failure sentences, and a queue answer that is an outage ---
+
+    /// `#1913`: a ComfyUI route's `base_url` can carry a userinfo or a secret-named query
+    /// parameter, and every failure sentence formats it. A probe against a broken server printed
+    /// the credential into the tool result, the CLI and the dashboard; the audio lane had been
+    /// teaching this lesson since `#1702`.
+    #[tokio::test]
+    async fn a_failure_sentence_never_prints_the_routes_credentials() {
+        let dir = std::env::temp_dir().join("eclipse-comfy-redact");
+        let _ = std::fs::create_dir_all(&dir);
+        let base = serve(vec![("/system_stats".into(), 500, "boom".into())], 1).await;
+        let host = base.trim_start_matches("http://").to_string();
+        let err = mock_renderer(&format!("http://user:hunter2@{host}"), dir.clone())
+            .probe()
+            .await
+            .unwrap_err();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(err.contains("<redacted>"), "{err}");
+        // ...and a secret in the query goes the same way, keeping the parameter's name.
+        let query = shown_url("http://127.0.0.1:8188/?access_token=hunter3hunter3");
+        assert!(!query.contains("hunter3"), "{query}");
+        assert!(query.contains("access_token"), "{query}");
+        // A plain route reads as written: the shape is what makes the sentence useful.
+        assert_eq!(shown_url("http://127.0.0.1:8188"), "http://127.0.0.1:8188");
+    }
+
+    /// `#1924`: only a *successful* `/queue` answer can say a job is gone. A 5xx from ComfyUI or a
+    /// proxy in front of it answered without the `prompt_id` and was read as "the server forgot
+    /// it", so `wait_for` aborted a render that was still running and `run_job` cancelled it.
+    #[tokio::test]
+    async fn a_queue_answer_that_is_not_a_success_does_not_lose_the_render() {
+        let dir = std::env::temp_dir().join("eclipse-comfy-queue");
+        let _ = std::fs::create_dir_all(&dir);
+        let down = serve(
+            vec![("/queue".into(), 503, "proxy is restarting".into())],
+            1,
+        )
+        .await;
+        assert!(
+            !mock_renderer(&down, dir.clone()).is_lost("p1").await,
+            "a 503 says nothing about the job"
+        );
+        // A 200 that omits the id is an answer, and it is the one that means gone.
+        let answered = serve(
+            vec![("/queue".into(), 200, r#"{"queue_running":[]}"#.into())],
+            1,
+        )
+        .await;
+        assert!(mock_renderer(&answered, dir.clone()).is_lost("p1").await);
+        // A queued job is not lost, whatever else the body says.
+        let queued = serve(
+            vec![(
+                "/queue".into(),
+                200,
+                r#"{"queue_running":[["p1",{}]],"queue_pending":[]}"#.into(),
+            )],
+            1,
+        )
+        .await;
+        assert!(!mock_renderer(&queued, dir).is_lost("p1").await);
     }
 
     // ---- `#1868` / `#1869`: the reference modes ------------------------------------------------

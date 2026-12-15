@@ -84,19 +84,6 @@ async fn upload_picture(
         .map_err(ToolError::Failed)
 }
 
-/// Read and stage in one step, for a lane that has nothing to look at in the bytes.
-async fn stage_picture(
-    renderer: &Renderer,
-    roots: &crate::tools::ReadRoots,
-    args: &Value,
-    key: &str,
-) -> Result<Option<String>, ToolError> {
-    match read_picture(renderer, roots, args, key).await? {
-        Some((path, bytes)) => Ok(Some(upload_picture(renderer, &path, &bytes, key).await?)),
-        None => Ok(None),
-    }
-}
-
 /// The `generate_image` tool: one picture per call, written inside the workspace.
 pub struct GenerateImageTool {
     renderer: Arc<Renderer>,
@@ -254,6 +241,21 @@ impl Tool for GenerateImageTool {
         let requested = crate::tools::opt_str_arg(&args, "path")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        // `#1952`: a newline here would forge the `MEDIA:` line the answer carries (`speak` refuses
+        // the same thing), so it is refused before a render is spent.
+        if let Some(p) = requested {
+            check_media_arg(p, "generate_music")?;
+        }
+        // `#1952`: a newline here would forge the `MEDIA:` line the answer carries (`speak` refuses
+        // the same thing), so it is refused before a render is spent.
+        if let Some(p) = requested {
+            check_media_arg(p, "generate_video")?;
+        }
+        // `#1952`: a newline here would forge the `MEDIA:` line the answer carries (`speak` refuses
+        // the same thing), so it is refused before a render is spent.
+        if let Some(p) = requested {
+            check_media_arg(p, "generate_image")?;
+        }
         let (dest, display) = match requested {
             Some(p) => {
                 let confined = crate::tools::confine(&self.root, p)?;
@@ -327,16 +329,11 @@ impl Tool for GenerateImageTool {
             .await
             .map_err(ToolError::Failed)?;
 
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
-            })?;
-        }
-        land(&dest, &rendered.bytes, &display).await?;
+        // `#1953`: the directory, the lock, the existence re-check and the write all live in
+        // `land`, after the render — the check above only saves the render when it can.
+        land(&dest, &rendered.bytes, &display, &self.root, "generate_image").await?;
 
-        let abs = tokio::fs::canonicalize(&dest)
-            .await
-            .unwrap_or_else(|_| dest.clone());
+        let abs = media_path(&dest, &display, "generate_image").await?;
         let warning = if rendered.warnings.is_empty() {
             String::new()
         } else {
@@ -348,24 +345,121 @@ impl Tool for GenerateImageTool {
             rendered.final_dims.0,
             rendered.final_dims.1,
             rendered.prompt_id,
-            abs.display()
+            abs
         ))
     }
 }
 
 /// Write `bytes` to `dest` through a `.part` sibling, so a crash leaves no half file.
-async fn land(dest: &Path, bytes: &[u8], display: &str) -> Result<(), ToolError> {
-    let temp = dest.with_extension(format!(
+///
+/// `#1953`: the existence check that runs before the render cannot be trusted by the time the bytes
+/// arrive — a render takes minutes — so the edit lock, the re-check, the re-resolution of the
+/// parent and the write all happen here, after it, exactly as `speak` does
+/// (`tools_audio.rs::land_bytes`). `rename` used to replace a file a concurrent call had planted,
+/// and both `tokio::fs::write` and `rename` followed a symlink swapped in during the render;
+/// `create_new` on the temporary path and the canonicalized parent close that.
+async fn land(
+    dest: &Path,
+    bytes: &[u8],
+    display: &str,
+    root: &Path,
+    tool: &str,
+) -> Result<(), ToolError> {
+    // Not held across the render: that would serialise every generation behind the slowest one.
+    let _edit = crate::tools::lock_for_edit(dest).await;
+    if tokio::fs::symlink_metadata(dest).await.is_ok() {
+        return Err(ToolError::Failed(format!(
+            "`{display}` already exists: `{tool}` does not overwrite a file. Pick another name, \
+             or delete it first"
+        )));
+    }
+    let parent = dest
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    tokio::fs::create_dir_all(&parent).await.map_err(|e| {
+        ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
+    })?;
+    let resolved_parent = tokio::fs::canonicalize(&parent).await.map_err(|e| {
+        ToolError::Failed(format!("cannot resolve the directory for `{display}`: {e}"))
+    })?;
+    if !resolved_parent.starts_with(root) {
+        return Err(ToolError::Failed(format!(
+            "`{display}` now resolves outside workspace `{}` (its parent is `{}`); `{tool}` writes \
+             inside the workspace only",
+            root.display(),
+            resolved_parent.display()
+        )));
+    }
+    let landed = match dest.file_name() {
+        Some(name) => resolved_parent.join(name),
+        None => {
+            return Err(ToolError::Failed(format!(
+                "`{display}` has no file name to write"
+            )))
+        }
+    };
+    let temp = landed.with_extension(format!(
         "part{}",
         crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
     ));
-    if let Err(e) = tokio::fs::write(&temp, bytes).await {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(ToolError::Failed(format!("cannot write `{display}`: {e}")));
+    let body = bytes.to_vec();
+    let label = display.to_string();
+    // One blocking closure for the create-exclusive write, the rename and the cleanup, as
+    // `tools::replace_file` does: a cancelled future must not leave a `.part` behind (`#1889`).
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        let cleanup = |temp: &Path| {
+            let _ = std::fs::remove_file(temp);
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("cannot write `{label}`: {e}"))?;
+        if let Err(e) = file.write_all(&body) {
+            drop(file);
+            cleanup(&temp);
+            return Err(format!("cannot write `{label}`: {e}"));
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&temp, &landed) {
+            cleanup(&temp);
+            return Err(format!("cannot write `{label}`: {e}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("cannot write `{display}`: {e}")))?
+    .map_err(ToolError::Failed)
+}
+
+/// The absolute path a result's `MEDIA:` line names (`#1952`): canonicalized, and refused when it
+/// carries a newline that would forge a second line of the answer. `path` is checked the same way
+/// before a render starts, so this only catches a name a directory component added.
+async fn media_path(dest: &Path, display: &str, tool: &str) -> Result<String, ToolError> {
+    let absolute = tokio::fs::canonicalize(dest)
+        .await
+        .unwrap_or_else(|_| dest.to_path_buf());
+    let abs = absolute.display().to_string();
+    if abs.contains('\n') || abs.contains('\r') {
+        return Err(ToolError::Failed(format!(
+            "`{display}` resolved to a path that cannot be written on one `MEDIA:` line, so \
+             `{tool}` cannot hand it back"
+        )));
     }
-    if let Err(e) = tokio::fs::rename(&temp, dest).await {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(ToolError::Failed(format!("cannot write `{display}`: {e}")));
+    Ok(abs)
+}
+
+/// `#1952`: the answer carries the output path on a `MEDIA:` line, so a newline in the caller's
+/// `path` would forge one and `deliver::files` would read it as an attachment. The same refusal
+/// `speak` makes, before any render is spent.
+fn check_media_arg(p: &str, tool: &str) -> Result<(), ToolError> {
+    if p.contains('\n') || p.contains('\r') {
+        return Err(ToolError::InvalidArgs(format!(
+            "`path` must be a single line — a newline in it would break the `MEDIA:` line \
+             `{tool}` carries"
+        )));
     }
     Ok(())
 }
@@ -412,14 +506,19 @@ impl GenerateVideoTool {
         self
     }
 
-    /// The frames argument is a path read through the read roots, so an attachment outside the
-    /// workspace can be used but `..` cannot.
-    ///
-    /// The size is checked from `metadata` *before* the read: the read roots include the inbox and
-    /// the workspace, so the file is not necessarily a picture — a mistaken multi-gigabyte path
-    /// used to be pulled into memory whole and only then uploaded.
-    async fn stage(&self, args: &Value, key: &str) -> Result<Option<String>, ToolError> {
-        stage_picture(&self.renderer, &self.roots, args, key).await
+    /// Post one picture `read_picture` has already read and checked, answering the name the server
+    /// stores it under. All three keys of a call are read before any is posted (`#2016`).
+    async fn upload(
+        &self,
+        picture: Option<(PathBuf, Vec<u8>)>,
+        key: &str,
+    ) -> Result<Option<String>, ToolError> {
+        match picture {
+            Some((path, bytes)) => {
+                Ok(Some(upload_picture(&self.renderer, &path, &bytes, key).await?))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -595,12 +694,20 @@ impl Tool for GenerateVideoTool {
             )));
         }
 
-        let first_frame = self.stage(&args, "image").await?;
-        let last_frame = self.stage(&args, "last_image").await?;
+        // `#2016`: every frame is read and checked before the first one is uploaded. Reading and
+        // posting each key in turn meant a `last_image` that was missing, outside the read roots or
+        // over `max_bytes` was refused *after* `image` had already landed on the server — and this
+        // build's ComfyUI client (`comfy.rs`) has no input-deletion endpoint to clear an orphan
+        // with. Nothing is posted unless all three files are readable.
+        let first = read_picture(&self.renderer, &self.roots, &args, "image").await?;
+        let last = read_picture(&self.renderer, &self.roots, &args, "last_image").await?;
         // `#1869`: a reference is its own mode, not an edit of the frames — the ref2va checkpoint
         // conditions identity rather than motion, and the template it names carries the reference
         // tokens through every sampling step.
-        let reference = self.stage(&args, "ref_image").await?;
+        let ref_picture = read_picture(&self.renderer, &self.roots, &args, "ref_image").await?;
+        let first_frame = self.upload(first, "image").await?;
+        let last_frame = self.upload(last, "last_image").await?;
+        let reference = self.upload(ref_picture, "ref_image").await?;
         let request = crate::comfy::VideoRequest {
             prompt: prompt.clone(),
             model,
@@ -631,16 +738,11 @@ impl Tool for GenerateVideoTool {
             .await
             .map_err(ToolError::Failed)?;
 
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
-            })?;
-        }
-        land(&dest, &rendered.bytes, &display).await?;
+        // `#1953`: the directory, the lock, the existence re-check and the write all live in
+        // `land`, after the render — the check above only saves the render when it can.
+        land(&dest, &rendered.bytes, &display, &self.root, "generate_video").await?;
 
-        let abs = tokio::fs::canonicalize(&dest)
-            .await
-            .unwrap_or_else(|_| dest.clone());
+        let abs = media_path(&dest, &display, "generate_video").await?;
         let warning = if rendered.warnings.is_empty() {
             String::new()
         } else {
@@ -654,7 +756,7 @@ impl Tool for GenerateVideoTool {
             rendered.final_dims.0,
             rendered.final_dims.1,
             rendered.prompt_id,
-            abs.display()
+            abs
         ))
     }
 }
@@ -1101,15 +1203,10 @@ impl Tool for GenerateMusicTool {
             .await
             .map_err(ToolError::Failed)?;
 
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
-            })?;
-        }
-        land(&dest, &rendered.bytes, &display).await?;
-        let abs = tokio::fs::canonicalize(&dest)
-            .await
-            .unwrap_or_else(|_| dest.clone());
+        // `#1953`: the directory, the lock, the existence re-check and the write all live in
+        // `land`, after the render — the check above only saves the render when it can.
+        land(&dest, &rendered.bytes, &display, &self.root, "generate_music").await?;
+        let abs = media_path(&dest, &display, "generate_music").await?;
         let warning = if rendered.warnings.is_empty() {
             String::new()
         } else {
@@ -1120,7 +1217,7 @@ impl Tool for GenerateMusicTool {
             rendered.bytes.len(),
             format,
             seconds,
-            abs.display()
+            abs
         ))
     }
 }

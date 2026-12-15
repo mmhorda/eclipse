@@ -802,6 +802,7 @@ fn stale_locks_with(dir: &Path, can_probe: bool) -> Vec<StaleLock> {
     stale
 }
 
+#[cfg(unix)]
 fn is_locked_by_another(file: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.

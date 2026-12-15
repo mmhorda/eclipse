@@ -1121,7 +1121,10 @@ interface's modal and in the browser's card. A card nobody answers is a refusal 
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
 a plain terminal (`eclipse run` at a TTY) has no timer: the reader is you, and Ctrl-C is the answer.
 In the browser the card counts the fuse down (`expires in 43s`), disables itself at zero and says
-what happened; a frame with `timeout_secs = 0` shows no clock at all. The model's **question** card
+what happened; a frame with `timeout_secs = 0` shows no clock at all. In the full-screen interface
+the card comes off the frame when the fuse runs out, with a note naming the tool — so a key pressed
+on a card that is no longer waiting says that it changed nothing instead of looking like an
+answer. The model's **question** card
 lapses the same way — `no answer within 120s` is a decline, and the run carries on instead of
 waiting for a person who may not be coming.
 
@@ -2629,7 +2632,9 @@ eclipse cron install-timer # a systemd user timer that ticks once a minute
 `list`, `run` and `logs` take `--json`, and print the same structs the dashboard's pane renders —
 `jobs` with their schedule, next fire and last outcome; a run with its answer, its text and how
 much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
-one way to ask what will fire tonight.
+one way to ask what will fire tonight. A `cron run --json` summary counts **jobs**, not the
+sub-steps inside one: a run that failed and could not write its log is one `failed`, so `failed`
+never reads higher than `ran`.
 
 **A job's record belongs to its name.** `cron remove` deletes the job's entry in `state/cron.json`
 with the job, so a job added again under the same name starts from its own schedule instead of
@@ -4379,7 +4384,9 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   and the dashboard's settings page show the same rows. `generation.image.aspect_buckets` is the
   one exception: it is a map of canvases, so it stays a file edit.
 - **Setup and doctor.** `eclipse setup` offers the ComfyUI URL after the audio questions and
-  probes `/system_stats`, writing `[generation]` only when it answers. `eclipse doctor` checks the
+  probes `/system_stats`, writing `[generation]` only when it answers; re-running it against a new
+  URL rewrites the `comfy` route's `base_url` and `model` and clears `[generation] allow_cloud` when
+  the endpoint is local, exactly as the audio step does. `eclipse doctor` checks the
   route shape (a `/v1` base is warned about), the cloud gate, `max_bytes`, `output_dir`, whether
   the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`. For the music lane it also checks that the
   template offers a saver for the configured `format` and that `quality` is one the mp3/opus node
@@ -6554,6 +6561,11 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
+
+Outside the full-screen interface, `eclipse run` writes that one line to stderr after the reply and
+only when stderr is a terminal, so a pipe or a redirect still captures just the answer. Its colour
+follows `[cli] color` and `NO_COLOR`: `NO_COLOR=1` takes the colour off the line, not the line off
+the run.
 
 `/status` prints the same information as a block, plus the split between prefill and decode
 and the session's overall cache ratio:

@@ -1776,6 +1776,29 @@ mod tests {
         assert!(err.to_string().contains("five.txt"), "{err}");
     }
 
+    /// `#2008`: a file the digest cannot read is an I/O error naming that file. Hashing it as empty
+    /// bytes read as a local edit when the installed copy was not empty, and as untouched when it
+    /// was — either way `update` acted on a tree it had not actually measured.
+    #[cfg(unix)]
+    #[test]
+    fn a_digest_of_a_tree_with_an_unreadable_file_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp();
+        let dir = root.0.join("src/skill");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# skill\n").unwrap();
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "text nobody may read").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_ok() {
+            // Root ignores the mode, so there is no unreadable file to make here and the assertion
+            // would be about the runner's uid rather than about the digest.
+            return;
+        }
+        let err = digest_dir(&dir).expect_err("an unreadable file is not hashed as empty");
+        assert!(err.to_string().contains("locked.txt"), "{err}");
+    }
+
     /// `#1297`: file count and depth are ceilings too — a tree that is not a skill is refused
     /// instead of walked, copied and digested.
     #[test]

@@ -2296,9 +2296,10 @@ fn has_section(proj: &Projection, name: &str) -> bool {
 
 /// Squeeze the prose until it fits `prose_target` characters, oldest entries first, alternating so
 /// no single ledger is spent before the others are touched; then drop the least load-bearing
-/// sections; then elide the verbatim block; and give up the judgement section only as a last
-/// resort. The log is not touched here — it is the caller's business, and the caller spends it
-/// last.
+/// sections; then elide the verbatim block. The judgement section is not touched here — it is the
+/// one part of a handoff no later reader can reconstruct, so [`fit`] gives it up only after the
+/// log's own trimming and the tight marker have failed to make room (`#1925`). The log is not
+/// touched here — it is the caller's business, and the caller spends it last.
 ///
 /// The target is a *prose* budget rather than the whole document's, because the two halves are
 /// separate budgets by design: the log is entitled to its share whether or not the prose could
@@ -2350,13 +2351,6 @@ fn trim_sections(
     while prose_len(&text) > prose_target && spent(&work.verbatim) > 400 {
         let next = (spent(&work.verbatim) * 2 / 3).max(400);
         work.verbatim = elide(&work.verbatim, next);
-        text = render(&work, session_id, limits, lines);
-    }
-    // Last resort, after the log, the files, the sections and the verbatim block have all been
-    // squeezed. It is still possible for a document to be elided to fit with this section inside
-    // the cut; that is why the caller checks for the heading before it claims the bullets shipped.
-    if prose_len(&text) > prose_target && has_section(&work, "judgement") {
-        drop_section(&mut work, "judgement");
         text = render(&work, session_id, limits, lines);
     }
     (work, text)
@@ -2564,6 +2558,16 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     let tight = render_with(&working, session_id, limits, &working.lines, true);
     if spent(&tight) <= budget {
         return tight;
+    }
+    // `#1925`: the judgement section is the one part of a handoff no later reader can reconstruct,
+    // so it is given up here and nowhere earlier — only once the log has been trimmed, the
+    // droppable sections and the verbatim block are gone, and even the tight marker did not fit.
+    if has_section(&working, "judgement") {
+        drop_section(&mut working, "judgement");
+        let lean = render_with(&working, session_id, limits, &working.lines, true);
+        if spent(&lean) <= budget {
+            return lean;
+        }
     }
     // Last resort, and it says so by cutting on a word boundary rather than mid-token.
     elide(&tight, budget)

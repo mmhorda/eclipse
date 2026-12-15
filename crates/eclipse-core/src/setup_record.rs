@@ -205,7 +205,16 @@ impl SetupRecord {
         self.probes.sort_by(|a, b| a.connection.cmp(&b.connection));
     }
 
+    /// Write this record, under the lock (`#2007`).
+    ///
+    /// The write is a replacement, so it has to be the last step of a read-modify-write that no
+    /// other run is inside of. [`merge_and_write`](Self::merge_and_write) is that whole step.
     pub fn write(&self, state_dir: &Path) -> std::io::Result<()> {
+        let _lock = Lock::take(state_dir)?;
+        self.write_locked(state_dir)
+    }
+
+    fn write_locked(&self, state_dir: &Path) -> std::io::Result<()> {
         let body = json!({
             "version": VERSION,
             "at_ms": self.at_ms,
@@ -214,6 +223,59 @@ impl SetupRecord {
         std::fs::create_dir_all(state_dir)?;
         crate::atomic::write_file_atomically(&Self::path(state_dir), &body.to_string())
     }
+
+    /// Fold `probes` into whatever the state directory already holds, under one lock (`#2007`).
+    ///
+    /// Every run of `eclipse setup` probes its own connections and writes the file whole, so two
+    /// runs side by side — one probing `search`, one `audio` — each wrote a record holding only its
+    /// own answers, and the later write erased the earlier's. The lock spans read → merge → write;
+    /// it is a `flock` on `<state>/setup.json.lock`, released by the kernel when the handle closes,
+    /// so a run killed mid-write does not leave the record locked.
+    pub fn merge_and_write(state_dir: &Path, probes: Vec<Probe>) -> std::io::Result<Self> {
+        let _lock = Lock::take(state_dir)?;
+        let mut record = Self::read(state_dir).unwrap_or_default();
+        record.merge(probes);
+        record.write_locked(state_dir)?;
+        Ok(record)
+    }
+}
+
+/// The advisory lock a read-modify-write of `setup.json` is held under (`#2007`).
+struct Lock {
+    _guard: std::fs::File,
+}
+
+impl Lock {
+    fn take(state_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let path = state_dir.join(format!("{FILE}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            // Never truncated: the file holds no state, the `flock` on it does.
+            .truncate(false)
+            .open(&path)?;
+        lock_exclusive(&file)?;
+        Ok(Self { _guard: file })
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // Blocking, not try-lock: the critical section is one small JSON write, so a second `setup`
+    // waits for it rather than failing and losing its probes to a race it cannot retry out of.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    // Without `flock` the atomic write is all there is, as it was before `#2007`.
+    Ok(())
 }
 
 /// How loudly a drift is said. `Warn` is reserved for the one case where a run cannot work.
@@ -411,6 +473,45 @@ mod tests {
             .probes
             .iter()
             .any(|p| p.connection == SEARCH && p.answered));
+    }
+
+    /// `#2007`: a run folds its probes into what is already on disk instead of writing a record
+    /// holding only its own answers, so two `setup` runs probing different connections both
+    /// survive.
+    #[test]
+    fn a_locked_merge_keeps_the_probes_an_earlier_run_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        SetupRecord::merge_and_write(
+            dir.path(),
+            vec![Probe::search(
+                "http://searx.lan",
+                true,
+                None,
+                1_765_000_000_000,
+            )],
+        )
+        .unwrap();
+        let written = SetupRecord::merge_and_write(
+            dir.path(),
+            vec![Probe::audio(
+                "http://stt:18001/v1",
+                "whisper-1",
+                true,
+                None,
+                1_765_000_001_000,
+            )],
+        )
+        .expect("the second run folds into the first");
+
+        let read = SetupRecord::read(dir.path()).expect("the merged record reads back");
+        assert_eq!(read, written);
+        assert!(
+            read.probes.iter().any(|p| p.connection == SEARCH),
+            "the first run's probes are not lost: {:?}",
+            read.probes
+        );
+        assert!(read.probes.iter().any(|p| p.connection == AUDIO));
+        assert_eq!(read.probes.len(), 2);
     }
 
     /// A second run records the new verdict instead of keeping both: two answers for one

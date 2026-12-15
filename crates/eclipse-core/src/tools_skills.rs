@@ -540,7 +540,21 @@ Use `patch` to change it, or choose another name",
                 )))
             }
         }
-        let updated = patch_tool::splice(&current, &locations, new);
+        // `#1954`: a relaxed (indentation-blind) match spans the file's own line start, so splicing
+        // `new` verbatim would write the caller's indentation into the file — the silent change of
+        // meaning `Patch::call` re-indents against. Same matcher, same re-indent.
+        let replacement = patch_tool::reindent(&current, &locations, old, new)?;
+        let updated = patch_tool::splice(&current, &locations, &replacement);
+        // `#2018`: `create` and `write_file` both refuse a body over `MAX_WRITE_BYTES`, and `patch`
+        // used to write a splice of any size. The bound is on what would be written, because `new`
+        // replaces `old` and can be much larger than the file it lands in.
+        if updated.len() > MAX_WRITE_BYTES {
+            return Err(invalid(format!(
+                "this patch would write {} bytes into {rel}; the limit is {MAX_WRITE_BYTES}. \
+                 Nothing was written",
+                updated.len()
+            )));
+        }
         if rel_is_skill_md {
             match skills::parse(&updated) {
                 Err(reason) if found.skill().is_some() => {
@@ -713,6 +727,19 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
         let name = args["name"].as_str().unwrap_or("?");
         let short =
             |key: &str| -> String { args[key].as_str().unwrap_or("").chars().take(60).collect() };
+        // `#1955`: `patch` reads `old_string`/`new_string` as aliases of `old`/`new` (`#1833`), so
+        // the card has to read them too — it used to show `"" -> ""` for an aliased call, hiding the
+        // replacement from the person approving it. `old` wins when both are present, as in `patch`.
+        let aliased = |key: &str, alias: &str| -> String {
+            args.get(key)
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get(alias))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect()
+        };
         match action {
             "create" => {
                 let at = skills::user_root(&self.roots)
@@ -729,8 +756,8 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
             "patch" => format!(
                 "skill_manage patch {name} {}: {:?} -> {:?}",
                 args["path"].as_str().unwrap_or(SKILL_FILE),
-                short("old"),
-                short("new")
+                aliased("old", "old_string"),
+                aliased("new", "new_string")
             ),
             "write_file" => {
                 let path = args["path"].as_str().unwrap_or("?");
@@ -1360,5 +1387,73 @@ mod tests {
         assert_eq!(opening("a\n\n   b\t c", 40), "a b c");
         assert_eq!(opening(&"日".repeat(10), 3), "日日日…");
         assert_eq!(opening("short", 40), "short");
+    }
+
+    /// `#1954`: a relaxed match spans the file's own line start, so a splice of the caller's text
+    /// verbatim replaced the file's indentation with the caller's. The file keeps its own indent,
+    /// exactly as `Patch::call` re-indents for.
+    #[tokio::test]
+    async fn a_relaxed_patch_keeps_the_files_own_indentation() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let file = tmp.path().join("skills/backup/templates/deploy.yaml");
+        write(&file, "steps:\n  - run: echo hi\n  - run: echo bye\n");
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        // The caller quotes the block over-indented: only the indentation-blind search finds it.
+        manage
+            .call(json!({"action": "patch", "name": "backup", "path": "templates/deploy.yaml",
+                         "old": "    - run: echo bye", "new": "    - run: echo done"}))
+            .await
+            .unwrap();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("  - run: echo done"), "{text}");
+        assert!(
+            !text.contains("    - run: echo done"),
+            "the file's own indentation, not the caller's: {text}"
+        );
+    }
+
+    /// `#1955`: the approval card reads the same two spellings `patch` does, so an aliased call
+    /// shows what it replaces instead of `"" -> ""`.
+    #[test]
+    fn the_approval_card_shows_an_aliased_patch_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let line = manage.describe_call(&json!({
+            "action": "patch", "name": "backup",
+            "old_string": "Run the script.", "new_string": "Run it twice."
+        }));
+        assert!(line.contains("Run the script."), "{line}");
+        assert!(line.contains("Run it twice."), "{line}");
+
+        let line = manage.describe_call(&json!({
+            "action": "patch", "name": "backup",
+            "old": "Run the script.", "new": "Run it twice."
+        }));
+        assert!(line.contains("Run the script."), "{line}");
+        assert!(line.contains("Run it twice."), "{line}");
+    }
+
+    /// `#2018`: `create` and `write_file` bound what they write; a patch whose result would be
+    /// over the limit is refused rather than written.
+    #[tokio::test]
+    async fn a_patch_that_would_write_over_the_limit_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let path = tmp.path().join("skills/backup/SKILL.md");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let message = err(manage
+            .call(json!({
+                "action": "patch", "name": "backup",
+                "old": "Run the script.", "new": "x".repeat(MAX_WRITE_BYTES + 1)
+            }))
+            .await);
+        assert!(message.contains("limit"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 }

@@ -100,8 +100,12 @@ fn config_at(base: &str) -> (Config, Vec<(String, String)>) {
 #[tokio::test]
 async fn cancelling_a_run_hangs_up_on_the_request_it_had_in_flight() {
     let (base, requested, closed) = hanging_model().await;
-    let (cfg, _env) = config_at(&base);
-    let agent = Agent::from_config(&cfg).expect("agent builds");
+    let (cfg, env) = config_at(&base);
+    // `#1958`: the isolated home this test wrote its config into, not the process's. `from_config`
+    // reads `HOME`/`ECLIPSE_HOME` from the environment, so the run opened and wrote a session in
+    // the host's real store — the fixture's `env` is the only thing that says otherwise.
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let agent = Agent::from_config_with_env(&cfg, &lookup).expect("agent builds");
     let agent = Arc::new(agent);
 
     let cancel = Cancel::new();

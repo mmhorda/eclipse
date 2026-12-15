@@ -2,7 +2,7 @@
 //!
 //! What makes this safe is not where the bytes came from, it is three checks in order. The
 //! SHA256 must equal the one the same release published; the tarball must unpack to exactly the
-//! two binaries; and the unpacked `eclipse --version` must name the tag that was just
+//! three binaries; and the unpacked `eclipse --version` must name the tag that was just
 //! downloaded. A mirror that lies about a version has to also publish a matching checksum *and*
 //! ship a binary that reports that version — at which point it is a fork, not an accident.
 //!

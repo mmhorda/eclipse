@@ -343,10 +343,10 @@ impl Check {
         let exists = tokio::fs::metadata(&self.path).await.is_ok();
         if !exists {
             // `#1802`: the caller recorded `pending_baseline` before asking whether the file is
-            // still there, so a note dropped here would leave that baseline behind — and the next
-            // edit of a recreated file would diff against the pre-delete text instead of
-            // `Before::Missing`.
-            self.store.clear_note(&self.path);
+            // still there, so a note dropped here would leave that baseline behind.
+            // `#1936`: the verdict goes with it — a deleted file's diagnostics are not a baseline
+            // for the file recreated in its place, which has to be read as `Before::Missing`.
+            self.store.forget(&self.path);
             return;
         }
         match self.tx {
@@ -544,6 +544,9 @@ mod tests {
     /// `#1802`: a note for a file that vanished before the check finished is dropped, and the
     /// `pending_baseline` recorded for it goes with it — otherwise an edit of a recreated file is
     /// diffed against the pre-delete text instead of `Before::Missing`.
+    ///
+    /// `#1936`: the recorded verdict goes too. `clear_note` left it in `entries`, so a recreated
+    /// file still diffed against the deleted one and its own errors were read as pre-existing.
     #[tokio::test]
     async fn a_note_dropped_for_a_deleted_file_does_not_keep_its_pending_baseline() {
         use crate::lsp::Diagnostic;
@@ -588,8 +591,9 @@ mod tests {
         );
         assert_eq!(
             store.baseline(&path),
-            Some(after),
-            "the next check diffs against this verdict, not the baseline the dropped note carried"
+            None,
+            "a deleted file keeps no verdict: the recreated one diffs against Before::Missing, \
+             so its own errors are new"
         );
     }
 

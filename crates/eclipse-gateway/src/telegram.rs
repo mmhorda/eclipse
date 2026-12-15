@@ -130,6 +130,8 @@ pub struct LaneStatus {
 pub struct TelegramAdapters {
     shutdown: watch::Sender<bool>,
     threads: Vec<JoinHandle<()>>,
+    /// The turns running on the main runtime, which no poller thread owns (`#2028`).
+    turns: LiveTurns,
     #[cfg(test)]
     statuses: Vec<Arc<Mutex<LaneStatus>>>,
 }
@@ -140,6 +142,7 @@ impl TelegramAdapters {
         Self {
             shutdown,
             threads: Vec::new(),
+            turns: LiveTurns::default(),
             #[cfg(test)]
             statuses: Vec::new(),
         }
@@ -163,6 +166,13 @@ impl TelegramAdapters {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        // `#2028`: the gate card's expiry edit is filed by the *turn* being cancelled, and the
+        // turns are not the poller threads. Joining the pollers first left the list empty, so this
+        // drain exited before the edit existed and the card stayed in the chat with its buttons.
+        //
+        // Bounded on purpose: the wait is for the cancellation, which is immediate, and not for a
+        // wedged 300 s download — a Telegram that stopped answering must not hold a restart.
+        let _ = self.turns.wait_idle(TURN_DRAIN).await;
         drain_gate_edits().await;
     }
 }
@@ -363,6 +373,8 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
     let main_handle = tokio::runtime::Handle::current();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut threads = Vec::with_capacity(lanes.len());
+    // One counter for every lane this call starts: a shutdown waits for the turns of all of them.
+    let turns = LiveTurns::default();
     #[cfg(test)]
     let mut statuses = Vec::with_capacity(lanes.len());
 
@@ -373,6 +385,7 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
         let st = state.clone();
         let handle = main_handle.clone();
         let rx = shutdown_rx.clone();
+        let lane_turns = turns.clone();
         let label = lane.label();
         let thread_label = label.clone();
         let thread_name = format!("tg-lane-{}", idx + 1);
@@ -380,7 +393,15 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
             .name(thread_name)
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_lane_thread(st, handle, lane, timings, rx, Arc::clone(&status));
+                    run_lane_thread(
+                        st,
+                        handle,
+                        lane,
+                        timings,
+                        rx,
+                        Arc::clone(&status),
+                        lane_turns,
+                    );
                 }));
                 if outcome.is_err() {
                     let msg = "telegram lane thread panicked; exited without affecting the gateway";
@@ -400,6 +421,7 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
     TelegramAdapters {
         shutdown: shutdown_tx,
         threads,
+        turns,
         #[cfg(test)]
         statuses,
     }
@@ -482,6 +504,7 @@ fn run_lane_thread(
     timings: PollTimings,
     mut shutdown_rx: watch::Receiver<bool>,
     status: Arc<Mutex<LaneStatus>>,
+    turns: LiveTurns,
 ) {
     let label = lane.label();
     // `#1324`: this lane's row in `/api/status`, written by the thread that knows the answer. A
@@ -552,6 +575,8 @@ fn run_lane_thread(
         let mut backoff = timings.initial_backoff;
         // Chats already reported as not allowed, so a stranger messaging in a loop is one line.
         let mut refused: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        // `#1960`: one FIFO per `(bot, chat)`, for the life of the lane.
+        let chats: ChatQueues = ChatQueues::default();
 
         loop {
             if *shutdown_rx.borrow() {
@@ -758,315 +783,492 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                // `#1865`: `/resume` is answered here, in the loop, not in the task below. It
-                // reads the numbers this chat was shown and writes the pointer, both in memory and
-                // with no network wait — and Telegram hands several updates to one poll, so a
-                // spawned task left that write racing the update right behind it: the next message
-                // resolved the *old* pointer and landed in a new session (the reply went out, the
-                // resumed row never moved), and `/resume 1` could run before `/resume` had recorded
-                // its list. Arrival order is the whole meaning of the pair. Only the send is spawned.
-                let resumed = if without_target(&line)
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|word| word == "/resume")
-                {
-                    lane_command(state.clone(), &bot_name, message.chat.id, &line).await
+                // `#1960`: the turn is queued, not spawned. Telegram hands several updates to one
+                // poll, so one `spawn` per message is not an order: `/resume` used to be answered
+                // inline here, ahead of a turn already spawned, and two messages in one chat could
+                // reach `lane_session` in either order — the first landing in the session the
+                // second had just opened. Every turn now goes to the queue of its own `(bot, chat)`
+                // and that queue's worker runs one at a time, so arrival order is the order the
+                // work happens in. The poll loop still never waits for a turn (`#868`): queueing is
+                // a lock and a send, and the lane keeps reading.
+                //
+                // `/stop` is the one line that does not queue. It is sent to end the turn a FIFO
+                // would put *ahead* of it, so the command runs here, in the poll loop's order, and
+                // only its answer travels through the queue — behind the stopped turn's own last
+                // message.
+                let stop_answer = if names_stop(&line) {
+                    match lane_command(state.clone(), &bot_name, message.chat.id, &line).await {
+                        Some(answer) => Some(answer),
+                        // A `/stop` nothing answered is not prose: the word never goes to the model
+                        // as if it were a question.
+                        None => continue,
+                    }
                 } else {
                     None
                 };
-                // `#868`, `#1138`: the turn gets its own task and the poll loop keeps reading.
-                // Awaiting the reply inline froze `getUpdates` for every other chat and every
-                // other bot on this token until the slowest tool run finished, with the offset
-                // sitting still and the updates piling up at Telegram. The attachment download
-                // belongs in that task for the same reason: `fetch_file` allows a 300 s transfer,
-                // and a 300 s download awaited here was 300 s of a dead lane for every chat on
-                // the token. Two turns in one chat still serialise on the session lock, which is
-                // where that rule already lives.
-                //
-                // The allow check above still comes first: an unlisted chat does not get to make
-                // this box download bytes, and it is a comparison, not a fetch.
-                let turn_rx = shutdown_rx.clone();
-                let turn_state = state.clone();
-                let turn_bot = bot_name.clone();
-                let turn_status = Arc::clone(&status);
-                let turn_client = client.clone();
-                let turn_base = lane.api_base.clone();
-                let turn_token = lane.token.clone();
-                let turn_label = label.to_string();
-                let turn_resumed = resumed;
-                let send_timeout = timings.send_timeout;
-                let chat_id = message.chat.id;
-                let reply_to = message.message_id;
-                let thread = message.message_thread_id;
-                // `#1487`: whether *this* bot marks the message, decided here because the lane spec
-                // is what knows — two bots can share the token, and the switch is per bot.
-                let turn_reacts = lane.reacts(&bot_name);
-                main_handle.spawn(async move {
-                    let turn_lane = Lane {
-                        client: turn_client.clone(),
-                        api_base: turn_base.clone(),
-                        token: turn_token.clone(),
-                        bot: turn_bot.clone(),
-                        chat_id,
-                        thread,
-                        timeout: send_timeout,
-                        gate: Duration::from_secs(GATE_SECS),
-                        // `#1670`: what the progress block may draw is decided by the chat.
-                        dm: message.chat.is_dm(),
-                    };
-                    // `#1487`: ⚡ before anything else, and before `ingest` in particular — a
-                    // 300 s download is exactly the wait this answers. A reaction costs no
-                    // message, no notification and no scroll, so it says *it landed* without
-                    // spending the chat's attention.
-                    let reactor = Reactor::new(turn_lane.clone(), reply_to, turn_reacts);
-                    reactor.set(Stage::Accepted).await;
-                    // `#1138`: the bytes are fetched inside the turn, so the lane has already
-                    // asked Telegram for the next update while this one is still downloading.
-                    let got = ingest(
-                        &turn_state,
-                        &turn_client,
-                        &turn_base,
-                        &turn_token,
-                        &message,
-                        send_timeout,
-                    )
-                    .await;
-                    // `#1174`: say what was heard before the answer. A transcript nobody sees is a
-                    // fact the turn is acting on that the person cannot check.
-                    for heard in &got.heard {
-                        let line = transcript_echo(heard);
-                        if let Err(err) = send_message(
+                let job = TurnJob {
+                    state: state.clone(),
+                    bot: bot_name.clone(),
+                    client: client.clone(),
+                    api_base: lane.api_base.clone(),
+                    token: lane.token.clone(),
+                    label: label.to_string(),
+                    status: Arc::clone(&status),
+                    timeout: timings.send_timeout,
+                    shutdown: shutdown_rx.clone(),
+                    chat_id: message.chat.id,
+                    message,
+                    line,
+                    prompt,
+                    answered: stop_answer,
+                    // `#1487`: whether *this* bot marks the message, decided here because the lane
+                    // spec is what knows — two bots can share the token, and the switch is per bot.
+                    reacts: lane.reacts(&bot_name),
+                };
+                enqueue_turn(&chats, &main_handle, &turns, job);
+            }
+        }
+    });
+}
+
+/// Whether the line names `/stop` — the one command that must not wait its turn (`#1960`).
+///
+/// `without_target` first, because in a group the word arrives as `/stop@bot_username` and the
+/// table knows the bare one.
+fn names_stop(line: &str) -> bool {
+    without_target(line).split_whitespace().next() == Some("/stop")
+}
+
+/// One turn, owned, as its conversation's queue carries it (`#1960`).
+///
+/// Everything the poll loop used to capture for a spawned task is a field here, because the queue
+/// holds the turn after the loop has moved on to the next update — which is the whole point.
+struct TurnJob {
+    state: Shared,
+    bot: String,
+    client: reqwest::Client,
+    api_base: String,
+    token: String,
+    label: String,
+    status: Arc<Mutex<LaneStatus>>,
+    timeout: Duration,
+    shutdown: watch::Receiver<bool>,
+    chat_id: i64,
+    /// The update as Telegram sent it: `ingest` downloads whatever it carried.
+    message: TelegramMessage,
+    /// The words the command table is asked about — before the quote and before any transcript
+    /// prefix (`#1141`).
+    line: String,
+    /// The same words as the model is given them.
+    prompt: String,
+    /// An answer the poll loop already gave (`/stop`, `#1960`), which this turn only delivers.
+    answered: Option<LaneAnswer>,
+    /// Whether this bot marks the message it answers (`#1487`).
+    reacts: bool,
+}
+
+/// Every conversation's queue on one lane, by `(bot, chat)`.
+///
+/// Two bots can share one token and one person can hold two conversations, so the key is both:
+/// ordering is a promise to *one* conversation, and nothing here may make another wait.
+type ChatQueues = Arc<
+    Mutex<std::collections::HashMap<(String, i64), tokio::sync::mpsc::UnboundedSender<TurnJob>>>,
+>;
+
+/// Hand one turn to its conversation's worker, starting the worker on first use.
+///
+/// One sender and one task per conversation, kept for the life of the lane: the set of keys is
+/// what `allowed_chats` names, so it is a handful of entries, and a worker that ended would be a
+/// turn with nowhere to go.
+fn enqueue_turn(
+    queues: &ChatQueues,
+    handle: &tokio::runtime::Handle,
+    turns: &LiveTurns,
+    job: TurnJob,
+) {
+    let mut queues = queues.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (job.bot.clone(), job.chat_id);
+    let sender = queues.entry(key.clone()).or_insert_with(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnJob>();
+        let turns = turns.clone();
+        handle.spawn(async move {
+            while let Some(job) = rx.recv().await {
+                // Counted from here, so a shutdown waits for what is actually running (`#2028`).
+                let live = turns.enter();
+                run_turn(job).await;
+                drop(live);
+            }
+        });
+        tx
+    });
+    // A worker only ends when every sender is gone, which on this lane is the process ending:
+    // the send is here so a turn cannot vanish silently if that ever changes.
+    if sender.send(job).is_err() {
+        eprintln!(
+            "[telegram] lane ({}): chat {} has no worker left; the turn was not answered",
+            key.0, key.1
+        );
+    }
+}
+
+/// Run one queued turn: everything the poll loop used to do inside its `spawn`.
+async fn run_turn(job: TurnJob) {
+    let TurnJob {
+        state: turn_state,
+        bot: turn_bot,
+        client: turn_client,
+        api_base: turn_base,
+        token: turn_token,
+        label: turn_label,
+        status: turn_status,
+        timeout: send_timeout,
+        shutdown: turn_rx,
+        chat_id,
+        message,
+        line,
+        prompt,
+        answered: turn_answered,
+        reacts: turn_reacts,
+    } = job;
+    let reply_to = message.message_id;
+    let thread = message.message_thread_id;
+    let turn_lane = Lane {
+        client: turn_client.clone(),
+        api_base: turn_base.clone(),
+        token: turn_token.clone(),
+        bot: turn_bot.clone(),
+        chat_id,
+        thread,
+        timeout: send_timeout,
+        gate: Duration::from_secs(GATE_SECS),
+        // `#1670`: what the progress block may draw is decided by the chat.
+        dm: message.chat.is_dm(),
+    };
+    // `#1487`: ⚡ before anything else, and before `ingest` in particular — a
+    // 300 s download is exactly the wait this answers. A reaction costs no
+    // message, no notification and no scroll, so it says *it landed* without
+    // spending the chat's attention.
+    let reactor = Reactor::new(turn_lane.clone(), reply_to, turn_reacts);
+    reactor.set(Stage::Accepted).await;
+    // `#1138`: the bytes are fetched inside the turn, so the lane has already
+    // asked Telegram for the next update while this one is still downloading.
+    let got = ingest(
+        &turn_state,
+        &turn_client,
+        &turn_base,
+        &turn_token,
+        &message,
+        send_timeout,
+    )
+    .await;
+    // `#1174`: say what was heard before the answer. A transcript nobody sees is a
+    // fact the turn is acting on that the person cannot check.
+    for heard in &got.heard {
+        let line = transcript_echo(heard);
+        if let Err(err) = send_message(
+            &turn_client,
+            &turn_base,
+            &turn_token,
+            chat_id,
+            Reply::progress(&line, thread),
+            send_timeout,
+        )
+        .await
+        {
+            let clean = sanitize(&err, &turn_token);
+            eprintln!(
+                "[telegram] lane ({turn_label}): could not echo a transcript: {clean}"
+            );
+        }
+    }
+    let prompt = if got.notes.is_empty() {
+        prompt
+    } else {
+        format!("{}\n\n{prompt}", got.notes.join("\n"))
+    };
+    // `#1095`: a line that names a command is answered by the table, in this
+    // task and before the agent can see it. `/help` used to be a prompt — the
+    // model answered what it thought the word meant — and `/stop` could not stop
+    // the turn it was sent to stop.
+    // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
+    // delivered, so the reactor comes back with the answer instead of being painted
+    // here — a reply that never sent used to be marked 🔥 anyway.
+    // `#2030`: the finish mark is not painted here. `command` owns the reactor a
+    // command answers with; `turn` owns the one a model turn does, and it is painted
+    // below, once the delivery has said whether the words reached the chat.
+    let mut turn: Option<Reactor> = None;
+    let mut stopped = false;
+    let (outcome, command) = match turn_answered {
+        // The answer `/stop` already gave in the poll loop (`#1960`).
+        Some(answer) => (Ok(answer), Some(reactor)),
+        None => match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
+            // `#1487`: a command the table answered is a finished turn too.
+            Some(answer) => (Ok(answer), Some(reactor)),
+            // A model turn: the reactor goes back to the caller of `run_bot_turn`,
+            // because only the delivery below knows whether the answer landed.
+            None => {
+                let (outcome, was_stopped) = run_bot_turn(
+                    turn_state,
+                    turn_bot.clone(),
+                    prompt,
+                    got.images,
+                    turn_lane,
+                    reactor.clone(),
+                    turn_rx,
+                )
+                .await;
+                turn = Some(reactor);
+                stopped = was_stopped;
+                (outcome.map(LaneAnswer::Text), None)
+            }
+        },
+    };
+    // Whether the turn itself failed, kept because `answer` keeps only the text.
+    let failed = outcome.is_err();
+    let answer = match outcome {
+        Ok(answer) => answer,
+        // The offset has already moved past this update, so Telegram will not
+        // redeliver it: a silent failure lost the message and left the lane reading
+        // healthy (#753). Say it in the chat — in chunks, because an error longer
+        // than 4096 characters is a 400 — and record it as a failed send is.
+        Err(why) => {
+            let clean = sanitize(&why, &turn_token);
+            record_error(&turn_status, clean.clone(), false);
+            eprintln!(
+                "[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}"
+            );
+            LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
+        }
+    };
+    // `#1095`: a reply hands files over the way every Eclipse surface does — a
+    // `MEDIA:/path` line — and the words that explain them stay in the prose. This
+    // is the lane's half of `deliver`; the web's half already existed.
+    if let LaneAnswer::Text(text) = &answer {
+        for path in eclipse_core::deliver::files(text) {
+            if let Err(err) = send_file(
+                &turn_client,
+                &turn_base,
+                &turn_token,
+                chat_id,
+                thread,
+                &path,
+            )
+            .await
+            {
+                let clean = sanitize(&err, &turn_token);
+                eprintln!(
+                    "[telegram] lane ({turn_label}): could not deliver {path}: {clean}"
+                );
+                let said = format!("could not deliver `{path}`: {clean}");
+                let _ = send_message(
+                    &turn_client,
+                    &turn_base,
+                    &turn_token,
+                    chat_id,
+                    Reply::answer(&said, Some(reply_to), thread),
+                    send_timeout,
+                )
+                .await;
+            }
+        }
+    }
+    let chunks = answer_messages(&answer);
+    if chunks.is_empty() {
+        // Nothing to say is not delivered: a command whose answer was empty says
+        // nothing was answered (`#1773`), and so is a turn with no words.
+        if let Some(reactor) = command.or(turn.filter(|_| !stopped)) {
+            reactor.finish(Stage::Failed);
+        }
+        return;
+    }
+    // `#1095`: a picker takes the place of the picker before it. `/model` run
+    // twice used to leave two cards in the chat and two live tokens behind them;
+    // one prompt that is redrawn is what a shell does, and what a chat should.
+    let previous = match &answer {
+        LaneAnswer::Card { slot: Some(slot), .. } => card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&slot_key(&slot.key.0, chat_id, &turn_base)),
+        _ => None,
+    };
+    if let Some(old) = &previous {
+        cards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&old.token);
+    }
+    let mut drawn: Option<i64> = None;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let sent = match (&answer, previous.as_ref().filter(|_| i == 0)) {
+            // The card this replaces: redraw it, buttons and all.
+            (LaneAnswer::Card { markup, .. }, Some(prev)) => {
+                let edited = edit_message_text(
+                    &turn_client,
+                    &turn_base,
+                    &turn_token,
+                    chat_id,
+                    prev.message_id,
+                    Reply::redraw(chunk, markup),
+                    send_timeout,
+                )
+                .await;
+                match edited {
+                    Ok(()) => Ok(prev.message_id),
+                    // Too old to edit, or deleted by hand: a fresh card beats
+                    // none, and the old one is already out of the registry.
+                    Err(_) => {
+                        send_message(
                             &turn_client,
                             &turn_base,
                             &turn_token,
                             chat_id,
-                            Reply::progress(&line, thread),
+                            Reply::card(chunk, Some(reply_to), thread, markup),
                             send_timeout,
                         )
                         .await
-                        {
-                            let clean = sanitize(&err, &turn_token);
-                            eprintln!(
-                                "[telegram] lane ({turn_label}): could not echo a transcript: {clean}"
-                            );
-                        }
                     }
-                    let prompt = if got.notes.is_empty() {
-                        prompt
-                    } else {
-                        format!("{}\n\n{prompt}", got.notes.join("\n"))
-                    };
-                    // `#1095`: a line that names a command is answered by the table, in this
-                    // task and before the agent can see it. `/help` used to be a prompt — the
-                    // model answered what it thought the word meant — and `/stop` could not stop
-                    // the turn it was sent to stop.
-                    // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
-                    // delivered, so the reactor comes back with the answer instead of being painted
-                    // here — a reply that never sent used to be marked 🔥 anyway.
-                    let (outcome, command) = match turn_resumed {
-                        // The answer `/resume` already gave, in the poll loop's order (`#1865`).
-                        Some(answer) => (Ok(answer), Some(reactor)),
-                        None => match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
-                            // `#1487`: a command the table answered is a finished turn too.
-                            Some(answer) => (Ok(answer), Some(reactor)),
-                            // The turn paints its own outcome: it is the only frame that knows a
-                            // `/stop` from a failure, and 💀 on a stopped turn would be a lie.
-                            None => (
-                                run_bot_turn(
-                                    turn_state,
-                                    turn_bot.clone(),
-                                    prompt,
-                                    got.images,
-                                    turn_lane,
-                                    reactor,
-                                    turn_rx,
-                                )
-                                .await
-                                .map(LaneAnswer::Text),
-                                None,
-                            ),
-                        },
-                    };
-                    let answer = match outcome {
-                        Ok(answer) => answer,
-                        // The offset has already moved past this update, so Telegram will not
-                        // redeliver it: a silent failure lost the message and left the lane reading
-                        // healthy (#753). Say it in the chat — in chunks, because an error longer
-                        // than 4096 characters is a 400 — and record it as a failed send is.
-                        Err(why) => {
-                            let clean = sanitize(&why, &turn_token);
-                            record_error(&turn_status, clean.clone(), false);
-                            eprintln!(
-                                "[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}"
-                            );
-                            LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
-                        }
-                    };
-                    // `#1095`: a reply hands files over the way every Eclipse surface does — a
-                    // `MEDIA:/path` line — and the words that explain them stay in the prose. This
-                    // is the lane's half of `deliver`; the web's half already existed.
-                    if let LaneAnswer::Text(text) = &answer {
-                        for path in eclipse_core::deliver::files(text) {
-                            if let Err(err) = send_file(
-                                &turn_client,
-                                &turn_base,
-                                &turn_token,
-                                chat_id,
-                                thread,
-                                &path,
-                            )
-                            .await
-                            {
-                                let clean = sanitize(&err, &turn_token);
-                                eprintln!(
-                                    "[telegram] lane ({turn_label}): could not deliver {path}: {clean}"
-                                );
-                                let said = format!("could not deliver `{path}`: {clean}");
-                                let _ = send_message(
-                                    &turn_client,
-                                    &turn_base,
-                                    &turn_token,
-                                    chat_id,
-                                    Reply::answer(&said, Some(reply_to), thread),
-                                    send_timeout,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                    let chunks = answer_messages(&answer);
-                    if chunks.is_empty() {
-                        // Nothing to say is not delivered: a command whose answer was empty says
-                        // nothing was answered (`#1773`).
-                        if let Some(reactor) = command {
-                            reactor.finish(Stage::Failed);
-                        }
-                        return;
-                    }
-                    // `#1095`: a picker takes the place of the picker before it. `/model` run
-                    // twice used to leave two cards in the chat and two live tokens behind them;
-                    // one prompt that is redrawn is what a shell does, and what a chat should.
-                    let previous = match &answer {
-                        LaneAnswer::Card { slot: Some(slot), .. } => card_slots()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&slot_key(&slot.key.0, chat_id, &turn_base)),
-                        _ => None,
-                    };
-                    if let Some(old) = &previous {
-                        cards()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&old.token);
-                    }
-                    let mut drawn: Option<i64> = None;
-                    for (i, chunk) in chunks.iter().enumerate() {
-                        let sent = match (&answer, previous.as_ref().filter(|_| i == 0)) {
-                            // The card this replaces: redraw it, buttons and all.
-                            (LaneAnswer::Card { markup, .. }, Some(prev)) => {
-                                let edited = edit_message_text(
-                                    &turn_client,
-                                    &turn_base,
-                                    &turn_token,
-                                    chat_id,
-                                    prev.message_id,
-                                    Reply::redraw(chunk, markup),
-                                    send_timeout,
-                                )
-                                .await;
-                                match edited {
-                                    Ok(()) => Ok(prev.message_id),
-                                    // Too old to edit, or deleted by hand: a fresh card beats
-                                    // none, and the old one is already out of the registry.
-                                    Err(_) => {
-                                        send_message(
-                                            &turn_client,
-                                            &turn_base,
-                                            &turn_token,
-                                            chat_id,
-                                            Reply::card(chunk, Some(reply_to), thread, markup),
-                                            send_timeout,
-                                        )
-                                        .await
-                                    }
-                                }
-                            }
-                            (LaneAnswer::Card { markup, .. }, None) => send_message(
-                                &turn_client,
-                                &turn_base,
-                                &turn_token,
-                                chat_id,
-                                Reply::card(chunk, Some(reply_to), thread, markup),
-                                send_timeout,
-                            )
-                            .await,
-                            (LaneAnswer::Text(_), _) => send_message(
-                                &turn_client,
-                                &turn_base,
-                                &turn_token,
-                                chat_id,
-                                Reply::answer(chunk, Some(reply_to), thread),
-                                send_timeout,
-                            )
-                            .await,
-                        };
-                        match sent {
-                            Ok(id) => {
-                                if drawn.is_none() {
-                                    drawn = Some(id);
-                                }
-                            }
-                            Err(err) => {
-                                let clean = sanitize(&err, &turn_token);
-                                eprintln!(
-                                    "[telegram] lane ({turn_label}): sendMessage for `{turn_bot}` \
-                                     failed: {clean}"
-                                );
-                                record_error(&turn_status, clean, false);
-                            }
-                        }
-                    }
-                    // `#1773`: and only now the finish mark, on what actually happened. A command
-                    // whose reply reached the chat is done; one that failed everywhere it was sent
-                    // is failed, because the message is still sitting in the chat unanswered.
-                    if let Some(reactor) = command {
-                        reactor.finish(if drawn.is_some() {
-                            Stage::Done
-                        } else {
-                            Stage::Failed
-                        });
-                    }
-                    // The card is in the chat now, so the slot knows which message to redraw next
-                    // time — and which to delete if it is closed (`#1095`).
-                    if let (Some(id), LaneAnswer::Card { slot: Some(slot), .. }) = (drawn, &answer) {
-                        card_slots()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(
-                                (slot.key.0.clone(), slot.key.1.clone(), turn_base.clone()),
-                                LiveCard {
-                                    token: slot.token.clone(),
-                                    message_id: id,
-                                },
-                            );
-                    } else if let LaneAnswer::Card {
-                        slot: Some(slot), ..
-                    } = &answer
-                    {
-                        // `#1523`: the send failed, so there is no message to press — and the
-                        // token it minted is now unreachable: `CARDS` would hold it for the life of
-                        // the process. The slot has nothing to point at either (it is only written
-                        // on success), so both halves go.
-                        cards()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&slot.token);
-                        forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
-                    }
-                });
+                }
+            }
+            (LaneAnswer::Card { markup, .. }, None) => send_message(
+                &turn_client,
+                &turn_base,
+                &turn_token,
+                chat_id,
+                Reply::card(chunk, Some(reply_to), thread, markup),
+                send_timeout,
+            )
+            .await,
+            (LaneAnswer::Text(_), _) => send_message(
+                &turn_client,
+                &turn_base,
+                &turn_token,
+                chat_id,
+                Reply::answer(chunk, Some(reply_to), thread),
+                send_timeout,
+            )
+            .await,
+        };
+        match sent {
+            Ok(id) => {
+                if drawn.is_none() {
+                    drawn = Some(id);
+                }
+            }
+            Err(err) => {
+                let clean = sanitize(&err, &turn_token);
+                eprintln!(
+                    "[telegram] lane ({turn_label}): sendMessage for `{turn_bot}` \
+                     failed: {clean}"
+                );
+                record_error(&turn_status, clean, false);
             }
         }
-    });
+    }
+    // `#1773`, `#2030`: and only now the finish mark, on what actually happened.
+    // A reply that reached the chat is done; one that failed everywhere it was sent
+    // is failed, because the message is still sitting there unanswered. A stopped
+    // turn keeps the stage it had — 💀 would blame the model for somebody's
+    // `/stop`.
+    if let Some(reactor) = command.or(turn.filter(|_| !stopped)) {
+        reactor.finish(if drawn.is_some() && !failed {
+            Stage::Done
+        } else {
+            Stage::Failed
+        });
+    }
+    // The card is in the chat now, so the slot knows which message to redraw next
+    // time — and which to delete if it is closed (`#1095`).
+    if let (Some(id), LaneAnswer::Card { slot: Some(slot), .. }) = (drawn, &answer) {
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (slot.key.0.clone(), slot.key.1.clone(), turn_base.clone()),
+                LiveCard {
+                    token: slot.token.clone(),
+                    message_id: id,
+                },
+            );
+    } else if let LaneAnswer::Card {
+        slot: Some(slot), ..
+    } = &answer
+    {
+        // `#1523`: the send failed, so there is no message to press — and the
+        // token it minted is now unreachable: `CARDS` would hold it for the life of
+        // the process. The slot has nothing to point at either (it is only written
+        // on success), so both halves go.
+        cards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&slot.token);
+        forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
+    }
+}
+
+/// The turns in flight on one adapter set, so a shutdown can wait for them (`#2028`).
+///
+/// A turn is not a poller thread: it runs on the main runtime and it owns whatever gate card the
+/// run drew, and the card's expiry edit is filed when that run is cancelled. Joining the pollers
+/// and then draining the edits therefore drained a list the turns had not written to yet.
+#[derive(Clone, Default)]
+struct LiveTurns(Arc<LiveTurnsInner>);
+
+#[derive(Default)]
+struct LiveTurnsInner {
+    count: std::sync::Mutex<usize>,
+    /// Permits rather than waiters: `notify_one` leaves one behind when nothing is waiting, so a
+    /// turn that ends between a waiter's count read and its await is not missed.
+    idle: tokio::sync::Notify,
+}
+
+impl LiveTurns {
+    /// Count one turn as running until the guard is dropped.
+    fn enter(&self) -> LiveTurn {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        LiveTurn(Arc::clone(&self.0))
+    }
+
+    /// How many turns are running right now.
+    fn running(&self) -> usize {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until no turn is running, no longer than `limit`. `false` on the timeout.
+    async fn wait_idle(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, async {
+            loop {
+                if self.running() == 0 {
+                    return;
+                }
+                self.0.idle.notified().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+/// One running turn; dropping it is the turn ending.
+struct LiveTurn(Arc<LiveTurnsInner>);
+
+impl std::ops::Deref for LiveTurn {
+    type Target = LiveTurnsInner;
+    fn deref(&self) -> &LiveTurnsInner {
+        &self.0
+    }
+}
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        let idle = {
+            let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+            *count = count.saturating_sub(1);
+            *count == 0
+        };
+        if idle {
+            self.idle.notify_one();
+        }
+    }
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
@@ -1730,11 +1932,26 @@ async fn fetch_file(
         .map_err(|e| sanitize(&e.without_url().to_string(), token))?
         .json()
         .await
-        .map_err(|e| format!("getFile answered something that is not an answer: {e}"))?;
+        .map_err(|e| {
+            // `#1959`: this error goes into the prompt the model reads, and a `reqwest::Error`
+            // carries the URL it failed on — which is this request's, and the bot token is in it.
+            sanitize(
+                &format!(
+                    "getFile answered something that is not an answer: {}",
+                    e.without_url()
+                ),
+                token,
+            )
+        })?;
     if !named.ok {
-        return Err(named
-            .description
-            .unwrap_or_else(|| "getFile refused".to_string()));
+        // The description is Telegram's own words, and a refused `getFile` describes the *token*
+        // it refused: the same reason the line above strips the URL.
+        return Err(sanitize(
+            &named
+                .description
+                .unwrap_or_else(|| "getFile refused".to_string()),
+            token,
+        ));
     }
     let path = named
         .result
@@ -1767,7 +1984,8 @@ async fn fetch_file(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("the download failed: {e}"))?
+        // `#1959`: a chunk error carries the request URL, and that URL is `/file/bot<token>/…`.
+        .map_err(|e| sanitize(&format!("the download failed: {}", e.without_url()), token))?
     {
         if bytes.len() as u64 + chunk.len() as u64 > ceiling {
             return Err(format!(
@@ -2270,9 +2488,14 @@ async fn post_media(
         description: None,
     });
     if !answer.ok {
-        return Err(answer
-            .description
-            .unwrap_or_else(|| format!("{method} refused the file")));
+        // `#1959`: the same scrub the send error just above already gets — Telegram's refusal
+        // describes the token it refused, and this string reaches the chat.
+        return Err(sanitize(
+            &answer
+                .description
+                .unwrap_or_else(|| format!("{method} refused the file")),
+            hop.token,
+        ));
     }
     Ok(())
 }
@@ -3769,25 +3992,40 @@ async fn press(
                     // of the picker, only of that step of it. Both sit on the last row (`#1128`):
                     // they leave the step, so they are buttons, not two more models.
                     let markup = model_keyboard(&buttons_for(&models, &token), &token, back);
-                    remember(
-                        &token,
-                        PendingCard {
-                            bot: card.bot.clone(),
-                            kind: CardKind::Models {
-                                route: Some(route.clone()),
-                                options: models,
-                                back,
-                                routes: rows.clone(),
-                            },
-                        },
-                    );
-                    // The redrawn card answers to a new token, and the slot has to follow it —
-                    // otherwise the next `✖ Close` deletes nothing (`#1127`).
-                    retoken(&card.bot, chat, api_base, &token);
+                    // `#2029`: the redrawn card is registered only once the message took it. A
+                    // token put in `CARDS` (and in the conversation's slot) before the edit is a
+                    // token whose buttons are on no screen — the old, dead ones are still up — and
+                    // it lives in the registry for the rest of the process.
+                    let after: After = Box::new({
+                        let bot = card.bot.clone();
+                        let base = api_base.to_string();
+                        let token = token.clone();
+                        let route_name = route.clone();
+                        move || {
+                            Box::pin(async move {
+                                remember(
+                                    &token,
+                                    PendingCard {
+                                        bot: bot.clone(),
+                                        kind: CardKind::Models {
+                                            route: Some(route_name),
+                                            options: models,
+                                            back,
+                                            routes: rows.clone(),
+                                        },
+                                    },
+                                );
+                                // The redrawn card answers to a new token, and the slot has to
+                                // follow it — otherwise the next `✖ Close` deletes nothing
+                                // (`#1127`).
+                                retoken(&bot, chat, &base, &token);
+                            })
+                        }
+                    });
                     Pressed {
                         toast: String::new(),
                         redraw: Some((format!("route: `{route}`\npick the model:"), markup)),
-                        after: None,
+                        after: Some(after),
                     }
                 }
                 Err(why) => settled(
@@ -3817,21 +4055,31 @@ async fn press(
                 // The rows the first card was drawn from, not a second look at the endpoints —
                 // and the same renderer, so the card comes back whole: counts, model line, and
                 // the `✖ Close` the first one had (`#1123`).
-                remember(
-                    &token,
-                    PendingCard {
-                        bot: card.bot.clone(),
-                        kind: CardKind::Routes {
-                            rows: routes.clone(),
-                        },
-                    },
-                );
-                retoken(&card.bot, chat, api_base, &token);
                 let (text, markup) = routes_card(&routes, &token, agent.model().as_deref());
+                // `#2029`: registered only once the message took the redraw. A `Back` whose edit
+                // failed used to leave the freshly minted token in `CARDS` and in the slot while
+                // the old, dead buttons stayed on screen — a live card nobody can reach.
+                let after: After = Box::new({
+                    let bot = card.bot.clone();
+                    let base = api_base.to_string();
+                    let token = token.clone();
+                    move || {
+                        Box::pin(async move {
+                            remember(
+                                &token,
+                                PendingCard {
+                                    bot: bot.clone(),
+                                    kind: CardKind::Routes { rows },
+                                },
+                            );
+                            retoken(&bot, chat, &base, &token);
+                        })
+                    }
+                });
                 return Pressed {
                     toast: String::new(),
                     redraw: Some((text, markup)),
-                    after: None,
+                    after: Some(after),
                 };
             }
             let Some(i) = picked(options.len()) else {
@@ -4601,6 +4849,10 @@ fn lane_options(
 /// `#1170`: the turn also owns a progress message, and this function does not return until that
 /// message has stopped being rewritten. The caller sends the answer next, and an answer that
 /// arrived before its own progress would read as a turn running backwards.
+///
+/// `#2030`: what it returns is `(outcome, stopped)` — the mark is not painted here. The progress
+/// message is not the answer: a reply Telegram refused to deliver still ended on `🔥`, and the
+/// caller is the only frame that knows whether the words reached the chat.
 async fn run_bot_turn(
     state: Shared,
     bot_name: String,
@@ -4609,31 +4861,8 @@ async fn run_bot_turn(
     lane: Lane,
     reactor: Reactor,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<String, String> {
-    let (outcome, stopped) = bot_turn(
-        state,
-        bot_name,
-        prompt,
-        images,
-        lane,
-        reactor.clone(),
-        shutdown_rx,
-    )
-    .await;
-    // `#1487`: the last stage, painted by the frame that knows how the turn really ended. A
-    // stopped run keeps the stage it had: 💀 would blame the model for somebody's `/stop`.
-    //
-    // `#1505`: painted *after* the answer, not before it. This used to be `set(stage).await`, so a
-    // reaction Telegram was throttling held a finished reply behind its own `retry_after` sleeps.
-    if !stopped {
-        let stage = if outcome.is_ok() {
-            Stage::Done
-        } else {
-            Stage::Failed
-        };
-        reactor.finish(stage);
-    }
-    outcome
+) -> (Result<String, String>, bool) {
+    bot_turn(state, bot_name, prompt, images, lane, reactor, shutdown_rx).await
 }
 
 /// One turn, and whether it was stopped rather than finished (`#1487`) — the caller paints the
@@ -5360,6 +5589,32 @@ impl Progress {
                 out.push_str(&format!("<pre>{inner}</pre>"));
                 out
             }
+            // `#2031`: a call header with no block under it — a `describe_call`, or a display mode
+            // that draws no arguments — is still a `<b>` line, and `clip_units` cut through the tag.
+            // Telegram answers `400 can't parse entities` and mutes the whole block to plain for the
+            // rest of the turn, so the *words* are what gets clipped, the wrapper stays whole.
+            (
+                Piece::Call {
+                    icon,
+                    words,
+                    block: None,
+                    header,
+                    count,
+                },
+                Flavour::Html,
+            ) => {
+                if !*header {
+                    // A row with neither header nor block draws nothing, and always has.
+                    return String::new();
+                }
+                let head = eclipse_core::present::line(icon, words);
+                let suffix = if *count > 1 {
+                    format!(" ×{count}")
+                } else {
+                    String::new()
+                };
+                Self::header_fitted(&head, &suffix, room)
+            }
             (Piece::Verdict { ok, text }, Flavour::Html) => {
                 // Two blockquote tags and the mark with its space are twenty-seven.
                 let inner = Self::clip_units(&escape(text), room.saturating_sub(27));
@@ -5766,6 +6021,13 @@ fn forget_grants(bot: &str, chat: i64) {
 }
 
 const GATE_SECS: u64 = 300;
+
+/// How long a shutdown waits for the running turns before draining the gate-card edits (`#2028`).
+///
+/// Longer than a progress block's own settle (`PROGRESS_SETTLE`), and shorter than the 300 s a
+/// download or a gate card may take: the edit being waited for is filed the moment the run is
+/// cancelled, so this is a ceiling on unlucky scheduling rather than a wait on the network.
+const TURN_DRAIN: Duration = Duration::from_secs(20);
 
 /// Where a run talks back to the chat it came from (`#1095`).
 ///
@@ -7100,6 +7362,142 @@ mod tests {
         );
     }
 
+    /// `#2030`: a model turn's finish mark waits for the answer, exactly as a command's does
+    /// (`#1773`). It used to be painted by `run_bot_turn`, before the lane had tried to deliver
+    /// anything — so a reply `sendMessage` refused everywhere still read 🔥.
+    #[tokio::test]
+    async fn a_turn_whose_answer_never_sent_is_marked_failed_not_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(700, "hello", None)])]).await;
+        // Every answer the lane sends is refused: the words never reach the chat.
+        tg.refuse_method("sendMessage");
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let marks = wait_for_marks(&tg, 2).await;
+        adapters.shutdown().await;
+
+        let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
+        assert_eq!(
+            glyphs,
+            vec![REACT_ACCEPTED, REACT_FAILED],
+            "a turn whose answer never sent was marked done: {marks:?}"
+        );
+    }
+
+    /// `#1960`: two updates handed to one poll are two turns, and the order they arrive in is the
+    /// order the work has to happen in. A turn used to be a `spawn` per update, so a `/help` typed
+    /// behind a slow question answered *first* — and `/resume` wrote the pointer under a turn that
+    /// had already resolved it.
+    #[tokio::test]
+    async fn a_second_message_in_one_chat_waits_for_the_turn_before_it() {
+        struct Slow {
+            started: Arc<tokio::sync::Semaphore>,
+            release: Arc<tokio::sync::Semaphore>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for Slow {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+                self.started.add_permits(1);
+                // Held until the test has looked at what the lane did meanwhile.
+                let _ = self.release.acquire().await;
+                Ok(Message::assistant("the first answer"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let agent = Arc::new(Agent::new(
+            Arc::new(Slow {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let st = Arc::new(AppState::new(
+            Some(Arc::clone(&agent)),
+            store,
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot("nox", bot_cfg, Ok(Arc::clone(&agent)));
+
+        // Both messages in one `getUpdates` answer: the case the issue names.
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            update_text(500, "first", None),
+            update_text(501, "/help", None),
+        ])])
+        .await;
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+
+        // The first turn is inside the model; `/help` must not answer ahead of it.
+        let entered = tokio::time::timeout(Duration::from_secs(10), started.acquire()).await;
+        assert!(entered.is_ok(), "the first turn never reached the model");
+        drop(entered);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let early: Vec<String> = tg
+            .sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.text.clone())
+            .collect();
+        assert!(
+            !early.iter().any(|text| text.contains("/help")),
+            "the second message overtook the turn before it: {early:?}"
+        );
+
+        release.add_permits(1);
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown().await;
+        assert_eq!(
+            sent[0].text, "the first answer",
+            "the turn that arrived first did not answer first: {sent:?}"
+        );
+        assert!(
+            sent[1].text.contains("/help"),
+            "the second message is answered after the first: {sent:?}"
+        );
+    }
+
+    /// `#2028`: a shutdown joins the poller threads, and the turns are not the poller threads.
+    ///
+    /// A gate card dropped by a cancelled turn files its expiry edit from that *turn*, so a drain
+    /// that ran straight after the joins found an empty list and the card stayed in the chat with
+    /// its buttons.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_the_turn_that_owes_the_card_edit() {
+        let turns = LiveTurns::default();
+        assert_eq!(turns.running(), 0);
+        let live = turns.enter();
+        assert_eq!(turns.running(), 1, "a turn is running");
+        assert!(
+            !turns.wait_idle(Duration::from_millis(20)).await,
+            "the wait ended with a turn still running"
+        );
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(live);
+        });
+        assert!(
+            turns.wait_idle(Duration::from_secs(5)).await,
+            "the shutdown never saw the turn end"
+        );
+        release.await.unwrap();
+        assert_eq!(turns.running(), 0);
+    }
+
     /// `#1772`: the expiry rewrite a dropped run owes the chat is tracked, and the lane's shutdown
     /// waits for it — a `/restart` that exits first leaves the card live for the next process.
     #[tokio::test]
@@ -7187,6 +7585,51 @@ mod tests {
             .retain(|(id, _)| *id != other_id);
         let _ = done.send(());
         other.join().unwrap();
+    }
+
+    /// `#1959`: a download that fails hands its error to the *prompt* — `ingest` puts it in
+    /// `got.notes` and the turn prepends it — so Telegram's refusal, and the request URL inside a
+    /// `reqwest::Error`, must be scrubbed of the bot token exactly as the poll path already was.
+    #[tokio::test]
+    async fn a_failed_download_never_puts_the_bot_token_in_its_error() {
+        let token = "111:secret-1959";
+        // The two shapes a bad `getFile` takes: an `ok: false` describing the token, and a body
+        // that is not an answer at all.
+        let answers = Arc::new(Mutex::new(VecDeque::from([
+            format!(r#"{{"ok":false,"description":"Bad Request: invalid token {token}"}}"#),
+            "not json".to_string(),
+        ])));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::clone(&answers);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = served
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                    .unwrap_or_else(|| "not json".to_string());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        for round in 0..2 {
+            let why = fetch_file(&client, &base, token, "file-1", Duration::from_secs(2), 1024)
+                .await
+                .expect_err("the stub never named a usable path");
+            assert!(
+                !why.contains("secret-1959"),
+                "round {round}: the bot token reached the prompt: {why}"
+            );
+        }
     }
 
     /// One stubbed update carrying a text message, optionally in a forum topic.
@@ -8208,8 +8651,9 @@ mod tests {
             },
         );
 
-        // Back: the provider card is redrawn, and the slot now names the token it answers to.
-        let back = press(st.clone(), None, chat, &tg.base_url, "tok-life:b").await;
+        // Back: the provider card is redrawn, and the slot now names the token it answers to —
+        // once the message has taken the redraw, which is what `delivered` stands in for (`#2029`).
+        let back = delivered(press(st.clone(), None, chat, &tg.base_url, "tok-life:b").await).await;
         assert!(back.redraw.is_some(), "Back redraws the provider card");
         let live = card_slots()
             .lock()
@@ -8256,6 +8700,77 @@ mod tests {
         // And a second Close is "closed", not "no longer live".
         let again = press(st, None, chat, &tg.base_url, &format!("{live}:x")).await;
         assert_eq!(again.toast, "closed");
+    }
+
+    /// `#2029`: a `⬅ Back` whose card Telegram will not rewrite must not register the token it
+    /// minted. The deferred work runs only when the card took the answer (`#1770`), so the old
+    /// code left a live token in `CARDS` and in the conversation's slot while the dead buttons
+    /// stayed on screen — a card nothing can press, holding the slot the next `/model` needs.
+    #[tokio::test]
+    async fn a_back_the_chat_would_not_rewrite_keeps_the_slot_on_the_card_it_pressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let chat = 515_151;
+        remember(
+            "tok-2029",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Models {
+                    route: Some("default".into()),
+                    options: vec!["small".into(), "big".into()],
+                    back: true,
+                    routes: vec![RouteRow {
+                        id: "default".into(),
+                        label: "default · pc1".into(),
+                        models: Some(2),
+                    }],
+                },
+            },
+        );
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, &tg.base_url),
+                LiveCard {
+                    token: "tok-2029".into(),
+                    message_id: 888,
+                },
+            );
+
+        let pressed = press(st.clone(), None, chat, &tg.base_url, "tok-2029:b").await;
+        assert!(pressed.redraw.is_some(), "Back redraws the provider card");
+
+        // The card is deleted, too old, or this bot may not edit it.
+        tg.refuse_method("editMessageText");
+        let query: CallbackQuery = serde_json::from_value(serde_json::json!({
+            "id": "press-2029",
+            "data": "tok-2029:b",
+            "message": { "message_id": 888, "chat": { "id": chat, "type": "private" } },
+        }))
+        .expect("a callback query");
+        deliver_press(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            Duration::from_secs(2),
+            "test",
+            &query,
+            pressed,
+        )
+        .await;
+
+        let live = card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot_key("nox", chat, &tg.base_url))
+            .map(|slot| slot.token.clone())
+            .expect("the conversation still has a card");
+        assert_eq!(
+            live, "tok-2029",
+            "the slot was pointed at a token whose buttons are on no screen"
+        );
     }
 
     /// `#1671`: a press that cannot mint the next card's token closes the card it pressed. `press`
@@ -11823,6 +12338,33 @@ allowed_chats = []
             html.contains("<b>"),
             "the header keeps its own wrapper: {html}"
         );
+        assert!(
+            html.encode_utf16().count() <= room,
+            "over the room it was given ({} > {room}): {html}",
+            html.encode_utf16().count()
+        );
+    }
+
+    /// `#2031`: a call with a header and no block — a `describe_call`, or a display mode that draws
+    /// no arguments — is still a `<b>` line. `clip_units` cut through the tag, and Telegram answers
+    /// `400 can't parse entities`, which mutes the whole block to plain for the rest of the turn.
+    #[test]
+    fn a_call_with_no_block_keeps_its_header_wrapper_when_it_is_clipped() {
+        let piece = Piece::Call {
+            icon: "\u{1F4C4}",
+            words: "Describing a tool whose name is far too long for one line".to_string(),
+            block: None,
+            header: true,
+            count: 1,
+        };
+        let block = Progress::default();
+        let room = 40;
+        let html = block.piece_clipped(&piece, Flavour::Html, room);
+        assert!(
+            html.starts_with("<b>") && html.ends_with("</b>"),
+            "the header kept neither wrapper: {html}"
+        );
+        assert!(tags_balanced(&html), "{html}");
         assert!(
             html.encode_utf16().count() <= room,
             "over the room it was given ({} > {room}): {html}",

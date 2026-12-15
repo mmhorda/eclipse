@@ -323,8 +323,9 @@ pub enum TurnAction {
 pub enum DispatchAction {
     Proceed,
     /// Rewrite the call before it runs: a malformed name or JSON arguments become something
-    /// the tool can actually use. Only the first hook that answers non-Proceed wins, so two
-    /// hooks repairing different calls in the same turn cannot fight over one call.
+    /// the tool can actually use. Repairs chain in order — each hook sees the call as the one
+    /// before it left it, and the last rewrite wins — so a guard registered after a repair inspects
+    /// what will actually run, and its `Stop` ends the run.
     Repair {
         name: String,
         arguments: String,
@@ -462,7 +463,11 @@ impl LoopHooks {
     }
 
     /// `Ok(Some(repair))` when a hook rewrote the call, `Ok(None)` to let it go as-is,
-    /// `Err(reason)` to stop the run. The first real instruction wins, like the other events.
+    /// `Err(reason)` to stop the run.
+    ///
+    /// Unlike the other events, every hook is consulted: a repair passes to the next hook as the
+    /// call it will run, the last rewrite wins, and a later `Stop` overrides an earlier repair
+    /// (`#879`). That is what lets a guard see the call a repair produced.
     pub async fn dispatch(
         &self,
         session: &str,

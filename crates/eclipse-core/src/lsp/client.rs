@@ -538,7 +538,8 @@ impl Client {
     ///
     /// `None` is a normal answer, not a failure: a push-only server publishes nothing for a clean
     /// file, and a server that is still thinking publishes nothing yet. The caller decides what an
-    /// absence means; this never waits longer than it was told.
+    /// absence means; this never waits longer than it was told, and a server that has exited is
+    /// answered at once rather than after the whole budget (`#1996`).
     pub async fn publish_after(
         &self,
         path: &Path,
@@ -555,6 +556,11 @@ impl Client {
                         return Some(publish.clone());
                     }
                 }
+            }
+            // `#1996`: a server that has gone away will never publish again, so the budget is
+            // not spent on it — checked after `docs` once, so a publish already in hand wins.
+            if !self.is_alive() {
+                return None;
             }
             if tokio::time::Instant::now() >= deadline {
                 return None;
@@ -827,6 +833,24 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "and it is said at once, not after the budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// `#1996`: `publish_after` polled for the whole budget without asking whether the server was
+    /// still there, so a crash between `didOpen` and `didChange` stalled the check for five
+    /// seconds to learn what the dead flag already said.
+    #[tokio::test]
+    async fn a_publish_wait_on_a_dead_server_returns_at_once() {
+        let client = client_over(inner(false));
+        let started = std::time::Instant::now();
+        let seen = client
+            .publish_after(Path::new("/tmp/x.rs"), 0, Duration::from_secs(5))
+            .await;
+        assert!(seen.is_none(), "a dead server publishes nothing");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "and it is not waited for: {:?}",
             started.elapsed()
         );
     }

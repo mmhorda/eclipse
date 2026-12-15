@@ -386,10 +386,13 @@ impl Session {
                 )
             })?;
         let url = endpoint.socket(printed);
+        // What a failure sentence prints is the redacted socket (`#1762`): the
+        // `webSocketDebuggerUrl` a container prints can carry a `?token=` in its query.
+        let address = shown(&url);
         let mut request = url
             .as_str()
             .into_client_request()
-            .map_err(|e| format!("{url}: {e}"))?;
+            .map_err(|e| format!("{address}: {e}"))?;
         if let Some(token) = &endpoint.token {
             let value = format!("Bearer {token}");
             let parsed = value
@@ -404,11 +407,11 @@ impl Session {
                 .await
                 .map_err(|_| {
                     format!(
-                        "{url}: no answer within {} s — is the endpoint reachable from here?",
+                        "{address}: no answer within {} s — is the endpoint reachable from here?",
                         endpoint.timeout.as_secs()
                     )
                 })?
-                .map_err(|e| format!("{url}: {e}"))?;
+                .map_err(|e| format!("{address}: {e}"))?;
         let mut session = Self {
             ws,
             next: 0,
@@ -1388,7 +1391,7 @@ impl Verb {
     fn parameters(self) -> Value {
         match self {
             Verb::Navigate => json!({"type": "object", "properties": {
-                "url": {"type": "string", "description": "The address to open: http, https, file, about or data"}
+                "url": {"type": "string", "description": "The address to open: http or https"}
             }, "required": ["url"]}),
             Verb::Click => json!({"type": "object", "properties": {
                 "selector": {"type": "string", "description": "A CSS selector for the element to press, e.g. `button[type=submit]` or `#sign-in`"}

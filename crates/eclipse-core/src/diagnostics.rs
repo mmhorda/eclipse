@@ -393,8 +393,17 @@ fn normalise(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
+            // A leading `..` is kept: `pop` on an empty path is a no-op, so `../shared/lib.rs`
+            // normalised to `shared/lib.rs` and matched a written `sub/shared/lib.rs` — a
+            // diagnostic from an unwritten sibling reported against the file that was written
+            // (`#1992`). A `..` that cannot climb any further stays as it is, and `components`
+            // carries it, so no suffix match can ignore it.
             Component::ParentDir => {
-                out.pop();
+                if out.as_os_str().is_empty() || out.ends_with("..") {
+                    out.push("..");
+                } else {
+                    out.pop();
+                }
             }
             other => out.push(other.as_os_str()),
         }

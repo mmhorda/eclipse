@@ -78,6 +78,21 @@ pub enum Activity {
     Retaining,
 }
 
+/// `#1971`: a store read the loop asks a background task for, so the UI thread never waits on the
+/// database, and the answer it hands back.
+///
+/// The loop used to read `flare_runs_for`, `plan` and `children` itself, on the terminal thread,
+/// once a second and on every `plan` result or `Delegated` event. A contended SQLite lock or a slow
+/// disk then stalled keys and repaints, which is exactly what this file promises never to do.
+#[derive(Clone, Debug)]
+pub enum StoreRead {
+    /// The panel's flare runs. `None` is a read that failed: the rows are left as they are, because
+    /// a read-out that cannot answer says nothing rather than saying "none".
+    Flares(Option<Vec<eclipse_core::session::FlareRunRow>>),
+    Plan(Option<eclipse_core::plans::Plan>),
+    Children(Vec<eclipse_core::tools_delegate::ChildRun>),
+}
+
 /// A tool waiting for a decision. The reply channel is how the approval reaches the
 /// runtime: the run is parked inside `Approver::approve` until the key arrives.
 pub struct Approval {
@@ -1491,6 +1506,36 @@ impl App {
         ));
     }
 
+    /// `#1971`: a store answer that arrived from off the loop thread.
+    ///
+    /// Applied only when it belongs to the session the pane has open: a read asked for a session
+    /// somebody has since left is that session's history, and drawing it would put another
+    /// session's plan above this one's prompt. Answers whether anything on the frame changed.
+    pub fn apply_store_read(&mut self, session: Option<String>, read: StoreRead) -> bool {
+        if session != self.session {
+            return false;
+        }
+        match read {
+            StoreRead::Flares(Some(rows)) => {
+                if rows == self.flares {
+                    return false;
+                }
+                self.set_flare_rows(rows);
+                true
+            }
+            // A read that failed says nothing: the rows stay as they were.
+            StoreRead::Flares(None) => false,
+            StoreRead::Plan(plan) => {
+                self.set_plan(plan);
+                true
+            }
+            StoreRead::Children(rows) => {
+                self.children = rows;
+                true
+            }
+        }
+    }
+
     pub fn set_plan(&mut self, plan: Option<eclipse_core::plans::Plan>) {
         self.plan = plan;
     }
@@ -1917,10 +1962,44 @@ impl App {
 
     pub fn answer_approval(&mut self, choice: Choice) {
         if let Some(a) = self.approval.take() {
-            // A closed receiver means the run was cancelled meanwhile: nothing to tell.
-            let _ = a.reply.send(choice);
+            // `#1921`: a card whose gate has already timed out has nobody left to tell. The send
+            // used to fail silently here, so a key pressed on a stale card looked like a decision
+            // that had been taken — and the frame moved on to the next one.
+            if a.reply.is_closed() {
+                self.note(
+                    NoteKind::Warn,
+                    format!(
+                        "`{}` was not answered in time; that key changed nothing",
+                        a.tool
+                    ),
+                );
+            } else {
+                let _ = a.reply.send(choice);
+            }
         }
         self.show_next_card();
+    }
+
+    /// `#1921`: take the card whose gate stopped waiting for it off the frame.
+    ///
+    /// Only the card the run gave up on goes: a queued card belongs to a gate that is still
+    /// waiting, and `show_next_card` puts it up. A card for another tool is another gate's, and a
+    /// card whose receiver is still open has not timed out at all. Answers whether anything moved.
+    pub fn expire_approval(&mut self, tool: &str) -> bool {
+        let expired = self
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.tool == tool && a.reply.is_closed());
+        if !expired {
+            return false;
+        }
+        self.approval = None;
+        self.note(
+            NoteKind::Warn,
+            format!("`{tool}` was not answered within the approval timeout; the run went on"),
+        );
+        self.show_next_card();
+        true
     }
 
     /// Put a card on the frame, or hold it until the frame is free (`#997`, `#1067`).
@@ -2648,6 +2727,75 @@ mod tests {
         assert!(a.approval.is_none());
         assert!(a.asking.is_some(), "the queued question takes the frame");
         assert!(a.pending_questions.is_empty());
+    }
+
+    /// `#1921`: a card whose gate timed out comes off the frame instead of sitting there taking
+    /// keys, and a key pressed on a card that has already closed says it changed nothing rather
+    /// than looking like a decision the run took.
+    #[test]
+    fn a_timed_out_card_leaves_the_frame_and_a_late_key_says_it_did_nothing() {
+        let mut a = app();
+        // The gate gave up waiting: its receiver is dropped and the loop is told which card.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        a.offer_approval(Approval::new("shell".into(), "rm -rf /".into(), tx));
+        assert!(
+            a.expire_approval("shell"),
+            "the card the gate gave up on is taken away"
+        );
+        assert!(a.approval.is_none(), "no card is left taking keys");
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("the run went on")),
+            "the frame says why the card went: {:?}",
+            a.blocks
+        );
+
+        // The event has not been read yet, so the card is still up with a closed receiver: a key
+        // on it must not look like an answer.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        a.offer_approval(Approval::new("write_file".into(), "notes.md".into(), tx));
+        a.answer_approval(Choice::Once);
+        assert!(a.approval.is_none());
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("changed nothing")),
+            "a late key says it changed nothing: {:?}",
+            a.blocks
+        );
+
+        // A card whose gate is still waiting has not timed out: it stays, unanswered.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.offer_approval(Approval::new("shell".into(), "ls".into(), tx));
+        assert!(!a.expire_approval("shell"), "an open card is not expired");
+        assert!(a.approval.is_some(), "and it is still on the frame");
+    }
+
+    /// `#1971`: the store is read on a blocking thread now, so an answer can land after the pane
+    /// has moved to another session. That one is history and is dropped; the pane's own is applied.
+    #[test]
+    fn a_store_answer_for_another_session_is_dropped() {
+        let mut a = app();
+        a.session = Some("mine".into());
+        let plan = || StoreRead::Plan(Some(eclipse_core::plans::Plan::new(Vec::new())));
+        assert!(
+            !a.apply_store_read(Some("theirs".into()), plan()),
+            "another session's plan is dropped"
+        );
+        assert!(a.plan.is_none(), "and nothing was drawn from it");
+        assert!(
+            a.apply_store_read(Some("mine".into()), plan()),
+            "the pane's own answer is applied"
+        );
+        assert!(a.plan.is_some());
+        // A read that failed says nothing at all: the rows stay as they were.
+        assert!(
+            !a.apply_store_read(Some("mine".into()), StoreRead::Flares(None)),
+            "a failed flare read changes nothing"
+        );
     }
 
     /// `#1067` the other way round: an approval that arrives while a question is up waits, and is

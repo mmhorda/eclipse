@@ -20,8 +20,9 @@
 //! the result says the match was relaxed — a wrong-but-similar edit should be visible, not
 //! silent.
 //!
-//! [`hits`] and [`splice`] are `pub(crate)` because `skill_manage patch` is the same operation
-//! over a skill's file: one matcher, so the two tools cannot end up forgiving different things.
+//! [`hits`], [`reindent`] and [`splice`] are `pub(crate)` because `skill_manage patch` is the same
+//! operation over a skill's file: one matcher, so the two tools cannot end up forgiving or
+//! re-indenting differently.
 
 use crate::tools::{replace_file, str_arg, Tool, ToolError, WriteFile};
 use async_trait::async_trait;
@@ -214,7 +215,10 @@ fn line_indent(text: &str, at: usize) -> &str {
 /// Every line of the replacement that carries the needle's indentation is moved to the file's; a
 /// line indented differently relative to the block is left where the caller put it. Two relaxed
 /// hits at different indents cannot share one replacement, so that is refused rather than guessed.
-fn reindent(
+///
+/// `pub(crate)` because `skill_manage patch` splices with the same matcher (`#1954`): a relaxed
+/// hit spans the file's own line start, so the skill writer has to re-indent exactly as this does.
+pub(crate) fn reindent(
     before: &str,
     hits: &[Hit],
     needle: &str,

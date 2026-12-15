@@ -158,8 +158,12 @@ pub fn set_one_in(place: &Where, key: &str, value: &str, env: EnvFn) -> Result<S
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
     let overlay = read_or_empty(&target)?;
-    let base_text =
-        std::fs::read_to_string(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    // `#1918`: the overlay may not exist yet — that is the whole point of `read_or_empty` above —
+    // and the base it sits on need not exist either (a profile session started before anyone wrote
+    // `~/.eclipse/config.toml`). Reading it with `?` made creating that first overlay fail with
+    // `No such file or directory` on a file the write was never going to touch. An absent base is
+    // an empty base: the overlay is proved against the defaults, exactly as the next start reads it.
+    let base_text = read_or_empty(base)?;
     let typed = config::parse_value(value);
     let (edited, cfg) = config::set_and_prove(&overlay, key, Some(&typed), |edited| {
         Config::load_with_text(

@@ -193,6 +193,21 @@ fn policy_word(p: config::Policy) -> &'static str {
     }
 }
 
+/// The word `tools.<key>` is in force with, for the summary line a re-run prints when it keeps the
+/// file's policies (`#1970`: four of the eight keys a preset writes used to report `fetch`'s word).
+fn tool_policy_word(tools: &config::ToolsConfig, key: &str) -> &'static str {
+    policy_word(match key {
+        "shell" => tools.shell,
+        "read_file" => tools.read_file,
+        "write_file" => tools.write_file,
+        "patch" => tools.patch,
+        "script" => tools.script,
+        "execute_code" => tools.execute_code,
+        "memory" => tools.memory,
+        _ => tools.fetch,
+    })
+}
+
 /// A second endpoint the wizard collected, owned (the `[[provider.route]]` block is built from it
 /// at write time).
 struct RouteDraft {
@@ -480,6 +495,8 @@ fn remove_route(text: &str, route_name: &str) -> String {
                 idx = end;
                 continue;
             }
+            // `#1920`: a block named something else is not ours to delete.
+            keep.extend_from_slice(&lines[idx..end]);
             idx = end;
             continue;
         }
@@ -618,15 +635,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             (Some(c), "provider", "base_url") => Some(c.provider.base_url.clone()),
             (Some(c), "provider", "model") => Some(c.provider.model.clone()),
             (Some(c), "provider", "profile") => c.provider.profile.clone(),
-            (Some(c), "tools", key) => Some(
-                policy_word(match key {
-                    "shell" => c.tools.shell,
-                    "read_file" => c.tools.read_file,
-                    "write_file" => c.tools.write_file,
-                    _ => c.tools.fetch,
-                })
-                .to_string(),
-            ),
+            (Some(c), "tools", key) => Some(tool_policy_word(&c.tools, key).to_string()),
             _ => config::toml_value(&base, section, key),
         }
         .filter(|v| !v.is_empty())
@@ -1260,11 +1269,11 @@ fn write_probes(target: &Target, probes: Vec<Probe>) {
     let Some(state) = config::state_dir_for(&config::process_env, target.profile.as_deref()) else {
         return;
     };
-    let mut record = setup_record::SetupRecord::read(&state).unwrap_or_default();
-    record.merge(probes);
     let path = setup_record::SetupRecord::path(&state);
-    match record.write(&state) {
-        Ok(()) => println!("    probes    recorded in {}", path.display()),
+    // `#2007`: one locked read → merge → write, so two runs probing different connections cannot
+    // each write a record holding only their own answers.
+    match setup_record::SetupRecord::merge_and_write(&state, probes) {
+        Ok(_) => println!("    probes    recorded in {}", path.display()),
         Err(e) => println!("    probes    not recorded ({}): {e}", path.display()),
     }
 }
@@ -1290,22 +1299,15 @@ fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud:
 /// when the `/system_stats` probe answered (`#1850`).
 fn apply_generation_setup(text: &str, url: &str, allow_cloud: bool) -> String {
     let mut out = config::toml_set_string(text, "generation", "comfyui", "comfy");
-    if allow_cloud {
-        out = config::toml_set_value(&out, "generation", "allow_cloud", "true");
-    }
-    let has_route = config::parse_text(&out)
-        .ok()
-        .is_some_and(|c| c.provider.route.iter().any(|r| r.name == "comfy"));
-    if !has_route {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let q_url = serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
-        out.push_str(&format!(
-            "\n[[provider.route]]\nname = \"comfy\"\nbase_url = {q_url}\nmodel = \"comfyui\"\n"
-        ));
-    }
-    out
+    out = config::toml_set_value(
+        &out,
+        "generation",
+        "allow_cloud",
+        if allow_cloud { "true" } else { "false" },
+    );
+    // `#1919`: the route was written on a first run only, so re-running `setup` against a new
+    // ComfyUI endpoint probed it, printed it, and left the old URL and model in the file.
+    put_route(&out, "comfy", url, "comfyui")
 }
 
 /// Ask the ComfyUI root for `/system_stats` through the production client, so the wizard proves
@@ -1605,6 +1607,57 @@ mod tests {
         assert_eq!(cfg.provider.route.len(), 1, "{fresh}");
     }
 
+    /// `#1919`: re-running `setup` against a new ComfyUI endpoint used to print the new address and
+    /// leave the old `comfy` route in the file, and it never cleared `allow_cloud` on the way back
+    /// to a local endpoint.
+    #[test]
+    fn reconfiguring_generation_rewrites_the_comfy_route_it_already_wrote() {
+        let before = "[provider]\nbase_url = \"http://old/v1\"\nmodel = \"m\"\n\n\
+                      [[provider.route]]\nname = \"comfy\"\n\
+                      base_url = \"http://old:8188\"\nmodel = \"comfyui\"\n\n\
+                      [generation]\ncomfyui = \"comfy\"\nallow_cloud = true\n";
+        let after = apply_generation_setup(before, "http://new:8188", false);
+        assert!(after.contains("base_url = \"http://new:8188\""), "{after}");
+        assert!(!after.contains("http://old:8188"), "{after}");
+        let cfg = config::parse_text(&after).unwrap();
+        assert_eq!(cfg.generation.comfyui, "comfy");
+        assert!(
+            !cfg.generation.allow_cloud,
+            "a local endpoint clears the flag: {after}"
+        );
+        assert_eq!(cfg.provider.route.len(), 1, "{after}");
+
+        // A first run still appends the block, exactly once.
+        let fresh = apply_generation_setup(
+            "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+            "http://new:8188",
+            true,
+        );
+        assert_eq!(fresh.matches("name = \"comfy\"").count(), 1, "{fresh}");
+        let cfg = config::parse_text(&fresh).unwrap();
+        assert_eq!(cfg.provider.route.len(), 1, "{fresh}");
+        assert!(cfg.generation.allow_cloud, "{fresh}");
+    }
+
+    /// `#1970`: the "tools kept" summary reports each key's own policy. The four keys a preset
+    /// writes that had no arm used to report `tools.fetch`'s word instead.
+    #[test]
+    fn the_kept_policies_summary_reports_each_tool_its_own_word() {
+        let tools = config::ToolsConfig {
+            fetch: config::Policy::Allow,
+            patch: config::Policy::Deny,
+            script: config::Policy::Ask,
+            execute_code: config::Policy::Deny,
+            memory: config::Policy::Ask,
+            ..Default::default()
+        };
+        assert_eq!(tool_policy_word(&tools, "patch"), "deny");
+        assert_eq!(tool_policy_word(&tools, "script"), "ask");
+        assert_eq!(tool_policy_word(&tools, "execute_code"), "deny");
+        assert_eq!(tool_policy_word(&tools, "memory"), "ask");
+        assert_eq!(tool_policy_word(&tools, "fetch"), "allow");
+    }
+
     /// `#1895`: answering `-` at the audio prompt leaves neither the key nor the route `setup` wrote,
     /// and a route the person references elsewhere is left alone.
     #[test]
@@ -1624,6 +1677,26 @@ mod tests {
         let kept = apply_clears(&shared, false, true, false);
         assert!(kept.contains("name = \"aux-audio\""), "{kept}");
         assert_eq!(config::parse_text(&kept).unwrap().audio.transcribe, "");
+    }
+
+    /// `#1920`: removing the route `setup` wrote must not take the file's other
+    /// `[[provider.route]]` blocks with it — `remove_route` used to drop every block it did not
+    /// match, leaving `[generation] comfyui = "comfy"` pointing at a route that no longer existed.
+    #[test]
+    fn clearing_audio_keeps_the_other_routes_in_the_file() {
+        let text = "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n\n\
+                    [[provider.route]]\nname = \"comfy\"\n\
+                    base_url = \"http://x:8188\"\nmodel = \"comfyui\"\n\n\
+                    [[provider.route]]\nname = \"aux-audio\"\n\
+                    base_url = \"http://x:18001/v1\"\nmodel = \"whisper\"\n\n\
+                    [audio]\ntranscribe = \"aux-audio\"\n\n\
+                    [generation]\ncomfyui = \"comfy\"\n";
+        let cleared = apply_clears(text, false, true, false);
+        assert!(!cleared.contains("aux-audio"), "{cleared}");
+        let cfg = config::parse_text(&cleared).expect("the remaining routes still load");
+        assert_eq!(cfg.provider.route.len(), 1, "{cleared}");
+        assert_eq!(cfg.provider.route[0].name, "comfy");
+        assert_eq!(cfg.generation.comfyui, "comfy");
     }
 
     /// `#1896`: the second-endpoint prompt must refuse `aux-audio` when the audio step claimed it in

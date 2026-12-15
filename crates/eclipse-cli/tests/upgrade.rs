@@ -653,7 +653,12 @@ fn install_sh_records_the_commit_of_the_checkout_and_uninstall_removes_the_marke
 
     let out = s.install(&["--uninstall"]);
     assert!(out.status.success(), "{out:?}");
-    assert!(!s.home.join(".eclipse/state/install.json").exists());
+    // `#1983`: `--prefix` puts the marker in `state/install.json` under the prefix — the same path
+    // `Script::marker` reads — so the assertion is about the file the installer actually wrote.
+    assert!(
+        !s.prefix.join("state/install.json").exists(),
+        "--uninstall left the marker behind"
+    );
     assert!(!s.prefix.join("bin/eclipse").exists());
 }
 

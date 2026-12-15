@@ -17,6 +17,9 @@ on:
     # run, not on the promise of one.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 

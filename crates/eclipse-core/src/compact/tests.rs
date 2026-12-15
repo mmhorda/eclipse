@@ -661,6 +661,33 @@ fn a_judgement_becomes_a_section_of_the_document_and_is_given_up_last() {
     );
 }
 
+/// `#1925`: `trim_sections` used to give up `## Decisions & Rationale` the moment the prose was
+/// over its share — before `fit` had trimmed one log line or tried the tight marker, so the one
+/// section no later reader can reconstruct went first. It stays now; only `fit` spends it, and
+/// only after everything else has failed.
+#[test]
+fn a_prose_squeeze_keeps_the_judgement_until_the_caller_has_spent_everything_else() {
+    let bullet = "- the port moved because the old one was taken by another service";
+    let proj = Projection {
+        threads: vec!["a thread the transcript can be re-read for ".repeat(6)],
+        plan: "- [ ] a step the transcript can be re-read for".to_string(),
+        judgement: bullet.to_string(),
+        ..Projection::default()
+    };
+    // Far below the document's size: every droppable section and the verbatim block go.
+    let (work, text) = trim_sections(&proj, "s", &Limits::default(), 120, &[], 1);
+
+    assert!(
+        work.dropped_sections.contains(&"threads"),
+        "the re-derivable sections are what goes: {:?}",
+        work.dropped_sections
+    );
+    assert!(
+        text.contains(JUDGEMENT_HEADING) && text.contains(bullet),
+        "the judgement outlives the prose squeeze: {text}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // What the budget eats first. The order is a decision (2026-11-29): the Session Log is the index
 // that makes every other line recoverable, so the prose ledgers are spent before it — the same

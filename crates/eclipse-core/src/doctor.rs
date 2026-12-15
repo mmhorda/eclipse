@@ -2309,9 +2309,12 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             match crate::comfy::Template::load(&dir, "music", model) {
                 Ok(template) => {
                     // A format with no saver in the template is a render that fails at the queue:
-                    // say it here, where changing a key is free.
+                    // say it here, where changing a key is free. `ok` is only emitted when none of
+                    // these fired, the way `check_audio` keeps a lane's verdict single (`#1993`).
                     let offered: Vec<&str> = template.savers.keys().map(String::as_str).collect();
+                    let mut warned = false;
                     if template.savers.is_empty() {
+                        warned = true;
                         found.push(
                             Finding::new(
                                 Level::Warn,
@@ -2324,6 +2327,7 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                             .fix("add a `savers` block naming the `Save…` node per format"),
                         );
                     } else if !template.savers.contains_key(&cfg.generation.music.format) {
+                        warned = true;
                         found.push(
                             Finding::new(
                                 Level::Warn,
@@ -2345,6 +2349,7 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     };
                     if let Some(list) = quality {
                         if !list.contains(&cfg.generation.music.quality.as_str()) {
+                            warned = true;
                             found.push(
                                 Finding::new(
                                     Level::Warn,
@@ -2361,18 +2366,21 @@ fn check_generation(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                             );
                         }
                     }
-                    found.push(Finding::ok(
-                        "generation",
-                        format!(
-                            "music via `{model}` ({}): {} · {} · {}, up to {}s per song, {}s deadline",
-                            template.source,
-                            cfg.generation.music.format,
-                            cfg.generation.music.quality,
-                            cfg.generation.music.key,
-                            cfg.generation.music.duration_cap_s,
-                            cfg.generation.music.timeout_secs
-                        ),
-                    ));
+                    if !warned {
+                        found.push(Finding::ok(
+                            "generation",
+                            format!(
+                                "music via `{model}` ({}): {} · {} · {}, up to {}s per song, {}s \
+                                 deadline",
+                                template.source,
+                                cfg.generation.music.format,
+                                cfg.generation.music.quality,
+                                cfg.generation.music.key,
+                                cfg.generation.music.duration_cap_s,
+                                cfg.generation.music.timeout_secs
+                            ),
+                        ));
+                    }
                 }
                 Err(e) => found.push(
                     Finding::new(

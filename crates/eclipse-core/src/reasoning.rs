@@ -686,6 +686,11 @@ impl Dial {
     /// declaration, else the file's default.
     pub fn effort(&self) -> Option<String> {
         match self.session.chosen() {
+            // `#2003`: a session that asked for no field answers with the word the wire already
+            // understands for "no field". It used to answer `None`, which the provider read as
+            // "nothing asked" — so the route's declared default (`medium`) went out while the
+            // read-out said `not sent`.
+            Some(None) => Some(OMIT.to_string()),
             Some(level) => level,
             None => self.configured(),
         }
@@ -892,8 +897,21 @@ pub fn sentence(control: Option<&crate::provider::Reasoning>, level: Option<&str
         None => "unknown: this agent has no provider configuration to describe".to_string(),
         Some(Reasoning::Policy(policy)) => policy.describe(level),
         Some(Reasoning::Off) => "no reasoning control on this model".to_string(),
+        // `#2003`: this mirrors what `provider.rs` puts on the wire for an undeclared backend — a
+        // rung goes out verbatim, and `omit`, `off` and any word outside the ladder send nothing.
+        // The sentence used to promise "sent as-is" for every value, including the three the body
+        // builder drops.
         Some(Reasoning::Undeclared) => match level {
-            Some(_) => "sent as-is (this backend declares no reasoning control)".to_string(),
+            Some(level) => {
+                let level = level.trim().to_ascii_lowercase();
+                if level.is_empty() {
+                    "not sent: nothing was asked and nothing is configured".to_string()
+                } else if is_omit(&level) || level == "off" || !is_level(&level) {
+                    format!("not sent: {level} is not a field this backend takes")
+                } else {
+                    "sent as-is (this backend declares no reasoning control)".to_string()
+                }
+            }
             None => "not sent: nothing was asked and nothing is configured".to_string(),
         },
     }
@@ -1033,10 +1051,34 @@ mod tests {
     fn an_explicit_absence_is_a_decision_not_a_fallthrough() {
         let dial = Dial::new(Some("low".into()));
         dial.set_session(None);
-        assert_eq!(dial.effort(), None);
+        // `#2003`: the provider reads `effort()` per request, and `None` there means "nothing asked"
+        // — which fell through to the route's declared default. The decision is `OMIT`, the word the
+        // wire answers with "no field".
+        assert_eq!(dial.effort().as_deref(), Some(OMIT));
         assert!(dial.overridden(), "the override is still a decision");
         dial.clear_session();
         assert_eq!(dial.effort().as_deref(), Some("low"));
+    }
+
+    /// `#2003`: the sentence a report prints has to agree with what `provider.rs` puts on the wire
+    /// for a backend that declares no reasoning control — a rung goes out, and `omit`, `off` and a
+    /// word outside the ladder do not.
+    #[test]
+    fn an_undeclared_backend_says_what_it_actually_sends() {
+        use crate::provider::Reasoning;
+        let undeclared = Reasoning::Undeclared;
+        assert_eq!(
+            sentence(Some(&undeclared), Some("high")),
+            "sent as-is (this backend declares no reasoning control)"
+        );
+        for dropped in ["omit", "off", "warp"] {
+            let said = sentence(Some(&undeclared), Some(dropped));
+            assert!(
+                said.starts_with("not sent"),
+                "{dropped} is not on the wire, so it cannot be described as sent: {said}"
+            );
+        }
+        assert!(sentence(Some(&undeclared), None).starts_with("not sent"));
     }
 
     /// The read-out's wording, from the dial itself: what is in force, whether that is a session

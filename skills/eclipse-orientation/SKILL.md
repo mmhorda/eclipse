@@ -52,7 +52,10 @@ reached with `shell` + `curl`, or with a `script` in `scripts/`.
   started. Host processes are invisible, so a `ps`/`pgrep` finding about the machine means nothing
   from in here.
 - The network is **not** isolated by default: LAN and internet are reachable.
-- `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` are hidden.
+- The **filesystem is not hidden** in this mode: `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes`
+  are readable and writable from `shell`, because `process` scopes only the process tree. The hide
+  list (`[tools] shell_isolate_hide`) is applied by `shell_isolate = "fs"` alone — and `fs` also
+  makes the machine read-only, with only `workspace_root` and the scripts directory writable.
 - Background work dies with the command's process group.
 
 `write_file` and `patch` are confined to `[tools] workspace_root` — default: the directory `eclipse`

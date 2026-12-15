@@ -178,6 +178,28 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
     }
 }
 
+/// The wrappers that run the program after their own flags and operands, and the shell keywords
+/// that end one command and introduce the next.
+///
+/// `#1085`: `timeout`, `stdbuf`, `flock`, `setsid` and `ionice` were missing, so the wrapper itself
+/// was read as the program and the command behind it was never classified.
+///
+/// `#1146`: `chroot NEWROOT` and `busybox APPLET` are the same shape, and the table is compared
+/// against a word's *basename*, so a wrapper reached through a path (`/usr/bin/env rm …`,
+/// `/bin/nice -n 5 rm …`) is still the wrapper the shell runs.
+///
+/// `#1943`: the table lives here rather than inside [`program_position`] because
+/// [`chroot_rest`] has to walk the same wrappers before it can see a `chroot`.
+const WRAPPERS: &[&str] = &[
+    "nohup", "time", "command", "exec", "env", "nice", "xargs", "timeout", "stdbuf", "flock",
+    "setsid", "ionice", "chroot", "busybox",
+];
+
+/// Shell keywords that end one command and introduce the next.
+const KEYWORDS: &[&str] = &[
+    "do", "then", "else", "elif", "while", "until", "if", "{", "}", "!",
+];
+
 /// Where the program starts in a segment: past `VAR=value`, the shell's own keywords, and the
 /// wrappers with their flags.
 ///
@@ -185,16 +207,6 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
 /// the segment after the `;` starts with `do`, so `rm` was never looked at — and a loop over `rm` is
 /// ordinary model output under a policy whose default word is `Dangerous`.
 fn program_position(words: &[&str]) -> Option<usize> {
-    // `#1085`: `timeout`, `stdbuf`, `flock`, `setsid` and `ionice` were missing, so the wrapper
-    // itself was read as the program and the command behind it was never classified.
-    //
-    // `#1146`: `chroot NEWROOT` and `busybox APPLET` are the same shape, and the table is compared
-    // against a word's *basename*, so a wrapper reached through a path (`/usr/bin/env rm …`,
-    // `/bin/nice -n 5 rm …`) is still the wrapper the shell runs.
-    const WRAPPERS: &[&str] = &[
-        "nohup", "time", "command", "exec", "env", "nice", "xargs", "timeout", "stdbuf", "flock",
-        "setsid", "ionice", "chroot", "busybox",
-    ];
     let mut i = 0;
     while i < words.len() {
         let word = words[i];
@@ -203,34 +215,8 @@ fn program_position(words: &[&str]) -> Option<usize> {
             i += 1;
             continue;
         }
-        if matches!(
-            word,
-            // Shell keywords that end one command and introduce the next.
-            "do" | "then" | "else" | "elif" | "while" | "until" | "if" | "{" | "}" | "!"
-        ) || WRAPPERS.contains(&name)
-        {
-            i += 1;
-            // A wrapper carries its own flags, and some of those take a value.
-            while i < words.len() {
-                let next = words[i];
-                if value_flags(name).contains(&next) {
-                    i += 2;
-                    continue;
-                }
-                if next.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            // `#1085`: a wrapper can take a bare argument of its own before the program —
-            // `timeout 5 cmd`, `flock /tmp/l cmd` — and the loop above stops on it, so the
-            // duration or the lock file was returned as the program.
-            let mut own = wrapper_operands(name);
-            while own > 0 && i < words.len() && !words[i].starts_with('-') {
-                i += 1;
-                own -= 1;
-            }
+        if KEYWORDS.contains(&word) || WRAPPERS.contains(&name.as_str()) {
+            i = after_wrapper(words, i, &name);
             continue;
         }
         if word.starts_with('-') {
@@ -242,28 +228,96 @@ fn program_position(words: &[&str]) -> Option<usize> {
     None
 }
 
-/// The program name a word stands for: quotes and a leading backslash off, path stripped,
-/// lowercased — the same reading [`programs_into`] gives the word in program position.
+/// The index of the word after the wrapper at `words[i]`: past its flags, the values those flags
+/// take, and the bare arguments it owns before the program.
+///
+/// `#1914`: `env FOO=bar rm …` and `env FOO=bar -u HOME rm …` put an assignment between the wrapper
+/// and its own flags. The walk broke on it, the caller's outer loop stepped over it, `-u` was read
+/// as a boolean, and `HOME` came back as the program — so `rm` behind the assignment ran with no
+/// approval card. An assignment is `env`'s own argument, not its program, so it is stepped over
+/// here.
+///
+/// `#1915`: a bundled short flag is several flags to the wrapper — `flock -nc`, `env -iS`,
+/// `env -iu`, `xargs -0n` — and [`value_flag`] reads the cluster. `#1085`/`#1915`: a wrapper's
+/// flags can also come *after* its operand (`flock /tmp/l -w 5 rm …`), so the two walks repeat
+/// until neither moves.
+fn after_wrapper(words: &[&str], at: usize, name: &str) -> usize {
+    let mut i = at + 1;
+    let mut own = wrapper_operands(name);
+    loop {
+        while i < words.len() {
+            let next = words[i];
+            if name == "env" && next.contains('=') && !next.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if value_flag(name, next) {
+                i += 2;
+                continue;
+            }
+            if next.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if own > 0 && i < words.len() && !words[i].starts_with('-') {
+            i += 1;
+            own -= 1;
+            continue;
+        }
+        return i;
+    }
+}
+
+/// The program name a word stands for: quotes and backslashes off, path stripped, lowercased —
+/// the same reading [`programs_into`] gives the word in program position.
+///
+/// `#1942`: the shell removes a backslash *wherever* it stands, and two quotes with nothing
+/// between them are one empty word — `r\m`, `r''m` and `e\nv` are `rm` and `env` to it. Only the
+/// leading backslash and the outer quotes came off before, so those spellings named nothing in
+/// [`program_danger`] and the command behind them ran with no approval card.
 fn program_word(word: &str) -> String {
-    let unquoted = word.trim_matches(|c: char| c == '\'' || c == '"');
-    let bare = unquoted.trim_start_matches('\\');
-    bare.rsplit('/').next().unwrap_or(bare).to_lowercase()
+    basename(word).to_lowercase()
 }
 
 /// The words after a `chroot`'s new root: the command and its arguments.
 ///
 /// `chroot / x rm -rf build` runs `x` with `rm -rf build` as its arguments; the command name is
 /// opaque, so every word that follows the root is a candidate program for the caller to classify.
+///
+/// `#1943`: only leading `VAR=value` assignments were stepped over, so any wrapper or shell keyword
+/// in front of the `chroot` (`env -i chroot / x rm -rf build`, `nice -n 5 chroot …`, `for a in 1; do
+/// chroot …`) hid it: this returned `None`, `program_position` read `x`, and the `rm` behind the
+/// root was never classified. The walk now uses the same tables and the same
+/// [`after_wrapper`] step as [`program_position`].
 fn chroot_rest<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     let mut i = 0;
-    // Leading `VAR=value` assignments are not the program.
-    while i < words.len() && words[i].contains('=') && !words[i].starts_with('-') {
-        i += 1;
+    while i < words.len() {
+        let word = words[i];
+        if word.contains('=') && !word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let name = basename(word);
+        if name == "chroot" {
+            return chroot_payload(words, i);
+        }
+        if !(KEYWORDS.contains(&word) || WRAPPERS.contains(&name.as_str())) {
+            return None;
+        }
+        let after = after_wrapper(words, i, &name);
+        if after == i {
+            return None;
+        }
+        i = after;
     }
-    if i >= words.len() || basename(words[i]) != "chroot" {
-        return None;
-    }
-    let mut j = i + 1;
+    None
+}
+
+/// The command line a `chroot` at `words[at]` runs: the words after its flags and its new root.
+fn chroot_payload<'a>(words: &'a [&'a str], at: usize) -> Option<&'a [&'a str]> {
+    let mut j = at + 1;
     while j < words.len() {
         if value_flags("chroot").contains(&words[j]) {
             j += 2;
@@ -312,6 +366,9 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
             "--max-chars",
             "--eof",
             "--replace",
+            // `#1915`: `--process-slot-var NAME` is `xargs`'s other value flag; read as a boolean,
+            // `NAME` became the program and the command behind it was never classified.
+            "--process-slot-var",
         ],
         "nice" => &["-n", "--adjustment"],
         // `-u NAME`, `-C DIR` take a value; `-i` and `-0` do not. `-S STRING` is absent on purpose:
@@ -340,6 +397,30 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether `token` is one of a wrapper's value-taking flags, bundles included: `env -u HOME` and
+/// `env -iu HOME`, `xargs -n 1` and `xargs -0n 1` are the same two words to the wrapper.
+///
+/// `#1915`: the tables name flags one at a time and the walk compared tokens whole, so a bundled
+/// short flag read as a boolean — `HOME` or `1` came back as the program and the command behind it
+/// was never classified. A cluster is a run of boolean letters with at most one value-taking flag,
+/// which is the last letter when it is there at all; `-0n` is `-0 -n`, and the `n` takes the value.
+fn value_flag(wrapper: &str, token: &str) -> bool {
+    let flags = value_flags(wrapper);
+    if flags.contains(&token) {
+        return true;
+    }
+    let Some(cluster) = token.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return false;
+    }
+    let Some(last) = cluster.chars().last() else {
+        return false;
+    };
+    flags.contains(&format!("-{last}").as_str())
+}
+
 /// The flags whose next word is a *command line* the wrapper runs, not a value it consumes.
 ///
 /// `#1146`: both used to sit in [`value_flags`], so the skip consumed the payload's first word and
@@ -361,7 +442,7 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, word) in words.iter().enumerate() {
         let name = basename(word);
-        let flags = command_flags(name);
+        let flags = command_flags(&name);
         if flags.is_empty() {
             continue;
         }
@@ -375,10 +456,16 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
         // and the walk stopped at the first non-flag word — so the documented spelling of
         // `flock` hid the `rm` behind it. Step over the wrapper's operands the way
         // [`program_position`] does, then look for the command flag.
-        let mut own = wrapper_operands(name);
+        let mut own = wrapper_operands(&name);
         while j < words.len() {
             let token = words[j];
             if !token.starts_with('-') {
+                // `#1914`: `env FOO=bar -S'…'` puts an assignment where the walk stopped, so the
+                // command flag behind it was never reached.
+                if name == "env" && token.contains('=') {
+                    j += 1;
+                    continue;
+                }
                 if own > 0 {
                     own -= 1;
                     j += 1;
@@ -392,11 +479,7 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
                 None => None,
             };
             let Some(head) = head else {
-                j += if value_flags(name).contains(&token) {
-                    2
-                } else {
-                    1
-                };
+                j += if value_flag(&name, token) { 2 } else { 1 };
                 continue;
             };
             let rest = &words[j + 1..];
@@ -421,9 +504,25 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
 ///
 /// `None` when the token is not one of `flags` with a suffix, so the caller can tell an exact `-c`
 /// — whose payload is the next word — from a spelling that carries its own.
+///
+/// `#1915`: a bundled short flag carries the command flag inside the cluster — `flock -nc '…'` is
+/// `-n -c '…'`, `env -iS'…'` is `-i -S'…'` — and the prefix test missed both, so the payload behind
+/// them was never classified. A letter that names one of `flags` ends the cluster; what follows it
+/// in the same token is glued to that flag.
 fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
     for flag in flags {
         if let Some(suffix) = token.strip_prefix(flag) {
+            return Some(suffix.strip_prefix('=').unwrap_or(suffix));
+        }
+    }
+    let cluster = token.strip_prefix('-')?;
+    if cluster.starts_with('-') || cluster.is_empty() {
+        return None;
+    }
+    for (at, letter) in cluster.char_indices() {
+        let spelled = format!("-{letter}");
+        if flags.contains(&spelled.as_str()) {
+            let suffix = &cluster[at + letter.len_utf8()..];
             return Some(suffix.strip_prefix('=').unwrap_or(suffix));
         }
     }
@@ -434,22 +533,29 @@ fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
 ///
 /// `#1146`: the wrapper table was compared against the raw token, so a wrapper written with a path
 /// was read as the program and the command behind it went unclassified.
-fn basename(word: &str) -> &str {
-    // `#1204`: the quote and the backslash come off *here*, because this is what the wrapper
-    // tables are compared against — `'env' rm -rf build`, `\env rm -rf build` and
-    // `"/usr/bin/env" rm -rf build` are all `env` to the shell, and none of them matched, so the
-    // program behind the wrapper was never classified. The doc comment above promised `\env`.
-    let mut word = word;
-    loop {
-        let trimmed = word
-            .trim_start_matches('\\')
-            .trim_matches(|c: char| c == '\'' || c == '"');
-        if trimmed == word {
-            break;
-        }
-        word = trimmed;
-    }
-    word.rsplit('/').next().unwrap_or(word)
+///
+/// `#1204`: the quote and the backslash come off *here*, because this is what the wrapper
+/// tables are compared against — `'env' rm -rf build`, `\env rm -rf build` and
+/// `"/usr/bin/env" rm -rf build` are all `env` to the shell, and none of them matched, so the
+/// program behind the wrapper was never classified.
+///
+/// `#1942`: every quote and every backslash goes, not just the outer pair — `r\m` and `r''m` are
+/// the shell's `rm`, and a name with a mid-word escape matched nothing at all.
+fn basename(word: &str) -> String {
+    let bare = unescape(word);
+    bare.rsplit('/').next().unwrap_or(&bare).to_string()
+}
+
+/// A word with the punctuation the shell removes taken out: every quote and every backslash.
+///
+/// The shell drops a backslash wherever it stands when the next character is not special, and a
+/// quoted run contributes its bytes without the quotes, so `r\m`, `r''m`, `"r"m` and `e\nv` are
+/// the words `rm` and `env` (`#1942`). A backslash inside a path separator is the same story —
+/// `\/usr\/bin\/env` is `/usr/bin/env` — and the split on `/` happens after this.
+fn unescape(word: &str) -> String {
+    word.chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect()
 }
 
 /// How many bare words after a wrapper's flags are the wrapper's own arguments, not the program.
@@ -899,6 +1005,63 @@ mod tests {
             "chroot /x ls",
             "chroot /x cat note.txt",
         ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#1914`, `#1915`, `#1943`: the seventh round on the wrapper walk. An assignment before
+    /// `env`'s own flags (`env FOO=bar -S'…'`, `env FOO=bar -u HOME`), a bundled short flag
+    /// (`flock -nc`, `env -iS`, `env -iu`, `xargs -0n`), a value flag glued to `--process-slot-var`,
+    /// a flag *after* the wrapper's operand (`flock /tmp/l -w 5`), and any wrapper or shell keyword
+    /// in front of a `chroot` each hid the program — so the `rm` behind it ran with no approval
+    /// card under the default `dangerous` policy.
+    #[test]
+    fn an_assignment_a_bundled_flag_or_a_wrapper_before_chroot_does_not_hide_the_program() {
+        for cmd in [
+            "env FOO=bar -S'rm -rf build'",
+            "env FOO=bar -u HOME rm -rf build",
+            "flock -nc 'rm -rf build' /tmp/l",
+            "env -iS'rm -rf build'",
+            "env -iu HOME rm -rf build",
+            "echo a | xargs -0n 1 rm -rf build",
+            "xargs --process-slot-var POOL rm -rf build",
+            "flock /tmp/l -w 5 rm -rf build",
+            "env -i chroot / x rm -rf build",
+            "nice -n 5 chroot / x rm -rf build",
+            "for a in 1; do chroot / x rm -rf build; done",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and the same spellings over ordinary work are still not a reason to stop.
+        for cmd in [
+            "env FOO=bar true",
+            "flock -nc 'cargo fmt --all' /tmp/l",
+            "env -iS'echo hi'",
+            "xargs -0n 1 echo",
+            "flock /tmp/l -w 5 true",
+            "env -i chroot /x ls",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#1942`: the shell removes a backslash wherever it stands and a quoted run contributes only
+    /// its bytes, so `r\m`, `r''m` and `e\nv` are `rm` and `env` to it. Only the *leading*
+    /// backslash and the outer quotes came off, so the mid-word spellings named nothing and ran
+    /// with no approval card.
+    #[test]
+    fn a_mid_word_escape_or_empty_quotes_do_not_hide_the_program() {
+        for cmd in [
+            "r\\m -rf build",
+            "r''m -rf build",
+            "r\"\"m -rf build",
+            "e\\nv rm -rf build",
+            "\\/bin\\/rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and the same spellings over ordinary work are still not a reason to stop.
+        for cmd in ["e\\nv true", "l\\s -la"] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
     }

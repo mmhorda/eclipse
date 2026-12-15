@@ -348,9 +348,9 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
         "write_file" => match output.strip_prefix("wrote ") {
             Some(rest) => match rest.split_once(" bytes to ") {
                 Some((bytes, _)) => format!("wrote {}", size(bytes.parse().unwrap_or(0))),
-                None => clip(flatten(first_non_empty(output)), 140),
+                None => said_or_done(output, 140),
             },
-            None => clip(flatten(first_non_empty(output)), 140),
+            None => said_or_done(output, 140),
         },
         "patch" => patch_verdict(output),
         "shell" | "script" => shell_verdict(output),
@@ -359,7 +359,7 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
         // said — errors first, or the sentence naming the files a clean run checked.
         "diagnostics" => match output.lines().skip(1).find(|line| !line.trim().is_empty()) {
             Some(line) => clip(flatten(line), 140),
-            None => clip(flatten(first_non_empty(output)), 140),
+            None => said_or_done(output, 140),
         },
         "fetch" => match output
             .lines()
@@ -377,7 +377,7 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
                     n => format!("{} · {} lines", status.trim(), n),
                 }
             }
-            None => clip(flatten(first_non_empty(output)), 140),
+            None => said_or_done(output, 140),
         },
         // `wrote \`out.mp3\` (12402 bytes, 6.1s, WAV)` — the tool's own report, re-said in the
         // units a chat reads.
@@ -403,6 +403,20 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
             }
             clip(head, 140)
         }
+    }
+}
+
+/// What a tool that answered with something readable says, or `done` when it said nothing.
+///
+/// `#1999`: the tool-specific arms fell back to `clip(flatten(…), 140)` directly, so an empty
+/// output became the empty string — a blank slot where `is_error` says `failed`, the `_` arm says
+/// `done` and `read_file` says `no lines`. One helper makes every arm's silence the same word.
+fn said_or_done(output: &str, limit: usize) -> String {
+    let head = flatten(first_non_empty(output));
+    if head.is_empty() {
+        "done".to_string()
+    } else {
+        clip(head, limit)
     }
 }
 
@@ -440,7 +454,7 @@ fn read_file_verdict(output: &str) -> String {
 fn patch_verdict(output: &str) -> String {
     let hunks = output.lines().filter(|line| line.starts_with("@@")).count();
     if hunks == 0 {
-        return clip(flatten(first_non_empty(output)), 140);
+        return said_or_done(output, 140);
     }
     let added = output
         .lines()
@@ -484,7 +498,7 @@ fn shell_verdict(output: &str) -> String {
         }
     }
     let Some(code) = code else {
-        return clip(flatten(first_non_empty(output)), 140);
+        return said_or_done(output, 140);
     };
     match printed {
         0 => format!("exit {code}"),
@@ -600,21 +614,21 @@ fn view_image_verdict(output: &str) -> String {
     // line — a screenshot called `shot (1).png` put a bracket in the head and stopped the split
     // before the numbers.
     let Some(inner) = number_group(output) else {
-        return clip(flatten(first_non_empty(output)), 140);
+        return said_or_done(output, 140);
     };
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     match (parts.get(2), parts.get(3)) {
         (Some(shape), Some(weight)) if !shape.is_empty() && !weight.is_empty() => {
             format!("{shape} · {weight}")
         }
-        _ => clip(flatten(first_non_empty(output)), 140),
+        _ => said_or_done(output, 140),
     }
 }
 
 /// `12.4 kB · 0:06`, from `wrote \`out.mp3\` (12402 bytes, 6.1s, WAV)`.
 fn speak_verdict(output: &str) -> String {
     let Some(inner) = number_group(output) else {
-        return clip(flatten(first_non_empty(output)), 140);
+        return said_or_done(output, 140);
     };
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     let bytes = parts
@@ -626,7 +640,7 @@ fn speak_verdict(output: &str) -> String {
     match (bytes, seconds) {
         (Some(bytes), Some(secs)) => format!("{} · {}", size(bytes), clock(secs)),
         (Some(bytes), None) => size(bytes),
-        _ => clip(flatten(first_non_empty(output)), 140),
+        _ => said_or_done(output, 140),
     }
 }
 
@@ -1171,6 +1185,26 @@ mod tests {
         );
         assert_eq!(verdict("plugin_thing", "all good", false), "all good");
         assert_eq!(verdict("plugin_thing", "", false), "done");
+    }
+
+    /// `#1999`: an arm with nothing to say said it as the empty string, which is a blank slot in
+    /// the transcript while `failed`, `done` and `no lines` are all words. Every tool that
+    /// answered with silence now says `done`.
+    #[test]
+    fn a_tool_that_answered_nothing_says_done() {
+        for name in [
+            "write_file",
+            "patch",
+            "shell",
+            "script",
+            "diagnostics",
+            "fetch",
+            "speak",
+            "view_image",
+        ] {
+            assert_eq!(verdict(name, "", false), "done", "for `{name}`");
+            assert_eq!(verdict(name, "  \n\n", false), "done", "for `{name}`");
+        }
     }
 
     #[test]
