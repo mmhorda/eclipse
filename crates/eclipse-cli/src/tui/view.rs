@@ -274,7 +274,7 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
     // is in cells (`#1466`): a CJK session id is two columns per `char`, so a `char` budget handed
     // `short_path` more room than the row had and the header ran off the edge.
     let used = cells_of_spans(&spans);
-    let room = width.saturating_sub(used + 1);
+    let room = width.saturating_sub(used);
     // The workspace is the one field that says *where* the run is, so it is the last thing the row
     // gives up: a version string one character longer (0.35.9 → 0.35.10) used to leave exactly eight
     // cells and drop it whole. Two cells is a `…` and a letter, and `short_path` keeps the tail.
