@@ -381,7 +381,10 @@ fn digest_dir_with(dir: &Path, limits: Limits) -> Result<String, Error> {
     for (rel, path) in walk_with(dir, limits)? {
         let mut bytes = rel.to_string_lossy().into_owned().into_bytes();
         bytes.push(0);
-        bytes.extend(std::fs::read(&path).unwrap_or_default());
+        // `#2008`: an unreadable file is an I/O error, not an empty one. Hashing it as empty bytes
+        // read as "the installed copy was edited" (or, if it really was empty, as "not dirty"), and
+        // a digest that cannot see a file is not a digest of the tree.
+        bytes.extend(std::fs::read(&path).map_err(|e| Error::io(&path, e))?);
         bytes.push(0xff);
         for byte in bytes {
             hash ^= u64::from(byte);

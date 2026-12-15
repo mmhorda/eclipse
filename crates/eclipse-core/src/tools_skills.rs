@@ -26,6 +26,10 @@ const MAX_WRITE_BYTES: usize = 256 * 1024;
 /// The longest skill name. Names become directory names.
 const MAX_NAME_CHARS: usize = 64;
 
+/// How much of the answer the linked-file list may take, kept back from `skill_view`'s cap so a long
+/// body cannot push away the names of the files that go with it (`#2014`).
+const LINKED_RESERVE: usize = 4 * 1024;
+
 fn failed(message: String) -> ToolError {
     ToolError::Failed(message)
 }
@@ -51,16 +55,28 @@ pub struct SkillViewTool {
     /// `[bots.<name>].skills` (`#509`): the names this run may see. `None` is every root, which is
     /// the human's agent; a set list is exactly those names.
     only: Option<Vec<String>>,
+    /// How many bytes of a skill this tool will hand back (`#2014`), from `tools.max_output_bytes`.
+    max_bytes: usize,
 }
 
 impl SkillViewTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots, only: None }
+        Self {
+            roots,
+            only: None,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
     }
 
     /// Narrow this tool to the skills `only` names, or widen it back with `None`.
     pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
         self.only = only;
+        self
+    }
+
+    /// The answer's own byte cap, handed in by whoever knows the configured one (`#2014`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
         self
     }
 }
@@ -132,14 +148,14 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
             )));
         }
         match args.get("path").filter(|v| !v.is_null()) {
-            None => Ok(render_skill(found)),
+            None => Ok(render_skill(found, self.max_bytes)),
             Some(Value::String(path)) => read_linked(found, path),
             Some(_) => Err(invalid("`path` must be a string".into())),
         }
     }
 }
 
-fn render_skill(found: &Found) -> String {
+fn render_skill(found: &Found, max_bytes: usize) -> String {
     let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
     let mut out = format!(
         "# skill: {} ({}, {})\n\n{body}\n",
@@ -147,12 +163,19 @@ fn render_skill(found: &Found) -> String {
         found.source.label(),
         found.dir.display()
     );
+    // `#2014`: the body is a file the agent may have written, and the linked list is as long as the
+    // directory. Both used to be one unbounded string cut by the caller's cap, with nothing saying
+    // which tool had been cut — the room `LINKED_RESERVE` keeps back is for that list, and never more
+    // than a quarter of the cap, so a small cap still shows the body rather than only the notice.
+    let reserved = LINKED_RESERVE.min(max_bytes / 4);
+    crate::tools::cap_lines(&mut out, max_bytes.saturating_sub(reserved));
     let linked = skills::linked_files(&found.dir);
     if !linked.is_empty() {
         out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
         for file in &linked {
             out.push_str(&format!("- {file}\n"));
         }
+        crate::tools::cap_lines(&mut out, max_bytes);
     }
     out
 }
@@ -982,6 +1005,37 @@ mod tests {
         assert!(out.contains("- scripts/backup.sh"), "{out}");
     }
 
+    /// `#2014`: a skill body is a file the agent may have written, so `skill_view` caps its own answer
+    /// on a line boundary — the whole thing used to be built and then cut by the caller's cap.
+    #[tokio::test]
+    async fn a_long_skill_body_is_capped_where_it_is_built() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let body = "line of the procedure\n".repeat(2000);
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            &format!("---\nname: backup\ndescription: Run the script.\n---\n{body}"),
+        );
+        let out = SkillViewTool::new(root(tmp.path()))
+            .with_max_bytes(2048)
+            .call(json!({"name": "backup"}))
+            .await
+            .unwrap();
+        assert!(out.len() <= 2048, "{} bytes", out.len());
+        assert!(
+            out.contains("[output truncated]"),
+            "the cut is named: {out}"
+        );
+        assert!(
+            out.starts_with("# skill: backup"),
+            "the head is kept: {out}"
+        );
+        assert!(
+            out.contains("Linked files"),
+            "the list of files it links survives the body's cap: {out}"
+        );
+    }
+
     #[tokio::test]
     async fn a_linked_file_is_readable_and_parent_traversal_is_refused_naming_the_skill() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1402,8 +1456,10 @@ mod tests {
 
         // The caller quotes the block over-indented: only the indentation-blind search finds it.
         manage
-            .call(json!({"action": "patch", "name": "backup", "path": "templates/deploy.yaml",
-                         "old": "    - run: echo bye", "new": "    - run: echo done"}))
+            .call(
+                json!({"action": "patch", "name": "backup", "path": "templates/deploy.yaml",
+                         "old": "    - run: echo bye", "new": "    - run: echo done"}),
+            )
             .await
             .unwrap();
 

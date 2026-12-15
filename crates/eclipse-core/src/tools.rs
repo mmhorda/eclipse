@@ -1499,6 +1499,27 @@ pub fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
+/// Cap a tool's own answer at `max` bytes, cutting on a line boundary and noting the cut.
+///
+/// `#2014`: `plan`, `cronjob_manage list` and `skill_view` build their whole answer in memory, and
+/// only the *caller's* cap stood between that string and the model — so a long list was allocated in
+/// full and then cut wherever `tools.max_output_bytes` fell, mid-line and with nothing saying which
+/// tool had been cut. This is the tool's own ceiling, on a line boundary, with the same notice a
+/// truncated answer always ends with.
+pub(crate) fn cap_lines(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = max.saturating_sub(TRUNCATION_MARKER.len()).min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // The last whole line that fits: a step or a job half-shown is a step misread.
+    let at = text[..cut].rfind('\n').unwrap_or(cut);
+    text.truncate(at);
+    text.push_str(TRUNCATION_MARKER);
+}
+
 pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     match args.get(key) {
         Some(Value::String(text)) => Ok(text.as_str()),
@@ -1992,6 +2013,11 @@ const PAGE_TRAILER: usize = 96;
 
 /// The notice a truncated answer ends with — counted inside the ceiling, not after it (`#2009`).
 const TRUNCATION_MARKER: &str = "\n[output truncated]";
+
+/// The cap a tool that builds its whole answer holds itself to when nobody handed it the configured
+/// one — `tools.max_output_bytes`'s own default, so a tool built outside the runtime (a test, a
+/// harness) is still bounded (`#2014`).
+pub(crate) const DEFAULT_OUTPUT_CAP: usize = 32 * 1024;
 
 /// How much of an over-long line a page reads at a time while walking past it (`#2010`). Nothing is
 /// kept: the refusal wants the line's length and the notice wants the file's line count, and both
@@ -4210,6 +4236,35 @@ mod tests {
         );
     }
 
+    /// `#2009`: the `[output truncated]` marker is counted inside the cap it announces, so a cut
+    /// answer is never longer than the `max` its own doc promises — and neither is the tool-level
+    /// cap the plan, cron and skill tools hold themselves to (`#2014`).
+    #[test]
+    fn a_truncated_answer_never_exceeds_the_cap_it_was_given() {
+        let body = format!("{}\nsecond line\n", "w".repeat(8000));
+        for max in [40usize, 512, 4096] {
+            let cut = truncate(body.clone(), max);
+            assert!(
+                cut.len() <= max,
+                "max = {max} came back {} bytes: {cut:?}",
+                cut.len()
+            );
+            assert!(cut.ends_with("[output truncated]"), "{cut:?}");
+            let mut capped = body.clone();
+            crate::tools::cap_lines(&mut capped, max);
+            assert!(
+                capped.len() <= max,
+                "cap_lines over {max}: {} bytes",
+                capped.len()
+            );
+            assert_eq!(
+                capped.matches('\n').count(),
+                1,
+                "the cut lands on a line boundary, with the notice on its own line: {capped:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_runs_allowed_tool() {
         let out = registry(Policy::Allow)
@@ -4902,6 +4957,27 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.starts_with(&fits), "the line fits and is read");
+    }
+
+    /// `#2010`: a line longer than the cap is *measured*, not buffered. `next_line` used to be handed
+    /// the whole remainder — hundreds of megabytes for a file with no `\n` — to learn it did not fit
+    /// a page. The refusal still names the real length, which is only knowable if the drain walked it.
+    #[tokio::test]
+    async fn a_line_longer_than_the_cap_is_measured_without_buffering_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 2048usize;
+        let huge = 200 * 1024;
+        std::fs::write(dir.path().join("one.txt"), "q".repeat(huge)).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = cap);
+        let out = r
+            .dispatch("read_file", r#"{"path":"one.txt","limit":1}"#, &DenyAll)
+            .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains(&format!("line 1 is {huge} bytes")),
+            "the length is the file's, not the last chunk's: {}",
+            out.output
+        );
     }
 
     /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a

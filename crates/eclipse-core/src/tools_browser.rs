@@ -2087,4 +2087,40 @@ mod tests {
             started.elapsed()
         );
     }
+
+    /// `#1950`: the socket `attach` dials is re-hosted from the `webSocketDebuggerUrl` the browser
+    /// printed, and a container may put its token in that URL's query. Every failure sentence in
+    /// `Session::attach` prints the redacted address, as `Endpoint::send` already did.
+    #[tokio::test]
+    async fn a_socket_failure_prints_the_redacted_address_not_the_token() {
+        // Port 1 refuses immediately, so the attach fails without a fixture at all.
+        let endpoint = Endpoint {
+            base: "http://127.0.0.1:1".to_string(),
+            token: None,
+            timeout: Duration::from_millis(500),
+        };
+        let version = json!({
+            "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/abc?token=sekrit"
+        });
+        let why = match Session::attach(&endpoint, &version).await {
+            Ok(_) => panic!("nothing listens on port 1"),
+            Err(why) => why,
+        };
+        assert!(!why.contains("sekrit"), "the token was printed: {why}");
+        assert!(
+            why.contains("127.0.0.1:1/devtools/browser/abc"),
+            "the address is still named so it can be acted on: {why}"
+        );
+    }
+
+    /// `#2012`: the schema must not advertise the schemes `vet` refuses — a model reads the
+    /// description, not the refusal, when it decides what to call.
+    #[test]
+    fn the_navigate_schema_names_only_the_schemes_vet_accepts() {
+        let description = Verb::Navigate.parameters()["properties"]["url"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(description, "The address to open: http or https");
+    }
 }

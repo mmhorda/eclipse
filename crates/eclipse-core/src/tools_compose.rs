@@ -72,6 +72,9 @@ const MEMORY_READS: &[&str] = &["recall", "list"];
 /// message.
 pub const COMPOSABLE: &[&str] = &[
     "diagnostics",
+    // `#2013`: `docs` and `skill_search` are built-in read-only tools like `skill_view`, and a
+    // script that can read a skill but not search for one had to be told the name before it ran.
+    "docs",
     "execute_code",
     "fetch",
     "memory",
@@ -82,6 +85,7 @@ pub const COMPOSABLE: &[&str] = &[
     "search_files",
     "session_search",
     "shell",
+    "skill_search",
     "skill_view",
     "view_image",
     "web_search",
@@ -365,6 +369,19 @@ mod tests {
             dropped[0].why.contains("nothing in this build"),
             "{dropped:?}"
         );
+    }
+
+    /// `#2013`: `docs` and `skill_search` are built-in read-only tools the registry answers to, and a
+    /// script that could read a skill but not search for one had to know its name before it started.
+    #[test]
+    fn docs_and_skill_search_are_composable() {
+        let asked = ["docs".to_string(), "skill_search".to_string()];
+        let (compose, dropped) = Compose::resolve(&asked);
+        assert!(
+            dropped.is_empty(),
+            "both are read-only built-ins: {dropped:?}"
+        );
+        assert_eq!(names(&compose), vec!["docs", "skill_search"]);
     }
 
     /// `#1639` decision 3: an out-of-grant call is refused, and the sentence names the tool, the

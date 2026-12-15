@@ -2996,27 +2996,22 @@ async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Respo
                 .filter(|p| !p.trim().is_empty())
             {
                 None => (serde_json::Value::Null, String::new()),
-                Some(path) => {
-                    match cfg
-                        .as_ref()
-                        .and_then(|cfg| cfg.bot_file(env, path))
-                    {
-                        None => (
-                            serde_json::Value::Null,
-                            format!("cannot resolve `instructions = {path:?}`"),
+                Some(path) => match cfg.as_ref().and_then(|cfg| cfg.bot_file(env, path)) {
+                    None => (
+                        serde_json::Value::Null,
+                        format!("cannot resolve `instructions = {path:?}`"),
+                    ),
+                    Some(path) => match std::fs::read_to_string(&path) {
+                        Ok(text) => (
+                            json!({ "path": path.display().to_string(), "body": text }),
+                            String::new(),
                         ),
-                        Some(path) => match std::fs::read_to_string(&path) {
-                            Ok(text) => (
-                                json!({ "path": path.display().to_string(), "body": text }),
-                                String::new(),
-                            ),
-                            Err(e) => (
-                                serde_json::Value::Null,
-                                format!("cannot read {}: {e}", path.display()),
-                            ),
-                        },
-                    }
-                }
+                        Err(e) => (
+                            serde_json::Value::Null,
+                            format!("cannot read {}: {e}", path.display()),
+                        ),
+                    },
+                },
             };
             let memory = cfg
                 .as_ref()
@@ -5270,7 +5265,9 @@ async fn cron_logs(
         move || -> Result<serde_json::Value, Refusal> {
             cron_job(&root, &name)?;
             let runs = eclipse_core::cron::runs(&root, &name, limit);
-            let dir = eclipse_core::cron::runs_dir(&root, &name).display().to_string();
+            let dir = eclipse_core::cron::runs_dir(&root, &name)
+                .display()
+                .to_string();
             Ok(json!({ "job": name, "runs_dir": dir, "runs": runs }))
         }
     };
@@ -19067,8 +19064,10 @@ mod tests {
         assert!(
             !store.join("s1").exists(),
             "the valid file was written before the turn was refused: {:?}",
-            std::fs::read_dir(store.join("s1"))
-                .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect::<Vec<_>>())
+            std::fs::read_dir(store.join("s1")).map(|d| d
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .collect::<Vec<_>>())
         );
 
         // The same turn without the refused chip stores it, which is the other half of the rule.
@@ -21457,8 +21456,20 @@ for line in sys.stdin:
     #[tokio::test]
     async fn an_mcp_edit_is_proved_before_it_is_saved_and_rebuilds_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
-        let before = "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n";
-        let st = mcp_state(dir.path(), before);
+        // The rebuilt agent opens a session store, so the config names a temp one: a rebuild must
+        // not write fixture rows into the machine's own `~/.eclipse`.
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let workspace = toml_quote_str(&dir.path().display().to_string());
+        let before = format!(
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"m\"\n\
+             [sessions]\n\
+             dir = {sessions}\n\
+             [tools]\n\
+             workspace_root = {workspace}\n"
+        );
+        let st = mcp_state(dir.path(), &before);
 
         // An edit no run could load: the loader's refusal is the answer, and nothing was written.
         let why = mcp_edit(&st, |text| Ok(format!("{text}[mcp\n")))
@@ -23711,7 +23722,7 @@ model = \"small\"
                          [flares]\n\
                          routes = [\"default\"]\n";
         // The overlay is written by the page, so it starts out naming the key it changes.
-        let overlay = "fallback = [\"default\", \"backup\"]\n";
+        let overlay = "[provider]\nfallback = [\"default\", \"backup\"]\n";
 
         let cleared = write_role_list(overlay, "provider", "fallback", &Some(None), true);
         assert!(cleared.contains("fallback = []"), "{cleared}");

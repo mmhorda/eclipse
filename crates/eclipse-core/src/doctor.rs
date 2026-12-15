@@ -2815,6 +2815,70 @@ mod tests {
         }
     }
 
+    /// `#1993`: a music lane that warned is not also reported `ok`. The summary row is what a
+    /// person reads first, and an `ok` beside a warning that the render cannot save the format it
+    /// asks for said two things about one configuration.
+    #[test]
+    fn a_music_lane_that_warned_is_not_also_ok() {
+        let (dir, env) = temp();
+        let templates = dir.path().join("templates");
+        std::fs::create_dir_all(templates.join("music")).unwrap();
+        let config = |dir: &std::path::Path| {
+            Config::from_toml_str(&format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+                 [[provider.route]]\nname = \"comfy\"\nbase_url = \"http://127.0.0.1:8188\"\n\
+                 [generation]\ncomfyui = \"comfy\"\ntemplate_dir = \"{}\"\n\
+                 [generation.music]\nenabled = true\nmodel = \"m\"\n",
+                dir.display()
+            ))
+            .unwrap()
+        };
+        // No `_meta.savers`: the render has no way to save, which is a warning, not a summary.
+        std::fs::write(
+            templates.join("music/m.json"),
+            r#"{"_meta": {"slots": {"prompt": "string"}}, "9": {"class_type": "SaveAudio", "inputs": {}}}"#,
+        )
+        .unwrap();
+        let cfg = config(&templates);
+        let mut found = Vec::new();
+        check_generation(&cfg, &env, &mut found);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("_meta.savers")),
+            "{found:?}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.level == Level::Ok && f.detail.contains("music via")),
+            "a lane that warned is not also summarised as ok: {found:?}"
+        );
+
+        // The same lane with the saver its format names is one `ok` row and no warning at all.
+        std::fs::write(
+            templates.join("music/m.json"),
+            r#"{"_meta": {"slots": {"prompt": "string"}, "savers": {"flac": {"class_type": "SaveAudio", "inputs": {}}}}, "9": {"class_type": "SaveAudio", "inputs": {}}}"#,
+        )
+        .unwrap();
+        let cfg = config(&templates);
+        let mut found = Vec::new();
+        check_generation(&cfg, &env, &mut found);
+        let ok = found
+            .iter()
+            .find(|f| f.level == Level::Ok && f.detail.contains("music via"))
+            .unwrap_or_else(|| panic!("a healthy music lane is one ok row: {found:?}"));
+        assert!(ok.detail.contains("flac"), "{}", ok.detail);
+        // The image lane's own row is not this test's: there is no image template here, and that
+        // warning is about a different lane.
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("music")),
+            "{found:?}"
+        );
+    }
+
     /// `#1003`, `#1012`: a manifest can grant its own tool `policy = "allow"`, and can replace a
     /// built-in. The config owns that now, so this row reads the config: an untrusted grant is a
     /// warn naming the exact `plugin:tool` to add, and the same manifest with the entry added is a

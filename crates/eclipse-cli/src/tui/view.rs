@@ -263,13 +263,9 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
     let room = width.saturating_sub(cells_of_spans(&spans) + 3 + 2);
     if room > 0 {
+        let session = app.session.as_deref().unwrap_or("new session");
         spans.push(Span::styled(
-            truncate(
-                &app.session
-                    .clone()
-                    .unwrap_or_else(|| "new session".into()),
-                room,
-            ),
+            truncate(session, room),
             Style::default().fg(DIM),
         ));
     }
@@ -1585,23 +1581,14 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
         let mut spans: Vec<(String, Style)> = Vec::new();
         if current {
             spans.push(("  › ".to_string(), Style::default().fg(ACCENT)));
-            spans.push((
-                item.label(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
+            spans.push((item.label(), Style::default().add_modifier(Modifier::BOLD)));
         } else {
-            spans.push((
-                format!("    {}", item.label()),
-                Style::default().fg(DIM),
-            ));
+            spans.push((format!("    {}", item.label()), Style::default().fg(DIM)));
         }
         // `current`, `pinned`: the one fact a row has beyond its name, on the same line, because a
         // line of its own is one the height maths never charged for.
         if !item.note.is_empty() {
-            spans.push((
-                format!("  {}", item.note),
-                Style::default().fg(FAINT),
-            ));
+            spans.push((format!("  {}", item.note), Style::default().fg(FAINT)));
         }
         lines.push(fitting(spans, inner));
         if details_left > 0 && has_detail(picker.kind, item) {
@@ -2045,13 +2032,14 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     // onto a second row and clipped its tail.
     let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
     let room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(right_text.as_str()));
-    let mut spans: Vec<Span> = fitting(
-        left.into_iter()
-            .map(|s| (s.content.to_string(), s.style))
-            .collect(),
-        room,
-    )
-    .spans;
+    // The activity word is empty at rest, and `fitting` stops at a zero-width span: dropping those
+    // here keeps the queued/effort/approval fields that come after it.
+    let fits: Vec<(String, Style)> = left
+        .into_iter()
+        .map(|s| (s.content.to_string(), s.style))
+        .filter(|(text, _)| !text.is_empty())
+        .collect();
+    let mut spans: Vec<Span> = fitting(fits, room).spans;
     let left_text: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let pad = readout_pad(&left_text, &right_text, area.width);
     spans.push(Span::raw(" ".repeat(pad)));

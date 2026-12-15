@@ -452,7 +452,10 @@ mod tests {
         // A TTL of zero is still the one way to turn it off.
         let mut off = Config::default();
         off.gateway.api_session_ttl_hours = 0;
-        assert!(!spawn_session_prune(state, off), "0 hours is the off switch");
+        assert!(
+            !spawn_session_prune(state, off),
+            "0 hours is the off switch"
+        );
     }
 
     /// And the tick asks the store and nothing else: a store that cannot answer is named in the

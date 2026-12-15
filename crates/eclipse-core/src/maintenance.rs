@@ -450,9 +450,12 @@ fn write_pending(state: &Path, pending: &Pending) -> Result<()> {
         .map_err(|e| crate::error::Error::provider(format!("could not write the marker: {e}")))?;
     // The name is unique per attempt, so two writers never share a temporary file and a leftover
     // one is never mistaken for the marker.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let temp = path.with_file_name(format!(
-        "{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
+        "{name}.{}.tmp",
         crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
     ));
     let written = (|| -> std::io::Result<()> {

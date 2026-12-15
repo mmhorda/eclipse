@@ -607,4 +607,24 @@ mod tests {
         let err = plan("this is not toml", None, &shipped()).unwrap_err();
         assert!(err.contains("does not load"), "{err}");
     }
+
+    /// `#1932`: a file written by a *newer* build carries a version this one must not stamp away.
+    /// Without the guard `from != to`, so the plan said "not current" and rewrote `config_version`
+    /// down to this build's — against this build's older template.
+    #[test]
+    fn a_file_from_a_newer_build_is_refused_rather_than_downgraded() {
+        let base = shipped();
+        let current = super::super::CONFIG_VERSION;
+        let newer = with(
+            &base,
+            &format!("config_version = {current}\n"),
+            &format!("config_version = {}\n", current + 1),
+        );
+        let err = plan(&newer, Some(&base), &base).unwrap_err();
+        let found = format!("config_version {}", current + 1);
+        assert!(
+            err.contains(found.as_str()) && err.contains("newer"),
+            "the refusal names the version it found: {err}"
+        );
+    }
 }

@@ -632,8 +632,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
     // either. The marker matters for idempotence: without `[` here, the second pass reads
     // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
-    // the pass is no longer a fixed point.
-    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(')) {
+    // the pass is no longer a fixed point. `~` is listed for the same reason the rule was written:
+    // a value that starts with one is a home-relative path, while a `~` *inside* one continues it
+    // (`#1940`), so `token=abc~def…` is a key and `token=~/notes` is not.
+    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(' | b'~')) {
         return None;
     }
     // `#1698`: `token: process.env.API_KEY` and `api_key: config.keys.signing` are the shapes a
@@ -1431,6 +1433,8 @@ mod tests {
             r#"{"api_key": "tok~1234567890"}"#,
             r#"{"api_key": "[redacted:api_key]"}"#,
         );
+        // A value that *starts* with the `~` is a home-relative path, not a key.
+        passes("secret_path=~/notes2024.txt");
     }
 
     /// `#1941`: the gap after a scheme word had to be a space, a tab or one `%20`, while

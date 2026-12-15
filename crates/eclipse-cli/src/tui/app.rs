@@ -1962,14 +1962,15 @@ impl App {
 
     pub fn answer_approval(&mut self, choice: Choice) {
         if let Some(a) = self.approval.take() {
-            // `#1921`: a card whose gate has already timed out has nobody left to tell. The send
-            // used to fail silently here, so a key pressed on a stale card looked like a decision
-            // that had been taken — and the frame moved on to the next one.
+            // `#1921`: a card whose gate has already gone — a timeout, or a cancel that dropped the
+            // receiver — has nobody left to tell. The send used to fail silently here, so a key
+            // pressed on a stale card looked like a decision that had been taken, and the frame
+            // moved on to the next one.
             if a.reply.is_closed() {
                 self.note(
                     NoteKind::Warn,
                     format!(
-                        "`{}` was not answered in time; that key changed nothing",
+                        "`{}` is no longer waiting for an answer; that key changed nothing",
                         a.tool
                     ),
                 );
@@ -2747,7 +2748,7 @@ mod tests {
         assert!(
             a.blocks
                 .iter()
-                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("the run went on")),
+                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("the run went on"))),
             "the frame says why the card went: {:?}",
             a.blocks
         );
@@ -2762,7 +2763,7 @@ mod tests {
         assert!(
             a.blocks
                 .iter()
-                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("changed nothing")),
+                .any(|b| matches!(b, Block::Note { text, .. } if text.contains("changed nothing"))),
             "a late key says it changed nothing: {:?}",
             a.blocks
         );

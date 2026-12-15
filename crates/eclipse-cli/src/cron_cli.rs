@@ -1652,7 +1652,13 @@ mod tests {
         let unparsable = composer(None, root, "logs brief nine", &style)
             .unwrap_err()
             .to_string();
-        assert!(unparsable.contains("-n nine"), "{unparsable}");
+        // `#1966`: the count is runs, not lines, and the suggestion is a command that works — the
+        // old text named the unparseable word and a `-n` flag `cron logs` does not have.
+        assert!(
+            unparsable.contains("not a number of runs")
+                && unparsable.contains("/cron logs brief 10"),
+            "{unparsable}"
+        );
     }
 
     /// `#600`: `install_timer` writes `WantedBy=timers.target`, so systemd puts the enable symlink in

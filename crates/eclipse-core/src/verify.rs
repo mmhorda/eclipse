@@ -104,7 +104,7 @@ impl Phase {
     ///
     /// `start` is deliberately **not** here: an undeclared start is a project with no server, not
     /// a missing check, and counting it would make every library and every static tree unverified
-    /// forever. A *declared* start is reported where the phase is run — [`serve`] spawns it, polls
+    /// forever. A *declared* start is reported where the phase is run — `serve` spawns it, polls
     /// `127.0.0.1:<port>` until it answers, and the phase passes or fails on that answer.
     fn is_evidence(self) -> bool {
         matches!(self, Phase::Build | Phase::Test)
@@ -812,7 +812,7 @@ impl Default for Options {
 
 /// Run a recipe in `root` and report every phase.
 ///
-/// A declared `start` is spawned and polled, not skipped: [`serve`] runs it in its own process
+/// A declared `start` is spawned and polled, not skipped: `serve` runs it in its own process
 /// group, waits for something to answer on `127.0.0.1:<port>` — a TCP connect, plus an HTTP
 /// request when the recipe names a `readiness_path` — and the phase passes on that answer and
 /// fails when the process exits or `ready_timeout` expires. What it started then stays up for the

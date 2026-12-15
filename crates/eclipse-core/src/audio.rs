@@ -832,8 +832,14 @@ fn mpeg_layer3_frame_len(bytes: &[u8], pos: usize) -> Option<usize> {
     let bitrate_idx = ((bytes[pos + 2] >> 4) & 0x0F) as usize;
     let sr_idx = ((bytes[pos + 2] >> 2) & 0x03) as usize;
     let (bitrate_kbps, sample_rate) = match ver_bits {
-        3 => (BITRATES_V1[bitrate_idx], [44_100u32, 48_000, 32_000][sr_idx]),
-        2 => (BITRATES_V2[bitrate_idx], [22_050u32, 24_000, 16_000][sr_idx]),
+        3 => (
+            BITRATES_V1[bitrate_idx],
+            [44_100u32, 48_000, 32_000][sr_idx],
+        ),
+        2 => (
+            BITRATES_V2[bitrate_idx],
+            [22_050u32, 24_000, 16_000][sr_idx],
+        ),
         _ => (BITRATES_V2[bitrate_idx], [11_025u32, 12_000, 8_000][sr_idx]),
     };
     let padding = usize::from((bytes[pos + 2] >> 1) & 0x01);

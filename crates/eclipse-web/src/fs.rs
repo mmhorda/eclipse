@@ -1009,7 +1009,7 @@ fn remove_path(
     // the tree, and nothing this pane offers is worth that (`#1350`). `#1964`: every component, not
     // the last one — `.git/HEAD` and `.git/config` are the metadata too, and moving one corrupts
     // the repository just as thoroughly as moving the directory.
-    let inside = target.strip_prefix(&scope.root).unwrap_or(&target);
+    let inside = target.strip_prefix(&scope.root).unwrap_or(target.as_path());
     if inside.components().any(|c| c.as_os_str() == ".git") {
         return Err(
             "`.git` is the repository's own metadata, and the pane will not move it".to_string(),

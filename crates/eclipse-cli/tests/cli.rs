@@ -5614,8 +5614,9 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
 }
 
 /// `#596` on the command line: `config set` saved the file and only then loaded it, so an edit the
-/// *loader* refuses — `provider.fallback` naming a route that does not exist, which `parse_text`
-/// does not check — left a config the next command could not read at all.
+/// *loader* refuses — `provider.fallback` naming a route that does not exist — left a config the
+/// next command could not read at all. `parse_text` runs the loader's checks now (`#2040`), and the
+/// loader itself still has the last word, so the refusal is the same either way.
 #[test]
 fn config_set_refuses_a_value_the_loader_would_reject_and_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
@@ -7525,8 +7526,8 @@ fn cron_install_timer_fails_when_the_timer_cannot_be_enabled() {
 }
 
 /// The same rule for the gateway unit. Needs the sibling `eclipse-gateway` binary, which the gate
-/// builds (`verify.sh` builds the workspace before the tests), so a tree that only built this crate
-/// says so instead of failing for the wrong reason.
+/// builds (`verify.sh` builds the workspace before the tests); a tree that only built this crate
+/// fails here, naming the missing binary, rather than passing a test that asserted nothing (`#1980`).
 #[cfg(unix)]
 #[test]
 fn gateway_install_fails_when_the_unit_cannot_be_enabled() {

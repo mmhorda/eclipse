@@ -446,11 +446,7 @@ impl Tables {
         let mut em = vec![usize::MAX; n + 1];
         let mut strong = vec![usize::MAX; n + 1];
         for j in (1..n).rev() {
-            em[j] = if is_em_closer(chars, j) {
-                j
-            } else {
-                em[j + 1]
-            };
+            em[j] = if is_em_closer(chars, j) { j } else { em[j + 1] };
             strong[j] = if is_strong_closer(chars, j) {
                 j
             } else {
@@ -561,13 +557,9 @@ fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<S
                 let is_image = c == '!';
                 let open = if is_image { i + 1 } else { i };
                 if chars.get(open) == Some(&'[') {
-                    if let Some((text, url, next)) = parse_link(
-                        &chars,
-                        open,
-                        &tables.brackets,
-                        &tables.parens,
-                        to,
-                    ) {
+                    if let Some((text, url, next)) =
+                        parse_link(&chars, open, &tables.brackets, &tables.parens, to)
+                    {
                         flush!();
                         if is_image {
                             out.push(Span::new(format!("[image: {text}]"), Kind::Image));
@@ -1038,22 +1030,33 @@ mod tests {
     }
 
     /// `#1997`: nested spans share the line's closer tables. Each recursion used to rebuild both
-    /// tables over its own substring, so a line of alternating `*`/`**` nesting was quadratic on
-    /// the UI thread of both front-ends. The bound keeps a regression from hanging the suite.
+    /// tables over its own substring, so a line of alternating `*`/`**` nesting rebuilt a table per
+    /// level and was quadratic on the UI thread of both front-ends. The markers mirror the way the
+    /// issue builds it — `*a **b … a** a*` — and the bound keeps a regression from hanging the
+    /// suite instead of failing it.
     #[test]
     fn a_deeply_nested_emphasis_line_builds_its_tables_once() {
-        const DEPTH: usize = 2_000;
-        let line = format!("{}{}", "*a ".repeat(DEPTH), "a* ".repeat(DEPTH));
+        const DEPTH: usize = 1_000;
+        let mut line = String::new();
+        for level in 0..DEPTH {
+            line.push_str(if level % 2 == 0 { "*a " } else { "**b " });
+        }
+        for level in (0..DEPTH).rev() {
+            line.push_str(if level % 2 == 0 { " a*" } else { " b**" });
+        }
         let started = std::time::Instant::now();
         let parsed = Parser::default().line(&line);
         let elapsed = started.elapsed();
         assert!(
-            parsed.spans.iter().any(|s| s.kind == Kind::Em),
-            "the outermost markers still close"
+            parsed
+                .spans
+                .iter()
+                .any(|s| matches!(s.kind, Kind::Em | Kind::Strong)),
+            "the alternating markers still form spans"
         );
         assert!(
             elapsed < std::time::Duration::from_secs(3),
-            "a {DEPTH}-deep nesting took {elapsed:?}, which is not linear"
+            "a {DEPTH}-level nesting took {elapsed:?}, which is not linear"
         );
     }
 

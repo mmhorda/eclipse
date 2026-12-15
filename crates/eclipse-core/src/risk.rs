@@ -543,7 +543,7 @@ fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
 /// the shell's `rm`, and a name with a mid-word escape matched nothing at all.
 fn basename(word: &str) -> String {
     let bare = unescape(word);
-    bare.rsplit('/').next().unwrap_or(&bare).to_string()
+    bare.rsplit('/').next().unwrap_or(bare.as_str()).to_string()
 }
 
 /// A word with the punctuation the shell removes taken out: every quote and every backslash.

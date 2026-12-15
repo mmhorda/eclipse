@@ -606,8 +606,9 @@ pub struct Session {
     /// writes the file. It used to be left as loaded, so the dial kept saying "config.toml says
     /// low" about a file that now said something else, and `default` reverted to the old level.
     default: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// `/reasoning <level>` for this process. `None` = follow the configuration; `Some(None)` =
-    /// follow it *and* ignore it, which is what `/reasoning default` means after a session override.
+    /// `/reasoning <level>` for this process. `None` = follow the configuration, `Some(Some(level))`
+    /// = that level, and `Some(None)` = **no field at all**, whatever the file says — which is what
+    /// [`Dial::set_session`] with `None` means (`#2003`).
     chosen: std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>,
 }
 
@@ -696,8 +697,9 @@ impl Dial {
         }
     }
 
-    /// `/reasoning <level>`: from the next request on, in this process only — on every route that
-    /// shares this session, which is what a fallback hop must see.
+    /// `/reasoning <level>`: from the next request on, in this process only, on every route that
+    /// shares this session, which is what a fallback hop must see. `None` asks for **no field**
+    /// (`#2003`) rather than going back to the file — that is [`Dial::clear_session`].
     pub fn set_session(&self, level: Option<String>) {
         self.session.set_chosen(level);
     }

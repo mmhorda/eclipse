@@ -1600,10 +1600,7 @@ mod tests {
     /// with `unwrap_or_default()` and reported as a successful format of an empty document.
     #[tokio::test]
     async fn a_formatter_that_deletes_or_empties_the_file_is_a_failure_and_the_bytes_come_back() {
-        for (name, body) in [
-            ("deleter.sh", "rm -f \"$1\""),
-            ("emptier.sh", ": > \"$1\""),
-        ] {
+        for (name, body) in [("deleter.sh", "rm -f \"$1\""), ("emptier.sh", ": > \"$1\"")] {
             let dir = tempfile::tempdir().unwrap();
             let formatter = fake(dir.path(), name, body);
             let loaded = project_with_recipe(
@@ -1625,10 +1622,7 @@ mod tests {
                 "{name}: what it destroyed is back on disk"
             );
             assert!(
-                outcome
-                    .note()
-                    .unwrap()
-                    .ends_with("; file left as written)"),
+                outcome.note().unwrap().ends_with("; file left as written)"),
                 "{name}: {:?}",
                 outcome.note()
             );

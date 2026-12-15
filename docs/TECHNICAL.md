@@ -96,7 +96,7 @@ never learns exists.
 | `lsp` | `#1621`: a language server's opinion of an edit, off by default. `framing` (`Content-Length` over any byte stream: a byte count, a read is not a frame, a header with no length skipped never guessed), `client` (one child: handshake, full-text document sync, `publishDiagnostics` routed per URI, server→client requests answered, bounded stderr tail, `kill_on_drop`), `registry` (`(server, root)` → one client, multi-root attach through `didChangeWorkspaceFolders`, the broken set with its one timeout, idle reap floored at 30 s, `lock_path` for per-document serialisation) and `LspConfig` (the `[lsp]` table, shape v23). |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
-| `setup_record` | `#1726`: what the wizard's probes were told, kept where `config check` and `doctor` can read it. `Probe` (`connection`, `url`, `model`, `answered`, `detail`, `at_ms`) and `SetupRecord` (`read` / `merge` / `write` over `<state>/setup.json`, one entry per connection), `drift` / `drift_for` (the three disagreements, and the one case that is a `warn`), `Severity`, `Drift`. Records setup time and never re-probes. See *The setup record*. |
+| `setup_record` | `#1726`: what the wizard's probes were told, kept where `config check` and `doctor` can read it. `Probe` (`connection`, `url`, `model`, `answered`, `detail`, `at_ms`) and `SetupRecord` (`read` / `merge` / `write` / the locked `merge_and_write` over `<state>/setup.json`, one entry per connection), `drift` / `drift_for` (the three disagreements, and the one case that is a `warn`), `Severity`, `Drift`. Records setup time and never re-probes. See *The setup record*. |
 | `doctor` | `eclipse doctor`: reach for each thing that can be wrong, and print the command that fixes it. Every finding carries a repair, and the repairs safe to make unattended are made under `--fix` (create a directory, restore a permission, clear a lock whose holder is gone, drop a plugin that will not load). |
 | `migrate` | Moving an install that predates the one-directory layout — binaries under `--prefix`, config in `$XDG_CONFIG_HOME`, state in `$XDG_STATE_HOME` — into `~/.eclipse`, once, printing what it moves. |
 | `dotenv` | Strict, dependency-free `.env` parser: `KEY=VALUE`, `#` comments, optional quotes, and deliberately no interpolation or command substitution, because a `.env` holds secrets and is read before `config.toml`. |
@@ -137,7 +137,7 @@ never learns exists.
 | `tools_browser` | `#1725`, `#1749`: the five `browser_*` tools — `navigate`, `click`, `type`, `read`, `screenshot` — against the container in `[browser]`, over Chrome's DevTools protocol **or** a camoufox container's HTTP API, discovered by probing `/json/version` then `/health`. Registered only when `[browser] url` is non-empty, all five under one `[tools] browser` policy. One connection per call, the configured host wins over the one the browser prints, and a screenshot is kept through `attachments::Store` like every other picture. `probe` is the dial `config check` makes, and it names the backend; `doctor` only names the address. See *The browser*. |
 | `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
-| `comfy` | `#1850`: the ComfyUI client and the workflow-template engine. `Template::{load,parse,fill,bucket}` read a template file (`<template_dir>/<lane>/<model>.json`, ComfyUI **API format** plus a `_meta` block declaring slots, buckets and the optional upscale tail), substitute `{{name}}` by whole value (typed) or as text, drop the tail and rewire the save node when `upscale = false`, and refuse a file with no `_meta`, no save node or a leftover `{{slot}}` **before any HTTP**. `Renderer` is the client: `probe` (`/system_stats`), `object_info` (the pre-flight the graph is validated against — class, required input, COMBO membership), `submit` (`POST /prompt`, refusal body verbatim), `wait` (`/history` poll with the TOCTOU `/queue` check and a deadline), `cancel` (`/interrupt` + queue delete), `collect` (host `output_dir` first with a stat/ceiling/stale guard, else `GET /view` streamed under `max_bytes`). One process-wide render lock for every lane; `RenderHook` is the before/after seam the GPU hand-off (`#1853`) plugs into, and the Rust holds no node structure of any model. |
+| `comfy` | `#1850`: the ComfyUI client and the workflow-template engine. `Template::{load,parse,fill,bucket}` read a template file (`<template_dir>/<lane>/<model>.json`, ComfyUI **API format** plus a `_meta` block declaring slots, buckets and the optional upscale tail), substitute `{{name}}` by whole value (typed) or as text, drop the tail and rewire the save node when `upscale = false`, and refuse a file with no `_meta`, no save node or a leftover `{{slot}}` **before any HTTP**. `Renderer` is the client: `probe` (`/system_stats`), `object_info` (the pre-flight the graph is validated against — class, required input, COMBO membership), `submit` (`POST /prompt`, refusal body verbatim), `wait` (`/history` poll with the TOCTOU `/queue` check — a non-2xx `/queue` answer is an outage, never proof the job is gone (`#1924`) — and a deadline), `cancel` (`/interrupt` + queue delete), `collect` (host `output_dir` first with a stat/ceiling/stale guard, else `GET /view` streamed under `max_bytes`). One process-wide render lock for every lane; `RenderHook` is the before/after seam the GPU hand-off (`#1853`) plugs into, and the Rust holds no node structure of any model. |
 | The graphs are files | `eclipse-core/src/comfy.rs` (`builtin_templates`, `models_in`), `eclipse-cli/src/generation_cli.rs`, `crates/eclipse-cli/src/main.rs`, `crates/eclipse-cli/tests/cli.rs` | `eclipse generation templates` resolves each lane by the same order `Template::load` uses and marks every graph `file` or `built in`, then names the configured stem per lane; `--export` writes the compiled-in graphs into `template_dir` and leaves an existing file alone unless `--force`, and the test asserts the written bytes are the tree's own, a second run keeps them, a file dropped into a temp `template_dir` flips its lane to `file`, and `--dir` moves both the report and the writing. |
 | `comfy` (hand-off) | `#1853`: `CommandHook` — `[generation.gpu] pre_render`/`post_render` as an argv pair run around the queue+poll seam, without a shell, each in its own process group and killed at `timeout_secs`. A failed `pre_render` aborts the render (`Err` before submit); a failed `post_render` becomes a warning on the finished `Rendered`, never a lost artifact. `resolve_program` is the PATH/executable resolution `doctor` uses. |
 | `comfy` (video lane) | `#1851`, `#1869`: `VideoRequest` + `Renderer::render_video` — the mode (`plain`/`i2v`/`firstlast`/`ref2v`) picks the template file, nothing about H3 is in Rust. The graph is `templates/generation/video/minimax-h3{,-i2v,-firstlast,-ref2v}.json` (compiled in, four files rather than one because a static graph cannot drop a node and an empty filename is not an absent one); the reference variant's diffusion model comes from `[generation.video] unet_ref2v` through the `unet_ref2v` slot, and its conditioning node is `MiniMaxH3ReferenceToVideo` (`ref_images.ref_image_0`) rather than a frame slot. `frames` is H3's `17n+5` snapped down, `wait_for` takes the lane's own 5400 s deadline, `collect` finds an artifact by shape so a `SaveVideo`/`VHS_VideoCombine` output is not missed, and `upload_image` stages conditioning frames through `POST /upload/image`. One `RENDER_LOCK` for both lanes. |
@@ -239,7 +239,10 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   through the `Approver`. `-y` in the CLI substitutes an `AllowAll` approver; it cannot
   override `Deny`.
 - Tool output is truncated to `tools.max_output_bytes` on a character boundary with an
-  `[output truncated]` marker.
+  `[output truncated]` marker, and the marker is counted **inside** that ceiling rather than
+  appended past it (`#2009`). A tool that builds a list of its own — `plan`, `cronjob_manage`'s
+  `list`, `skill_view` — caps it on a line boundary at the same size before the registry ever sees
+  it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`).
 - **A turn's calls are gated, not raced.** At most `tools.concurrency` of them (default
   `1`, `0` read as `1`) run at once through a `tokio::Semaphore`, but the results are
   committed strictly in the order the model emitted the calls — completion order would
@@ -711,7 +714,10 @@ added without the bump fails the suite instead of shipping as a no-op (`#702`).
 - a pair in `RENAMED` → value moves to the new name, the old line is commented out as a record. The
   table is empty until there is a rename; `a_renamed_key_keeps_its_value` drives it with a fake pair
   so the mechanism is proven before it is needed;
-- nothing is ever deleted. A key this build does not know is left alone and `config check` names it.
+- nothing is ever deleted. A key this build does not know is left alone and `config check` names it;
+- a file whose `config_version` is **newer** than `CONFIG_VERSION` is refused, not migrated: `from >
+  to` is not "one shape behind", it is a file written by a build that knows keys this one does not,
+  and stamping the older version over it would take it backwards.
 
 The baseline lives at `<config dir>/state/config.baseline.toml` (`write_baseline`, called by
 `config init` and by every migration), because "the operator chose 120" and "0.9.0 shipped 120" are
@@ -1325,8 +1331,10 @@ one-at-a-time approval gate.
 explicit repository path (never process CWD) and strips `GIT_DIR`, `GIT_WORK_TREE`,
 `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_COMMON_DIR`
 from every `git` subprocess so outer hooks cannot redirect operations to another repository.
-1. Pre-flight validates that `repo` exists inside a git working tree (`rev-parse --show-toplevel`),
-   has at least one commit (`rev-parse --verify HEAD`), and is on a named branch rather than a
+1. Pre-flight validates that `repo` is a directory inside a git working tree (`rev-parse
+   --show-toplevel`) — a regular file is `NotAGitRepo` with "path is not a directory", not a
+   `GitUnavailable` from a `current_dir` that could not be entered (`#2020`) — has at least one
+   commit (`rev-parse --verify HEAD`), and is on a named branch rather than a
    detached `HEAD` (`symbolic-ref --short HEAD`). If the workspace is a subdirectory of the repo
    root, `rel_workspace` is preserved inside each worktree.
 2. Creates a unique staging directory under `std::env::temp_dir()` (`eclipse-flare-<safe_run>-<hex>`)
@@ -1335,6 +1343,11 @@ from every `git` subprocess so outer hooks cannot redirect operations to another
    worktrees and branches via `Drop`.
 3. `FlareTool::call_scoped` runs `WorktreeRun::create` *before* `begin_flare_run`: a refusal spends
    zero model calls and leaves no ledger row.
+
+Every `git` subprocess runs in its own process group under a 120 s deadline (`GIT_TIMEOUT`). At the
+deadline the group and every descendant reachable by its parent link are killed, and the group is
+ended on the paths that give up on a pipe too — a merge hook's grandchild cannot outlive the call
+that started it (`#2021`).
 
 **The single merge-back path.** After `execute` returns, `FlareTool::call_scoped` commits only
 flares that finished in `State::Done` (failed or dropped flares are discarded):
@@ -1739,11 +1752,13 @@ an edit cannot raise. Both are said in the sentence rather than failing silently
 **Never a failure, always a sentence.** Every outcome is `Ok`: `(rustfmt: 24 lines changed)`,
 `(no formatter for .md)`, `(rustfmt exited 2; file left as written)`, `(formatting skipped: …)`. A
 formatter that exits non-zero has the pre-format bytes written back, because "exits non-zero" and
-"touched nothing" are different claims and only one of them is worth making. `lines_changed` is
-measured line by line between what the tool wrote and what is on disk — count-for-count when the
-line counts match (a re-indent is the case that matters), else after trimming a common prefix and
-suffix — with no diff crate. The count is not decoration: reformatting moves the anchors the model's
-next `patch` depends on.
+"touched nothing" are different claims and only one of them is worth making — and so is a formatter
+that exits **0** having deleted the file or emptied it: the bytes come back and the outcome is the
+same failure sentence, because a zero exit is the formatter's claim, not the file's state.
+`lines_changed` is measured line by line between what the tool wrote and what is on disk —
+count-for-count when the line counts match (a re-indent is the case that matters), else after
+trimming a common prefix and suffix — with no diff crate. The count is not decoration: reformatting
+moves the anchors the model's next `patch` depends on.
 
 **The child gets a recipe command's environment.** `childenv::scrub` plus the recipe's declared
 `env` names, the same two calls `verify::execute` makes, so a formatter needs `PATH` and a toolchain
@@ -2017,7 +2032,10 @@ because every caller that counts a budget keeps working with a length that never
 The field has a custom deserializer and serializer pair (`de_turn_limit` / `ser_turn_limit`) so that
 `config show` and the starter file say the word `unlimited` instead of `18446744073709551615`, and
 so that `unlimited`, `none`, `inf`, `infinite`, `0` and `-1` all parse to no cap — the spellings
-people type when they mean off. A single run still overrides it with `RunOptions::max_iterations`,
+people type when they mean off. `config set` writes every one of those words as `unlimited`
+(`settings::set_in_text` normalises before its kind check and its read-back), because the file has
+one spelling of "no cap" and a synonym left as typed would be refused by the comparison against the
+value the loader resolves (`#1989`). A single run still overrides it with `RunOptions::max_iterations`,
 where `0` is read as 1 rather than as no cap: a run allowed no request is not a run.
 
 `budget_note` is the other half. When a cap *is* set, the system message for the second-to-last and
@@ -2171,7 +2189,10 @@ replays from a seq and then goes live; `POST /api/chat` answers with an attachme
 first paint and a reattach are one code path. `GET /api/sessions/:id/run` names the run in flight
 for a session and the store row its own message took, which is how a reloaded page — which knows a
 session, never a run id — paints `seq <= start_seq` from the transcript and the run from then on
-without drawing any row twice. Rendering happens once, in the run's writer (markdown parse, the
+without drawing any row twice. Two turns of one session can be in `st.hubs` at once, because a turn
+that has sent `done` keeps its hub while the retain sink holds the ring open; the answer is the
+newest unfinished run (`max_by_key` on `start_seq`), not whichever `HashMap::values` reached first
+(`#1963`). Rendering happens once, in the run's writer (markdown parse, the
 file a call produced), so two attachments cannot disagree about what the turn said. `#851`
 cancelled on hang-up and `#643` let the turn continue unaddressable; both existed because there
 was nothing to reattach to, and the log is that thing.
@@ -2333,6 +2354,15 @@ stated window leaves the rail less than a tenth free.
   `protect_last_tokens`, because the tail is what a person is trying to shrink — and the middle
   as the handoff, whatever *rail* the budget says. It changes what is *sent*, never the
   transcript.
+- **The rail is re-checked after everything that grows the request (`#2004`)**: `plan_windows`
+  measures the history, and the handoff note, a hook's `preamble`/`documents`/`history` and the
+  describe pass all land after it. So `drive` measures the assembled request once more — after
+  `sight`, the last edit to it — and when it is over `context_budget()` the overrun is charged to
+  the history and the plan is remade (`Agent::retrim_for_overflow`): the note and the documents
+  are paid for out of older turns rather than out of the model's window, and the note is
+  recompiled for the wider drop so its `compiled N older turns` line stays true. The newest turn
+  and the first one are still never cut — that rule stays in `plan`, which is why the answer is a
+  second plan and not a slice of `messages`.
 - **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
   are checked mechanically, with no provider call and no write to the session.
   `verify::measure` compiles the middle once (`--determinism`: twice, from a fresh `Options` each
@@ -2646,7 +2676,10 @@ re-rendering the file from the parsed config would delete every comment a person
 thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` /
 `mcp_set_disabled` / `mcp_update` find the block spans (header to the next header), edit only the one
 they were asked about, and hand the result to the same guard `settings::set_in_text` uses:
-`parse_text`, then read the entry back and refuse if it is not what was asked.
+`parse_text`, then read the entry back and refuse if it is not what was asked. `parse_text` runs
+every check `Config::load` runs (`#2040`) — the route table, memory, context, audio, generation,
+tools, lsp and the bots — because a writer's proof that is weaker than the loader's is a proof that
+saves a file the next start refuses.
 
 **`mcp_update` diffs two renderings, not two forms** (`#517`). An edit is not a remove and an add:
 that would re-format a hand-written entry and delete the comments inside it. The writer parses the
@@ -2666,7 +2699,12 @@ never a second implementation of "what is configured" — and every write (the a
 `mcp_update` / `mcp_set_disabled` / `mcp_remove` inside
 the `#399` config write lock, the same lock every other setting write takes. One writer per edit and
 one lock per file: the pane cannot save what the CLI would refuse, and the two surfaces cannot
-overwrite each other's in-flight edit or drift into two meanings of one row.
+overwrite each other's in-flight edit or drift into two meanings of one row. `#1961` made the write
+the same shape as `apply_setting`'s: the edited text is proved with `Config::load_with_text` — the
+base plus the overlay when a profile is served — *before* `save_config_text`, so an edit the loader
+refuses leaves the file as it was instead of returning a 500 over an unloadable config; and every
+one of the four writes calls `reload_runtime` afterwards, so `st.agent()` and `st.bots()` serve the
+servers the file now declares rather than the ones the process started with.
 
 Two rules fall out of "a block is not a line", and both were wrong in the first cut, caught by tests
 rather than by reading:
@@ -3397,7 +3435,12 @@ body limit (`CHAT_BODY_LIMIT`) carries room for them. Any unknown kind is still 
 rather than accepted and dropped. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and
 `MAX_ATTACHED_CHARS`
 (192 KiB per turn) — and every refusal is a 400 with a sentence naming the item, because each is
-something the page could have caught. A command line carrying an attachment is refused instead of
+something the page could have caught. The turn's cap counts the blocks a reference or a stored file
+produces, not only inlined text: a `path`, `url` or `file` line is characters the model is sent, and
+before `#2033`/`#2034` those arms left `added` alone. A `file` is decoded and its note composed from
+`Store::plan_file`, which answers the path `keep_file` will use; the bytes are written only after
+every item of the turn has passed, so a turn refused for a later chip or for the cap leaves no
+orphan spending the quota its own refusal was about. A command line carrying an attachment is refused instead of
 run: the verb answers and
 the chip would vanish, and a chip that disappears is worse than one that is refused.
 
@@ -3511,6 +3554,11 @@ to the home's state directory):
   set by hand, so it must not move `CONFIG_VERSION` and must not need a migration. It is also not a
   cache of a fact about a live machine: it records what was true at setup time, and every sentence
   built from it names the day.
+- **The file is written under a lock, whole** (`#2007`). `merge_and_write` holds an advisory `flock`
+  on `<state>/setup.json.lock` across read → merge → write, so two `setup` runs side by side — one
+  probing `search`, one `audio` — both survive instead of the later one replacing a record that held
+  only its own answers. The kernel drops the lock when the handle closes, so a run killed mid-write
+  leaves no record locked.
 - **The file is written after the config loads**, from the probes the run actually made, so a
   cancelled run (nothing written) and a config that failed its read-back (rolled back) leave no
   record claiming either. A failure writing it is one printed line and never fails an install that
@@ -4469,7 +4517,9 @@ model, a 30-second reply would freeze keystrokes. Instead the loop wakes on any 
 | `Agent(AgentEvent)` | the run's `on_event` callback, forwarded verbatim |
 | `Done(Ok(id) \| Err(msg))` | the run returning |
 | `Approval { tool, summary, reply }` | [`UiApprover`], parked inside `Approver::approve` |
+| `ApprovalExpired(tool)` | [`UiApprover`], when the card's `[cli] approval_timeout_secs` runs out unanswered — the modal comes off the frame |
 | `Question { asked, reply }` | [`UiApprover`], parked inside `Approver::ask` |
+| `Store(session, read)` | a blocking store read the loop asked for: the plan, the children, the flare rows |
 | `Tick` | the reader thread, when nothing happened |
 
 `Tick` exists so the spinner turns and the elapsed time moves while idle-drawing is
@@ -4640,9 +4690,12 @@ registered with `[tools] memory = "ask"` (the default) and `MemoryTool::needs_ap
 mutations (`add`, `patch`, `remove`) on **verbatim overlap** with tool results from the current
 user turn (`TurnResults` in `tools_memory.rs`, cleared once at the start of `Agent::drive`):
 
-- **Normalisation and 40-character rule.** Both the candidate text (`text` and `old`) and each
+- **Normalisation and 40-character rule.** Both the candidate text and each
   non-`memory` tool output from the current turn are normalised by stripping leading reader
-  line-number prefixes (`^\s*\d+[|:]\s*`) and collapsing whitespace runs to a single space. Any
+  line-number prefixes (`^\s*\d+[|:]\s*`) and collapsing whitespace runs to a single space. The
+  candidate text is every string field `patch` and `remove` write — `text` and the harness's
+  `new_string` for the replacement, `old` and `old_string` for the entry being changed, because a
+  name the verbs read is a name the gate has to read too (`#1917`). Any
   contiguous run of `>= 40` characters (`MEMORY_TAINT_MIN_RUN`) that appears verbatim in a tool
   result from the turn taints the call; `describe_call` then names the source tool, a 60-character
   clip of that result, and the overlapping span so the person approving can inspect it. A denied
@@ -5667,8 +5720,11 @@ lane-wide flag could not tell them apart.
    `SessionStore` lock, and no `chat_slots` permit during `getUpdates`. Only after an update selects
    a lead does the lane hand the turn to its conversation's queue (`#1960`), whose worker runs
    `run_turn` on the gateway's Tokio runtime, where `try_chat_slot()` is acquired for the turn and
-   released on completion. `/api/chat` and the dashboard remain responsive within bounded time even while every
-   Telegram lane is wedged.
+   released on completion. Those turns are counted (`LiveTurns`), so `TelegramAdapters::shutdown`
+   waits — bounded, 20 s — for them to unwind before it drains the gate-card edits they file when
+   their run is cancelled (`#2028`): joining the poller threads is not the same event, and draining
+   first left the list empty with the card still live in the chat. `/api/chat` and the dashboard
+   remain responsive within bounded time even while every Telegram lane is wedged.
 4. **Panic isolation.** Each lane thread body runs inside `std::panic::catch_unwind`, so an
    unexpected panic exits only that lane thread and records an error without crashing the gateway
    process serving the web UI.
@@ -5922,7 +5978,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/routes` | login + CSRF | Creates one `[[provider.route]]` block (`add_to_fallback` writes `fallback = ["default", "<name>"]` when `fallback` is unset and `[provider]` declares a connection), proves via `Config::load_with_text` + `validate_routes`, writes `0600`, rebuilds the live runtime, and answers **201** `{route, roles, applies, reload_error}` (**400** naming the field on bad input, **409** on duplicate name) |
 | `PUT /api/routes/:name` | login + CSRF | Edits a route in place (`default` edits `[provider]`, including its `name` label); refuses a rename (**400**), preserves untouched keys (`extra_body`, `stop`, `tool_choice`, `top_p`, `seed`, `parallel_tool_calls`, retry keys), applies secret semantics on `api_key` (absent/`null` keeps, `""` clears, value replaces), proves, writes `0600`, and rebuilds the live runtime |
 | `DELETE /api/routes/:name` | login + CSRF | Refuses `default` (**400**), refuses a base-only route under a profile overlay (**409**), and refuses a route named by any role key (**409** with `referenced_by`) unless `?detach=true`, which detaches and removes in one proved edit (`route_detach_and_remove`), writes `0600`, and rebuilds the live runtime |
-| `PUT /api/routes/roles` | login + CSRF | One atomic edit across `fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak` and `flares.routes`, proved once, written `0600`, rebuilding the live runtime and answering with both configured and `effective` role values |
+| `PUT /api/routes/roles` | login + CSRF | One atomic edit across `fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak` and `flares.routes`, proved once, written `0600`, rebuilding the live runtime and answering with both configured and `effective` role values. Under a profile overlay a cleared list is written as `[]`, not as a commented-out key: the loader merges the overlay over the base, so a missing key would let the base's chain back in (`#1962`) |
 | `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
@@ -5961,6 +6017,18 @@ to rebuild `Agent::from_config_reporting` and `Bots::build` (without re-running 
 runtime in place so the dashboard stays up and reports the reason in `reload_error`; an in-flight
 turn keeps the `Arc<Agent>` it began with, and the next message gets the new one. `[web]` and
 `[gateway]` keys (`Applies::RestartProcess`) skip reload and still require restarting the process.
+The MCP pane's four writes take the same path (`#1961`), so a `[[mcp]]` edit is live for the next
+message rather than for the next process.
+
+**Everything that parses the config or reads a file is off the async worker (`#775`).** One request
+slot held across a TOML parse is a stall for every other request on the runtime, `/healthz` included,
+so those calls go through `app::blocking`. `config_now` is the read side; `#2032` finished the
+handlers that still did it inline: `bot_prompt` (one config parse for both the instructions file and
+the bot's memory path), `delete_session` (the config read plus `Store::forget` after the store
+delete), and the cron routes — `set_cron_enabled`'s `load_state`, `run_cron_now`'s and
+`cron_logs`'s `cron_job`, and `cron_logs`'s run logs, all of which read the jobs file or the runs
+directory. A handler that answers `SERVICE_UNAVAILABLE` because the blocking pool is gone says so
+rather than pretending the file is missing.
 
 **The command menu is a function of the line (#253).** `App::refilter_menu` used to `take()` the
 menu and `return` on `Completion::None` — so the first non-matching character consumed it, and since
@@ -6377,7 +6445,9 @@ A restart clears the counter and invalidates all logins.
 message or invalid `session_id` → 400; a missing/empty `session_id` creates a new id; an id the store
 does not hold is refused with **404** before the turn is composed (`#1510`).
 Concurrency is a `tokio` semaphore of **4** (`MAX_CONCURRENT_CHATS`); the permit is held
-until the run ends; a fifth concurrent request gets **429**. The run is a spawned task
+until the run ends, and it is taken *before* the turn is composed — a `file` chip writes into the
+attachments store and an `audio` chip spends a transcription, so a request the 429 refuses must have
+done neither (`#2034`). A fifth concurrent request gets **429**. The run is a spawned task
 that emits events over a channel, streamed as SSE. Event names and payloads:
 
 | Event | Payload |

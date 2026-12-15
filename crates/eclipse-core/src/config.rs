@@ -1826,7 +1826,10 @@ impl Default for SearchConfig {
 impl fmt::Debug for SearchConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SearchConfig")
-            .field("url", &redact_url(&self.url).unwrap_or_else(|| self.url.clone()))
+            .field(
+                "url",
+                &redact_url(&self.url).unwrap_or_else(|| self.url.clone()),
+            )
             .field("results", &self.results)
             .field("categories", &self.categories)
             .field("safesearch", &self.safesearch)
@@ -1889,11 +1892,11 @@ impl Default for BrowserConfig {
 impl fmt::Debug for BrowserConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrowserConfig")
-            .field("url", &redact_url(&self.url).unwrap_or_else(|| self.url.clone()))
             .field(
-                "token",
-                &(!self.token.is_empty()).then_some("<redacted>"),
+                "url",
+                &redact_url(&self.url).unwrap_or_else(|| self.url.clone()),
             )
+            .field("token", &(!self.token.is_empty()).then_some("<redacted>"))
             .field("timeout_secs", &self.timeout_secs)
             .field("allow_local", &self.allow_local)
             .finish()
@@ -4646,8 +4649,10 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     // none of them matched `api_key` or a `*_key` suffix — so `https://gw/v1?apikey=SECRET` printed
     // unchanged and read as a URL with nothing to hide. A bare `key` is the same story in a query
     // and a different story in a table (`#1929`), which is [`is_secret_query`]'s business.
-    matches!(k.as_str(), "apikey" | "api-key" | "x-api-key" | "x-apikey" | "authorization")
-        || k == "api_key"
+    matches!(
+        k.as_str(),
+        "apikey" | "api-key" | "x-api-key" | "x-apikey" | "authorization"
+    ) || k == "api_key"
         || k.ends_with("_key")
         || k.contains("token")
         || k.contains("secret")
@@ -5289,11 +5294,14 @@ fn header_path(trimmed: &str) -> Option<String> {
 fn body_without_array_path(body: &str, array: &str) -> String {
     let prefix = format!("{array}.");
     body.lines()
-        .map(|line| match header_path(line.trim()) {
-            Some(path) if path.starts_with(&prefix) => {
-                line.replacen(&path, &path[prefix.len()..], 1)
+        .map(|line| {
+            let Some(path) = header_path(line.trim()) else {
+                return line.to_string();
+            };
+            match path.strip_prefix(prefix.as_str()) {
+                Some(rest) => line.replacen(path.as_str(), rest, 1),
+                None => line.to_string(),
             }
-            _ => line.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -5311,25 +5319,22 @@ fn array_spans(
     let mut depth = 0;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if open.is_some() && depth == 0 && is_table_header(trimmed) {
-            // A sub-table that extends the block's own path — `[provider.route.extra_body]`,
-            // `[mcp.policies]` — belongs to this entry rather than starting the next one (`#1930`).
-            // Ending the block there orphaned the sub-table on a removal and dropped its keys from
-            // an update, because both writers work on the range this loop hands them.
-            let sub_table = header_path(trimmed).is_some_and(|path| {
-                path.len() > array.len()
-                    && path.starts_with(&array)
-                    && path[array.len()..].starts_with('.')
-            });
-            if !sub_table {
-                if let Some(start) = open.take() {
-                    spans.push(BlockSpan {
-                        name: None,
-                        start,
-                        end: i,
-                    });
-                    closed_by_header = true;
-                }
+        // A sub-table that extends the block's own path — `[provider.route.extra_body]`,
+        // `[mcp.policies]` — belongs to this entry rather than starting the next one (`#1930`).
+        // Ending the block there orphaned the sub-table on a removal and dropped its keys from an
+        // update, because both writers work on the range this loop hands them.
+        let sub_table = header_path(trimmed).is_some_and(|path| {
+            path.strip_prefix(array.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if open.is_some() && depth == 0 && is_table_header(trimmed) && !sub_table {
+            if let Some(start) = open.take() {
+                spans.push(BlockSpan {
+                    name: None,
+                    start,
+                    end: i,
+                });
+                closed_by_header = true;
             }
         }
         if depth == 0
@@ -9103,7 +9108,9 @@ timeout_secs = 900
         let over: toml::Value = toml::from_str("mcp = []\n").unwrap();
         merge_toml(&mut base, over);
         assert_eq!(
-            base.get("mcp").and_then(toml::Value::as_array).map(Vec::len),
+            base.get("mcp")
+                .and_then(toml::Value::as_array)
+                .map(Vec::len),
             Some(0),
             "the profile's `[]` means none: {base}"
         );
@@ -9119,7 +9126,9 @@ timeout_secs = 900
             .and_then(toml::Value::as_array)
             .and_then(|entries| entries.first());
         assert_eq!(
-            first.and_then(|entry| entry.get("command")).and_then(toml::Value::as_str),
+            first
+                .and_then(|entry| entry.get("command"))
+                .and_then(toml::Value::as_str),
             Some("z"),
             "{merged}"
         );
@@ -9131,7 +9140,7 @@ timeout_secs = 900
     #[test]
     fn parse_text_refuses_what_the_loader_would_refuse() {
         let err = parse_text(
-            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nfallback = \"ghost\"\n",
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nfallback = [\"ghost\"]\n",
         )
         .unwrap_err()
         .to_string();
@@ -9821,7 +9830,10 @@ output_schema = \"schemas/plan.json\"
         assert_eq!(cfg.tools.workspace_root, None, "no workspace was named");
         assert_eq!(cfg.sessions.dir, None);
         assert_eq!(cfg.plugins.dir, None);
-        assert_eq!(cfg.attachments.dir, None, "the default folder, not the home");
+        assert_eq!(
+            cfg.attachments.dir, None,
+            "the default folder, not the home"
+        );
 
         let env = |k: &str| (k == "HOME").then(|| "/home/m".to_string());
         assert_ne!(
@@ -10876,8 +10888,7 @@ model = "big"
         let updated = route_update(before, "local", |r| r.config.model = "m2".into())
             .expect("updating `local` succeeds");
         assert!(
-            updated.contains("[provider.route.extra_body]")
-                && updated.contains("local-token"),
+            updated.contains("[provider.route.extra_body]") && updated.contains("local-token"),
             "the sub-table stayed: {updated}"
         );
         let cfg = parse_text(&updated).expect("the result still loads");
@@ -10918,7 +10929,10 @@ model = "big"
         let edited = route_update(&out, "local", |r| r.config.model = "other".into())
             .expect("the edit is written");
         assert_eq!(
-            parse_text(&edited).expect("the result loads").provider.route[0],
+            parse_text(&edited)
+                .expect("the result loads")
+                .provider
+                .route[0],
             route
         );
     }

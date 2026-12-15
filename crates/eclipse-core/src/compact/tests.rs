@@ -1385,4 +1385,28 @@ fn a_pair_split_by_an_interleaved_call_goes_whole() {
     let calls = text.iter().filter(|t| t.contains('→')).count();
     let answers = text.iter().filter(|t| t.contains('←')).count();
     assert_eq!(calls, answers, "a stranded half was kept: {text:?}");
+
+    // `#1988`: an overflow that pair 0 alone pays goes to pair 0 and stops there — pair 1 stays
+    // whole, which is what makes the counts above a real assertion rather than `0 == 0`.
+    let pair_zero = (spent("[#2] → terminal: `a`") + 1 + spent("[#4] ← terminal ok: a") + 1) as i64;
+    let mut overflow = pair_zero;
+    let (kept, dropped) = trim_oldest(&lines, &mut overflow, |_, line| !line.keep);
+    let text: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(dropped, 2, "only the first pair was paid for: {text:?}");
+    assert_eq!(
+        text,
+        vec![
+            "[#1] user: go",
+            "[#3] → terminal: `b`",
+            "[#5] ← terminal ok: b",
+        ],
+        "the second pair survives intact: {text:?}"
+    );
+    let calls = text.iter().filter(|t| t.contains('→')).count();
+    let answers = text.iter().filter(|t| t.contains('←')).count();
+    assert_eq!(
+        (calls, answers),
+        (1, 1),
+        "the pair that stayed is still a pair: {text:?}"
+    );
 }

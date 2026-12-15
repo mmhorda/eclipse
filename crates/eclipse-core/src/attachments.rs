@@ -1018,10 +1018,7 @@ fn sanitise(name: &str, ext: &str) -> String {
     // already given (`#1984`), so `/home/u/recording` became `home-u-recording.<ext>` truncated at
     // 40 characters instead of `recording.<ext>`.
     let leaf = name.rsplit('/').next().unwrap_or("picture");
-    let stem = leaf
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(leaf);
+    let stem = leaf.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(leaf);
     let cleaned: String = stem
         .chars()
         .map(|c| {

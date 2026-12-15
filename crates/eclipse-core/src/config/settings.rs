@@ -1261,6 +1261,40 @@ mod tests {
         );
     }
 
+    /// `#1989`: the other words for "no cap" passed the kind check and were then written as typed,
+    /// so the read-back compared `inf` against the `unlimited` the loader resolves and refused a
+    /// value it had already accepted. The file has one spelling, so every synonym is normalised to
+    /// it before either check runs.
+    #[test]
+    fn every_word_for_no_turn_limit_is_stored_as_unlimited() {
+        let text = crate::config::starter_config().unwrap();
+        for word in [
+            "unlimited",
+            "none",
+            "null",
+            "inf",
+            "infinite",
+            "infinity",
+            "∞",
+        ] {
+            let typed = toml::Value::String(word.to_string());
+            let edited = set_in_text(&text, "agent.max_iterations", &typed)
+                .unwrap_or_else(|e| panic!("`{word}` means no cap: {e}"));
+            assert!(
+                edited.contains("max_iterations = \"unlimited\""),
+                "`{word}` is stored as the word the file reads: {edited}"
+            );
+            assert_eq!(
+                crate::config::parse_text(&edited)
+                    .unwrap()
+                    .agent
+                    .max_iterations,
+                usize::MAX,
+                "`{word}` reads back as no cap"
+            );
+        }
+    }
+
     #[test]
     fn the_catalogue_is_derived_from_the_config_itself() {
         let paths = paths();

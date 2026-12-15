@@ -957,14 +957,15 @@ fn clip(v: &Value) -> String {
     }
 }
 
-/// The refusal for a reply whose line or event went over [`crate::stream::MAX_STREAM_BYTES`].
+/// The refusal for a reply that went over [`crate::stream::MAX_STREAM_BYTES`].
 ///
-/// One sentence in one place (`#1423`, `#2001`): the stream reader, the parser's truncation check
-/// and the JSON body read all answer the same way, so one ceiling is not described two ways.
-fn over_the_ceiling(streamed_chars: usize) -> Error {
+/// One sentence in one place (`#1423`, `#1938`, `#2001`): the stream reader, the parser's truncation
+/// check and the JSON body read all answer to the same ceiling, so `what` is the only thing that
+/// differs — a line or an event of a stream, or the body of a reply that ignored `stream: true`.
+fn over_the_ceiling(what: &str, streamed_chars: usize) -> Error {
     Error::Provider(ProviderFailure::Truncated {
         message: format!(
-            "a line or event of the stream went over the {} MiB ceiling and the reply was refused",
+            "{what} went over the {} MiB ceiling and the reply was refused",
             crate::stream::MAX_STREAM_BYTES / (1024 * 1024)
         ),
         streamed_chars,
@@ -1182,7 +1183,7 @@ impl OpenAiProvider {
                 // and a fast body grew it until the process was OOM-killed mid-turn.
                 Ok(Ok(Some(chunk))) => {
                     if raw.len() + chunk.len() > crate::stream::MAX_STREAM_BYTES {
-                        return Err(over_the_ceiling(raw.len()));
+                        return Err(over_the_ceiling("the reply body", raw.len()));
                     }
                     raw.extend_from_slice(&chunk);
                 }
@@ -1424,7 +1425,7 @@ impl OpenAiProvider {
             // as "shown" and suppressed the one retry — and could fail on a later chunk with a
             // non-retryable error instead of this one.
             if parser.truncated() {
-                return Err(over_the_ceiling(received));
+                return Err(over_the_ceiling("a line or event of the stream", received));
             }
         }
         for event in parser.finish() {
@@ -1433,7 +1434,7 @@ impl OpenAiProvider {
         // `#1423`: a line that went over the ceiling was refused, so what assembled is not the
         // reply the server sent. Refuse it as a truncated stream rather than hand back a short one.
         if parser.truncated() {
-            return Err(over_the_ceiling(received));
+            return Err(over_the_ceiling("a line or event of the stream", received));
         }
         let usage_body = acc.usage_body();
         let msg = acc.finish()?;
@@ -4225,6 +4226,49 @@ mod tests {
             server.await.unwrap(),
             2,
             "one attempt and one retry, not a second whole round"
+        );
+    }
+
+    /// `#2002`: a connection that is accepted and then says nothing for the whole budget is
+    /// `Transport { sent: true }`, which `retry_after_send` governs. That branch used to return
+    /// before `wait_before_retry` was ever asked, so the operator's setting could not apply.
+    #[tokio::test]
+    async fn a_header_wait_timeout_is_retried_when_after_send_retries_are_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        // The sockets are held open and never answered: silence, not a refusal.
+        let held: Arc<Mutex<Vec<tokio::net::TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        let server = tokio::spawn(async move {
+            let mut seen = 0usize;
+            while seen < 2 {
+                let Ok(Ok((s, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    break;
+                };
+                seen += 1;
+                keep.lock().unwrap().push(s);
+            }
+            seen
+        });
+        let mut c = cfg(&base);
+        c.stream = true;
+        c.timeout_secs = 1;
+        c.max_retries = 1;
+        c.retry_after_send = true;
+        c.retry_base_delay_ms = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("said nothing"), "{said}");
+        assert_eq!(
+            server.await.unwrap(),
+            2,
+            "`retry_after_send` is what decides, and it said yes"
         );
     }
 

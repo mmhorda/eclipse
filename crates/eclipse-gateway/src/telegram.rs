@@ -723,7 +723,8 @@ fn run_lane_thread(
                     let chat = edited.chat.id;
                     let message_id = edited.message_id;
                     main_handle.spawn(async move {
-                        let said = "an edit is not a new message — send it again if the ask changed";
+                        let said =
+                            "an edit is not a new message — send it again if the ask changed";
                         if let Err(err) = send_message(
                             &edit_client,
                             &edit_base,
@@ -751,7 +752,9 @@ fn run_lane_thread(
                 // `#1095`: the words are optional now. A photo with no caption, a voice note, a
                 // forwarded file — the message is what it carried, and dropping it because there
                 // is no sentence was the lane answering a question nobody asked.
-                let words = message.words().unwrap_or("(no text — the message is the attachment)");
+                let words = message
+                    .words()
+                    .unwrap_or("(no text — the message is the attachment)");
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
@@ -976,9 +979,7 @@ async fn run_turn(job: TurnJob) {
         .await
         {
             let clean = sanitize(&err, &turn_token);
-            eprintln!(
-                "[telegram] lane ({turn_label}): could not echo a transcript: {clean}"
-            );
+            eprintln!("[telegram] lane ({turn_label}): could not echo a transcript: {clean}");
         }
     }
     let prompt = if got.notes.is_empty() {
@@ -1034,9 +1035,7 @@ async fn run_turn(job: TurnJob) {
         Err(why) => {
             let clean = sanitize(&why, &turn_token);
             record_error(&turn_status, clean.clone(), false);
-            eprintln!(
-                "[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}"
-            );
+            eprintln!("[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}");
             LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
         }
     };
@@ -1056,9 +1055,7 @@ async fn run_turn(job: TurnJob) {
             .await
             {
                 let clean = sanitize(&err, &turn_token);
-                eprintln!(
-                    "[telegram] lane ({turn_label}): could not deliver {path}: {clean}"
-                );
+                eprintln!("[telegram] lane ({turn_label}): could not deliver {path}: {clean}");
                 let said = format!("could not deliver `{path}`: {clean}");
                 let _ = send_message(
                     &turn_client,
@@ -1085,7 +1082,9 @@ async fn run_turn(job: TurnJob) {
     // twice used to leave two cards in the chat and two live tokens behind them;
     // one prompt that is redrawn is what a shell does, and what a chat should.
     let previous = match &answer {
-        LaneAnswer::Card { slot: Some(slot), .. } => card_slots()
+        LaneAnswer::Card {
+            slot: Some(slot), ..
+        } => card_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&slot_key(&slot.key.0, chat_id, &turn_base)),
@@ -1129,24 +1128,28 @@ async fn run_turn(job: TurnJob) {
                     }
                 }
             }
-            (LaneAnswer::Card { markup, .. }, None) => send_message(
-                &turn_client,
-                &turn_base,
-                &turn_token,
-                chat_id,
-                Reply::card(chunk, Some(reply_to), thread, markup),
-                send_timeout,
-            )
-            .await,
-            (LaneAnswer::Text(_), _) => send_message(
-                &turn_client,
-                &turn_base,
-                &turn_token,
-                chat_id,
-                Reply::answer(chunk, Some(reply_to), thread),
-                send_timeout,
-            )
-            .await,
+            (LaneAnswer::Card { markup, .. }, None) => {
+                send_message(
+                    &turn_client,
+                    &turn_base,
+                    &turn_token,
+                    chat_id,
+                    Reply::card(chunk, Some(reply_to), thread, markup),
+                    send_timeout,
+                )
+                .await
+            }
+            (LaneAnswer::Text(_), _) => {
+                send_message(
+                    &turn_client,
+                    &turn_base,
+                    &turn_token,
+                    chat_id,
+                    Reply::answer(chunk, Some(reply_to), thread),
+                    send_timeout,
+                )
+                .await
+            }
         };
         match sent {
             Ok(id) => {
@@ -1178,7 +1181,13 @@ async fn run_turn(job: TurnJob) {
     }
     // The card is in the chat now, so the slot knows which message to redraw next
     // time — and which to delete if it is closed (`#1095`).
-    if let (Some(id), LaneAnswer::Card { slot: Some(slot), .. }) = (drawn, &answer) {
+    if let (
+        Some(id),
+        LaneAnswer::Card {
+            slot: Some(slot), ..
+        },
+    ) = (drawn, &answer)
+    {
         card_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -7370,7 +7379,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
-        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(700, "hello", None)])]).await;
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(700, "hello", None)])]).await;
         // Every answer the lane sends is refused: the words never reach the chat.
         tg.refuse_method("sendMessage");
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
@@ -7622,9 +7632,16 @@ mod tests {
 
         let client = reqwest::Client::new();
         for round in 0..2 {
-            let why = fetch_file(&client, &base, token, "file-1", Duration::from_secs(2), 1024)
-                .await
-                .expect_err("the stub never named a usable path");
+            let why = fetch_file(
+                &client,
+                &base,
+                token,
+                "file-1",
+                Duration::from_secs(2),
+                1024,
+            )
+            .await
+            .expect_err("the stub never named a usable path");
             assert!(
                 !why.contains("secret-1959"),
                 "round {round}: the bot token reached the prompt: {why}"
