@@ -603,11 +603,11 @@ The system prompt is assembled per agent, not stored: `agent.system_prompt` is o
 
 ```
 [agent] system_prompt
-<config>/AGENT.md                       global
+<config>/memory/AGENT.md                global: the profile's own when one is in effect
 <workspace>…/AGENT.md                   nearest last, walking up to the repo root
   (plugin prompt fragments)
-<profile>/USER.md
-<profile>/MEMORY.md
+<config>/memory/USER.md
+<config>/memory/MEMORY.md
 ## Skills                                 the index, no path: it spans several directories
 ```
 
@@ -1867,6 +1867,13 @@ sentence, and `kill_on_drop`. `tokio` + `serde_json` were already dependencies; 
 `lsp-types` were not pulled, because this client speaks four requests and one notification and the
 protocol's vocabulary is exactly the part that would have to be re-learned on every version.
 
+**The child is scrubbed, then given its own `env`** (`#2055`). A language server loads project code —
+a `rust-analyzer` run expands proc-macros, a plugin or extension is somebody else's program — so it
+gets `childenv::scrub`'s allowlist and the `[[lsp.server]] env` its entry declared, and nothing of
+this process's own: the provider key a server could print is not in its environment to print. The
+scrub runs before the declared `env` is applied, which is the only order that lets a project add a
+toolchain variable without being able to put one of Eclipse's back.
+
 **A server asking us something gets an answer.** `workspace/configuration` gets an array of `null`s
 of the requested length, `client/registerCapability` gets `null`. This is not politeness:
 `rust-analyzer` waits for its configuration response and publishes nothing until it arrives, so a
@@ -2388,7 +2395,9 @@ stated window leaves the rail less than a tenth free.
   and the first one are still never cut — that rule stays in `plan`, which is why the answer is a
   second plan and not a slice of `messages`.
 - **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
-  are checked mechanically, with no provider call and no write to the session.
+  are checked mechanically, with no provider call and no write to the session — and no write *of*
+  the store either: a sessions directory that has no database yet is refused by name rather than
+  opened, because opening one imports every `.jsonl` transcript into it (`#2068`).
   `verify::measure` compiles the middle once (`--determinism`: twice, from a fresh `Options` each
   pass, compared byte for byte) and then re-reads the document's Session Log against the rows it
   cites: each `user:`/`assistant:` line's fragments against that row's `clean`ed content, each
@@ -2442,7 +2451,8 @@ reads as its own:
 ```
 <config>/
   config.toml  .env        configuration and secrets
-  AGENT.md USER.md MEMORY.md   context files (see Context files)
+  memory/                  context files, all three in one directory (see Context files)
+    AGENT.md USER.md MEMORY.md
   skills/                  shared skills
   scripts/                 shared scripts: plain executable files, no subdirectories
   profiles/<p>/            the same set again for a profile, which replaces rather than
@@ -3358,7 +3368,10 @@ would answer them, and that fact decides their whole shape. Four pieces, each wi
   typing the same command leaves no verb in the environment and gets no message in a chat.
   `take_marker` is the reader: it always removes the file, and returns `Some` only while the version
   matches the running build and the age is inside `MAX_AGE_SECS` (600). A marker from another build
-  is what would announce a version this gateway is not running.
+  is what would announce a version this gateway is not running. `upgrade::after_the_binaries` writes
+  it only once `is-active` says the unit is up and immediately before the restart, and takes it back
+  with `clear_maintenance` if the restart fails: a marker for a restart that never happened would be
+  announced by the next start inside the ten-minute window (`#2083`).
 - **The detach**: `systemd-run --user --unit=eclipse-<verb>-<short> --collect -- <bin> …`. `setsid`
   and `nohup` do not escape a cgroup kill, and the gateway is a user unit, so a child of it dies
   with the unit it is supposed to replace. There is no fallback: a box with no `systemd-run` or no
@@ -3396,7 +3409,10 @@ would answer them, and that fact decides their whole shape. Four pieces, each wi
 (`no_run_in_progress`) refuses on the first live lock, which is right for a person at a prompt and
 wrong inside a detached unit where the refusal reaches nobody. The detached upgrade waits instead —
 bounded, and it never overrides a lock: the lock is what keeps a session from being written by two
-processes.
+processes. Both channels make that dispatch: `upgrade::run` on the source channel and
+`release::wait_or_refuse` on the release channel, at the pre-fetch check *and* the re-check before the
+swap — a release-channel `/upgrade` used to bail on the first held session while the source channel
+waited (`#2050`).
 
 The "back" line is `eclipse_gateway::telegram::announce_maintenance`, called once on startup: it
 spends the marker, and only a marker whose front is `telegram` (with a bot and chat) produces a
@@ -3593,6 +3609,10 @@ to the home's state directory):
   probing `search`, one `audio` — both survive instead of the later one replacing a record that held
   only its own answers. The kernel drops the lock when the handle closes, so a run killed mid-write
   leaves no record locked.
+- **A file from a newer build is left alone** (`#2114`). `merge_and_write` reads the `version` on
+  disk before it merges; a version above this build's is refused as `io::ErrorKind::Unsupported` and
+  nothing is written, so an older binary cannot replace a newer record with a `version: 1` file
+  holding only its own probes. `setup` prints that refusal as one line, like any other write failure.
 - **The file is written after the config loads**, from the probes the run actually made, so a
   cancelled run (nothing written) and a config that failed its read-back (rolled back) leave no
   record claiming either. A failure writing it is one printed line and never fails an install that
@@ -4665,8 +4685,11 @@ gives an `InForce { label, in_force, session, by_default, resolved }` — the `d
 the route's declared default (`Reasoning::declared_default`, `#276`), so a file that says nothing
 over a profile that declares `medium` reports `medium (this backend's default; config.toml sets
 nothing)` instead of a level-less shrug. `Agent::reasoning_report()` and the full-screen
-`App::effort_report()` both build it through `reasoning::report_for(dial, control)`, which fills
-`resolved` from `describe_effort`, the provider profile's own sentence. The plain REPL
+`App::effort_report()` both build it through `reasoning::report_for(dial, control, base_url)`,
+which fills `resolved` from `describe_effort`, the provider profile's own sentence. The address is
+an argument because it decides which off switch a route sends: a local Ollama is given
+`{"think": false}` where the cloud takes `reasoning_effort: "none"`, and a report built without it
+named the cloud's field for both (`#2103`). The plain REPL
 refreshes it at the top of each turn and paints `effort high` (amber only while `session`);
 `App::refresh_effort` does the same on every paint in the TUI, but re-asks the profile *only* when
 the level, the origin or the override bit moved — the resolution clones a provider profile and the
@@ -4806,11 +4829,11 @@ both the plain wait and the bridged wait start there. Timeout, group kill and ou
 are shared the same way, because `script`, `execute_code` and `shell` must not drift apart in what
 limits they promise.
 
-`path_with` puts *this* `eclipse`'s directory on the child's `PATH` after the scripts directory.
-Without it, a program can only call the bridge if `eclipse` happens to be installed where the
-running binary is — true for an `install.sh` install and false for `target/debug`, which is how
-this was found: a real model tried `eclipse tool patch`, got "command not found", and fell back to
-one tool call per file.
+`path_with` puts *this* `eclipse`'s directory on the child's `PATH` first, before the inherited
+`PATH` and the scripts directory (which is last, `#427`). Without it, a program can only call the
+bridge if `eclipse` happens to be installed where the running binary is — true for an `install.sh`
+install and false for `target/debug`, which is how this was found: a real model tried
+`eclipse tool patch`, got "command not found", and fell back to one tool call per file.
 
 `execute_code` runs the program from the **workspace**, unlike `script`, which runs from its own
 directory. A script addresses its neighbours; inline code addresses the user's project, and a
@@ -4935,8 +4958,11 @@ mitigated and not tested.
 
 ### `shell`
 
-- Runs in the workspace root with stdin closed (null). The child inherits the
-  environment of the eclipse process (no `env_clear`), plus `ECLIPSE_SCRIPTS_DIR` and the
+- Runs in the workspace root with stdin closed (null). `childenv::scrub` calls
+  `cmd.clear_env()` and copies back only its allow-list — `PATH` (widened by
+  `loginpath::path_floor`), `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TMPDIR`, `TMP`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ` — so nothing of Eclipse's own environment, the provider
+  key above all, reaches the child. On top of that it is given `ECLIPSE_SCRIPTS_DIR` and the
   scripts directory last on `PATH` (see below for the allowlist exception).
 - **`cwd`** (optional): the directory to run in. It is resolved (relative to the workspace
   root, symlinks followed) and accepted only if it is a directory inside the canonical
@@ -5051,11 +5077,10 @@ mitigated and not tested.
   no allow-list, and the fetched text goes straight back into the model context, so a
   hostile page can attempt prompt injection (the approval prompt for `fetch` is the
   mitigation).
-- **(unverified)** The code never calls `.no_proxy()` on the HTTP client, so `reqwest`'s
-  default environment-proxy behaviour may apply when `HTTP_PROXY`/`HTTPS_PROXY` is set.
-  If so, the connection would go to the proxy and the IP pinning/classification would not
-  describe where the request actually lands. This is inferred from reading the code and
-  was not tested (it needs a working public DNS, which the test environment lacked).
+- **No proxy, by construction.** `http.rs` calls `.no_proxy()` on both of the clients it builds
+  (`get`'s and a redirect hop's), so `HTTP_PROXY`/`HTTPS_PROXY` in the environment is never
+  consulted: the connection goes to the addresses `netguard` classified and `resolve_to_addrs`
+  pinned, which is what the IP pinning describes.
 
 ### `web_search`: a client for an instance you already run (`#644`)
 
@@ -6033,7 +6058,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider, and a 400 moves nothing: a body that also names a `route` puts the pin back where it was, so a refused pick cannot leave the next turn on an endpoint nobody chose (`#2142`); nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
-| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
+| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Agent::describe_effort` for each word — `Policy::describe_at` with the route's address, so a row names the switch the request really carries (`think` on a local Ollama, `reasoning_effort` on the cloud — `#2103`) — so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
 | `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
 | `POST /api/chat` | login | SSE stream (below). A line the command table serves for `Front::Web` never reaches the model (#254): it is parsed first, executed, and answered with one `notice` then `done` — no run, so no session lock, no chat slot, no tokens. A real command this surface does not have is a `notice` with `kind: "refusal"` carrying the table's own sentence; a line starting with `/` that is not a command is refused the way the terminal refuses it (`unknown command; try /help`) rather than sent as prose; everything else is a prompt, unchanged |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
@@ -6194,9 +6219,10 @@ the page (a `const EFFORTS` array is how a menu grows a `none` that the OpenAI e
 loses the llama.cpp rung it does take). `vocabulary()` is the policy's own `levels` plus the word
 its off switch is asked for by (`none`, whatever shape `off` takes — a `Body` fragment is not
 something a person types), and it is empty for a policy with no dial, where the note carries the
-reason instead. Each row's title is `Policy::describe(level)`, so a clamp is visible *before* the
-click; `POST` refuses with that same sentence plus the vocabulary when `resolve` returns `Omit`,
-which is what stops a clamp being reported as a success. The one agent is why this is a fact about
+reason instead. Each row's title is `Agent::describe_effort(level)` — the policy's own sentence, built
+with the route's address so the Ollama-native switch is the one named (`#2103`) — so a clamp is
+visible *before* the click; `POST` refuses with that same sentence plus the vocabulary when `resolve`
+returns `Omit`, which is what stops a clamp being reported as a success. The one agent is why this is a fact about
 the dashboard and not about a conversation; a reload keeps the pick because the server owns it, and
 `eclipse-web` stopping drops it.
 
@@ -6644,9 +6670,8 @@ Other honest limits found while documenting:
 - `redact-secrets` scans tool results only: not the user's prompt, not the model's tool
   arguments, not the system prompt or `MEMORY.md`. It matches known shapes and can both miss a
   secret and mangle a fixture (`allow`).
-- No login rate limiting or lockout; logins are in-memory only.
-- Per-session memory only; no long-term/cross-session memory. Token budgeting is a
-  chars/4 heuristic.
+- Logins are in-memory only.
+- Token budgeting is a chars/4 heuristic.
 - A cut stream is retried once and only before any text is shown, and a retried stream
   starts from the beginning: there is no resume, so a long reply that breaks after the
   first token fails rather than continuing. Nothing is replayed to the reader.
@@ -6669,7 +6694,8 @@ Other honest limits found while documenting:
 - Cancellation is cooperative and boundary-checked; a provider that ignores the dropped
   connection (or a `shell` child that escapes its process group) can keep working in the
   background for a while after the run has already stopped.
-- Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is **unverified**.
+- Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is moot: the clients call
+  `.no_proxy()`, so the environment's proxy is not a route the request can take.
 - Non-Unix behaviour is untested; Unix-only protections (`0600`, process-group kill)
   are compiled out or weaker there.
 - ~~The MSRV is declared but not checked in CI.~~ `ci.yml`'s `msrv` job builds every target on
@@ -6737,8 +6763,8 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | CLI binary | `eclipse-cli/tests/cli.rs` (66) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go; the context files reaching the model labelled and in order, `context show` printing them, the memory tool writing the profile file, refusing past its budget, and `memory list`/`prune`, `context show` printing the skills index with byte counts, the broken skill and the drop note, `skills list` (source, path, the broken reason, which path won and what it shadowed, `--json`), `skills view` on a verbatim Hermes skill with its linked files and an unknown name failing, and `skills validate` exiting 1 naming each broken skill and 0 when there are none; `scripts list` with no directory, as text and as JSON, `cat` with its shebang, `run` passing arguments and exiting with the script's code, each refusal with a reason and exit 126, `script` in `tools list` and `tools schema`, and the two-run test: one `eclipse run` writes a script and runs it, a second calls it by name (against a mock provider, both transcripts asserted) |
 | Web | `eclipse-web/src/app.rs` (102), `calls.rs` (11), `startup.rs` (4) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection leaving the run to finish (a reload mid-run keeps the turn server-side), a per-run `max_iterations` reported in the `session` event and refused when 0, the model picker (`GET /api/models` against a real stub endpoint, `POST /api/model` picking and resetting with the header re-rendered from the agent, a null that is not an absent field, a blank name refused, 502 on an unreachable endpoint), the reasoning routes (`GET` serving the route's own vocabulary — four rungs and no `none` for `openai`, three plus `none` for `llamacpp`, nothing but a reason for a profile that declares no control — and `POST` moving the level two otherwise identical request bodies carry, `default` clearing it back to the file, `none` refused on `openai` with the policy's sentence, a body naming no level refused, and the config file byte-identical afterwards with the settings page still reporting the file's level), `GET /api/update` reading the same cache the CLI does and answering a POST with 405, loopback bind rule, token-length rule; the tool-call phrase (`calls.rs` delegating to `present`: the phrase and block a call reads as, an unknown tool named and never its arguments, an MCP name drawn from its parts), the change beside the stored result (the count, the kinds, the text), the phrase travelling on the `tool_call` event, and the replayed session carrying `calls` beside `tool_calls` with the arguments byte-identical; the verdict off a stored result (exit code, a refusal, no result at all → running), the live flag winning over the text, and the four glyphs; the palette generated from the table (the accent as a custom property, the old blue gone, no colour literal in the stylesheet) and its AA numbers; and cron in the dashboard: the list as the same `JobView` the CLI prints, a write with no token refused and writing nothing, a new job landing in the file the tick reads, a schedule refused in the parser's own sentence, a taken name as 409 rather than a second block, an edit rewriting rather than appending, a rename through the edit route refused, a job switched off staying in the file with no next fire, a removal keeping the run logs, the logs route answering with the text after the tick's header, `run now` answering 202 before the stand-in tick finishes, and the page carrying the pane and calling those routes |
 
-Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF
-interplay, non-Unix targets, login brute-force, the interactive `rustyline` path (only
+Not covered by any test: markdown on a real terminal, `confine` TOCTOU, non-Unix targets,
+login brute-force, the interactive `rustyline` path (only
 its history file handling), a provider that ignores the dropped connection, and a real
 provider (all provider tests use local mock servers). The browser side of the Stop button
 and the lock's behaviour across *unrelated* hosts are checked by hand, not by CI.

@@ -33,7 +33,20 @@ pub struct Window {
 /// The middle window of a stored session, planned exactly as `eclipse context handoff` plans it
 /// — which is exactly as the loop plans it, one turn before it needs to.
 pub fn window(cfg: &Config, session: &str, chars: Option<usize>) -> Result<Window> {
-    let store = eclipse_core::session::SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let dir = cfg.sessions_dir(&process_env)?;
+    // `#2068`: this is a report, and `SessionStore` creates the database, its schema and the import
+    // of every `.jsonl` transcript on the first question asked of it. A measurement that migrates
+    // the store it was pointed at is not a measurement, so a directory that has none is named and
+    // refused — the same rule `profiles_cli::sessions` counts under.
+    if !eclipse_core::session::db_path(&dir).exists() {
+        bail!(
+            "no session store in {} yet: `compact verify`, `compact compare` and `context handoff` \
+             read the store and do not create one. Start a session (or run `eclipse sessions`) so \
+             the transcripts are imported, then ask again",
+            dir.display()
+        );
+    }
+    let store = eclipse_core::session::SessionStore::new(dir);
     if !store.exists(session) {
         bail!("no such session {session:?}");
     }
@@ -262,4 +275,38 @@ fn describe(measured: &Measurement) -> serde_json::Value {
         value["retention"] = json!({"present": present, "total": total, "ledgers": ledgers});
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#2068`: `verify` and `compare` are reports, and opening the store creates the database and
+    /// imports the `.jsonl` transcripts into it. A sessions directory that has none is named and
+    /// refused instead — running a measurement must never be what migrated somebody's sessions.
+    #[test]
+    fn a_report_does_not_create_the_store_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("s1.jsonl"), "{}\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.sessions.dir = Some(sessions.clone());
+
+        let refused = window(&cfg, "s1", None).unwrap_err().to_string();
+        assert!(
+            refused.contains(&sessions.display().to_string()),
+            "{refused}"
+        );
+        assert!(refused.contains("do not create one"), "{refused}");
+        assert!(
+            !eclipse_core::session::db_path(&sessions).exists(),
+            "the report wrote the store it was only asked to read"
+        );
+        assert!(
+            sessions.join("s1.jsonl").exists(),
+            "and the transcript it would have imported is still there"
+        );
+    }
 }

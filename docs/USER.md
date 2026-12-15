@@ -816,6 +816,11 @@ the file, so two git worktrees get two servers rather than one server reading th
 server that accepts several workspace folders gets the second root attached instead of a second
 process.
 
+A server is a child process like any other, so it gets Eclipse's usual child environment — `PATH`,
+`HOME`, the locale, and little else — plus whatever its entry names in `env`: a toolchain variable
+it needs (`CARGO_HOME`, `RUSTUP_HOME`, a proxy) has to be declared there rather than relied on. The
+provider key is not in that environment to print.
+
 `eclipse doctor` answers the three questions worth asking, one line each: which servers it found (and
 where), which are absent from `PATH` — they stay absent, since nothing is ever installed — and which
 are broken, with the one timeout each cost this session. A server that cannot start is named once and
@@ -3226,7 +3231,6 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message (the transcript clears; nothing already on screen is printed again) |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
-| `/stop` | stop the run in flight — the turn ends where it is, the transcript says `[cancelled]`, and anything you queued for it is dropped |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
@@ -3248,11 +3252,14 @@ you> ...
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
-use, so the three cannot disagree. **Four commands exist only in the full-screen interface**
-— `/clear`, `/resume` (also `/sessions`), `/model` and `/activity` — because the plain REPL has no
-screen to clear, no picker to open and no panel above the prompt to expand. Typing one here says so (`/clear is only in the full-screen
-interface (run eclipse without --plain)`) rather than "unknown command". Any other `/word`
-prints `unknown command; try /help`. Blank lines are ignored.
+use, so the three cannot disagree. **Four commands exist only in the full-screen interface** —
+`/clear`, `/activity`, `/cancel` and `/route` — because the plain REPL has no screen to clear, no
+panel above the prompt to expand or stop a row of, and no header naming the lanes. Others live in
+a front this one is not: `/stop` and `/model` in the dashboard and the Telegram lane, `/resume`
+(also `/sessions`) in the interface and the Telegram lane. Typing one here says where it does live
+(`/stop is only in the full-screen interface, the dashboard and the Telegram lane (run eclipse
+without --plain)`) rather than "unknown command". Any other `/word` prints `unknown command; try
+/help`. Blank lines are ignored.
 
 **Tab completes a command** on a terminal, while the command word is being typed (the line
 starts with `/` and has no space yet): `/ne` + Tab becomes `/new`; `/` + Tab lists every
@@ -3434,7 +3441,9 @@ gateway comes back on the new one
 (`<state>/maintenance.last`) just before it does; the gateway that comes up spends it once and posts
 one line to the front that asked — `back on 0.31.5 — upgraded in 38 s`. A marker from another build,
 or older than ten minutes, says nothing at all, because a "back on 0.31.5" an hour late from a
-gateway running something else is worse than silence. The dashboard does not need the line: the page
+gateway running something else is worse than silence. Neither does one whose restart never happened:
+an upgrade writes the marker only once the unit is known to be up, and takes it back if the restart
+fails. The dashboard does not need the line: the page
 notices the stream stop, paints `the gateway is restarting`, polls `/healthz` until it answers and
 reconnects by itself, saying which version it came back on. A run that was in flight is drawn as
 interrupted, never as lost.
@@ -3521,7 +3530,10 @@ note: this session only — `--global high` writes config.toml and starts the ne
 
 - **Effort is per request.** The level is read when the body is built, so `/reasoning high` changes
   the very next request. `--global high` writes `provider.reasoning_effort` and starts the next
-  process with it; `default` drops the session override and puts the file back in charge.
+  process with it; `default` drops the session override and puts the file back in charge. What the
+  dial then reports as configured is what the *loader* answers after the write, not the level that
+  was typed: when an explicit `--config` file is shadowed by a profile's overlay, the overlay's
+  level is the one in force, and `/reasoning` and `/reasoning default` say so.
 - **`medium` is where an install starts.** `config init` writes `reasoning_effort = "medium"` on a
   live line, and both shipped profiles declare `medium` as their default, so a route nobody
   configured still reasons at medium. Delete the line and the answer does not change — the report
@@ -3840,8 +3852,8 @@ The model can call:
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
-| `speak` | `ask` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
-| `generate_image` | `ask` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `allow` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -5829,7 +5841,8 @@ eclipse compact compare -s <session> [--chars N] [--json]
 Both plan the window the way a run does — same planner, same tool-definition charge, same
 handoff budget — so they measure the document the loop would actually inject. `--chars` pins the
 budget so a number can be repeated while everything else varies. Neither command calls a provider,
-and neither writes to the session.
+and neither writes to the session — nor to the store: a sessions directory that has no database yet
+is refused by name rather than opened, because opening one imports the `.jsonl` transcripts into it.
 
 `verify` compiles the middle and re-reads it. With `--determinism` it compiles **twice** and
 compares the bytes: `2 passes: byte-identical`, or a failure that names the divergence, because a
@@ -6437,8 +6450,9 @@ list, not a mode with motions, and eating them made `/tasks` impossible to type.
 open over an approval or the session list.
 
 Commands are the same in the plain REPL except for the seven it does not carry: `/clear`,
-`/resume`, `/model`, `/stop`, `/activity`, `/cancel` and `/route` are only here (see
-[The REPL](#the-repl)); `/help` in the REPL lists what it does have.
+`/resume`, `/model`, `/stop`, `/activity`, `/cancel` and `/route`. Typing one there says where it
+does live, since `/stop` and `/model` are in the dashboard and the Telegram lane too and `/resume`
+in the Telegram lane (see [The REPL](#the-repl)); `/help` in the REPL lists what it does have.
 
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent

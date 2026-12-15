@@ -137,7 +137,10 @@ pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> R
         .join("USER.md");
     let service_path = dir.join(SERVICE_NAME);
     let env = service_env(profile, config);
-    std::fs::write(&service_path, unit_text(&gateway, &docs, &env))?;
+    // Beside itself and renamed over, like the cron units (`cron_cli::write_units`): systemd's
+    // `daemon-reload` reads this path, and a write that truncates it in place gives it a window
+    // with a half-written unit — the `#877` failure mode (`#2069`).
+    eclipse_core::atomic::write_file_atomically(&service_path, &unit_text(&gateway, &docs, &env))?;
     println!("{} {}", style.green("wrote"), service_path.display());
     // Named, because this is what the unit will serve — an install that quietly served the default
     // profile was the whole defect.

@@ -40,6 +40,23 @@ pub const CEILING: Duration = Duration::from_secs(120);
 /// the first sixty-four kilobytes of it, and the transcript is not the place to find out.
 const KEPT: usize = 64 * 1024;
 
+/// The longest prefix of `s` that fits `room` bytes and ends on a character boundary.
+///
+/// `KEPT` is a byte count and `String::from_utf8_lossy` can *widen* what it decodes: a read that
+/// stops inside a multi-byte character becomes a three-byte `U+FFFD`, so text capped at `KEPT`
+/// bytes before the decode could be pushed to `KEPT + 2` (`#2067`). The cap has to be applied
+/// again, on a boundary, to the string that is actually kept.
+fn on_a_char_boundary(s: &str, room: usize) -> &str {
+    if s.len() <= room {
+        return s;
+    }
+    let mut cut = room;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
 /// Where a line was typed, because that decides whether `!` means anything.
 ///
 /// **There is deliberately no `Web`.** The dashboard decided this in `#283`, and the decision is in
@@ -269,7 +286,16 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
                             cut.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         // Lossy, because a command may print anything and the transcript is text.
-                        text.push_str(&String::from_utf8_lossy(&buf[..take]));
+                        // A read can stop inside a multi-byte character, and the replacement for
+                        // that fragment is three bytes wide, so the decoded string can be longer
+                        // than the room it was cut for: keep the longest boundary-aligned prefix
+                        // that still fits (`#2067`).
+                        let lossy = String::from_utf8_lossy(&buf[..take]);
+                        let keep = on_a_char_boundary(&lossy, room);
+                        if keep.len() < lossy.len() {
+                            cut.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        text.push_str(keep);
                     }
                 }
             }
@@ -597,5 +623,25 @@ mod tests {
         assert!(ran.output.len() <= KEPT, "{} bytes kept", ran.output.len());
         assert!(ran.truncated, "and it says so");
         assert!(ran.summary().contains("truncated"), "{}", ran.summary());
+    }
+
+    /// `#2067`: the cap was applied to the bytes *read* before the lossy decode, and a read that
+    /// ends inside a multi-byte character decodes to a three-byte replacement — so a command whose
+    /// output straddles `KEPT` could push the kept text two bytes past the cap it promises. ASCII
+    /// alone (the test above) cannot see it. The kept string is cut on a character boundary now.
+    #[test]
+    fn a_character_split_at_the_cap_does_not_grow_the_kept_text() {
+        let ran = tokio::runtime::Runtime::new().unwrap().block_on(run(
+            // 65 535 bytes of `a`, then a two-byte character whose first byte lands on 65 536.
+            "dd if=/dev/zero bs=65535 count=1 2>/dev/null | tr '\\0' a; printf '\\303\\251'",
+            Path::new("/tmp"),
+            &Sandbox::off(),
+        ));
+        assert!(ran.truncated, "the tail is missing, so it has to say so");
+        assert!(
+            ran.output.len() <= KEPT,
+            "kept {} bytes, and the cap is {KEPT}",
+            ran.output.len()
+        );
     }
 }

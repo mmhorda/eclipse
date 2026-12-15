@@ -66,7 +66,10 @@ pub fn run(
         );
     }
     if !opts.check {
-        no_run_in_progress(setup)?;
+        // `#2050`: the same dispatch the source channel makes. A `/upgrade` runs inside the
+        // gateway's detached unit, where a refusal reaches nobody, so it asks for a wait; a person
+        // at a prompt asked for none and is told to try again later.
+        wait_or_refuse(opts, setup, term)?;
     }
     let Some(installed) = marker.version.as_deref().and_then(Version::parse) else {
         bail!(
@@ -176,9 +179,7 @@ pub fn run(
     let work = state.join(format!("upgrade-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
 
-    let done = perform(
-        runner, &latest, &bin_dir, &work, setup, marker, term, opts.check,
-    );
+    let done = perform(runner, &latest, &bin_dir, &work, setup, marker, term, opts);
     // The binaries are new; a process that is already running is not. Do the restart here rather
     // than printing a reminder: this is the reason the upgrade was asked for.
     if matches!(done, Ok(Verdict::Upgraded)) {
@@ -208,6 +209,16 @@ pub fn run(
     done
 }
 
+/// The session guard, waiting or refusing as the caller asked (`#1612`, and `#2050` for this
+/// channel): the same two calls `upgrade::run` makes, kept here as one so the release channel
+/// cannot drift back to the refusing half alone.
+fn wait_or_refuse(opts: &Opts, setup: &Setup, term: &mut Term) -> Result<()> {
+    match opts.wait_for_idle {
+        0 => no_run_in_progress(setup),
+        secs => crate::upgrade::wait_for_idle(setup, secs, term),
+    }
+}
+
 /// Everything that touches the disk, so the temp tree is removed on both outcomes.
 #[allow(clippy::too_many_arguments)]
 fn perform(
@@ -218,7 +229,7 @@ fn perform(
     setup: &Setup,
     marker: &InstallMarker,
     term: &mut Term,
-    check: bool,
+    opts: &Opts,
 ) -> Result<Verdict> {
     writeln!(term.out, "downloading {} ...", latest.tarball_name)?;
     term.out.flush()?;
@@ -243,10 +254,9 @@ fn perform(
     // version produced an install that `upgrade` reported as "already up to date" for ever.
     let kept_marker = keep_the_marker(setup)?;
     // Re-check here, not only before the fetch: a session started during the download must not
-    // have its binary replaced out from under it.
-    if !check {
-        no_run_in_progress(setup)?;
-    }
+    // have its binary replaced out from under it. The same wait-or-refuse dispatch as above, so a
+    // run that began during the download is waited for when that is what was asked (`#2050`).
+    wait_or_refuse(opts, setup, term)?;
     let swapped = swap(bin_dir, &unpacked)?;
     // The marker is the commit point, so a record that cannot be written takes the binaries back
     // with it: new binaries beside a marker naming the old version is the install `upgrade` calls
@@ -1118,6 +1128,58 @@ mod tests {
 
     fn refusal(r: Result<Verdict>) -> String {
         format!("{:#}", r.expect_err("expected a refusal"))
+    }
+
+    /// `#2050`: this channel called the refusing guard alone, so a `/upgrade` — which asks for a
+    /// wait because a refusal inside its detached unit reaches nobody — failed at once on a held
+    /// session while the source channel waited. It now makes the same dispatch: no wait refuses
+    /// and names the session, a wait waits and gives up with the sentence that says the binary was
+    /// not replaced.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_channel_waits_or_refuses_like_the_source_channel() {
+        use std::os::unix::io::AsRawFd;
+        let f = Install::new("0.2.0", "0.2.0", "0.2.0");
+        let sessions = f.state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let lock = std::fs::File::create(sessions.join("busy-1.lock")).unwrap();
+        // SAFETY: `lock` owns a valid descriptor; this is the lock a real run takes.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let mut setup = f.setup();
+        setup.session_dirs = vec![sessions];
+        let marker = InstallMarker::load(&setup.marker).unwrap().unwrap();
+        let attempt = |opts: Opts| -> String {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let verdict = run(
+                &opts,
+                &setup,
+                &marker,
+                &SystemRunner,
+                &mut Term {
+                    out: &mut out,
+                    err: &mut err,
+                    style: Style::plain(),
+                    err_style: Style::plain(),
+                },
+            );
+            refusal(verdict)
+        };
+
+        let refused = attempt(UPGRADE);
+        assert!(
+            refused.contains("a run is in progress") && refused.contains("busy-1"),
+            "{refused}"
+        );
+        let waited = attempt(Opts {
+            wait_for_idle: 1,
+            ..UPGRADE
+        });
+        assert!(
+            waited.contains("gave up after 1s") && waited.contains("busy-1"),
+            "a `--wait-for-idle` run has to wait, not refuse: {waited}"
+        );
+        drop(lock);
     }
 
     /// `#412`: the check requires three binaries and the message named two, so a tarball missing

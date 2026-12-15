@@ -1412,7 +1412,14 @@ impl Agent {
     /// From the dial and the route's own profile — never from `[provider] reasoning_effort`, which
     /// stops being the answer the moment `/reasoning` runs.
     pub fn reasoning_report(&self) -> crate::reasoning::InForce {
-        crate::reasoning::report_for(&self.reasoning(), self.reasoning_control().as_ref())
+        // `#2103`: the route's address decides which off switch it sends, so the report is built
+        // with it rather than with `None`.
+        let base_url = self.report_route().map(|(cfg, _)| cfg.base_url);
+        crate::reasoning::report_for(
+            &self.reasoning(),
+            self.reasoning_control().as_ref(),
+            base_url.as_deref(),
+        )
     }
 
     /// The context budget the loop will use for the next request: `provider.context_budget_tokens`
@@ -2866,7 +2873,12 @@ impl Agent {
     /// provider will actually be built with (which a manifest may replace), and the model may have
     /// its own entry in it. A front end that resolved this itself would be a second guess.
     pub fn describe_effort(&self, level: Option<&str>) -> String {
-        crate::reasoning::sentence(self.reasoning_control().as_ref(), level)
+        let base_url = self.report_route().map(|(cfg, _)| cfg.base_url);
+        crate::reasoning::sentence(
+            self.reasoning_control().as_ref(),
+            level,
+            base_url.as_deref(),
+        )
     }
 
     /// The reasoning control the next request's route resolves to, as data: a front end that keeps

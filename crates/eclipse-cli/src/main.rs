@@ -5864,8 +5864,10 @@ async fn real_main() -> Result<()> {
             }
             let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
             // Markdown is for a person reading; `eclipse approve … | …` was getting ANSI escapes on
-            // stdout because this printer was built from stderr's style (#591).
-            let printer = EventPrinter::new(out)
+            // stdout because this printer was built from stderr's style (#591). The markdown
+            // decision is still stdout's, but the printer's own rows go to stderr, so their styling
+            // keys off stderr — the same split `run_prompt` makes (`#2070`).
+            let printer = EventPrinter::new(err_style)
                 .with_markdown(markdown_on(cfg.cli.markdown, out))
                 .with_tool_display(cfg.cli.tool_display);
             let sink = |e: AgentEvent| printer.handle(&e);

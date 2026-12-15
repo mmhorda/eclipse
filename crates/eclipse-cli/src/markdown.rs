@@ -4,9 +4,9 @@
 //! surfaces share the answer and `cargo test` can reach it. This file decides only what it looks
 //! like on a terminal: an SGR code per span kind, and the frame a fenced block is drawn in.
 //!
-//! It is the surface `eclipse run` and a piped `eclipse chat` use, so it paints one complete line
-//! at a time: a reply streams, and a partial line cannot be parsed (its trailing `**` may be the
-//! start of an emphasis or two literal asterisks).
+//! It is the surface `eclipse run` and the interactive `eclipse` — with `--plain` for the
+//! line REPL — use, so it paints one complete line at a time: a reply streams, and a partial line
+//! cannot be parsed (its trailing `**` may be the start of an emphasis or two literal asterisks).
 //!
 //! The renderer always emits ANSI. Callers decide whether to use it: the CLI only does so when
 //! stdout is a terminal, `NO_COLOR` is unset and `[cli] markdown` has not turned it off. Input must

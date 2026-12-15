@@ -341,8 +341,11 @@ pub fn path_with(dir: &Path) -> Option<OsString> {
 }
 
 /// The process for `script` (already resolved by [`resolve`]) with `args`: run from the scripts
-/// directory, with that directory first on `PATH` and in [`ENV_SCRIPTS_DIR`]. Stdio is left for
-/// the caller — the tool pipes it, `eclipse scripts run` inherits it.
+/// directory, with that directory *last* on `PATH` (so a real command of the same name wins,
+/// `#427`) and in [`ENV_SCRIPTS_DIR`]. Unlike [`apply_env`], which is what the tool and
+/// `execute_code` use, this one does not scrub the environment: it is the `eclipse scripts run`
+/// path, where the person runs a script from their own shell. Stdio is left for the caller — the
+/// tool pipes it, `eclipse scripts run` inherits it.
 pub fn command(dir: &Path, script: &Path, args: &[String]) -> std::process::Command {
     let mut cmd = std::process::Command::new(script);
     cmd.args(args).current_dir(dir).env(ENV_SCRIPTS_DIR, dir);

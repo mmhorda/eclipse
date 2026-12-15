@@ -25,7 +25,8 @@
 //!   that is a real cost, and the reason this mode is not the default.
 //!
 //! Both modes are the same argv with different mount flags, so the argument list is built in one
-//! place and can be asserted in a test without bubblewrap installed.
+//! place and can be asserted in a test without bubblewrap installed — the argv tests hand the
+//! sandbox a `bwrap` path with `Sandbox::with_bwrap` rather than looking for one on `PATH` (#2112).
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -177,6 +178,14 @@ impl Sandbox {
         sb.cgroup = (mode != ShellIsolate::Off)
             .then(|| CgroupProbe::Unavailable("no writable cgroup v2 hierarchy".into()));
         sb
+    }
+
+    /// Give this sandbox a `bwrap` path without looking for one, so a test asserting the argv runs
+    /// on a machine where bubblewrap is not installed (#2112).
+    #[cfg(test)]
+    pub fn with_bwrap(mut self, path: impl Into<PathBuf>) -> Self {
+        self.bwrap = Some(path.into());
+        self
     }
 
     /// A sandbox in `mode` with `bwrap` absent but cgroups v2 probed for real, so tests can prove
@@ -730,6 +739,13 @@ mod tests {
             .collect()
     }
 
+    /// The path the argv tests pretend `bwrap` was found at. It need not exist: only `plan`'s
+    /// string is under test, and `with_bwrap` is what keeps the assertion from depending on the
+    /// host's `PATH` (#2112).
+    fn fake_bwrap() -> PathBuf {
+        PathBuf::from("/usr/bin/bwrap")
+    }
+
     #[test]
     fn off_is_the_command_itself_and_nothing_else() {
         let sb = Sandbox::new(&cfg(ShellIsolate::Off), Path::new("/w"), None);
@@ -774,10 +790,8 @@ mod tests {
 
     #[test]
     fn process_mode_scopes_the_pid_namespace_and_leaves_the_filesystem_alone() {
-        let sb = Sandbox::new(&cfg(ShellIsolate::Process), Path::new("/w"), None);
-        if sb.bwrap.is_none() {
-            return;
-        }
+        let sb = Sandbox::new(&cfg(ShellIsolate::Process), Path::new("/w"), None)
+            .with_bwrap(fake_bwrap());
         let plan = sb
             .plan(
                 OsStr::new("sh"),
@@ -806,10 +820,8 @@ mod tests {
             &cfg(ShellIsolate::Fs),
             Path::new("/w"),
             Some(Path::new("/s")),
-        );
-        if sb.bwrap.is_none() {
-            return;
-        }
+        )
+        .with_bwrap(fake_bwrap());
         let plan = sb
             .plan(OsStr::new("sh"), &["-c".into()], Path::new("/w"))
             .unwrap();
@@ -837,10 +849,8 @@ mod tests {
         // bind that directory: without it the child is told a path that does not exist where it
         // runs, and `eclipse tool` inside a script has no bridge to call (#550).
         let extra = tempfile::tempdir().unwrap();
-        let sb = Sandbox::new(&cfg(ShellIsolate::Fs), Path::new("/w"), None);
-        if sb.bwrap.is_none() {
-            return;
-        }
+        let sb =
+            Sandbox::new(&cfg(ShellIsolate::Fs), Path::new("/w"), None).with_bwrap(fake_bwrap());
         let plan = sb
             .plan_with(
                 OsStr::new("sh"),
@@ -864,10 +874,7 @@ mod tests {
     fn fs_mode_can_drop_the_network() {
         let mut c = cfg(ShellIsolate::Fs);
         c.shell_isolate_network = false;
-        let sb = Sandbox::new(&c, Path::new("/w"), None);
-        if sb.bwrap.is_none() {
-            return;
-        }
+        let sb = Sandbox::new(&c, Path::new("/w"), None).with_bwrap(fake_bwrap());
         let plan = sb.plan(OsStr::new("sh"), &[], Path::new("/w")).unwrap();
         assert!(strings(&plan.args).contains(&"--unshare-net".to_string()));
     }
@@ -896,7 +903,8 @@ mod tests {
                 ssh.clone(),
                 PathBuf::from("~/.eclipse-never-exists"),
             ],
-        );
+        )
+        .with_bwrap(fake_bwrap());
         assert_eq!(
             sb.hide[2],
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -914,9 +922,6 @@ mod tests {
             "a file is not dropped for not being a directory (#552)"
         );
 
-        if sb.bwrap.is_none() {
-            return;
-        }
         let plan = sb.plan(OsStr::new("sh"), &[], &workspace).unwrap();
         let a = strings(&plan.args);
         let netrc_at = std::fs::canonicalize(&netrc).unwrap().display().to_string();

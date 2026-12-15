@@ -326,7 +326,24 @@ impl Live {
                 // `#604`: the file now says this level, so the dial has to as well. It kept the
                 // value it was loaded with, and every later report — `/reasoning` with no
                 // argument, `/reasoning default` — described a file that no longer said that.
-                self.dial.set_configured(Some(&level));
+                //
+                // `#2072`: but "the file" is the merged view. An explicit `--config` base is where
+                // the write lands, and the profile's overlay still wins over it — so the level just
+                // written is not always the level in force, and recording it made `/reasoning`
+                // describe a file that was not in charge. Ask the loader, under the profile and
+                // environment the next start uses, and record its answer.
+                let effective = match eclipse_core::config::Config::load_with_profile(
+                    self.config.as_deref(),
+                    self.profile.as_deref(),
+                    self.env,
+                ) {
+                    Ok(cfg) => cfg.provider.reasoning_effort,
+                    // The write itself was proved by `set_one_in`, which refuses a config that will
+                    // not load; a reload that fails here says nothing about this key, and the level
+                    // just written is the better of the two facts.
+                    Err(_) => Some(level.clone()),
+                };
+                self.dial.set_configured(effective.as_deref());
                 self.dial.set_session(Some(level.clone()));
                 Ok(format!(
                     "effort: {level} — in force here\n  {said}\n  {}",
@@ -470,6 +487,51 @@ mod tests {
             dial.configured().as_deref(),
             Some("high"),
             "and the dial learned what that file says"
+        );
+    }
+
+    /// `#2072`: an explicit `--config` base is where the write lands, but the profile's overlay
+    /// still wins the merge. Recording the level that was *written* made `/reasoning` and
+    /// `/reasoning default` describe a file that was not in charge; the dial now takes the level
+    /// the loader answers, which is the one the next start reads.
+    #[test]
+    fn a_global_write_the_profile_overlay_shadows_reports_the_overlays_level() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let overlay = home.join(".eclipse/profiles/work/config.toml");
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        std::fs::write(&overlay, "[provider]\nreasoning_effort = \"low\"\n").unwrap();
+        // The base the session was started with — deliberately *not* the shared file the overlay
+        // sits on, which is the whole point: `--config` names the target, the overlay still wins.
+        let base = scratch.path().join("explicit.toml");
+        std::fs::write(&base, eclipse_core::config::starter_config().unwrap()).unwrap();
+
+        let env: eclipse_core::config::EnvFn<'static> = Box::leak(Box::new(move |k: &str| {
+            (k == "HOME").then(|| home.display().to_string())
+        }));
+        let dial = std::sync::Arc::new(Dial::new(Some("low".into())));
+        let mut live = Live::new(
+            dial.clone(),
+            Some(base.clone()),
+            Some("work".to_string()),
+            Mode::Folded,
+        );
+        live.env = env;
+
+        live.apply("--global high", &|l| l.unwrap_or("-").to_string(), &|| {
+            unreachable!("a global change reads no report")
+        })
+        .expect("the base file is written");
+
+        let written = std::fs::read_to_string(&base).unwrap();
+        assert!(
+            written.contains("reasoning_effort = \"high\""),
+            "the write still lands in the file `--config` named: {written}"
+        );
+        assert_eq!(
+            dial.configured().as_deref(),
+            Some("low"),
+            "the overlay wins, so that is the level the dial has to report"
         );
     }
 

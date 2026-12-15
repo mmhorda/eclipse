@@ -1204,6 +1204,9 @@ impl App {
         Some(eclipse_core::reasoning::report_for(
             &live.dial,
             self.reasoning_control.as_ref(),
+            // `#2103`: the status line's endpoint is this screen's copy of the route's address,
+            // and it is what decides whether the off switch is `think` or `reasoning_effort`.
+            Some(self.status.endpoint.as_str()),
         ))
     }
 

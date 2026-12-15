@@ -376,7 +376,13 @@ impl Policy {
     }
 
     /// A sentence for a report: what this ask becomes on this backend.
-    pub fn describe(&self, requested: Option<&str>) -> String {
+    ///
+    /// The address is not in the policy, and it decides one thing the sentence has to get right:
+    /// a local Ollama honours `{"think": false}` where the cloud takes `reasoning_effort: "none"`
+    /// (#2103). Without it the report describes the cloud's field for a route that sends the
+    /// native flag instead, so a caller that knows the route's `base_url` passes it here — and
+    /// [`describe`](Self::describe) is the answer for one that does not.
+    pub fn describe_at(&self, requested: Option<&str>, base_url: Option<&str>) -> String {
         if !self.has_dial() {
             return "no reasoning control on this backend".to_string();
         }
@@ -387,7 +393,7 @@ impl Policy {
         let Some(asked) = asked else {
             return "not sent: nothing asked and this backend declares no default".to_string();
         };
-        match self.resolve(Some(&asked)) {
+        match self.resolve_at(Some(&asked), base_url) {
             Wire::Set(serde_json::Value::String(clamped)) if clamped == asked => {
                 format!("sends {clamped}")
             }
@@ -421,6 +427,11 @@ impl Policy {
             }
             Wire::Omit(Omitted::NoPolicy) => "no reasoning control on this backend".to_string(),
         }
+    }
+
+    /// [`describe_at`](Self::describe_at) for a caller that does not know the route's address.
+    pub fn describe(&self, requested: Option<&str>) -> String {
+        self.describe_at(requested, None)
     }
 
     /// The switch this endpoint honours, as the wire shape to send.
@@ -484,18 +495,15 @@ pub fn looks_like_ollama(base_url: &str) -> bool {
     if labels.len() == 1 {
         return true;
     }
+    // `home.arpa` is the reserved tree for a home network, so anything under `.arpa` is somebody's
+    // own (#2104). The test is on the whole host: a label from `split('.')` never contains a dot,
+    // so `label.ends_with(".arpa")` could not fire — and `home.arpa` cannot be one label either.
+    if host.ends_with(".arpa") {
+        return true;
+    }
     // Anything under a private label is on somebody's own network.
-    const PRIVATE: [&str; 6] = [
-        "local",
-        "lan",
-        "internal",
-        "home",
-        "home.arpa",
-        "localdomain",
-    ];
-    labels
-        .iter()
-        .any(|label| PRIVATE.contains(label) || label.ends_with(".arpa"))
+    const PRIVATE: [&str; 5] = ["local", "lan", "internal", "home", "localdomain"];
+    labels.iter().any(|label| PRIVATE.contains(label))
 }
 
 /// Whether this ask is the off switch — by name, or by a declared `map` that points at it.
@@ -875,12 +883,17 @@ impl Dial {
 ///
 /// `control` is what the next request's route resolves to ([`crate::provider::Reasoning`]), and it
 /// supplies both halves the dial cannot answer alone — the declared default (`#276`) and the
-/// backend's own sentence for what a level becomes. `Agent::reasoning_report()`, the full-screen
-/// read-out and `/reasoning` all call this, so a surface cannot describe the dial differently from
-/// the command that moved it.
-pub fn report_for(dial: &Dial, control: Option<&crate::provider::Reasoning>) -> InForce {
+/// backend's own sentence for what a level becomes. `base_url` is that route's address, which the
+/// sentence needs because it decides the off switch (`#2103`). `Agent::reasoning_report()`, the
+/// full-screen read-out and `/reasoning` all call this, so a surface cannot describe the dial
+/// differently from the command that moved it.
+pub fn report_for(
+    dial: &Dial,
+    control: Option<&crate::provider::Reasoning>,
+    base_url: Option<&str>,
+) -> InForce {
     let mut report = dial.in_force_report(control.and_then(|c| c.declared_default()));
-    report.resolved = sentence(control, dial.effort().as_deref());
+    report.resolved = sentence(control, dial.effort().as_deref(), base_url);
     report
 }
 
@@ -892,12 +905,17 @@ pub type Shared = std::sync::Arc<Dial>;
 /// is reported.
 ///
 /// `None` means this agent could not resolve a profile at all — not "no reasoning control", which
-/// is [`crate::provider::Reasoning::Off`].
-pub fn sentence(control: Option<&crate::provider::Reasoning>, level: Option<&str>) -> String {
+/// is [`crate::provider::Reasoning::Off`]. `base_url` is the route's address, which `Policy` cannot
+/// carry and which decides the off switch (`#2103`).
+pub fn sentence(
+    control: Option<&crate::provider::Reasoning>,
+    level: Option<&str>,
+    base_url: Option<&str>,
+) -> String {
     use crate::provider::Reasoning;
     match control {
         None => "unknown: this agent has no provider configuration to describe".to_string(),
-        Some(Reasoning::Policy(policy)) => policy.describe(level),
+        Some(Reasoning::Policy(policy)) => policy.describe_at(level, base_url),
         Some(Reasoning::Off) => "no reasoning control on this model".to_string(),
         // `#2003`: this mirrors what `provider.rs` puts on the wire for an undeclared backend — a
         // rung goes out verbatim, and `omit`, `off` and any word outside the ladder send nothing.
@@ -1070,17 +1088,40 @@ mod tests {
         use crate::provider::Reasoning;
         let undeclared = Reasoning::Undeclared;
         assert_eq!(
-            sentence(Some(&undeclared), Some("high")),
+            sentence(Some(&undeclared), Some("high"), None),
             "sent as-is (this backend declares no reasoning control)"
         );
         for dropped in ["omit", "off", "warp"] {
-            let said = sentence(Some(&undeclared), Some(dropped));
+            let said = sentence(Some(&undeclared), Some(dropped), None);
             assert!(
                 said.starts_with("not sent"),
                 "{dropped} is not on the wire, so it cannot be described as sent: {said}"
             );
         }
-        assert!(sentence(Some(&undeclared), None).starts_with("not sent"));
+        assert!(sentence(Some(&undeclared), None, None).starts_with("not sent"));
+    }
+
+    /// `#2103`: the address decides which off switch a policy sends, so the sentence has to be
+    /// built with it. The same policy and the same ask report the cloud's `reasoning_effort: none`
+    /// for a public endpoint and Ollama's native `think` flag for a local one.
+    #[test]
+    fn the_report_names_the_ollama_switch_only_when_the_route_is_ollama() {
+        use crate::provider::Reasoning;
+        let control = Reasoning::Policy(Policy::ollama_cloud());
+        let local = "http://127.0.0.1:11434/v1";
+        let cloud = "https://ollama.com/v1";
+        assert_eq!(
+            sentence(Some(&control), Some("none"), Some(local)),
+            "none → sends think",
+            "a local server is sent the native flag, and the report has to name the field it sends"
+        );
+        assert_eq!(
+            sentence(Some(&control), Some("none"), Some(cloud)),
+            "sends none",
+            "the cloud takes the level itself in reasoning_effort"
+        );
+        // Without an address the policy cannot know, and describes its own declared field.
+        assert_eq!(sentence(Some(&control), Some("none"), None), "sends none");
     }
 
     /// The read-out's wording, from the dial itself: what is in force, whether that is a session

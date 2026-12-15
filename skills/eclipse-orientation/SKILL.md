@@ -18,7 +18,8 @@ The prefix (`~/.eclipse` unless `--prefix` said otherwise):
   them as `${NAME}`, so a key that looks empty may be set there
 - `memory/MEMORY.md` — durable facts about the user and the setup
 - `skills/` — saved procedures, this file among them
-- `scripts/` — saved programs; first on `PATH` inside `shell`, and named in `ECLIPSE_SCRIPTS_DIR`
+- `scripts/` — saved programs; last on `PATH` inside `shell` (a real command of the same name
+  wins), and named in `ECLIPSE_SCRIPTS_DIR`
 - `plugins/`, `profiles/` — wire manifests, and per-profile config overlays
 - `state/sessions/sessions.db` — every session, in SQLite; `<session-id>.lock` sits beside it
 - `state/install.json` — which build is installed, from which commit, on which channel

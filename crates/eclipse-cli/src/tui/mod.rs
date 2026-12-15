@@ -2996,6 +2996,9 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // default because it is read on a different screen.
         "/reasoning" => {
             let control = app.reasoning_control.clone();
+            // `#2103`: the address decides which off switch the dial sends, so the sentences this
+            // arm prints are built with it.
+            let endpoint = app.status.endpoint.clone();
             let dial = app.reasoning.as_ref().map(|live| live.dial.clone());
             let said = match (&dial, app.reasoning.as_mut()) {
                 (Some(dial), Some(live)) => {
@@ -3003,11 +3006,21 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     // moves (`#276`): the route's declared default included, so `/reasoning` on a
                     // fresh install answers `medium` and not `not sent`.
                     let report = |dial: &std::sync::Arc<eclipse_core::reasoning::Dial>| {
-                        eclipse_core::reasoning::report_for(dial, control.as_ref())
+                        eclipse_core::reasoning::report_for(
+                            dial,
+                            control.as_ref(),
+                            Some(endpoint.as_str()),
+                        )
                     };
                     live.apply(
                         arg,
-                        &|level| eclipse_core::reasoning::sentence(control.as_ref(), level),
+                        &|level| {
+                            eclipse_core::reasoning::sentence(
+                                control.as_ref(),
+                                level,
+                                Some(endpoint.as_str()),
+                            )
+                        },
                         &|| report(dial),
                     )
                 }

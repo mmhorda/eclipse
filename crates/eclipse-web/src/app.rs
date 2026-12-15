@@ -4036,9 +4036,12 @@ fn reasoning_json(agent: &Agent) -> serde_json::Value {
     let (levels, described, note): (Vec<String>, serde_json::Value, String) = match &control {
         Some(Reasoning::Policy(policy)) => {
             let levels = policy.vocabulary();
+            // `#2103`: through the agent, which knows the route's address — the off switch is
+            // `{"think": false}` on a local Ollama and `reasoning_effort: "none"` on the cloud, and
+            // a row that named the wrong one would be a promise the request does not keep.
             let said: serde_json::Map<String, serde_json::Value> = levels
                 .iter()
-                .map(|level| (level.clone(), json!(policy.describe(Some(level)))))
+                .map(|level| (level.clone(), json!(agent.describe_effort(Some(level)))))
                 .collect();
             (levels, serde_json::Value::Object(said), String::new())
         }
