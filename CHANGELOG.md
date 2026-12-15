@@ -6,6 +6,97 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.0] — 2026-12-15
+
+The whole-tree audit that followed 0.36.0 filed 133 findings, and every one of them is repaired
+here — the security surface first, then the config family, the runtime and session loop, the
+gateway and dashboard, the tools, the verification gate and the shipped prose that described them.
+No config key moves: the config shape does not move, and this build ships **32**.
+
+### Security: credentials, the risk walk, tool images and memory (`#1913`–`#1917`)
+
+ComfyUI's error sentences print the route address with credentials removed (`#1913`); `env
+VAR=value` before a wrapper no longer ends the wrapper walk, and bundled or post-operand flags no
+longer escape the risk tables (`#1914`, `#1915`); a tool-returned picture goes through the sight
+plan so an image the model cannot see never reaches the store (`#1916`); the memory taint check
+reads `old_string`/`new_string` (`#1917`).
+
+### Config, redaction and the other critical findings (`#1918`–`#1945`)
+
+An empty `Option<PathBuf>` setting is unset, not `~/.eclipse` (`#1926`); config debug printouts
+scrub tokens and URL credentials (`#1927`); an empty overlay array clears base named entries
+(`#1928`); the musical `key` prints while `authorization` headers are redacted (`#1929`); route
+sub-tables stay inside their block (`#1930`); `tool_images` survives read-back (`#1931`); a newer
+`config_version` is refused (`#1932`); an overlay write works before a base file exists (`#1918`);
+every `UNLIMITED` synonym stores as `unlimited` (`#1989`). Redaction sees `%XX` name edges and a
+folded gap after `Bearer` (`#1940`, `#1941`); mid-word escapes hide no program and a wrapper before
+`chroot` hides no command (`#1942`, `#1943`); a non-SSE reply body is capped and a send retry loop is
+not doubled (`#1938`, `#1939`); the window probe asks the route that will answer (`#1944`); resumed
+dispatch and the compaction judge race cancel (`#1945`); `is_lost` reads an outage as not gone
+(`#1924`); a corrupt `maintenance.pending` clears itself (`#1937`); an overlay `[]` loads as unset
+(`#1962`); `parse_text` runs the loader's validation (`#2040`).
+
+### Runtime, streams, session locks and the resume path (`#1946`–`#1965`)
+
+A write replayed on resume reaches the run's ledger and language-server attachment (`#1946`);
+approver wrappers forward a standing allowance (`#1947`); the `flock` helper is `unix`-only
+(`#1948`); empty `data:` lines count at the stream ceiling (`#1949`); an over-rail request is
+planned again against its real cost (`#2004`); native-image and describe fallbacks get separate
+retries (`#2005`); the poll warning is keyed per write epoch (`#2006`); the cancel-reach test
+isolates `HOME` (`#1958`); CI reads contents only (`#1965`).
+
+### CLI, TUI, web app and the gateway (`#1966`–`#1989`)
+
+Cron, verify, bang and release texts match the commands the build has (`#1966`, `#1976`, `#2037`,
+`#2038`); the failure summary counts jobs (`#1967`); stderr diagnostics use stderr (`#1968`,
+`#1969`); the TUI clears a timed-out card and notes a late key (`#1921`), moves store reads off the
+worker (`#1971`) and keeps picker/readout/header cells inside the pane (`#1972`–`#1975`). The
+dashboard proves an MCP edit before saving and reloads after (`#1961`), clears role lists under an
+overlay with `[]` (`#1962`), answers with the newest live hub (`#1963`), refuses `.git` paths
+(`#1964`, `#2035`), moves disk work off the async worker (`#2032`), counts link/path budgets
+(`#2033`) and takes the chat slot before storing files (`#2034`). The Telegram gateway redacts the
+bot token in download errors (`#1959`), orders one chat's turns through a FIFO (`#1960`), waits for
+turns at shutdown (`#2028`), keeps a refused `Back` card's slot (`#2029`), marks a turn failed when
+its answer did not send (`#2030`), clips an empty-block call header (`#2031`), prunes sessions
+without a provider (`#2026`) and probes the live config every tick (`#2027`). Audio and attachment
+bounds are fixed (`#1984`–`#1986`), checkpoint temp sweeps run (`#1987`), compaction keeps the
+judgement (`#1925`), hanging and silently-passing tests are fixed (`#1977`–`#1983`), the global
+`AGENTS.md` is editable (`#1933`), cron block matching reads the assigned name (`#1934`), a
+formatter that deletes or empties a file fails (`#1935`), a deleted file drops its baseline
+(`#1936`), compact overflow keeps the surviving pair (`#1988`), a FIFO row is refused (`#1990`), a
+started `Once` job has no next due (`#1991`) and leading `..` normalises (`#1992`).
+
+### Tools, verification and worktrees (`#1990`–`#2021`, `#2041`)
+
+Browser failures print the redacted address (`#1950`), the navigate schema names only accepted
+schemes (`#2012`) and the web-research skill says when the browser tools exist (`#2042`);
+generation refuses a newline path before a render (`#1952`), lands files under the edit lock
+(`#1953`), validates all video frames before upload (`#2016`) and keeps the alias in a skill
+patch's approval card (`#1955`); skill patches re-indent to the file (`#1954`) and the size limit
+is checked before write (`#2018`); `explain()` names `provider.max_tokens` (`#2000`), an oversized
+tool-call fragment is not delivered (`#2001`), the header-wait timeout obeys `retry_after_send`
+(`#2002`), reasoning `effort` omits an absent field (`#2003`), truncation keeps its marker inside
+the cap (`#2009`), paged reads measure long lines without buffering (`#2010`), fetch copies bounded
+chunks (`#2011`) and plan/cron/skill outputs are capped (`#2014`). The edit card names its
+arguments (`#1951`), a wrong `language` type is refused (`#2015`), plan merges are locked per
+session (`#2017`) and `docs`/`skill_search` are composable (`#2013`). `verify` carries a failing
+syntax check past cleanup (`#1956`), a mid-run recipe rewrite costs a retry (`#1957`), a held
+recipe deleted with nothing to spend reads as a deletion (`#2019`) and docs describe `serve`
+truthfully (`#2043`).
+
+### Tests and shipped prose (`#2022`–`#2045`)
+
+Tests state their skips, drop over-constrained claims, measure from the real event and pass a real
+`Arc` (`#2022`–`#2025`); the doctor warns once (`#1993`); flares refuse a zero cap and an
+unconfigured worker (`#1994`, `#1995`); a dead language server answers at once (`#1996`); markdown
+parses titled links and shares span tables (`#1997`); paste chips do not expand twice (`#1998`);
+present says `done` (`#1999`); setup-record writes are locked (`#2007`); an unreadable skill file
+is an error (`#2008`); worktrees pre-flight a non-directory and kill the process group at the
+deadline (`#2020`, `#2021`); the orientation skill stops claiming the filesystem is hidden
+(`#2036`); attachment docs match the store (`#2039`); hook docs state the chain order (`#2041`);
+`docs/TECHNICAL.md` names 0.36.0 and every module (`#2044`); and the recent-releases table starts at
+this release (`#2045`).
+
 ## [0.36.0] — 2026-12-14
 
 Two reference modes on the lanes 0.35.17 built — `generate_image` edits a picture instead of drawing
