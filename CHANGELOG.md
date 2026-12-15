@@ -94,7 +94,7 @@ present says `done` (`#1999`); setup-record writes are locked (`#2007`); an unre
 is an error (`#2008`); worktrees pre-flight a non-directory and kill the process group at the
 deadline (`#2020`, `#2021`); the orientation skill stops claiming the filesystem is hidden
 (`#2036`); attachment docs match the store (`#2039`); hook docs state the chain order (`#2041`);
-`docs/TECHNICAL.md` names 0.36.0 and every module (`#2044`); and the recent-releases table starts at
+`docs/TECHNICAL.md` names 0.37.0 and every module (`#2044`); and the recent-releases table starts at
 this release (`#2045`).
 
 ## [0.36.0] — 2026-12-14

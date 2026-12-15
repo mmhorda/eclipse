@@ -119,6 +119,20 @@ pub fn credentials(cfg: &Config) -> Result<eclipse_core::auth::Credentials> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Ask the endpoint what the model can hold, on a task of its own (`#2152`).
+///
+/// Best effort, bounded, and detached: startup has nothing to do with the answer, and a provider
+/// that is down or merely slow must not hold the listener shut. The window is read per frame and
+/// per request, so an answer that arrives a second later is picked up by whatever draws next; an
+/// answer that never arrives leaves it unknown, which is what a window nobody stated is.
+fn probe_window_in_background(agent: Arc<Agent>, cfg: Config) {
+    tokio::spawn(async move {
+        agent
+            .probe_advertised_window(&cfg, std::time::Duration::from_secs(2))
+            .await;
+    });
+}
+
 /// Load the config, build the agent and the store, and decide the address. Shared by the
 /// dashboard and the gateway so the two can never disagree about what a profile means.
 pub async fn prepare(opts: &Options) -> Result<Prepared> {
@@ -160,9 +174,14 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
             // to take, and a long conversation in the browser would never be compacted while the
             // same conversation in the terminal would be. Capped at 2 s and best effort, so a
             // server that is down costs startup one timeout and nothing else.
-            a.probe_advertised_window(&cfg, std::time::Duration::from_secs(2))
-                .await;
-            (Some(Arc::new(a)), None)
+            //
+            // `#2152`: it runs on its own task. Awaited here it stood between `prepare` and
+            // `serve`'s `bind`, so a dead or merely slow endpoint kept `/healthz` — the one route
+            // that exists to say "I am up" — from answering for two seconds. Nothing the window
+            // feeds is needed to serve: the store, the agent and the router are all built.
+            let a = Arc::new(a);
+            probe_window_in_background(Arc::clone(&a), cfg.clone());
+            (Some(a), None)
         }
         Err(e) => {
             eprintln!("warning: {e}; chat is disabled until the config is fixed");
@@ -358,5 +377,42 @@ mod tests {
             "0123456789abcdef0123456789abcdef",
             "32 characters is the floor, and the padding is trimmed before it is measured"
         );
+    }
+
+    /// `#2152`: the advertised-window probe is the one thing startup needs a network for, and it
+    /// used to be awaited before `serve` bound the listener — so a provider that was down kept
+    /// `/healthz` from answering for the whole 2 s timeout.
+    #[tokio::test]
+    async fn a_dead_endpoint_does_not_hold_startup_before_the_listener() {
+        // A listener that accepts and never answers: a provider that is down, as the probe sees it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.provider.base_url = format!("http://{addr}/v1");
+        cfg.provider.model = "stub".into();
+        let provider = eclipse_core::provider::OpenAiProvider::new(&cfg.provider).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::new(
+            Arc::new(provider),
+            Arc::new(eclipse_core::tools::ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        ));
+
+        let started = std::time::Instant::now();
+        probe_window_in_background(Arc::clone(&agent), cfg);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1_000),
+            "the probe was awaited, so the listener waited the endpoint's whole timeout: {:?}",
+            started.elapsed()
+        );
+        hold.abort();
     }
 }

@@ -47,7 +47,8 @@ pub struct SseParser {
     data_bytes: usize,
     /// The line being skipped right now because it went over [`MAX_STREAM_BYTES`].
     skipping: bool,
-    /// The event being discarded right now because it went over [`MAX_STREAM_BYTES`].
+    /// The event being discarded right now: it went over [`MAX_STREAM_BYTES`], or one of its
+    /// lines did (`#2117`).
     ///
     /// `#1541`: the ceiling above bounds one *line*, and a server that never sends a blank line is
     /// free to keep `data:` lines coming — each under the ceiling, all of them accumulating in
@@ -80,7 +81,7 @@ impl SseParser {
                 if self.buf.len() + rest.len() > MAX_STREAM_BYTES {
                     self.buf = Vec::new();
                     self.skipping = true;
-                    self.refused = true;
+                    self.refuse_line();
                 } else {
                     self.buf.extend_from_slice(rest);
                 }
@@ -90,7 +91,7 @@ impl SseParser {
             let (bytes, tail) = rest.split_at(nl);
             rest = &tail[1..];
             if line.len() + bytes.len() > MAX_STREAM_BYTES {
-                self.refused = true;
+                self.refuse_line();
                 continue;
             }
             line.extend_from_slice(bytes);
@@ -102,6 +103,22 @@ impl SseParser {
     /// the reply the server sent, so a caller must refuse it rather than report a short one.
     pub fn truncated(&self) -> bool {
         self.refused
+    }
+
+    /// Refuse a line that went over [`MAX_STREAM_BYTES`], and with it the event it was part of.
+    ///
+    /// `#2117`: the ceiling above was applied to the line alone, so a refused line in the middle
+    /// of an event left the `data:` lines already read in place — and the blank line that followed
+    /// handed that truncated event to the accumulator, which passed its deltas on before any
+    /// caller could read [`Self::truncated`]. Clearing `data` and marking the drop is what makes
+    /// the promise above true: a half-read event is never handed over.
+    fn refuse_line(&mut self) {
+        self.refused = true;
+        if !self.data.is_empty() {
+            self.data.clear();
+            self.data_bytes = 0;
+            self.dropping = true;
+        }
     }
 
     /// How many bytes of an unfinished line the parser is holding — never more than
@@ -200,6 +217,13 @@ pub struct StreamAccumulator {
     reasoning: String,
     finish_reason: Option<String>,
     calls: BTreeMap<u64, PartialCall>,
+    /// Where the server's own tool-call `index` last landed.
+    ///
+    /// `#2116`: a server that reuses one wire index for a second call relocates that call to a
+    /// free slot, and the fragments after it carry no `id` at all — so the wire index is the only
+    /// thing that ties them to the relocated call. Without this map they followed the index to
+    /// the *first* call and were appended to its arguments.
+    wire: BTreeMap<u64, u64>,
     finished: bool,
     /// Whatever the stream said about cost: a trailing `usage` chunk (OpenAI) and/or
     /// `timings` (llama.cpp). Kept as a body so [`crate::usage::TurnUsage`] parses it the
@@ -285,7 +309,7 @@ impl StreamAccumulator {
         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
         // Some servers omit `index`; a fresh id then starts a new call and anything
         // else continues the latest one.
-        let mut index = match call.get("index").and_then(Value::as_u64) {
+        let wire = match call.get("index").and_then(Value::as_u64) {
             Some(i) => i,
             None => match self.calls.keys().next_back() {
                 Some(last) if id.is_empty() => *last,
@@ -295,12 +319,33 @@ impl StreamAccumulator {
         };
         // A reused index carrying a different id is a different call, not a fragment of the
         // call already at that index: merging them would concatenate two JSON argument
-        // strings into one unparseable argument set (#770).
+        // strings into one unparseable argument set (#770). Where the call was relocated to is
+        // remembered, so the `id`-less fragments that follow it land on the same call (`#2116`).
+        let mut index = self.wire.get(&wire).copied().unwrap_or(wire);
         if !id.is_empty() {
-            if let Some(entry) = self.calls.get(&index) {
-                if !entry.id.is_empty() && entry.id != id {
-                    index = (0u64..).find(|i| !self.calls.contains_key(i)).unwrap_or(0);
-                }
+            let elsewhere = self
+                .calls
+                .get(&index)
+                .is_some_and(|entry| !entry.id.is_empty() && entry.id != id);
+            if elsewhere {
+                // An id this stream has already seen keeps its own call, wherever it was put;
+                // only a genuinely new one takes a free slot and becomes what the wire index
+                // means from here on.
+                let known = self
+                    .calls
+                    .iter()
+                    .find(|(_, entry)| entry.id == id)
+                    .map(|(slot, _)| *slot);
+                index = match known {
+                    Some(slot) => slot,
+                    None => {
+                        let free = (0u64..)
+                            .find(|i| !self.calls.contains_key(i))
+                            .expect("a free u64 slot always exists");
+                        self.wire.insert(wire, free);
+                        free
+                    }
+                };
             }
         }
         let entry = self.calls.entry(index).or_default();
@@ -521,6 +566,62 @@ mod tests {
         assert_eq!(m.tool_calls[1].id, "c2");
         assert_eq!(m.tool_calls[0].function.arguments, r#"{"a":"#);
         assert_eq!(m.tool_calls[1].function.arguments, r#"{"b":"#);
+    }
+
+    /// `#2116`: relocating a reused index left the fragments *after* it with nothing to follow —
+    /// they carry no `id`, so they were appended to the first call, corrupting its JSON and
+    /// leaving the second one short.
+    #[test]
+    fn an_id_less_fragment_after_a_relocated_index_follows_its_own_call() {
+        let (msg, deltas) = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"x","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"y","arguments":"{\"b\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let m = msg.unwrap();
+        assert_eq!(m.tool_calls.len(), 2, "two calls, not one merged: {m:?}");
+        assert_eq!(m.tool_calls[0].id, "c1");
+        assert_eq!(m.tool_calls[0].function.arguments, r#"{"a":"#);
+        assert_eq!(m.tool_calls[1].id, "c2");
+        assert_eq!(m.tool_calls[1].function.arguments, r#"{"b":1}"#);
+        let reported: Vec<u64> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCallArgs { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [0, 1, 1],
+            "the last fragment went to the call the wire index was relocated to"
+        );
+    }
+
+    /// `#2117`: a line refused at the ceiling in the middle of an event left the `data:` lines
+    /// already read in place, so the blank line that followed handed a truncated event to the
+    /// accumulator — whose delta reached the reader before any caller could see `truncated()`.
+    #[test]
+    fn a_refused_line_drops_the_event_it_was_part_of() {
+        let mut p = SseParser::default();
+        assert!(
+            p.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n")
+                .is_empty(),
+            "no blank line yet"
+        );
+        assert!(p.push(&vec![b'x'; MAX_STREAM_BYTES + 4]).is_empty());
+        assert!(p.truncated(), "the over-long line is refused");
+        assert_eq!(
+            p.push(b"\n\n"),
+            Vec::<String>::new(),
+            "the half-read event was handed to the accumulator"
+        );
+        assert_eq!(
+            p.push(b"data: after\n\n"),
+            ["after"],
+            "and the stream resynchronises on the boundary"
+        );
     }
 
     /// `#1423`: a `base_url` — a local llama.cpp, or a hostile endpoint — is free to send bytes

@@ -374,9 +374,15 @@ async fn land(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
-    tokio::fs::create_dir_all(&parent).await.map_err(|e| {
-        ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
-    })?;
+    // `#2120`: `create_dir_all` used to run before the parent was canonicalized, so a directory
+    // swapped for a link during the render had the new subdirectories created on the far side and
+    // the check only reported the escape afterwards. The deepest existing ancestor is proved
+    // inside the workspace first; the parent is still re-resolved below, for the write itself.
+    crate::tools::create_dir_all_confined(&parent, root)
+        .await
+        .map_err(|e| {
+            ToolError::Failed(format!("cannot create the directory for `{display}`: {e}"))
+        })?;
     let resolved_parent = tokio::fs::canonicalize(&parent).await.map_err(|e| {
         ToolError::Failed(format!("cannot resolve the directory for `{display}`: {e}"))
     })?;
@@ -707,6 +713,27 @@ impl Tool for GenerateVideoTool {
         // conditions identity rather than motion, and the template it names carries the reference
         // tokens through every sampling step.
         let ref_picture = read_picture(&self.renderer, &self.roots, &args, "ref_image").await?;
+        // `#2123`: "readable" is not "a picture". `read_picture` settles the path, the read roots
+        // and the size, and `generate_image` then reads a canvas out of the bytes — but nothing
+        // checked a *frame*, so an `image` naming `.env` or a text file was posted to
+        // `/upload/image` and stayed there (`comfy.rs` has no input-deletion endpoint). The wire's
+        // own sniffer decides, and it covers PNG, JPEG, WebP and GIF, so every format the graph's
+        // `LoadImage` can take still goes.
+        for (key, frame) in [
+            ("image", first.as_ref()),
+            ("last_image", last.as_ref()),
+            ("ref_image", ref_picture.as_ref()),
+        ] {
+            let Some((path, bytes)) = frame else { continue };
+            if crate::attachments::kind("", bytes).is_ok() {
+                continue;
+            }
+            return Err(ToolError::Failed(format!(
+                "`{key}` at `{}` is not a PNG, JPEG, WebP or GIF picture: the frames are \
+                 uploaded to the renderer and kept there, so nothing that is not a picture is sent",
+                path.display()
+            )));
+        }
         let first_frame = self.upload(first, "image").await?;
         let last_frame = self.upload(last, "last_image").await?;
         let reference = self.upload(ref_picture, "ref_image").await?;
@@ -1982,6 +2009,54 @@ mod tests {
         assert!(
             !err.contains("uploading"),
             "nothing may be posted before every frame is readable: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2123`: a frame is uploaded to the renderer and kept there, so the bytes have to be a
+    /// picture — readable and under `max_bytes` is not the same thing. The route points at a dead
+    /// port, so a call that reached the upload would answer with a connection failure instead of
+    /// this refusal.
+    #[tokio::test]
+    async fn a_video_frame_whose_bytes_are_not_a_picture_is_refused_before_any_upload() {
+        let cfg = config_with("comfy");
+        let dir = scratch("video-not-a-picture");
+        std::fs::write(dir.join("env.png"), b"TOKEN=sekrit\n").unwrap();
+
+        let mut video = cfg.generation.video.clone();
+        video.enabled = true;
+        let renderer = std::sync::Arc::new(
+            Renderer::new(
+                crate::comfy::GenerationRoute {
+                    route_name: "comfy".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    api_key: None,
+                    timeout: std::time::Duration::from_secs(2),
+                },
+                cfg.generation.image.clone(),
+                video,
+                cfg.generation.music.clone(),
+                dir.join("no-templates"),
+                None,
+                4096,
+            )
+            .expect("the probe renderer builds"),
+        );
+        let roots = ReadRoots::new(&dir, Vec::new());
+        let tool = GenerateVideoTool::new(renderer, dir.clone(), roots);
+
+        let err = tool
+            .call(json!({"prompt": "a gull", "image": "env.png"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`image`") && err.contains("not a PNG, JPEG, WebP or GIF picture"),
+            "the refusal names the frame and what it is not: {err}"
+        );
+        assert!(
+            !err.contains("connect"),
+            "nothing was uploaded, so no connection was attempted: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -416,8 +416,32 @@ pub fn sanitize(s: &str, keep_layout: bool) -> String {
 pub const FULL_ARGS_CHARS: usize = 2000;
 
 pub fn clip(s: &str, max: usize) -> String {
-    let one_line = sanitize(&s.split_whitespace().collect::<Vec<_>>().join(" "), false);
-    if one_line.chars().count() <= max {
+    // `#2082`: stop at the clip. `s` can be a whole file — a `write_file` under `tool_display =
+    // "full"` carries one — and this flattened and sanitised every byte of it only to throw all but
+    // `max` characters away. `max + 1` is enough to know the answer is cut.
+    let mut room = max.saturating_add(1);
+    let mut joined = String::new();
+    let mut truncated = false;
+    'words: for word in s.split_whitespace() {
+        if !joined.is_empty() {
+            if room == 0 {
+                truncated = true;
+                break;
+            }
+            joined.push(' ');
+            room -= 1;
+        }
+        for ch in word.chars() {
+            if room == 0 {
+                truncated = true;
+                break 'words;
+            }
+            joined.push(ch);
+            room -= 1;
+        }
+    }
+    let one_line = sanitize(&joined, false);
+    if !truncated && one_line.chars().count() <= max {
         one_line
     } else {
         let cut: String = one_line.chars().take(max).collect();
@@ -482,6 +506,23 @@ mod tests {
     fn clip_flattens_and_truncates() {
         assert_eq!(clip("a\n b", 10), "a b");
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    /// `#2082`: the flattening walk stops at the clip. It used to build a `Vec<&str>` and two whole
+    /// `String`s the length of the input — a `write_file` carries a file — before throwing all but
+    /// `max` characters away.
+    #[test]
+    fn clip_stops_reading_at_the_clip() {
+        let big = "word ".repeat(200_000);
+        assert_eq!(
+            clip(&big, 5),
+            "word …",
+            "cut where the clip says, and the same answer as when the whole text was joined"
+        );
+        // A boundary: exactly `max` characters is whole, not a cut.
+        assert_eq!(clip("ab cd", 5), "ab cd");
+        assert_eq!(clip("ab  cd", 5), "ab cd", "whitespace still flattens");
+        assert_eq!(clip("ab  cd", 4), "ab c…");
     }
 
     /// `#1557`: a column is padded in cells. `{:<width$}` counts `char`s, so a CJK name was padded

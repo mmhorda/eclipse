@@ -232,6 +232,15 @@ fn badge(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// What a ` · ` separator costs on the header, and the floors the two bounded fields keep when the
+/// row has to give something up (`#2081`).
+///
+/// Two cells is a `…` and a letter, which is what `short_path` needs to say *where* the run is; four
+/// is an ellipsis and three letters, which is enough of a session id to tell one from another.
+const HEAD_SEP: usize = 3;
+const WORKSPACE_FLOOR: usize = 2;
+const SESSION_FLOOR: usize = 4;
+
 /// The header's line: the version, the profile, the session and the workspace. Printed once above
 /// the first frame, because it is a fact about the session and facts belong in the transcript.
 pub fn header_line(app: &App, width: usize) -> Line<'static> {
@@ -249,36 +258,47 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
     if let Some(p) = &app.profile {
         // `#1975`: the profile and the session are the two fields nothing bounds — a profile name,
         // a store id — and on a 40-cell header an untruncated one ran past the edge and took the
-        // workspace with it. What is left after the fixed head, the two ` · ` separators still to
-        // come and the two cells `short_path` needs is shared between them, in that order, and cut
-        // with an ellipsis.
-        let room = width.saturating_sub(cells_of_spans(&spans) + 3 + 3 + 2);
-        if room > 3 {
+        // workspace with it. What is left after the fixed head, the separators still to come and
+        // the two cells `short_path` needs is shared between them, in that order, and cut with an
+        // ellipsis.
+        //
+        // `#2081`: the session keeps a floor of its own here (`#1466` gave the workspace the same
+        // treatment). A header that names the profile and drops the session entirely says less than
+        // either of them alone.
+        let room = width.saturating_sub(
+            cells_of_spans(&spans) + HEAD_SEP + HEAD_SEP + WORKSPACE_FLOOR + SESSION_FLOOR,
+        );
+        if room > HEAD_SEP {
             spans.push(Span::styled(
-                format!(" · {}", truncate(p, room - 3)),
+                format!(" · {}", truncate(p, room - HEAD_SEP)),
                 Style::default().fg(DIM),
             ));
         }
     }
-    spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    let room = width.saturating_sub(cells_of_spans(&spans) + 3 + 2);
+    // `#2081`: a ` · ` belongs to the field behind it. Pushed on its own, a header with no room for
+    // the next field ended in a dangling separator — and, at twenty-five cells, one cell past the
+    // edge, because a separator costs three and the row had two.
+    //
+    // The session takes what is left after its own separator *and* the workspace's, so the path the
+    // row ends with is never squeezed out by a long session id.
+    let room = width.saturating_sub(cells_of_spans(&spans) + HEAD_SEP + HEAD_SEP + WORKSPACE_FLOOR);
     if room > 0 {
         let session = app.session.as_deref().unwrap_or("new session");
+        spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
         spans.push(Span::styled(
             truncate(session, room),
             Style::default().fg(DIM),
         ));
     }
-    spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
     // Keep the head of the line intact and let the workspace shrink into what is left. The spend
     // is in cells (`#1466`): a CJK session id is two columns per `char`, so a `char` budget handed
     // `short_path` more room than the row had and the header ran off the edge.
-    let used = cells_of_spans(&spans);
-    let room = width.saturating_sub(used);
+    let room = width.saturating_sub(cells_of_spans(&spans) + HEAD_SEP);
     // The workspace is the one field that says *where* the run is, so it is the last thing the row
     // gives up: a version string one character longer (0.35.9 → 0.35.10) used to leave exactly eight
     // cells and drop it whole. Two cells is a `…` and a letter, and `short_path` keeps the tail.
-    if room >= 2 {
+    if room >= WORKSPACE_FLOOR {
+        spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
         spans.push(Span::styled(
             super::app::short_path(&app.workspace, room),
             Style::default().fg(FAINT),
@@ -2211,23 +2231,31 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     // One line each (#609): the summary is collapsed and cut to the inner width because the
     // frame cannot grow — it is drawn in the ten-row live region — and a command that wrapped
     // pushed `Deny`, the only safe answer, off the bottom of the box.
+    //
+    // `#2080`: the title, every label and the key hint are one row each for the same reason. They
+    // were drawn whole and wrapped, so a long tool name, a wide one, or a terminal narrow enough
+    // that the hint is wider than the card pushed `Deny` off the bottom just as a long summary did.
+    let inner = w.saturating_sub(2) as usize;
+    // `Allow ` and `?` are seven cells of the title row; `  › ` and `    ` are four of every label.
+    let title_room = inner.saturating_sub(7);
+    let label_room = inner.saturating_sub(4);
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Allow ", Style::default().fg(DIM)),
             Span::styled(
-                tool.to_string(),
+                truncate(tool, title_room),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Span::styled("?", Style::default().fg(DIM)),
         ]),
         Line::from(Span::styled(
-            truncate(&one_line(summary), w.saturating_sub(2) as usize),
+            truncate(&one_line(summary), inner),
             Style::default(),
         )),
         Line::from(""),
     ];
     for option in Choice::ALL {
-        let label = option.label(tool);
+        let label = truncate(&option.label(tool), label_room);
         lines.push(if option == choice {
             Line::from(vec![
                 Span::styled("  › ", Style::default().fg(ACCENT)),
@@ -2242,7 +2270,7 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑↓ move · enter confirm · esc deny",
+        truncate("↑↓ move · enter confirm · esc deny", inner),
         Style::default().fg(FAINT),
     )));
     let text = Text::from(lines);
@@ -3137,6 +3165,88 @@ mod tests {
                 .is_some_and(|s| s.content.contains('/') || s.content.starts_with('…')),
             "the workspace is still the last thing on the row: {:?}",
             text_of(std::slice::from_ref(&line))
+        );
+    }
+
+    /// `#2081`: a ` · ` belongs to the field behind it, and the session keeps a floor of its own
+    /// when a profile is set. Pushed unconditionally, the two separators outlived their fields: at
+    /// twenty-five cells the row read `" ◐ eclipse 0.37.0  ·  · "` — one cell past the edge, ending
+    /// in a dangling separator — and at forty cells with a profile the session was dropped whole.
+    #[test]
+    fn a_narrow_header_separates_only_the_fields_it_can_still_show() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/mnt/sandbox/projects/eclipse",
+            None,
+        );
+        app.profile = Some("my-long-profile".into());
+        app.session = Some("2026-12-15-0123456789abcdef".into());
+
+        // Forty cells with a profile: profile, session and workspace all still have a field.
+        let line = header_line(&app, 40);
+        let text = text_of(std::slice::from_ref(&line));
+        assert!(
+            cells_of(&line) <= 40,
+            "{} cells in a forty-cell header: {text:?}",
+            cells_of(&line)
+        );
+        assert_eq!(
+            text.matches(" · ").count(),
+            3,
+            "the session still has a separator and a name: {text:?}"
+        );
+
+        // Narrower than that, a field with no room takes its separator with it.
+        for width in [25, 20] {
+            let line = header_line(&app, width);
+            let text = text_of(std::slice::from_ref(&line));
+            assert!(
+                cells_of(&line) <= width,
+                "{} cells in a {width}-cell header: {text:?}",
+                cells_of(&line)
+            );
+            assert!(
+                !text.trim_end().ends_with('·'),
+                "a separator with no field behind it at {width} cells: {text:?}"
+            );
+        }
+    }
+
+    /// `#2080`: the approval card is a fixed-height box, so its title, labels and key hint are cut
+    /// to the card's width. Drawn whole they wrapped onto extra rows and pushed `Deny` and the key
+    /// hint off the bottom of the modal — a long tool name is enough to do it.
+    #[test]
+    fn a_long_tool_name_does_not_wrap_the_approval_card_past_its_keys() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.approval = Some(app::Approval::new(
+            "a-tool-with-a-name-nobody-bounded-and-then-some".into(),
+            "rm -rf /".into(),
+            tx,
+        ));
+
+        let mut term = ratatui::Terminal::new(TestBackend::new(56, 24)).expect("test terminal");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("Deny"),
+            "the safe answer is on the card:\n{screen}"
+        );
+        let bottom = rows
+            .iter()
+            .rposition(|r| r.contains('╰') || r.contains('╯'))
+            .expect("the card's bottom border");
+        assert!(
+            rows[bottom - 1].contains("esc deny"),
+            "the key hint is the card's last row, not wrapped off it:\n{screen}"
         );
     }
 

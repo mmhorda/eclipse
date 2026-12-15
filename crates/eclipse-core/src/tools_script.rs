@@ -144,6 +144,19 @@ fn shown_head(head: &str) -> String {
     format!("\n---\n{shown}")
 }
 
+/// The arguments of a refused call, on one line and cut to `max` characters (`#2126`).
+///
+/// A card that explains a malformed call has to show the call: the arguments are the thing that
+/// made it malformed. `serde_json` escapes any newline a string carries, so the result is one
+/// line; the cut is by characters, because the text is whatever the model sent.
+fn shown_args(args: &Value, max: usize) -> String {
+    let text = args.to_string();
+    if text.chars().count() <= max {
+        return text;
+    }
+    format!("{}…", text.chars().take(max).collect::<String>())
+}
+
 #[cfg(unix)]
 fn is_executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -328,8 +341,11 @@ pub fn path_with(dir: &Path) -> Option<OsString> {
 }
 
 /// The process for `script` (already resolved by [`resolve`]) with `args`: run from the scripts
-/// directory, with that directory first on `PATH` and in [`ENV_SCRIPTS_DIR`]. Stdio is left for
-/// the caller — the tool pipes it, `eclipse scripts run` inherits it.
+/// directory, with that directory *last* on `PATH` (so a real command of the same name wins,
+/// `#427`) and in [`ENV_SCRIPTS_DIR`]. Unlike [`apply_env`], which is what the tool and
+/// `execute_code` use, this one does not scrub the environment: it is the `eclipse scripts run`
+/// path, where the person runs a script from their own shell. Stdio is left for the caller — the
+/// tool pipes it, `eclipse scripts run` inherits it.
 pub fn command(dir: &Path, script: &Path, args: &[String]) -> std::process::Command {
     let mut cmd = std::process::Command::new(script);
     cmd.args(args).current_dir(dir).env(ENV_SCRIPTS_DIR, dir);
@@ -608,8 +624,14 @@ impl Tool for ScriptTool {
     }
 
     fn describe_call(&self, args: &Value) -> String {
-        if args.get("list") == Some(&Value::Bool(true)) {
-            return "list the scripts".to_string();
+        // `#2126`: the prompt is decided by `needs_approval`, which asks `parse`, and a call that
+        // carries `list` *and* a `name` is refused rather than listed. Testing the raw `list` flag
+        // here described exactly that call as "list the scripts" — a card for a listing that can
+        // never happen, with the arguments that make it malformed the one thing it did not show.
+        match parse(args) {
+            Ok(Action::List) => return "list the scripts".to_string(),
+            Ok(Action::Run { .. }) => {}
+            Err(e) => return format!("malformed `script` call {} — {e}", shown_args(args, 120)),
         }
         let name = args.get("name").and_then(Value::as_str).unwrap_or("?");
         // `#1951`: the card has to show what will run, not only where it lives. `write_file` is
@@ -1218,6 +1240,19 @@ mod tests {
             "{without}"
         );
         assert_eq!(t.describe_call(&json!({"list": true})), "list the scripts");
+        // `#2126`: `list` beside a `name` is the call `needs_approval` prompts about and `call`
+        // refuses, so the card shows the arguments instead of promising a listing.
+        let malformed = json!({"list": true, "name": "deploy.sh"});
+        assert!(t.needs_approval(&malformed), "the prompt is asked for");
+        let card = t.describe_call(&malformed);
+        assert!(
+            card.contains("malformed") && card.contains("deploy.sh"),
+            "the card shows the call that will be refused: {card}"
+        );
+        assert!(
+            !card.starts_with("list the scripts"),
+            "and does not promise a listing: {card}"
+        );
         // A hostile or mangled call still produces a readable line.
         let odd = t.describe_call(&json!({"name": "a\nb", "args": 5}));
         assert!(!odd.contains('\n'), "{odd}");

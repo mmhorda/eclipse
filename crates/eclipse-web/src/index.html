@@ -1560,6 +1560,10 @@
     stop.hidden = !on;
   }
   let busy = false;
+  // `#2147`: the press that has decided to send but is still waiting for the display mode. It is
+  // not `busy` yet — nothing is running — but the turn is claimed, so a second press inside that
+  // window cannot take the same composer text and open a second `POST /api/chat`.
+  let submitting = false;
   // `#1509`: the stream this page is reading, as an object of its own. `done` frees the composer
   // while the response is still open — a retain rides its own task (`#1485`) — so a message sent in
   // that window starts a *second* turn, and the first stream's `finally` then ran and cleared the
@@ -3306,6 +3310,34 @@
   function paintStored(m) {
     if (m.reasoning_content) addThinking(m.reasoning_content);
     const calls = m.calls || [];
+    // `#346`: a picture the turn carried is shown with it, because the session has to be able to
+    // explain what was sent — and the model's answer is about something the reader can see.
+    const pictures = m.images || [];
+    const drawWords = () => {
+      if (pictures.length) {
+        const box = m.role === 'user' ? userMessage(m.content || '')
+          : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
+        for (const picture of pictures) {
+          const img = document.createElement('img');
+          img.className = 'sent';
+          img.src = picture.url;
+          img.alt = picture.name || 'attached picture';
+          img.title = (picture.name || 'picture') + ' (' + picture.mime + ')' +
+            (picture.seen ? ' — described: ' + picture.seen : '');
+          box.appendChild(img);
+        }
+      } else if (m.content) {
+        if (m.role === 'user') userMessage(m.content);
+        else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
+        else add(m.role, m.content);
+      }
+    };
+    // `#2145`: one stored assistant row can carry both the words said before a call and the call
+    // itself (`#1042`), and the live stream paints the words first — `text` before `tool_call`.
+    // Replay drew the call row above its own commentary, so the same turn read backwards.
+    const both = m.role === 'assistant' && (m.tool_calls || []).length > 0 &&
+      (!!m.content || pictures.length > 0);
+    if (both) drawWords();
     (m.tool_calls || []).forEach((c, i) => {
       const info = calls[i] || {};
       const row = addCall({
@@ -3324,29 +3356,17 @@
     if (m.role === 'tool') {
       const known = callRows.get(m.tool_call_id);
       const row = known && known.row;
-      if (row && !bodySlot(row, m.tool_call_id, 'diff')) attachOutput(row, m.content, m.tool_call_id);
+      if (row && !bodySlot(row, m.tool_call_id, 'diff')) {
+        attachOutput(row, m.content, m.tool_call_id);
+        // `#2146`: a write whose before-state nobody kept shows its preview and says so, rather
+        // than borrowing the diff's authority for a claim it cannot make (`#1611`). Live draws
+        // that sentence with the result; replay drew the same box without it.
+        if (row.dataset.name === 'write_file') notePreview(row);
+      }
       return;
     }
-    // `#346`: a picture the turn carried is shown with it, because the session has to be able to
-    // explain what was sent — and the model's answer is about something the reader can see.
-    const pictures = m.images || [];
-    if (pictures.length) {
-      const box = m.role === 'user' ? userMessage(m.content || '')
-        : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
-      for (const picture of pictures) {
-        const img = document.createElement('img');
-        img.className = 'sent';
-        img.src = picture.url;
-        img.alt = picture.name || 'attached picture';
-        img.title = (picture.name || 'picture') + ' (' + picture.mime + ')' +
-          (picture.seen ? ' — described: ' + picture.seen : '');
-        box.appendChild(img);
-      }
-    } else if (m.content) {
-      if (m.role === 'user') userMessage(m.content);
-      else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
-      else add(m.role, m.content);
-    }
+    // A row that has no call of its own draws its words here — the order the live stream uses.
+    if (!both) drawWords();
   }
 
   // The first call drawn with no result yet: its verdict is written on the call message, so a read
@@ -3371,6 +3391,12 @@
       if (info.state) recordOutcome(known.row, c.id, info.state);
       if (info.verdict) setVerdict(known.row, info.verdict);
       if (info.change) applyChange(known.row, info.change, c.id);
+      // `#2146`: the result arrived and carried no diff, so the card is the preview — and says so,
+      // exactly as the live card did (`#1611`). A call still running (`info.state` absent) has no
+      // verdict yet, and a sentence about what it wrote would be ahead of the fact.
+      if (info.state && !info.change && known.row.dataset.name === 'write_file') {
+        notePreview(known.row);
+      }
       if (info.file) applyFile(known.row, info.file);
     });
   }
@@ -3470,6 +3496,10 @@
     pin();
     paintJump();
     markActive();
+    // `#2148`: the number this paint claimed. A caller that has more to do with the pane
+    // (`openSession`'s attachment) can compare it with `sessionSeq` and know whether a newer
+    // click has taken the pane since.
+    return seq;
   }
 
   list.addEventListener('click', async e => {
@@ -6941,9 +6971,15 @@
     // own, and a blank session used to paint its first frames in `folded` before it landed — the
     // frames then kept that shape for the whole turn. The pane's first row is drawn below, so this
     // is the one place that has to wait for it.
+    //
+    // `#2147`: the claim is taken *before* that wait. Two presses inside it both used to pass
+    // `if (busy)` above — nothing had set it yet — and each opened a turn on the same session.
+    if (submitting) return;
+    submitting = true;
     await displayReady;
     disownRead();
     busy = true;
+    submitting = false;
     // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the
     // tail stops until this session is opened from the store again.
     tailId = null;
@@ -8566,6 +8602,12 @@
     streaming = mine;
     busy = true;
     runId = run.run_id;
+    // `#2062`: the run is the pane's from here, so what a *previous* run left behind — a stopped
+    // queue, a status line the memory write owns — is not this one's. `submit()` resets both
+    // before it paints its first row; the same has to happen here or the flush below reads a
+    // stale `runStopped`.
+    retainLine = false;
+    runStopped = false;
     setGo('idle');
     paintStop(true);
     status.textContent = 'reattached — this run is still going';
@@ -8592,6 +8634,30 @@
       paintStop(false);
       document.dispatchEvent(new CustomEvent('eclipse:run-end'));
       status.textContent = '';
+      // `#2062`: a message typed as this run settled is drawn as a `.queued` bubble, and the read
+      // below starts from `clearLog()` — so it was wiped without ever being sent, while its words
+      // sat in `steerQueue` for the next turn to inherit. The same bargain `submit()` strikes with
+      // a queue: the bubbles come out, the words go back into the composer, and the one path that
+      // starts a turn takes them.
+      if (!runStopped && steerQueue.length) {
+        const words = steerQueue.map(q => q.said).join('\n\n');
+        for (const q of steerQueue) q.el.remove();
+        steerQueue = [];
+        input.value = words;
+        // The transcript is read back before the words become a turn: a turn started over a pane
+        // the frames only half filled would leave the one before it unread.
+        if (sessionId) await loadSession(sessionId);
+        add('notice', 'the run had finished — that message starts the next turn');
+        submit();
+        return;
+      }
+      // Nothing queued survives the run: a stopped one dropped its queue on purpose (`#646`), and
+      // words held for a run that never named itself go back to the composer rather than being
+      // carried into the next turn as if a command had asked for them.
+      steerQueue = [];
+      runStopped = false;
+      retainLine = false;
+      if (held) { input.value = held.typed; sizeComposer(); held = null; }
       // The pane was drawn from the run's frames, which cover only this turn. The store has the
       // whole session now that the run has written it, so the transcript is read back once.
       if (sessionId) await loadSession(sessionId);
@@ -8601,11 +8667,22 @@
 
   // `#1601`: open a session and, if something is running in it, attach to that run instead of
   // showing a transcript that will stay still while the run works out of sight.
+  // `#2148`: the probe for a live run is a round trip, and the click that started it can be
+  // overtaken — another session, `+ New session`, a turn. The reply then drew *this* session's
+  // transcript over the pane the second click owned, and attached a run nobody was looking at.
+  // The read below is disowned by its own bump inside `loadSession`; this one has to be owned
+  // from before the probe, so a newer click can spend it.
   async function openSession(id) {
     if (busy) return;
+    const seq = ++sessionSeq;
     const live = await liveRun(id);
+    if (seq !== sessionSeq || busy) return;
     if (!live) return loadSession(id);
-    await loadSession(id, { untilSeq: live.start_seq });
+    const drawn = await loadSession(id, { untilSeq: live.start_seq });
+    // `loadSession` bumps the counter itself — that is what makes its own read the owner — so the
+    // number it hands back is the one to compare: a click that arrived during the probe or the
+    // replay has already spent it, and the attachment below would hijack that click's pane.
+    if (!drawn || drawn !== sessionSeq || busy) return;
     await attachRun(live);
   }
 
@@ -9197,16 +9274,23 @@
     if (said.bytes >= 256 * 1024) note('the preview reads the first 256 KiB of ' + bytes(said.bytes));
   }
 
-  async function removeEntry(path, name, kind) {
+  async function removeEntry(path, name, kind, li) {
     const ask = 'move ' + name + ' to the trash?';
     if (!window.confirm(ask)) return;
     let body = {};
     if (kind === 'dir') {
       // The server takes the count the row showed as the confirmation: a directory that is not
       // empty only goes when the page can say how much was in it.
-      const li = [...tree.querySelectorAll('li')].find(n => n.querySelector('.name') &&
-        n.querySelector('.name').textContent === name);
-      const rows = li ? li.querySelectorAll(':scope > ul > li').length : 0;
+      // `#2149`: the count is the rows this directory was *given* — the `li` the ✕ was drawn on when
+      // it has been opened, and a listing of it taken here when it has not. The first `li` in the
+      // tree with the same basename could be a `src` in another directory, and its count another
+      // directory's. Only drawn rows count: the `… N more not shown` line is not an entry the
+      // server knows about (`#1433`).
+      let rows = li ? li.querySelectorAll(':scope > ul > li > .entry').length : 0;
+      if (li && !li.querySelector(':scope > ul')) {
+        const probe = document.createElement('div');
+        if (await load(path, probe, false)) rows = probe.querySelectorAll('.entry').length;
+      }
       if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
       // `#1526`/`#1690`: the count above is the count this pane *drew*. A `.env`, its variants and
       // anything under a hidden root are never rows, so that confirmation cannot cover them, and
@@ -9227,12 +9311,22 @@
 
   /// Re-read the whole tree from the root. A refresh, an upload and a remove all leave the pane
   /// looking at something that is no longer true, and a level cached as loaded would not ask again.
+  ///
+  /// `#2063`: a failed root listing is drawn as `load`'s own `.err.retry` line, not retried here.
+  /// The old `if (!ok) reloadRoot()` was an immediate recursion on every non-OK answer, so a
+  /// pane whose `/api/fs/list` was failing requested it again and again until the tab closed,
+  /// wiping the tree on each pass. Pressing refresh, or a run ending, is what asks again.
   function reloadRoot() {
     if (!tree) return;
     tree.textContent = '';
     const root = document.createElement('div');
     tree.appendChild(root);
-    load(rootPath, root, true).then(ok => { if (!ok) reloadRoot(); });
+    // The same loaded-flag rule as `ensureRoot`: a failure is not a pane that is on screen, so
+    // closing and reopening the pane asks again. Nothing asks on its own.
+    load(rootPath, root, true).then((ok) => {
+      if (ok) tree.dataset.loaded = '1';
+      else delete tree.dataset.loaded;
+    });
   }
 
   if (filterBox) {
@@ -9342,7 +9436,24 @@
       return { li, row, mark, kind };
     };
     for (const entry of entries) {
-      const { li, row, mark } = build(entry);
+      // `kind` is the row's own class word, and the click below needs it: the preview cannot
+      // decide what to do with a file it was not told the kind of. It was built and dropped here.
+      const { li, row, mark, kind } = build(entry);
+      const path_ = join(path, entry.name);
+      // `#1350`: the click is the first verb — a preview in the pane, which is what a person wants
+      // from a listing. Download, copy-path and remove are buttons beside it, hidden until the row
+      // is hovered so the listing stays a listing.
+      const verbs = document.createElement('span');
+      verbs.className = 'verbs';
+      const verb = (label, title, act) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.title = title;
+        b.setAttribute('aria-label', title + ' ' + entry.name);
+        b.addEventListener('click', ev => { ev.stopPropagation(); act(); });
+        verbs.appendChild(b);
+      };
       if (entry.kind === 'dir') {
         row.addEventListener('click', () => {
           const open = row.classList.toggle('open');
@@ -9362,6 +9473,22 @@
             });
           }
         });
+        // `#2149`: a directory is what a person most often wants out of the workspace, and the ✕
+        // was built only for files — so `removeEntry`'s `dir` branch, with the entry count and the
+        // hidden-entry consent the server asks for (`#1526`, `#1690`), could never run. The row
+        // hands over its own `li`, so the count is this directory's children and not those of an
+        // earlier row that happens to share its basename.
+        if (paneWrite) {
+          verb('\u2715', 'remove', () => removeEntry(path_, entry.name, entry.kind, li));
+          // The row is a five-column grid and a file's verbs sit in the third of them; a directory
+          // has no size or date, so the two cells after the ✕ stay empty rather than moving it
+          // under the name, where no other row's verbs are.
+          const size = document.createElement('span');
+          size.className = 'size';
+          const stamp = document.createElement('span');
+          stamp.className = 'when';
+          row.append(verbs, size, stamp);
+        }
       } else if (entry.kind === 'link') {
         // A link is its own kind. Drawn as a file it offered a download whose path the reader
         // refuses, so the click saved an error body (`#944`).
@@ -9376,24 +9503,11 @@
         const stamp = document.createElement('span');
         stamp.className = 'when';
         stamp.textContent = when(entry.mtime);
-        const path_ = join(path, entry.name);
-        // `#1350`: the click is the first verb — a preview in the pane, which is what a person wants
-        // from a listing. Download, copy-path and remove are buttons beside it, hidden until the row
-        // is hovered so the listing stays a listing.
-        const verbs = document.createElement('span');
-        verbs.className = 'verbs';
-        const verb = (label, title, act) => {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = label;
-          b.title = title;
-          b.setAttribute('aria-label', title + ' ' + entry.name);
-          b.addEventListener('click', ev => { ev.stopPropagation(); act(); });
-          verbs.appendChild(b);
-        };
         verb('\u2193', 'download', () => download(path_, entry.name));
-        verb('\u29c9', 'copy path', () => copyPath(path_, entry.name));
-        if (paneWrite) verb('\u2715', 'remove', () => removeEntry(path_, entry.name, entry.kind));
+        // `#2064`: `copyPath` joins what it is given, so it takes the *parent* — handed the joined
+        // path it copied `src/main.rs/main.rs`, the filename repeated on every row.
+        verb('\u29c9', 'copy path', () => copyPath(path, entry.name));
+        if (paneWrite) verb('\u2715', 'remove', () => removeEntry(path_, entry.name, entry.kind, li));
         row.append(verbs, size, stamp);
         // The exact bytes and the absolute time are one hover away: a humanised figure is a summary,
         // and a summary that cannot be opened is a number a person has to trust.

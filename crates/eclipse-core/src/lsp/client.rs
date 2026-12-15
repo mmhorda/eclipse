@@ -209,17 +209,23 @@ impl Client {
                 why: "no command".to_string(),
             });
         };
-        let mut command = Command::new(program);
-        command
+        // `#2055`: the server and everything it loads — a proc-macro, a plugin, a language
+        // extension — gets `childenv`'s allowlist and the `env` the server declared, never this
+        // process's provider key. The scrub runs *before* `envs`, so the config can add a
+        // variable but cannot put one of Eclipse's own back (`#842`, `#1378`).
+        let mut std_command = std::process::Command::new(program);
+        std_command
             .args(args)
             .current_dir(root)
-            .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Piped, not inherited: a server writing to this process's stderr would print over a
             // TUI, and an unread pipe is how a chatty child deadlocks on a full buffer.
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        crate::childenv::scrub(&mut std_command);
+        std_command.envs(&spec.env);
+        let mut command = Command::from(std_command);
+        command.kill_on_drop(true);
         let mut child = command.spawn().map_err(|e| Failure::Spawn {
             server: server.clone(),
             why: first_line(&e.to_string()),
@@ -797,6 +803,51 @@ mod tests {
         assert!(
             why.contains("boom: bad initializationOptions"),
             "the server's own reason is in the sentence: {why}"
+        );
+    }
+
+    /// `#2055`: a language server is a child like any other, so it gets `childenv`'s allowlist and
+    /// the `env` its `[[lsp.server]]` entry declared — never this process's provider key, which a
+    /// server could print, and everything it loads (a proc-macro, a plugin) could post. The
+    /// server's own stderr is the evidence: it is the one channel a child that never handshakes
+    /// has, and it reaches the failure sentence.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_does_not_inherit_this_processes_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("env.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf 'secret=%s\\n' \"$LSP_TEST_SECRET\" >&2\n\
+             printf 'declared=%s\\n' \"$LSP_DECLARED\" >&2\n\
+             exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("LSP_DECLARED".to_string(), "yes".to_string());
+        let spec = ServerSpec {
+            name: "env".to_string(),
+            command: vec![script.display().to_string()],
+            extensions: vec!["rs".to_string()],
+            env,
+            initialization: Value::Null,
+        };
+        std::env::set_var("LSP_TEST_SECRET", "leak-me");
+        let why = match Client::spawn(&spec, dir.path()).await {
+            Err(Failure::Initialize { why, .. }) => why,
+            other => panic!("a server that never answered is an initialize failure: {other:?}"),
+        };
+        std::env::remove_var("LSP_TEST_SECRET");
+        assert!(
+            !why.contains("leak-me"),
+            "the parent's environment reached the server: {why}"
+        );
+        assert!(
+            why.contains("declared=yes"),
+            "the server's own `env` was dropped by the scrub: {why}"
         );
     }
 

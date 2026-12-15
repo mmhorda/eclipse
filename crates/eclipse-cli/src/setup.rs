@@ -387,7 +387,24 @@ fn apply_clears(text: &str, search: bool, audio: bool, generation: bool) -> Stri
         }
     }
     if generation {
+        // `#2074`: the same landmine as `#1895` above. `comfy` is the route `setup` writes for the
+        // ComfyUI endpoint; answering `-` turns generation off, and a route left behind is a chat
+        // route in the model picker and an unreachable endpoint in `doctor`.
+        let named = config::parse_text(&out).ok().and_then(|cfg| {
+            let key = cfg.generation.comfyui.trim().to_string();
+            (!key.is_empty()).then_some(key)
+        });
         out = config::toml_set_string(&out, "generation", "comfyui", "");
+        if let Some(key) = named {
+            if key == "comfy" {
+                // A route the person references elsewhere is left alone: the name must occur
+                // nowhere after its own `name` line.
+                let quoted = format!("\"{key}\"");
+                if out.matches(quoted.as_str()).count() <= 1 {
+                    out = remove_route(&out, &key);
+                }
+            }
+        }
     }
     out
 }
@@ -602,6 +619,20 @@ fn valid_url(url: &str) -> bool {
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"));
     matches!(rest, Some(r) if !r.trim().is_empty() && !r.starts_with('/'))
+}
+
+/// Put a file back the way it was before this run touched it: its previous text, or nothing at all
+/// when it did not exist. The error is dropped rather than layered on the failure being rolled
+/// back — a `.env` that cannot be restored still has to let the original reason be the one said.
+fn restore_file(path: &Path, previous: Option<&str>) {
+    match previous {
+        Some(previous) => {
+            let _ = std::fs::write(path, previous);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Run the wizard. Writes only once every answer is in and the result parses as a config.
@@ -1120,6 +1151,12 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // `.env` is written first: it is additive and harmless on its own, while the config is the
     // file whose load depends on it — writing it first left a config that names a variable the
     // file never got, and made the failure impossible to undo by hand.
+    //
+    // `#2073`: "harmless on its own" is why it is safe to write first and *why it has to be put
+    // back* when the config does not load. The rollback below restores `config_path`; without this
+    // snapshot it left a new key — or a generated web token — in a `.env` whose config was never
+    // installed.
+    let previous_dotenv = std::fs::read_to_string(&dotenv).ok();
     if let Some(key) = &typed_key {
         config::save_dotenv_var(&dotenv, &key_env, key)
             .with_context(|| format!("writing {}", dotenv.display()))?;
@@ -1166,6 +1203,10 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
                     let _ = std::fs::remove_file(config_path);
                 }
             }
+            // `#2073`: the secrets were written before the config was proved, so the rollback takes
+            // them back too. A `.env` that did not exist before is removed rather than left holding
+            // a key for an install that was never written.
+            restore_file(&dotenv, previous_dotenv.as_deref());
             return Err(e).with_context(|| {
                 format!(
                     "the setup result does not load, so {} was left as it was",
@@ -1376,6 +1417,38 @@ mod tests {
             read_answer(&mut ended, "API key", None, true).unwrap(),
             None
         );
+    }
+
+    /// `#2073`: `.env` is written before the config is proved, so the rollback that puts the config
+    /// back has to put the secrets back too. A key typed for a setup that then failed used to stay
+    /// behind — and so did the web token generated in the same run.
+    #[test]
+    fn a_rollback_puts_the_env_file_back_with_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "OLD_KEY=old\n").unwrap();
+        let previous = std::fs::read_to_string(&dotenv).ok();
+
+        // What the wizard does before it proves the config.
+        config::save_dotenv_var(&dotenv, "OLD_KEY", "new").unwrap();
+        config::save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", "generated").unwrap();
+        assert!(std::fs::read_to_string(&dotenv)
+            .unwrap()
+            .contains("generated"));
+
+        restore_file(&dotenv, previous.as_deref());
+        assert_eq!(
+            std::fs::read_to_string(&dotenv).unwrap(),
+            "OLD_KEY=old\n",
+            "the file is exactly what it was"
+        );
+
+        // A `.env` that did not exist before does not survive a failed run either.
+        let fresh = dir.path().join("fresh.env");
+        config::save_dotenv_var(&fresh, "API_KEY", "sk-test").unwrap();
+        assert!(fresh.exists());
+        restore_file(&fresh, None);
+        assert!(!fresh.exists(), "a file the run created is removed");
     }
 
     #[test]
@@ -1697,6 +1770,32 @@ mod tests {
         assert_eq!(cfg.provider.route.len(), 1, "{cleared}");
         assert_eq!(cfg.provider.route[0].name, "comfy");
         assert_eq!(cfg.generation.comfyui, "comfy");
+    }
+
+    /// `#2074`: the same rule for generation. Answering `-` at the ComfyUI prompt clears
+    /// `[generation] comfyui` *and* the `comfy` route `setup` wrote, so a generation-only endpoint
+    /// stops being listed as a chat route by the picker and checked for reachability by `doctor`. A
+    /// `comfy` route the person references elsewhere stays.
+    #[test]
+    fn clearing_generation_removes_the_comfy_route_it_wrote() {
+        let text = "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n\n\
+                    [[provider.route]]\nname = \"aux-audio\"\n\
+                    base_url = \"http://x:18001/v1\"\nmodel = \"whisper\"\n\n\
+                    [[provider.route]]\nname = \"comfy\"\n\
+                    base_url = \"http://x:8188\"\nmodel = \"comfyui\"\n\n\
+                    [audio]\ntranscribe = \"aux-audio\"\n\n\
+                    [generation]\ncomfyui = \"comfy\"\n";
+        let cleared = apply_clears(text, false, false, true);
+        let cfg = config::parse_text(&cleared).expect("the remaining routes still load");
+        assert_eq!(cfg.generation.comfyui, "");
+        assert_eq!(cfg.provider.route.len(), 1, "{cleared}");
+        assert_eq!(cfg.provider.route[0].name, "aux-audio");
+
+        // Referenced elsewhere: the block stays, and only the key is cleared.
+        let shared = format!("{text}\n[vision]\nroute = \"comfy\"\n");
+        let kept = apply_clears(&shared, false, false, true);
+        assert!(kept.contains("name = \"comfy\""), "{kept}");
+        assert_eq!(config::parse_text(&kept).unwrap().generation.comfyui, "");
     }
 
     /// `#1896`: the second-endpoint prompt must refuse `aux-audio` when the audio step claimed it in

@@ -1074,6 +1074,9 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "web.tool_display" => &["folded", "full", "hidden"],
         "gateway.tool_display" => &["folded", "full", "hidden"],
         "tools.fetch_html" => &["text", "raw"],
+        // `about()` calls this a closed two-value set, and a form that offered free text for it
+        // let a typo through to a load that refuses it (`#2095`).
+        "provider.tool_images" => &["followup", "native"],
         // Two words, and a settings form that offers nothing for a key that only accepts them is
         // the trap `#424` was filed about (`#1619`).
         "tools.format" => &["auto", "off"],
@@ -1756,6 +1759,29 @@ mod tests {
                 "{word} is a value the config accepts"
             );
         }
+    }
+
+    /// `#2095`: `about()` calls `provider.tool_images` a closed two-value set, so the form must
+    /// offer exactly those two words — otherwise it renders free text that a typo turns into a
+    /// config the loader refuses.
+    #[test]
+    fn tool_images_offers_its_two_words() {
+        assert_eq!(choices("provider.tool_images"), &["followup", "native"]);
+        for word in choices("provider.tool_images") {
+            assert!(Config::default().setting("provider.tool_images").is_some());
+            assert!(
+                crate::config::Config::from_toml_str(&format!(
+                    "[provider]\ntool_images = \"{word}\"\n"
+                ))
+                .is_ok(),
+                "{word} is a value the config accepts"
+            );
+        }
+        assert!(
+            crate::config::Config::from_toml_str("[provider]\ntool_images = \"nativee\"\n")
+                .is_err(),
+            "one word outside the two is refused"
+        );
     }
 
     /// `#647`: both `reasoning_display` keys carry the same closed set, and the config accepts

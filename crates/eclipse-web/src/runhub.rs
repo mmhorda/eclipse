@@ -176,14 +176,6 @@ impl Hub {
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
-
-    /// A future that resolves when a frame is pushed or the run finishes.
-    ///
-    /// Taken *before* the ring is read, so a frame pushed between the read and the wait wakes the
-    /// reader that read — provided the caller polls it, which [`Self::notified`] says more about.
-    pub async fn changed(&self) {
-        self.notify.notified().await;
-    }
 }
 
 /// One page reading a run's frames, counted while it exists (`#1674`).

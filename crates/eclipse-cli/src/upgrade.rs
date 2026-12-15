@@ -337,7 +337,7 @@ pub(crate) fn no_run_in_progress(setup: &Setup) -> Result<()> {
 ///
 /// It never overrides a lock: that lock is what keeps a session from being written by two
 /// processes, and "the person asked for an upgrade" is not a reason to risk it.
-fn wait_for_idle(setup: &Setup, secs: u64, term: &mut Term) -> Result<()> {
+pub(crate) fn wait_for_idle(setup: &Setup, secs: u64, term: &mut Term) -> Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     let mut announced = 0usize;
     loop {
@@ -861,6 +861,15 @@ fn note_maintenance() {
     );
 }
 
+/// Take that marker back when the restart it describes did not happen (`#2083`). Nothing to remove
+/// is the common case (a hand-typed run wrote no marker), and a failure here is not worth a line.
+fn clear_maintenance(env: eclipse_core::config::EnvFn) {
+    let Some(state) = env(eclipse_core::maintenance::ENV_STATE) else {
+        return;
+    };
+    eclipse_core::maintenance::clear_marker(std::path::Path::new(&state));
+}
+
 /// What an upgrade owes the machine once the binaries are in place: the gateway process holds the
 /// old build in memory, and nothing else is going to replace it.
 pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Opts) -> Result<()> {
@@ -880,10 +889,13 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
         )?;
         return Ok(());
     }
-    // `#1612`: the line the chat that asked gets is written *before* the restart — the gateway
-    // reads it on its way up, so a marker written afterwards would describe a restart that had
-    // already happened, and would sit there until some other restart picked it up.
-    note_maintenance();
+    // `#2083`: the marker announces a restart that is about to happen, so it is written once the
+    // unit is known to be *active* and immediately before the restart — not before the question.
+    // An installed-but-inactive unit used to leave a marker on disk for a restart that never
+    // happened, and the next start announced it.
+    //
+    // `#1612`: it is still written *before* the restart — the gateway reads it on its way up, so a
+    // marker written afterwards would describe a restart that had already happened.
     let active = runner.run(&systemctl(&["is-active", crate::gateway_cli::SERVICE_NAME]))?;
     if !(active.success && crate::gateway_cli::is_active_text(&active.stdout)) {
         writeln!(
@@ -896,8 +908,12 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
         )?;
         return Ok(());
     }
+    note_maintenance();
     let restarted = runner.run(&systemctl(&["restart", crate::gateway_cli::SERVICE_NAME]))?;
     if !restarted.success {
+        // The restart did not happen, so the line it would have announced must not be left for the
+        // next start to say (`#2083`).
+        clear_maintenance(&eclipse_core::config::process_env);
         // The upgrade itself succeeded, so this is a warning and not a failure: the binaries are
         // in place and the next restart picks them up. Failing here would report an upgrade that
         // did happen as one that did not.
@@ -1588,6 +1604,41 @@ mod tests {
         // `--check` only reads, so a run in progress does not stop it.
         assert_eq!(f.go(CHECK, &SystemRunner).0.unwrap(), Verdict::Behind);
         drop(lock);
+    }
+
+    /// `#2083`: the marker announces a restart that is about to happen. A restart that failed left
+    /// it behind, and the next `eclipse gateway start` inside the ten-minute window would announce
+    /// "back on X" for a restart nobody made. The state directory comes from the same variable the
+    /// writer reads, so the two cannot disagree about which file to remove.
+    #[test]
+    fn a_restart_that_did_not_happen_leaves_no_marker_behind() {
+        use eclipse_core::maintenance;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        let env = move |key: &str| -> Option<String> {
+            (key == maintenance::ENV_STATE).then(|| state.display().to_string())
+        };
+        maintenance::write_marker(
+            dir.path(),
+            &maintenance::Marker {
+                verb: "upgrade".into(),
+                version: "0.38.0".into(),
+                at: maintenance::now(),
+                front: "telegram".into(),
+                chat: Some("7".into()),
+                bot: None,
+            },
+        )
+        .unwrap();
+        assert!(maintenance::read_marker(dir.path()).is_some());
+
+        clear_maintenance(&env);
+        assert!(
+            maintenance::read_marker(dir.path()).is_none(),
+            "the marker would announce a restart that never happened"
+        );
+        // A hand-typed run carries no state directory: nothing to clear, and no panic.
+        clear_maintenance(&|_| None);
     }
 
     #[test]

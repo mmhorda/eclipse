@@ -1306,18 +1306,18 @@ impl Server {
                 if line.trim().is_empty() {
                     continue;
                 }
-                // A server that writes a line this build cannot parse is not silent: the caller
-                // gets "not JSON" rather than a timeout three minutes later.
+                // `#2098`: a line this build cannot parse is skipped, not answered. `#872` is why:
+                // a launcher that prints a banner or a log line to stdout is common (npm and
+                // python wrappers both do it) and it is not a protocol error, so the reader keeps
+                // reading rather than failing a connection that may be healthy. A server that
+                // never answers still fails, on the timeout, with its stderr tail — which is the
+                // diagnosis that was actually wanted.
                 match serde_json::from_str::<Value>(&line) {
                     Ok(value) => {
                         if tx.send(value).is_err() {
                             break;
                         }
                     }
-                    // `#872`: a launcher that prints a banner or a log line to stdout is common
-                    // (npm and python wrappers both do it) and it is not a protocol error. The line
-                    // is skipped; a server that never answers still fails, on the timeout, with its
-                    // stderr tail — which is the diagnosis that was actually wanted.
                     Err(_) => continue,
                 }
             }

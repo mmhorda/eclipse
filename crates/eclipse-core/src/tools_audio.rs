@@ -405,16 +405,20 @@ impl Tool for SpeakTool {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.root.clone());
-        tokio::fs::create_dir_all(&parent).await.map_err(|e| {
-            ToolError::Failed(format!(
-                "cannot create parent directory for `{display_path}`: {e}"
-            ))
-        })?;
-        // `#1885`: `confine` ran while the arguments were parsed, and the parent directory is
-        // created and the file renamed into place after the network call returns. A symlink swapped
-        // into the path during that call — by a concurrent tool call, or by anything else with write
-        // access to the workspace — used to be followed. The resolved parent is checked again, under
-        // the lock, immediately before the write.
+        // `#1885`, `#2120`: `confine` ran while the arguments were parsed, and the parent
+        // directory is created and the file renamed into place after the network call returns. A
+        // symlink swapped into the path during that call — by a concurrent tool call, or by
+        // anything else with write access to the workspace — used to be followed *twice*: once by
+        // `create_dir_all`, which put the new subdirectories on the far side, and once by the
+        // rename. The create now proves the ground it builds on is inside the workspace, and the
+        // resolved parent is checked again, under the lock, immediately before the write.
+        crate::tools::create_dir_all_confined(&parent, &self.root)
+            .await
+            .map_err(|e| {
+                ToolError::Failed(format!(
+                    "cannot create parent directory for `{display_path}`: {e}"
+                ))
+            })?;
         let resolved_parent = tokio::fs::canonicalize(&parent).await.map_err(|e| {
             ToolError::Failed(format!(
                 "cannot resolve parent directory for `{display_path}`: {e}"
@@ -596,9 +600,32 @@ mod tests {
         content_type: &'static str,
         body: Vec<u8>,
     ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let server = mock_http_held(status, content_type, body).await;
+        // Answer at once, as a real endpoint does: this is the shape every test but `#2120`'s wants.
+        let _ = server.release.send(());
+        (server.base, server.seen)
+    }
+
+    /// The same stand-in endpoint, but it answers only when the test releases it — after the
+    /// request has fully arrived, so the test can rearrange the workspace while one call is in
+    /// flight. A sleep would prove the same thing less reliably.
+    struct Held {
+        base: String,
+        arrived: tokio::sync::oneshot::Receiver<()>,
+        release: tokio::sync::oneshot::Sender<()>,
+        seen: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    }
+
+    async fn mock_http_held(
+        status: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Held {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
@@ -630,6 +657,10 @@ mod tests {
                     }
                 }
             }
+            let _ = arrived_tx.send(());
+            if release_rx.await.is_err() {
+                return;
+            }
             let head = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
@@ -638,7 +669,12 @@ mod tests {
             let _ = s.write_all(&body).await;
             let _ = tx.send(raw);
         });
-        (base, rx)
+        Held {
+            base,
+            arrived: arrived_rx,
+            release: release_tx,
+            seen: rx,
+        }
     }
 
     async fn dispatch(tool: Arc<dyn Tool>, name: &str, args: Value) -> ToolOutcome {
@@ -885,6 +921,55 @@ mod tests {
         assert!(req_str.contains("\"model\":\"kokoro\""), "{req_str}");
         assert!(req_str.contains("\"input\":\"hello world\""), "{req_str}");
         assert!(req_str.contains("\"response_format\":\"wav\""), "{req_str}");
+    }
+
+    /// `#2120`: `speak` creates the parent directory *after* the synthesis request returns, and the
+    /// path was only confined while the arguments were parsed. A directory in that path swapped for
+    /// a symlink while the request was in flight used to have the new subdirectories created on the
+    /// far side — `create_dir_all` followed the link, and the `canonicalize` that came after it only
+    /// reported the escape. The create is refused now, and nothing appears outside the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speak_creates_nothing_under_a_directory_swapped_for_a_symlink_mid_call() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let wav = silent_wav_seconds(1);
+        let server = mock_http_held("200 OK", "audio/wav", wav).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: server.base.clone(),
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, root.clone()));
+        let call = tokio::spawn(async move {
+            dispatch(
+                tool,
+                "speak",
+                json!({"text": "hello", "path": "out/deep/reply.wav"}),
+            )
+            .await
+        });
+        // The request has arrived; the directory the path is anchored on becomes a link out of the
+        // workspace while the call is still waiting for its answer.
+        server.arrived.await.unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+        server.release.send(()).unwrap();
+
+        let out = call.await.unwrap();
+        assert!(out.is_error, "the write is refused: {}", out.output);
+        assert!(
+            !outside.path().join("deep").exists(),
+            "no directory was created outside the workspace: {:?}",
+            outside.path()
+        );
+        assert!(
+            !root.join("out").join("deep").exists(),
+            "and none through the link"
+        );
     }
 
     /// `#1370`: a write that fails leaves no `.part<hex>` sibling behind.
