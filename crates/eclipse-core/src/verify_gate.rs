@@ -60,7 +60,7 @@ pub const MAX_ATTEMPTS: usize = 2;
 /// Both outlive a turn, because a retry *is* another turn (`#1377`). `attempts` is the budget a
 /// failing phase may spend; `held` records that this run has already been read against a declared
 /// recipe, which is what separates a promise the run is making from a promise it is rewriting.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Budget {
     /// Retries handed back to the model so far, bounded by [`MAX_ATTEMPTS`].
     pub attempts: usize,
@@ -75,6 +75,9 @@ pub struct Budget {
     /// still be refused, with the gate's own advice impossible to follow. What a recipe *says* is
     /// the promise; this is what it said when the run agreed to run it.
     pub promise: Option<u64>,
+    /// The recipe this run is held to, so a later write into a *different* project with no
+    /// recipe of its own is not mistaken for that recipe having been deleted (`#2019`).
+    pub held_path: Option<PathBuf>,
 }
 
 /// Whether this run may execute a shell command it did not type.
@@ -275,7 +278,11 @@ pub async fn gate(
             // `#2019`: the same is true when nothing is handed back — a spent budget, or `warn`.
             // Then the sentence has to name the deletion too, because "declares no way to build or
             // test it" is a report about a project that never had a recipe, and this one did.
-            if budget.held {
+            if budget.held
+                && budget.held_path.as_ref().is_none_or(|held| {
+                    normalise(held) == normalise(&root.join(verify::RECIPE_FILE))
+                })
+            {
                 let sentence = deleted_recipe_sentence(&root);
                 return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                     budget.attempts += 1;
@@ -344,6 +351,7 @@ pub async fn gate(
             // than a replaced check, and diagnosing it as a rewrite is a sentence about something
             // that never happened (and, in `block`, a retry spent on a promise nobody made).
             budget.held = true;
+            budget.held_path = Some(loaded.path.clone());
             budget.promise = loaded_digest;
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
@@ -563,8 +571,15 @@ pub(crate) fn written_by_this_run(
     promise: Option<u64>,
 ) -> bool {
     let key = normalise(recipe);
-    let touched =
-        wrote.iter().any(|path| normalise(path) == key) || written_at_or_after(recipe, run_started);
+    // A held recipe whose bytes no longer match the promise was rewritten, whatever its
+    // timestamp says: `SystemTime::now()` and the filesystem's coarse clock can differ by a few
+    // milliseconds, so a rewrite that lands immediately after `run_started` can carry an mtime
+    // just before it.
+    let changed = match promise {
+        Some(agreed) => digest(recipe) != Some(agreed),
+        None => written_at_or_after(recipe, run_started),
+    };
+    let touched = wrote.iter().any(|path| normalise(path) == key) || changed;
     touched && promise.is_none_or(|agreed| digest(recipe) != Some(agreed))
 }
 

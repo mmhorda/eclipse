@@ -544,7 +544,7 @@ pub fn detect(root: &Path) -> Option<Recipe> {
                  b=[s for s in re.findall(r'<script\\b[^>]*>(.*?)</script>',h,re.S) if s.strip()];\
                  f=tempfile.mkstemp(prefix='eclipse-verify-app-',suffix='.js');\
                  os.write(f[0],'\\n'.join(b).encode());os.close(f[0]);print(f[1])\") \
-                 && { node --check \"$js\"; rc=$?; rm -f \"$js\"; exit $rc; }\""
+                 && { node --check \"$js\"; rc=$?; rm -f \"$js\"; exit $rc; }"
                 .into()],
             evidence: vec![
                 "index.html in the project root".into(),
