@@ -10772,7 +10772,7 @@ mod tests {
         let edits = tg.edited.lock().unwrap().clone();
         let last = edits.last().expect("the card was never rewritten");
         assert!(
-            !last.1.contains("allowed"),
+            !last.1.contains("✅") && !last.1.contains("running it"),
             "a call the run refused is left on screen as allowed: {edits:?}"
         );
         assert!(
