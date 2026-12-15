@@ -455,11 +455,15 @@ mod tests {
         WriteFile::new(root.to_path_buf(), None).with_lsp_slot(crate::lsp::write::Slot::new(hook))
     }
 
-    /// Wait for any check still in flight to finish, so the next write is not racing it for the
+    /// Wait for a check still in flight to finish, so the next write is not racing it for the
     /// per-path lock. The first check of a file has to ask the server about the old text, so it can
-    /// outlive the write that spawned it.
-    async fn settled(_hook: &Hook) {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    /// outlive the write that spawned it; the baseline appearing is the proof it finished (`#1977`
+    /// family: a fixed sleep loses on a loaded runner where the fake server is slow to start).
+    async fn settled(hook: &Hook, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hook.store().baseline(path).is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn write(root: &Path, hook: Hook, name: &str, text: &str) -> String {
@@ -616,7 +620,7 @@ mod tests {
             !first.contains("lsp:"),
             "no verdict was possible yet: {first}"
         );
-        settled(&hook).await;
+        settled(&hook, &root.join("main.rs")).await;
         // … and the next edit is inline, because the baseline is now the previous verdict.
         let second = write(
             &root,
@@ -660,7 +664,7 @@ mod tests {
             "fn main() {\n    let a = BROKEN;\n}\n",
         )
         .await;
-        settled(&hook).await;
+        settled(&hook, &root.join("main.rs")).await;
         // Second edit adds a second error on a new line.
         let second = write(
             &root,
@@ -689,7 +693,7 @@ mod tests {
         let root = project(&trace);
         let hook = hook(&root, "slow:600", &trace, |_| {});
         write(&root, hook.clone(), "main.rs", "fn main() {}\n").await;
-        settled(&hook).await;
+        settled(&hook, &root.join("main.rs")).await;
 
         let started = Instant::now();
         let second = write(
@@ -772,6 +776,10 @@ mod tests {
             spent < Duration::from_millis(500),
             "a broken server cost the write {spent:?}"
         );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !hook.has_notes() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let notes = hook.take_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].starts_with("lsp: `fake`"), "{}", notes[0]);
@@ -794,7 +802,7 @@ mod tests {
         let root = project(&trace);
         let hook = hook(&root, "evil", &trace, |_| {});
         write(&root, hook.clone(), "main.rs", "fn main() {}\n").await;
-        settled(&hook).await;
+        settled(&hook, &root.join("main.rs")).await;
         let second = write(
             &root,
             hook.clone(),
