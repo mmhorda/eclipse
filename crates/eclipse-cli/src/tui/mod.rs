@@ -71,6 +71,14 @@ pub enum UiEvent {
         summary: String,
         reply: tokio::sync::oneshot::Sender<Choice>,
     },
+    /// `#1921`: the gate behind the card on the frame stopped waiting (`[approvals] timeout`), so
+    /// the card has to come off it. Left up, a key pressed afterwards was sent into a closed
+    /// channel and looked like a decision: the run had already gone on without it.
+    ApprovalExpired(String),
+    /// `#1971`: a store read answered off the loop thread — the session it was asked for, and what
+    /// it found. The id travels with it so an answer for a session the pane has left is dropped
+    /// rather than drawn.
+    Store(Option<String>, app::StoreRead),
     /// What the endpoint behind `route` says it serves, and what went wrong if it said nothing.
     /// The route travels with the answer so the list can be attributed to the place it came from.
     Models(Option<String>, Result<Vec<String>, String>),
@@ -164,7 +172,14 @@ impl Approver for UiApprover {
                 // nobody answered it. That is not the clock running out, so it is not reported as
                 // one: `timed_out()` is the policy's refusal, and it belongs to an expiry only.
                 Ok(Err(_)) => return deferred(),
-                Err(_) => return Answered::timed_out(),
+                // `#1921`: the card is still on the frame, and this gate has stopped waiting for
+                // it. The loop is told so it can take it away — the receiver is dropped the moment
+                // this returns, and the next key on that card would be sent into a closed channel
+                // while the person watched it look like an answer.
+                Err(_) => {
+                    let _ = self.tx.send(UiEvent::ApprovalExpired(tool.to_string()));
+                    return Answered::timed_out();
+                }
             },
             // `#997`: a card dropped without an answer (a second gate replaced it, or the run was
             // cancelled) is not the person declining it. `Deny(..)` said "declined in the panel"
@@ -539,6 +554,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     const FRAME: Duration = Duration::from_millis(33);
     let mut dirty = false;
     let mut last_paint = std::time::Instant::now();
+    // `#1971`: one flare read in flight at a time. The read is off the loop thread now, so a slow
+    // store could otherwise stack a hundred of them behind the clock; the flag clears when the
+    // answer arrives, whatever it says.
+    let mut flares_inflight = false;
 
     // The header is printed once, above the live region, and then scrolls away like any other
     // line: a fact about the session does not need repainting, and the readout still names the
@@ -612,15 +631,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     // new screen used to inherit every run the box had ever done, newest first, and
                     // three old failures popped the section open. A run still going is still news,
                     // wherever it was started; a run that finished is somebody else's history.
-                    if let Ok(runs) = l
-                        .agent
-                        .store()
-                        .flare_runs_for(app.session.as_deref(), FLARE_ROWS)
-                    {
-                        if runs != app.flares {
-                            app.set_flare_rows(runs);
-                            redraw = true;
-                        }
+                    // `#1971`: the query runs on a blocking thread, not here — a store lock held by
+                    // a background task must not stop the frame.
+                    if !flares_inflight {
+                        flares_inflight = true;
+                        spawn_flares(&l, app.session.clone());
                     }
                 }
                 // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
@@ -668,7 +683,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     matches!(&e, AgentEvent::ToolResult { name, .. } if name == "plan");
                 app.on_event(e);
                 if wrote_plan {
-                    refresh_plan(&l, &mut app);
+                    // `#1971`: read off the loop thread, like the flare clock — a `plan` result
+                    // arrives while the turn is still streaming.
+                    spawn_plan(&l, app.session.clone());
                 }
                 redraw = true;
             }
@@ -680,7 +697,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.on_delegated(&children);
                 // The same rows the panel draws and the page's children route answers with: the
                 // store's record of how each child ended, written by the `delegate` call.
-                refresh_children(&l, &mut app);
+                spawn_children(&l, app.session.clone());
                 redraw = true;
             }
             Ok(UiEvent::Done(outcome)) => {
@@ -764,6 +781,23 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.offer_approval(Approval::new(tool, summary, reply));
                 redraw = true;
             }
+            Ok(UiEvent::ApprovalExpired(tool)) => {
+                // `#1921`: the gate went on without an answer, so the card comes off the frame
+                // rather than sitting there taking keys that can no longer mean anything.
+                if app.expire_approval(&tool) {
+                    redraw = true;
+                }
+            }
+            Ok(UiEvent::Store(session, read)) => {
+                // `#1971`: a store answer, read on a blocking thread. The flare clock may ask for
+                // the next one now; an answer for a session the pane has left is dropped inside.
+                if matches!(read, app::StoreRead::Flares(_)) {
+                    flares_inflight = false;
+                }
+                if app.apply_store_read(session, read) {
+                    redraw = true;
+                }
+            }
             Ok(UiEvent::Question { asked, reply }) => {
                 app.picker = None;
                 // `#1067`: an approval on the frame is the card the keyboard belongs to. The
@@ -811,9 +845,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     app.apply_session(id, blocks, interrupted);
                     // `#657`: the plan belongs to the session that was opened. Read here rather than
                     // in `apply_session`, which has no store — and cleared inside it, so a session
-                    // that has none cannot inherit the last one's list.
-                    refresh_plan(&l, &mut app);
-                    refresh_children(&l, &mut app);
+                    // that has none cannot inherit the last one's list. `#1971`: both reads are off
+                    // the loop thread and tagged with the session they were asked for.
+                    spawn_plan(&l, app.session.clone());
+                    spawn_children(&l, app.session.clone());
                 }
                 redraw = true;
             }
@@ -1359,26 +1394,49 @@ struct Loop {
     spawner: Option<crate::bg::Spawner>,
 }
 
-/// `#657`: read the session's plan into the panel. A session with no plan — or a plan just
-/// cleared — draws nothing above the prompt, so `None` is the honest answer here too. A failed
-/// read is not worth a line: the panel is a read-out, and a missing read-out says nothing.
-fn refresh_plan(l: &Loop, app: &mut App) {
-    let plan = app
-        .session
-        .as_deref()
-        .and_then(|id| l.agent.store().plan(id).ok().flatten());
-    app.set_plan(plan);
+/// `#657`: read the session's plan into the panel — off the loop thread (`#1971`), because a
+/// `plan` result arrives while the turn is still streaming and a store lock must not stop a frame.
+/// A session with no plan — or a plan just cleared — draws nothing above the prompt, so `None` is
+/// the honest answer here too. A failed read is not worth a line: the panel is a read-out, and a
+/// missing read-out says nothing.
+fn spawn_plan(l: &Loop, session: Option<String>) {
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let plan = session
+            .as_deref()
+            .and_then(|id| agent.store().plan(id).ok().flatten());
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Plan(plan)));
+    });
 }
 
 /// `#723`: the children a session delegated, read from the store — the rows the panel's delegate
 /// section draws and the page's children route answers with. A session that delegated nothing
-/// clears the list rather than inheriting the last session's.
-fn refresh_children(l: &Loop, app: &mut App) {
-    app.children = app
-        .session
-        .as_deref()
-        .and_then(|id| l.agent.store().children(id).ok())
-        .unwrap_or_default();
+/// clears the list rather than inheriting the last session's. Off the loop thread (`#1971`).
+fn spawn_children(l: &Loop, session: Option<String>) {
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let rows = session
+            .as_deref()
+            .and_then(|id| agent.store().children(id).ok())
+            .unwrap_or_default();
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Children(rows)));
+    });
+}
+
+/// `#1166`: the flare rows on the panel's clock, off the loop thread (`#1971`). A failed read sends
+/// `None` rather than nothing: the rows are left as they were, and the clock may ask again.
+fn spawn_flares(l: &Loop, session: Option<String>) {
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let rows = agent
+            .store()
+            .flare_runs_for(session.as_deref(), FLARE_ROWS)
+            .ok();
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Flares(rows)));
+    });
 }
 
 /// Run a blocking answer off the loop thread (`#761`) and send it back as a note.

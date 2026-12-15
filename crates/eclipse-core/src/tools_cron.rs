@@ -20,11 +20,23 @@ pub struct CronTool {
     /// with every `ask` tool auto-approved and its tools rooted at a directory the model chose —
     /// so that directory is confined here, the one moment a person is in the loop.
     workspace: PathBuf,
+    /// How many bytes `list` will build (`#2014`), from `tools.max_output_bytes`.
+    max_bytes: usize,
 }
 
 impl CronTool {
     pub fn new(root: PathBuf, workspace: PathBuf) -> Self {
-        Self { root, workspace }
+        Self {
+            root,
+            workspace,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
+    }
+
+    /// The listing's own byte cap, handed in by whoever knows the configured one (`#2014`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     fn describe_job(job: &Job, state: &State, now: i64) -> String {
@@ -305,6 +317,9 @@ just this conversation."
                 for job in &jobs {
                     out.push_str(&format!("- {}\n", Self::describe_job(job, &state, now)));
                 }
+                // `#2014`: two hundred jobs used to be one unbounded string, then cut wherever the
+                // caller's cap fell. The head of the list survives here and the cut is named.
+                crate::tools::cap_lines(&mut out, self.max_bytes);
                 Ok(out)
             }
             "add" => {

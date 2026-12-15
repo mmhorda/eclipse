@@ -513,6 +513,15 @@ pub fn decode_audio_data_url(
     if decoded.is_empty() {
         return Err(format!("{clean}: that audio attachment is empty"));
     }
+    // The pre-decode estimate is a bound on the allocation, not on the payload: padding and the
+    // `+ 3` slack let three bytes past `max_bytes` through, which is what every other caller
+    // trusting `max_bytes` would then have to re-check (`#1985`).
+    if decoded.len() > max_bytes {
+        return Err(format!(
+            "{clean}: that audio attachment is {} bytes, over the {max_bytes}-byte audio limit",
+            decoded.len()
+        ));
+    }
     let mime = if declared_mime.starts_with("audio/") {
         if !is_safe_audio_mime(&declared_mime) {
             return Err(format!(
@@ -790,6 +799,54 @@ fn is_mpeg_layer3_frame(bytes: &[u8], pos: usize) -> bool {
     ver_bits != 1 && layer_bits == 1 && bitrate_idx != 0 && bitrate_idx != 15 && sr_idx != 3
 }
 
+/// Where the first MPEG Layer III frame is, within the 4 KiB `mp3_duration` also scans (`#1986`).
+///
+/// An MP3 reply need not open with an `ID3` tag or a frame sync: padding before the first sync is
+/// legal, and `sniff_media` only looked at byte 0, so a reply a player plays was refused as "not
+/// audio". A lone sync proves nothing — a picture or a text body is full of `FF` bytes — so the
+/// frame is only believed when the next one starts exactly one frame length later.
+fn mpeg_stream_in(bytes: &[u8]) -> Option<usize> {
+    let end = bytes.len().min(4096);
+    for at in 0..end.saturating_sub(3) {
+        let Some(len) = mpeg_layer3_frame_len(bytes, at) else {
+            continue;
+        };
+        if at + len + 4 <= bytes.len() && is_mpeg_layer3_frame(bytes, at + len) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The size in bytes of the MPEG Layer III frame at `pos`, when one starts there (`#1986`).
+fn mpeg_layer3_frame_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    if !is_mpeg_layer3_frame(bytes, pos) {
+        return None;
+    }
+    // Layer III bitrate tables (kbps) for MPEG1 vs MPEG2/2.5 — the same ones `mp3_duration` reads.
+    const BITRATES_V1: [u32; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const BITRATES_V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let ver_bits = (bytes[pos + 1] >> 3) & 0x03;
+    let bitrate_idx = ((bytes[pos + 2] >> 4) & 0x0F) as usize;
+    let sr_idx = ((bytes[pos + 2] >> 2) & 0x03) as usize;
+    let (bitrate_kbps, sample_rate) = match ver_bits {
+        3 => (
+            BITRATES_V1[bitrate_idx],
+            [44_100u32, 48_000, 32_000][sr_idx],
+        ),
+        2 => (
+            BITRATES_V2[bitrate_idx],
+            [22_050u32, 24_000, 16_000][sr_idx],
+        ),
+        _ => (BITRATES_V2[bitrate_idx], [11_025u32, 12_000, 8_000][sr_idx]),
+    };
+    let padding = usize::from((bytes[pos + 2] >> 1) & 0x01);
+    let coeff = if ver_bits == 3 { 144 } else { 72 };
+    Some((coeff * bitrate_kbps as usize * 1000) / sample_rate as usize + padding)
+}
+
 /// The boxes between `start` and `end`, as `(kind offset, content start, box end)` (`#1877`).
 ///
 /// Bounded at 512 boxes so a crafted chain of 8-byte headers cannot make the walk quadratic, and
@@ -933,6 +990,13 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
     }
     if bytes.starts_with(b"GIF8") {
         return of("GIF", "image/gif");
+    }
+    // `#1986`: an MP3 need not carry an `ID3` tag and its first frame need not start at byte 0 —
+    // leading padding before the sync is legal, and `mp3_duration` has always scanned 4 KiB for it.
+    // The scan runs last because it is the one check that does not read a magic at offset 0, and a
+    // picture body is full of `FF` bytes: only a pair of consecutive frames is believed.
+    if mpeg_stream_in(bytes).is_some() {
+        return of("MP3", "audio/mpeg");
     }
     None
 }
@@ -2328,6 +2392,48 @@ mod tests {
             .expect_err("3 000 bytes over a 1 000-byte limit");
         assert!(why.contains("over the 1000-byte audio limit"), "{why}");
         assert!(decode_audio_data_url("clip.wav", &url, 4_000).is_ok());
+    }
+
+    /// `#1985`: the pre-decode estimate absorbs padding, so up to three bytes past `max_bytes`
+    /// were decoded and returned — the size the caller asked for is the size it gets.
+    #[test]
+    fn a_payload_that_decodes_one_byte_over_the_limit_is_refused() {
+        let url = format!(
+            "data:audio/wav;base64,{}",
+            crate::message::encode_base64(&vec![7u8; 1_001])
+        );
+        // The estimate is 1 002 bytes, inside the `+ 3` the pre-decode check allows.
+        let why = decode_audio_data_url("clip.wav", &url, 1_000).expect_err("one byte over");
+        assert!(why.contains("1001 bytes"), "{why}");
+        assert!(
+            decode_audio_data_url("clip.wav", &url, 1_001).is_ok(),
+            "exactly at the limit is inside it"
+        );
+    }
+
+    /// `#1986`: an MP3 reply without an `ID3` tag can carry padding before its first frame sync.
+    /// `sniff_media` looked only at offset 0, so a reply a player plays was "not audio"; it now
+    /// scans the same 4 KiB `mp3_duration` does — but only believes a pair of consecutive frames,
+    /// because a picture or text body is full of `FF` bytes.
+    #[test]
+    fn an_mp3_with_padding_before_its_first_frame_is_still_mp3() {
+        let frame_len = mpeg_layer3_frame_len(&[0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0], 0)
+            .expect("`FF FB 90` is a Layer III header");
+        let mut body = vec![0u8; 200];
+        for _ in 0..3 {
+            let at = body.len();
+            body.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            body.resize(at + frame_len, 0);
+        }
+        assert_eq!(sniff_media(&body).map(|m| m.mime), Some("audio/mpeg"));
+
+        let mut lone = vec![b'A'; 64];
+        lone[10..14].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        assert_eq!(
+            sniff_media(&lone).map(|m| m.mime),
+            None,
+            "one sync in a body of text is not a stream"
+        );
     }
 
     /// `#1879`: the declared type was formatted straight into a `Content-Type:` header.

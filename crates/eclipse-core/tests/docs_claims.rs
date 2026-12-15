@@ -27,6 +27,20 @@ fn read(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("{relative} is part of the tree: {error}"))
 }
 
+/// A passage reduced to the words it says: lower-case, markdown emphasis (`*` and backticks)
+/// stripped, whitespace collapsed. The assertions below are about what a paragraph *claims* —
+/// dropping a bold, turning a phrase around or rewrapping a line at a different column edits none
+/// of them, and a test that failed on those would make copy-editing the docs a chore. A single
+/// `_` is left alone: it is far more often part of an identifier (`allow_for_run`) than an
+/// emphasis marker.
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .replace(['*', '`'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One `## …` section, heading line included: the text from that heading to the next one.
 ///
 /// `heading` is a substring the heading has to contain, so the caller names the section the way a
@@ -193,6 +207,9 @@ fn every_release_names_each_issue_and_each_shape_once() {
 /// It promised a two-button approve/deny prompt and said a reload cancels a pending approval. The
 /// card has three answers (`#1607`) and a closed body does not touch the run (`#1601`), so a person
 /// who believed the bullet reloaded to cancel and got the same card back.
+///
+/// `#2023`: the claims are read off `plain()`, so a copy-edit that drops the bold on **not** or
+/// renames the middle answer's markup passes; one that changes what the card *does* does not.
 #[test]
 fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
     let user = read("docs/USER.md");
@@ -203,13 +220,13 @@ fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
         .find("\n- **")
         .map(|at| start + at)
         .unwrap_or(user.len());
-    let bullet = &user[start..end];
+    let bullet = plain(&user[start..end]);
     assert!(
         bullet.contains("allow_for_run"),
         "the third answer has no field name in it: {bullet}"
     );
     assert!(
-        bullet.contains("**Allow `<tool>` for this run**"),
+        bullet.contains("for this run"),
         "the card's middle answer is not named: {bullet}"
     );
     assert!(
@@ -217,7 +234,7 @@ fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
         "a reload still reads as a cancel: {bullet}"
     );
     assert!(
-        bullet.contains("does **not** cancel"),
+        bullet.contains("does not cancel"),
         "the bullet no longer says what a reload does: {bullet}"
     );
 }
@@ -227,16 +244,26 @@ fn the_approvals_bullet_names_the_three_answers_and_no_reload_cancel() {
 /// It said release binaries stopped at `v0.30.0` while every tag up to `v0.33.0` had one. A number
 /// with a `v` in front of it in prose is a promise somebody has to remember to edit; the tag list
 /// is one command, and the paragraph now says that instead.
+///
+/// `#2023`: the sentence is matched through `plain()`, so a rewrap or a bold is not a failure —
+/// capping the binaries at a tag still is.
 #[test]
 fn the_honest_state_names_no_release_tag_it_cannot_keep() {
     let user = read("docs/USER.md");
-    let honest = section(&user, "Honest state of the project");
+    let honest = plain(&section(&user, "Honest state of the project"));
     assert!(
         honest.contains("release binaries exist for every"),
         "the release-binary sentence is gone: {honest}"
     );
+    // A `v1.2.3` in prose here is a cap somebody has to remember to bump; the section names the
+    // command that prints the newest tag instead. Any such token is the stale claim coming back.
+    let capped = honest.split_whitespace().any(|word| {
+        word.strip_prefix('v')
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_digit())
+    });
     assert!(
-        !honest.contains("through `v"),
+        !capped,
         "the sentence caps the binaries at a tag again: {honest}"
     );
 }
@@ -264,4 +291,54 @@ fn what_is_next_names_this_release_and_no_shipped_issue() {
             "`{shipped}` has a paragraph of its own in What is next, and it shipped: {next}"
         );
     }
+}
+
+/// `#2045`: the recent-releases table starts at the release this build is.
+///
+/// It stopped at `0.30.0` while the same file's header said `0.36.0`, so a reader onboarding from
+/// the table saw six releases' worth of work as "what is recent". The table is a claim about the
+/// newest release, and the newest release is the one this crate compiles as.
+#[test]
+fn the_recent_releases_table_starts_at_this_release() {
+    let todo = read("docs/TODO.md");
+    let recent = section(&todo, "Recent releases");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        recent.contains(&format!("**{version}**")),
+        "the newest row of Recent releases is not {version}: {recent}"
+    );
+}
+
+/// `#2044`: the technical guide names the version and the modules this build actually has.
+///
+/// The workspace line still said `0.12.3` and the `eclipse-core` table was missing whole
+/// subsystems (`cgroup`, `checkpoints`, `verify`, …), so a contributor oriented from it missed
+/// most of what the crate is. Both are facts about the tree, which is what makes them checkable:
+/// the version is `Cargo.toml`'s, and every `pub mod` in `lib.rs` owes a row.
+#[test]
+fn the_technical_guide_names_this_version_and_every_module() {
+    let technical = read("docs/TECHNICAL.md");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        technical.contains(&format!("version `{version}`")),
+        "TECHNICAL.md names a version other than {version}'s workspace version"
+    );
+    let lib = read("crates/eclipse-core/src/lib.rs");
+    let declared: Vec<&str> = lib
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub mod "))
+        .filter_map(|rest| rest.strip_suffix(';'))
+        .collect();
+    assert!(
+        !declared.is_empty(),
+        "`lib.rs` declares no `pub mod` lines: this test would pass vacuously"
+    );
+    let missing: Vec<&str> = declared
+        .into_iter()
+        .filter(|module| !technical.contains(&format!("| `{module}` |")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "modules `lib.rs` declares with no row in TECHNICAL.md's table: {missing:?}"
+    );
 }

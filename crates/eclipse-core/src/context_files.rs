@@ -701,10 +701,13 @@ pub fn editable(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Vec<E
     // `AGENT.md`: the nearest one this workspace injects, because it gets the last word and is
     // therefore the one a person means. With none in the tree, the profile's own — which the first
     // save creates, and which the prompt reads first.
-    let agent = project
-        .last()
-        .cloned()
-        .or_else(|| Some(dir.as_ref()?.join("AGENT.md")));
+    let agent = project.last().cloned().or_else(|| {
+        let d = dir.as_ref()?;
+        // The file the prompt actually read, not a name guessed from it: a global `AGENTS.md` was
+        // injected while this row offered an `AGENT.md` that did not exist, so the first save
+        // created a second file beside the one in use (`#1933`).
+        Some(context_file_in(d).unwrap_or_else(|| d.join("AGENT.md")))
+    });
     if let Some(path) = agent {
         let layer = layers.iter().find(|l| l.path == canonical_or(&path));
         // How many *other* `AGENT.md` layers ride above this one: the global file, and any wider
@@ -758,10 +761,23 @@ pub fn editable(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Vec<E
 /// `read_to_string(..).unwrap_or_default()` — an unreadable or non-UTF-8 file is reported in the row
 /// rather than being served as an empty one, which the next save would overwrite.
 fn read_row_text(path: &Path) -> (String, Option<String>) {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    // The same regular-file guard `read_layer` applies, and for the same reason: `File::open` on a
+    // FIFO blocks until somebody writes to it, and a dashboard request would hang there rather
+    // than say the path is not a file (`#1990`).
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return (
+                String::new(),
+                Some("is not a regular file; not read".to_string()),
+            )
+        }
         // Absent is the normal first-open case: not an error, and not text either.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (String::new(), None),
+        Err(e) => return (String::new(), Some(format!("could not be read: {e}"))),
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) => return (String::new(), Some(format!("could not be read: {e}"))),
     };
     let mut bytes = Vec::new();
@@ -1067,6 +1083,31 @@ mod tests {
         // Both files are injected, so each has a place in the drop order and neither is a stranger.
         assert_eq!(user.position, Some(1));
         assert_eq!(mem.position, Some(2));
+    }
+
+    /// `#1933`: a global `AGENTS.md` is what the prompt reads when there is no `AGENT.md`, so the
+    /// editor row has to point at *that* file — it used to name an `AGENT.md` that did not exist,
+    /// and the first save created a second file beside the one in use.
+    #[test]
+    fn the_global_alias_is_the_file_the_agent_row_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write(&home.join(".eclipse/memory/AGENTS.md"), "GLOBAL RULE");
+
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+        let agent = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::Agent)
+            .expect("an agent row");
+
+        assert!(agent.exists, "the row points at a file that is there");
+        assert_eq!(agent.path, home.join(".eclipse/memory/AGENTS.md"));
+        assert_eq!(agent.file, "AGENTS.md");
+        assert_eq!(agent.text, "GLOBAL RULE");
+        assert_eq!(agent.position, Some(1));
     }
 
     #[test]
@@ -1899,6 +1940,41 @@ mod tests {
                 .any(|n| n.contains("is not a regular file")),
             "{:?}",
             ctx.notes
+        );
+    }
+
+    /// `#1990`: the row reader has to apply the same regular-file guard `read_layer` does, because
+    /// `File::open` on a FIFO blocks until a writer appears — `GET /api/context` hung instead of
+    /// saying the path is not a file.
+    #[test]
+    fn a_row_for_a_fifo_is_refused_instead_of_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        let memory = home.join(".eclipse/memory");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        let fifo = memory.join("USER.md");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(
+            matches!(made, Ok(s) if s.success()),
+            "mkfifo is how this test makes the case: {made:?}"
+        );
+
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+        let user = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::User)
+            .expect("a user row");
+
+        assert_eq!(user.text, "", "nothing is served from a FIFO");
+        assert!(
+            user.error
+                .as_deref()
+                .is_some_and(|why| why.contains("not a regular file")),
+            "{:?}",
+            user.error
         );
     }
 

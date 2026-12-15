@@ -786,6 +786,27 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// Whether `line` is the `name = "…"` line that names `name`.
+///
+/// The value is compared, not the line: `contains` read an earlier job's
+/// `name = "other" # replaces "target"` as the target's own line, so `remove_job` deleted that
+/// block and `replace_job` overwrote it (`#1934`). A comment after the value is allowed; anything
+/// else after it is another line's business.
+fn names_job(line: &str, name: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix("name") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('=') else {
+        return false;
+    };
+    let wanted = quote(name);
+    let Some(after) = rest.trim_start().strip_prefix(wanted.as_str()) else {
+        return false;
+    };
+    let after = after.trim_start();
+    after.is_empty() || after.starts_with('#')
+}
+
 fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::new();
@@ -798,13 +819,7 @@ fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
                 end += 1;
             }
             let block = &lines[i..end];
-            let is_ours = block.iter().any(|l| {
-                l.trim_start()
-                    .strip_prefix("name")
-                    .map(|rest| rest.trim_start().starts_with('='))
-                    .unwrap_or(false)
-                    && l.contains(&quote(&job.name))
-            });
+            let is_ours = block.iter().any(|l| names_job(l, &job.name));
             if is_ours && !found {
                 found = true;
                 for line in block_for(job).lines() {
@@ -846,13 +861,7 @@ fn drop_block(text: &str, name: &str) -> Option<String> {
                 end += 1;
             }
             let block = &lines[i..end];
-            let is_ours = block.iter().any(|l| {
-                l.trim_start()
-                    .strip_prefix("name")
-                    .map(|rest| rest.trim_start().starts_with('='))
-                    .unwrap_or(false)
-                    && l.contains(&quote(name))
-            });
+            let is_ours = block.iter().any(|l| names_job(l, name));
             if is_ours {
                 found = true;
                 // Swallow the blank line that separated it from the block below, if any.
@@ -1140,6 +1149,12 @@ pub fn next_due_for(job: &Job, state: &State, now_ms: i64) -> Option<i64> {
             schedule => Some(schedule.next_due(now_ms)),
         },
         Some(last) => {
+            // A `once` job that has already started has no next time: `due` never fires it again
+            // (`last < at_ms` is false), so a past moment here promised something nothing would
+            // keep (`#1991`). It is `None`, not the moment it already spent.
+            if matches!(job.schedule, Schedule::Once { at_ms } if last >= at_ms) {
+                return None;
+            }
             let mut next = job.schedule.next_due(last);
             // A tick that was missed while the machine was off is due at the next tick, not a
             // burst of catch-up runs: one prompt per job per tick.
@@ -1887,6 +1902,40 @@ mod tests {
         assert!(due(&[one], &mut state, at + 61_000).is_empty());
     }
 
+    /// `#1991`: once a `once` job has started, there is no next time. The view answered the past
+    /// moment, which `due` would never fire again — a next time nothing was going to keep.
+    #[test]
+    fn a_once_job_that_has_started_has_no_next_time() {
+        let at = local_moment_ms(2026, 12, 9, 7, 30);
+        let one = job("one", "once 2026-12-09T07:30");
+
+        let mut started = State::default();
+        started.jobs.insert(
+            "one".into(),
+            JobState {
+                last_started_ms: Some(at + 1_000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(next_due_for(&one, &started, at + 2_000), None);
+
+        // Before it starts, its moment is still ahead of it.
+        let mut waiting = State::default();
+        waiting.jobs.insert("one".into(), JobState::default());
+        assert_eq!(next_due_for(&one, &waiting, at - 60_000), Some(at));
+
+        // An anchor that predates the moment does not spend it either.
+        let mut early = State::default();
+        early.jobs.insert(
+            "one".into(),
+            JobState {
+                last_started_ms: Some(at - 60_000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(next_due_for(&one, &early, at - 30_000), Some(at));
+    }
+
     #[test]
     fn the_four_shapes_of_a_schedule_round_trip() {
         for (text, want) in [
@@ -2221,6 +2270,43 @@ mod tests {
         assert_eq!(back.get("tick").runs, 1);
         assert_eq!(back.get("tick").last_outcome.as_deref(), Some("ok"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#1934`: a `name` line was matched on `contains`, so an earlier job's
+    /// `name = "other" # replaces "target"` read as the target's own line and `remove_job` /
+    /// `replace_job` hit the wrong block. The value is compared now, not the line.
+    #[test]
+    fn a_comment_quoting_another_jobs_name_does_not_claim_its_block() {
+        let root = temp_root();
+        let path = jobs_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[[job]]\nname = \"other\" # replaces \"target\"\nschedule = \"every 1m\"\n\
+             prompt = \"say something\"\n\n\
+             [[job]]\nname = \"target\"\nschedule = \"every 2m\"\nprompt = \"say something\"\n",
+        )
+        .unwrap();
+
+        let mut renamed = job("target", "every 5m");
+        renamed.prompt = "say something else".into();
+        replace_job(&root, &renamed).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("name = \"other\" # replaces \"target\"") && after.contains("every 1m"),
+            "the other job's block is untouched: {after}"
+        );
+        assert!(
+            after.contains("every 5m") && !after.contains("every 2m"),
+            "the target's block is the one replaced: {after}"
+        );
+
+        assert!(remove_job(&root, "target").unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("name = \"other\"") && after.contains("every 1m"),
+            "only the target's block went: {after}"
+        );
     }
 
     /// `#771`: a deleted job's `state/cron.json` entry used to survive, so a job re-added under the

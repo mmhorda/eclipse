@@ -17,7 +17,7 @@
 //! any other. A hundred edits can be a shell loop instead of a hundred round trips, each of which
 //! would re-send the conversation.
 
-use crate::tools::{str_arg, CallScope, Tool, ToolError};
+use crate::tools::{opt_str_arg, str_arg, CallScope, Tool, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -217,6 +217,8 @@ const MAX_CODE_BYTES: usize = 1024 * 1024;
 /// How much of the program the approval card shows before it keeps only the head and the tail.
 const SUMMARY_CHARS: usize = 1200;
 const SUMMARY_TAIL: usize = 300;
+/// How much of the argument list a card shows before it says how many there are (`#1951`).
+const ARGS_ON_CARD: usize = 400;
 
 pub struct ExecuteCode {
     /// Where the temporary file goes: the scripts directory, the one place the agent may put an
@@ -351,6 +353,25 @@ fn shown_code(code: &str) -> String {
     )
 }
 
+/// The arguments the card shows, or nothing when the program runs with none (`#1951`).
+///
+/// JSON, because that is what the call carried: quoting is what keeps `["/data", "-rf"]` from
+/// reading as the single argument `/data -rf`. A list too long for a card is cut, and the item count
+/// stays, so a cut list cannot read as the whole one.
+fn shown_args(args: &Value) -> String {
+    let listed = match args.get("args") {
+        None | Some(Value::Null) => return String::new(),
+        Some(Value::Array(items)) if items.is_empty() => return String::new(),
+        Some(value) => value,
+    };
+    let text = listed.to_string();
+    let items = listed.as_array().map_or(1, Vec::len);
+    match text.char_indices().nth(ARGS_ON_CARD) {
+        Some((at, _)) => format!(" with arguments {} … [{items} item(s)]", &text[..at]),
+        None => format!(" with arguments {text}"),
+    }
+}
+
 #[async_trait]
 impl Tool for ExecuteCode {
     fn name(&self) -> &str {
@@ -403,9 +424,14 @@ impl Tool for ExecuteCode {
         // `#1639`: the card names the **grant**, not a call count — how many calls a script will
         // make is not knowable before it runs — and `shell` is called out on its own line, because
         // one card that green-lights a program is the largest thing this grants.
+        //
+        // `#1951`: `args` is shown too. `rm -rf "$1"` with `["/data"]` and the same line with no
+        // arguments are two different programs, and a card that approved only the first reading of
+        // one was not a card the person could judge.
         format!(
-            "execute_code {language}: {lines} line(s), {chars} chars, {} —\n{}\n{}",
+            "execute_code {language}: {lines} line(s), {chars} chars, {}{} —\n{}\n{}",
             digest(code),
+            shown_args(args),
             self.compose.card(),
             shown_code(code)
         )
@@ -446,7 +472,10 @@ impl Tool for ExecuteCode {
                 code.len()
             )));
         }
-        let language = language_for(args["language"].as_str(), code)?;
+        // `#2015`: `args["language"].as_str()` read a wrong type as *absent*, so
+        // `"language": ["python3"]` ran the program under `sh` and reported success. Every other
+        // field here refuses a mistyped value, and `opt_str_arg` is the same refusal.
+        let language = language_for(opt_str_arg(&args, "language")?, code)?;
         // A wrong type is refused, not dropped: `{"args": ["a", 7]}` used to run with only `["a"]`
         // and `{"args": "x"}` with none, and both reported success. Every other field in this file
         // refuses the same way.
@@ -1167,6 +1196,43 @@ print("answer:" + json.dumps(answer))
             .await
             .unwrap_err();
         assert!(e.to_string().contains("list of strings"), "{e}");
+    }
+
+    /// `#2015`: `language` was read with `.as_str()`, so a list or a number read as *absent* and the
+    /// program ran under `sh` — the wrong interpreter, and reported as success.
+    #[tokio::test]
+    async fn a_wrongly_typed_language_is_refused_not_read_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        for wrong in [json!(123), json!(["python3"])] {
+            let e = tool(dir.path())
+                .call_scoped(json!({"code": "print(1)", "language": wrong}), &s)
+                .await
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("`language` must be a string"),
+                "a mistyped language is refused, not run as sh: {e}"
+            );
+        }
+    }
+
+    /// `#1951`: the card showed the program but not the arguments it would run with, so
+    /// `rm -rf "$1"` with `["/data"]` was approved as the harmless reading of the same line.
+    #[test]
+    fn the_card_shows_the_arguments_the_program_will_run_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = tool(dir.path()).describe_call(&json!({
+            "code": "rm -rf \"$1\"",
+            "args": ["/data", "--now"]
+        }));
+        assert!(card.contains("with arguments"), "{card}");
+        assert!(card.contains("\"/data\""), "{card}");
+        assert!(card.contains("--now"), "{card}");
+        // A program with no arguments says nothing about them, rather than naming an empty list.
+        let plain = tool(dir.path()).describe_call(&json!({"code": "echo hi"}));
+        assert!(!plain.contains("with arguments"), "{plain}");
     }
 
     #[tokio::test]

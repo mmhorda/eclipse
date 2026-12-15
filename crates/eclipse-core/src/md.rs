@@ -349,12 +349,14 @@ fn is_scheme(candidate: &str) -> bool {
 /// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
 ///
 /// `brackets` and `parens` are [`closers`]' tables: the close of this `[` and the close of the `(`
-/// that follows it. Both were scans to the end of the line before #1403.
+/// that follows it. Both were scans to the end of the line before #1403. `to` is the end of the
+/// span being scanned, so a closer outside a nested span is not taken for its own (`#1997`).
 fn parse_link(
     chars: &[char],
     i: usize,
     brackets: &[usize],
     parens: &[usize],
+    to: usize,
 ) -> Option<(String, String, usize)> {
     let close = *brackets.get(i).unwrap_or(&usize::MAX);
     if close == usize::MAX {
@@ -368,8 +370,24 @@ fn parse_link(
     if end == usize::MAX {
         return None;
     }
-    let url: String = chars[close + 2..end].iter().collect();
-    if url.is_empty() || url.chars().any(char::is_whitespace) || !allowed_target(&url) {
+    if end + 1 > to {
+        return None;
+    }
+    // `#1997`: CommonMark's target may carry a title after the URL — `[a](https://x.test "q")` —
+    // and refusing every target with whitespace in it made those links render as literal text. The
+    // URL is the first word; anything after it is a title, and a title has to be quoted, so
+    // `[a](b c)` is still not a link.
+    let target: String = chars[close + 2..end].iter().collect();
+    let mut words = target.split_whitespace();
+    let url = words.next().unwrap_or_default().to_string();
+    let title = words.collect::<Vec<_>>().join(" ");
+    if url.is_empty() || !allowed_target(&url) {
+        return None;
+    }
+    let quoted = title.len() >= 2
+        && ((title.starts_with('"') && title.ends_with('"'))
+            || (title.starts_with('\'') && title.ends_with('\'')));
+    if !title.is_empty() && !quoted {
         return None;
     }
     Some((chars[i + 1..close].iter().collect(), url, end + 1))
@@ -406,46 +424,71 @@ fn is_strong_closer(chars: &[char], j: usize) -> bool {
     chars.get(j) == Some(&'*') && chars.get(j + 1) == Some(&'*') && !chars[j - 1].is_whitespace()
 }
 
+/// The closer tables one line's inline scan needs, built once and shared by every nested span.
+///
+/// `em`/`strong` index the first legal closer at or after each position; `brackets`/`parens` the
+/// matching closer of every `[` and `(`. A nested span used to rebuild all four over its own
+/// substring, so a line nested a thousand deep rebuilt a thousand tables (`#1997`).
+struct Tables {
+    em: Vec<usize>,
+    strong: Vec<usize>,
+    brackets: Vec<usize>,
+    parens: Vec<usize>,
+}
+
+impl Tables {
+    /// One right-to-left pass indexes the first legal closer at or after every position. Each `*`
+    /// used to scan to the end of the line for one, and in a line where no `*` can close (each is
+    /// preceded by a space) every marker rescanned the whole tail: 32 000 markers took 19 s, on the
+    /// UI thread of both front-ends (#1057). A lookup that fails is now O(1) and a line is O(n).
+    fn of(chars: &[char]) -> Self {
+        let n = chars.len();
+        let mut em = vec![usize::MAX; n + 1];
+        let mut strong = vec![usize::MAX; n + 1];
+        for j in (1..n).rev() {
+            em[j] = if is_em_closer(chars, j) { j } else { em[j + 1] };
+            strong[j] = if is_strong_closer(chars, j) {
+                j
+            } else {
+                strong[j + 1]
+            };
+        }
+        // The same treatment for links, and only on a line that can hold one: the tables cost two
+        // `usize` per character, and prose without a `[` is most of a reply (#1403).
+        let (brackets, parens) = if chars.contains(&'[') {
+            closers(chars)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            em,
+            strong,
+            brackets,
+            parens,
+        }
+    }
+}
+
 /// The inline spans of one line of prose.
 ///
 /// `strong` and `em` are carried on the nested spans, not on a wrapper: a surface that draws
 /// bold-inside-italic chooses how to combine them, and a line-oriented renderer never has to
 /// reopen a style.
 fn inline(s: &str) -> Vec<Span> {
+    let chars: Vec<char> = s.chars().collect();
+    let tables = Tables::of(&chars);
     let mut out: Vec<Span> = Vec::new();
-    inline_into(s, &mut out);
+    let to = chars.len();
+    scan(&chars, 0, to, &tables, &mut out);
     merge(out)
 }
 
-fn inline_into(s: &str, out: &mut Vec<Span>) {
-    let chars: Vec<char> = s.chars().collect();
-    // One right-to-left pass indexes the first legal closer at or after every position. Each `*`
-    // used to scan to the end of the line for one, and in a line where no `*` can close (each is
-    // preceded by a space) every marker rescanned the whole tail: 32 000 markers took 19 s, on the
-    // UI thread of both front-ends (#1057). A lookup that fails is now O(1) and a line is O(n).
-    let n = chars.len();
-    let mut em_closer = vec![usize::MAX; n + 1];
-    let mut strong_closer = vec![usize::MAX; n + 1];
-    for j in (1..n).rev() {
-        em_closer[j] = if is_em_closer(&chars, j) {
-            j
-        } else {
-            em_closer[j + 1]
-        };
-        strong_closer[j] = if is_strong_closer(&chars, j) {
-            j
-        } else {
-            strong_closer[j + 1]
-        };
-    }
-    // The same treatment for links, and only on a line that can hold one: the tables cost two
-    // `usize` per character, and prose without a `[` is most of a reply (#1403).
-    let (brackets, parens) = if chars.contains(&'[') {
-        closers(&chars)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let mut i = 0;
+/// The inline spans of `chars[from..to]`, read against the whole line's [`Tables`].
+///
+/// A nested span is a range of the same character vector, not a copied substring: the markers
+/// inside it close on positions the top-level pass already indexed.
+fn scan(chars: &[char], from: usize, to: usize, tables: &Tables, out: &mut Vec<Span>) {
+    let mut i = from;
     let mut plain = String::new();
     macro_rules! flush {
         () => {
@@ -454,12 +497,12 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             }
         };
     }
-    while i < chars.len() {
+    while i < to {
         let c = chars[i];
         match c {
             '`' => {
-                let n = chars[i..].iter().take_while(|&&c| c == '`').count();
-                if let Some(end) = find_backtick_run(&chars, i + n, n) {
+                let n = chars[i..to].iter().take_while(|&&c| c == '`').count();
+                if let Some(end) = find_backtick_run(&chars[..to], i + n, n) {
                     let code: String = chars[i + n..end].iter().collect();
                     flush!();
                     // CommonMark's rule, not a trim: one space comes off each end, and only when both
@@ -476,14 +519,14 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             '*' if chars.get(i + 1) == Some(&'*') => {
                 let start = i + 2;
                 // The opener is validated *before* the closer is looked up, and the closer comes
-                // from the index above instead of a scan.
-                let closer = strong_closer.get(start + 1).copied().unwrap_or(usize::MAX);
-                if opens(chars.get(start)) && closer != usize::MAX {
+                // from the index above instead of a scan. It has to fall inside this range: a
+                // closer past `to` belongs to an enclosing span, not to this one.
+                let closer = tables.strong.get(start + 1).copied().unwrap_or(usize::MAX);
+                if opens(chars.get(start)) && closer != usize::MAX && closer + 2 <= to {
                     let j = closer;
                     flush!();
-                    let inner: String = chars[start..j].iter().collect();
                     let at = out.len();
-                    inline_into(&inner, out);
+                    scan(chars, start, j, tables, out);
                     for span in &mut out[at..] {
                         if span.kind == Kind::Plain {
                             span.kind = Kind::Strong;
@@ -495,13 +538,12 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             }
             '*' => {
                 let start = i + 1;
-                let closer = em_closer.get(start + 1).copied().unwrap_or(usize::MAX);
-                if opens(chars.get(start)) && closer != usize::MAX {
+                let closer = tables.em.get(start + 1).copied().unwrap_or(usize::MAX);
+                if opens(chars.get(start)) && closer != usize::MAX && closer < to {
                     let j = closer;
                     flush!();
-                    let inner: String = chars[start..j].iter().collect();
                     let at = out.len();
-                    inline_into(&inner, out);
+                    scan(chars, start, j, tables, out);
                     for span in &mut out[at..] {
                         if span.kind == Kind::Plain {
                             span.kind = Kind::Em;
@@ -515,7 +557,9 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
                 let is_image = c == '!';
                 let open = if is_image { i + 1 } else { i };
                 if chars.get(open) == Some(&'[') {
-                    if let Some((text, url, next)) = parse_link(&chars, open, &brackets, &parens) {
+                    if let Some((text, url, next)) =
+                        parse_link(chars, open, &tables.brackets, &tables.parens, to)
+                    {
                         flush!();
                         if is_image {
                             out.push(Span::new(format!("[image: {text}]"), Kind::Image));
@@ -962,6 +1006,58 @@ mod tests {
 
         assert_eq!(Parser::default().line("[no url]").text(), "[no url]");
         assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+    }
+
+    /// `#1997`: CommonMark's target may carry a quoted title, and refusing every target with
+    /// whitespace in it drew those links as their own source. The URL is what a renderer is
+    /// given, so the title goes and the link stays a link.
+    #[test]
+    fn a_link_with_a_title_renders_as_a_link() {
+        let line = Parser::default().line("see [the docs](https://example.com/a \"Docs\") now");
+        assert_eq!(line.text(), "see the docs (https://example.com/a) now");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Link && s.text == "the docs"));
+
+        let line = Parser::default().line("![logo](http://x/y.png 'Logo')");
+        assert_eq!(line.text(), "[image: logo] (http://x/y.png)");
+        assert!(line.spans.iter().any(|s| s.kind == Kind::Image));
+
+        // A second word that is not quoted is not a title, so the target still has whitespace in
+        // it and there is no link to draw.
+        assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+    }
+
+    /// `#1997`: nested spans share the line's closer tables. Each recursion used to rebuild both
+    /// tables over its own substring, so a line of alternating `*`/`**` nesting rebuilt a table per
+    /// level and was quadratic on the UI thread of both front-ends. The markers mirror the way the
+    /// issue builds it — `*a **b … a** a*` — and the bound keeps a regression from hanging the
+    /// suite instead of failing it.
+    #[test]
+    fn a_deeply_nested_emphasis_line_builds_its_tables_once() {
+        const DEPTH: usize = 1_000;
+        let mut line = String::new();
+        for level in 0..DEPTH {
+            line.push_str(if level % 2 == 0 { "*a " } else { "**b " });
+        }
+        for level in (0..DEPTH).rev() {
+            line.push_str(if level % 2 == 0 { " a*" } else { " b**" });
+        }
+        let started = std::time::Instant::now();
+        let parsed = Parser::default().line(&line);
+        let elapsed = started.elapsed();
+        assert!(
+            parsed
+                .spans
+                .iter()
+                .any(|s| matches!(s.kind, Kind::Em | Kind::Strong)),
+            "the alternating markers still form spans"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "a {DEPTH}-level nesting took {elapsed:?}, which is not linear"
+        );
     }
 
     /// `#1403`: a line of unmatched brackets is linear. `parse_link` scanned to the end of the line

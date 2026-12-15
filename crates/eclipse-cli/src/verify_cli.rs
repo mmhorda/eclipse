@@ -159,8 +159,8 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
                     lines.push(format!("and none stored for it in {}", store.display()));
                 }
                 lines.push(format!(
-                    "and no recognizable project at {} either: `eclipse verify --save` writes one \
-                     for you, or write {} to declare how it is built and tested",
+                    "and no recognizable project at {} either: write {} to declare how it is \
+                     built and tested",
                     root.display(),
                     verify::RECIPE_FILE
                 ));

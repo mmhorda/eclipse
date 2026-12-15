@@ -21,13 +21,29 @@ use crate::tools::{CallScope, Tool, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+/// How much of the answer the summary lines at the end may take, kept back from the cap so a long
+/// list cannot push its own revision count off the end (`#2014`).
+const PLAN_TAIL_BYTES: usize = 512;
+
 pub struct PlanTool {
     store: SessionStore,
+    /// How many bytes of the list this tool will build (`#2014`). Set by the runtime from
+    /// `tools.max_output_bytes`; the default keeps a tool built without one bounded.
+    max_bytes: usize,
 }
 
 impl PlanTool {
     pub fn new(store: SessionStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
+    }
+
+    /// The answer's own byte cap, handed in by whoever knows the configured one (`#2014`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// The steps in an argument, or `None` when the caller wants to read.
@@ -107,19 +123,26 @@ impl PlanTool {
         if plan.items.is_empty() {
             out.push_str("\n(no steps)");
         }
+        // The panel a surface draws is its own business; this is the list a model reads back,
+        // so it is one line per step with the status in one column.
+        let mut steps = String::new();
         for item in &plan.items {
-            // The panel a surface draws is its own business; this is the list a model reads back,
-            // so it is one line per step with the status in one column.
-            out.push_str(&format!(
+            steps.push_str(&format!(
                 "\n{} {} {}",
                 item.status.mark(),
                 item.id,
                 item.content
             ));
             if let Some(parent) = &item.parent {
-                out.push_str(&format!(" (in {parent})"));
+                steps.push_str(&format!(" (in {parent})"));
             }
         }
+        // `#2014`: the steps are the unbounded half — a plan of two hundred long items used to be
+        // built in full and then cut by the caller's cap, mid-line. The room `PLAN_TAIL_BYTES` keeps
+        // back is for the summary below, so a long list cannot push its own revision count off the
+        // end of the answer.
+        crate::tools::cap_lines(&mut steps, self.max_bytes.saturating_sub(PLAN_TAIL_BYTES));
+        out.push_str(&steps);
         if !demoted.is_empty() {
             out.push_str(&format!(
                 "\nonly one step can be `in_progress`: {} demoted to `pending` ({})",
@@ -219,15 +242,24 @@ impl Tool for PlanTool {
                 ))
             }
         };
-        let existing = self.store.plan(&session).map_err(failed)?;
-        let mut items = match (merge, existing) {
-            (true, Some(plan)) => plans::merge(&plan.items, &incoming),
-            // A merge against no plan is a write: there is nothing to patch.
-            _ => incoming,
+        let written = {
+            // `#2017`: the read and the write are two locked calls of their own, so a second merge
+            // could read the plan as it was before the first one wrote and drop its steps. The lock
+            // is held across both, and dropped before the answer is built.
+            let lock = self.store.plan_lock(&session);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = self.store.plan(&session).map_err(failed)?;
+            let mut items = match (merge, existing) {
+                (true, Some(plan)) => plans::merge(&plan.items, &incoming),
+                // A merge against no plan is a write: there is nothing to patch.
+                _ => incoming,
+            };
+            let demoted = plans::one_in_progress(&mut items);
+            let revision = self.store.set_plan(&session, &items).map_err(failed)?;
+            (Plan { revision, items }, demoted)
         };
-        let demoted = plans::one_in_progress(&mut items);
-        let revision = self.store.set_plan(&session, &items).map_err(failed)?;
-        Ok(self.render(&Plan { revision, items }, &demoted))
+        let (plan, demoted) = written;
+        Ok(self.render(&plan, &demoted))
     }
 }
 
@@ -505,5 +537,68 @@ mod tests {
             out.contains("#535 array header ends a section (in writer)"),
             "{out}"
         );
+    }
+
+    /// `#2014`: a plan of many long steps used to be built in full and then cut by the caller's cap,
+    /// mid-line. The cap is the tool's own now, on a line boundary, and the summary survives it.
+    #[tokio::test]
+    async fn a_long_plan_is_capped_where_it_is_built() {
+        let f = fixture();
+        let tool = PlanTool::new(f.store.clone()).with_max_bytes(2048);
+        let registry = ToolRegistry::new(4096);
+        let run = RunScope::new("s1");
+        let scope = CallScope {
+            approver: &AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+            authority: Default::default(),
+        };
+        let items: Vec<Value> = (0..40)
+            .map(|i| json!({"id": format!("s{i}"), "content": "x".repeat(60)}))
+            .collect();
+        let out = tool
+            .call_scoped(json!({ "items": items }), &scope)
+            .await
+            .unwrap();
+        assert!(out.len() <= 2048, "{} bytes: {out}", out.len());
+        assert!(
+            out.contains("\n[output truncated]\n"),
+            "the cut is named, on its own line: {out}"
+        );
+        assert!(
+            out.contains("revision 1 · 40 pending"),
+            "the summary is not the part that gets cut: {out}"
+        );
+        assert!(out.contains("[ ] s0 "), "the first steps are kept: {out}");
+    }
+
+    /// `#2017`: two merges at once must both land. `plan` and `set_plan` are two locked calls of the
+    /// store, so without a lock across them the second merge read the plan as it was before the first
+    /// wrote and dropped the steps it had just added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_merges_at_once_keep_both_sets_of_steps() {
+        let f = fixture();
+        call(
+            f.store.clone(),
+            json!({"items":[{"id":"alpha","content":"the plan that exists"}]}),
+        )
+        .await
+        .unwrap();
+        let one = tokio::spawn(call(
+            f.store.clone(),
+            json!({"merge":true,"items":[{"id":"bravo","content":"merged once"}]}),
+        ));
+        let two = tokio::spawn(call(
+            f.store.clone(),
+            json!({"merge":true,"items":[{"id":"charlie","content":"merged twice"}]}),
+        ));
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+        let read = call(f.store.clone(), json!({})).await.unwrap();
+        for id in ["alpha", "bravo", "charlie"] {
+            assert!(read.contains(id), "step `{id}` was lost: {read}");
+        }
+        assert!(read.contains("3 pending"), "{read}");
     }
 }

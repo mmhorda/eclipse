@@ -114,7 +114,13 @@ pub struct Store {
 }
 
 impl Store {
-    /// `<state_dir>/attachments`, or the `[attachments] dir` override.
+    /// `<workspace>/attachments`, or the `[attachments] dir` override (`#1349`).
+    ///
+    /// The default home is inside the workspace, which is why [`Kept::note`]'s "`read_file` opens
+    /// it" is true. An override outside the workspace is a read root too — the runtime adds this
+    /// store's directory to [`crate::tools::ReadRoots`] (`#1348`) — so the sentence holds either
+    /// way; only writes stay confined to the workspace, because a document somebody attached is
+    /// not the agent's to replace.
     pub fn new(root: PathBuf, max_total_bytes: u64) -> Self {
         Self {
             root,
@@ -392,6 +398,26 @@ impl Store {
             path,
             bytes: bytes.len(),
         })
+    }
+
+    /// Where [`Self::keep_file`] would put these bytes, without writing anything (`#2034`).
+    ///
+    /// The turn that carries a file quotes its stored path in the note the model reads, and that
+    /// note is part of the turn's character budget. A budget checked after the write leaves an
+    /// orphan in the store when it refuses, so the path — and therefore the exact note — has to be
+    /// knowable first. Both answers come from the same three helpers, so the plan and the write
+    /// cannot disagree.
+    pub fn plan_file(&self, session: &str, name: &str, mime: &str, bytes: &[u8]) -> Kept {
+        let ext = file_ext(name, mime);
+        let name = sanitise(name, &ext);
+        let digest = hex16(bytes);
+        Kept {
+            path: self
+                .root
+                .join(sanitise_segment(session))
+                .join(format!("{digest}-{name}")),
+            bytes: bytes.len(),
+        }
     }
 
     /// Make room for `need` bytes, or say why not (`#861`).
@@ -988,13 +1014,11 @@ fn file_ext(name: &str, mime: &str) -> String {
 
 /// A name safe to put on disk: no separators, no dots at the front, nothing shell-special.
 fn sanitise(name: &str, ext: &str) -> String {
-    let stem = name
-        .rsplit('/')
-        .next()
-        .unwrap_or("picture")
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(name);
+    // The leaf first, then its stem: falling back to `name` here dropped the leaf a path had
+    // already given (`#1984`), so `/home/u/recording` became `home-u-recording.<ext>` truncated at
+    // 40 characters instead of `recording.<ext>`.
+    let leaf = name.rsplit('/').next().unwrap_or("picture");
+    let stem = leaf.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(leaf);
     let cleaned: String = stem
         .chars()
         .map(|c| {
@@ -1677,6 +1701,18 @@ mod tests {
         assert_eq!(sanitise("", "png"), "picture.png");
         assert_eq!(sanitise("../../", "png"), "picture.png");
         assert_eq!(sanitise("my shot.PNG", "png"), "my-shot.png");
+    }
+
+    /// `#1984`: a path with no extension in the leaf kept the whole path instead of the leaf, so
+    /// `/home/user/very/long/path/recording` landed as `home-user-very-long-path-recording` cut at
+    /// 40 characters — the filename a person would look for was the part that got lost.
+    #[test]
+    fn a_path_with_no_extension_keeps_its_leaf_as_the_name() {
+        assert_eq!(
+            sanitise("/home/user/very/long/path/recording", "mp3"),
+            "recording.mp3"
+        );
+        assert_eq!(sanitise("notes/take-one", "wav"), "take-one.wav");
     }
 
     /// A `magick` stand-in: copies a prepared picture to the output name, `0644` on purpose

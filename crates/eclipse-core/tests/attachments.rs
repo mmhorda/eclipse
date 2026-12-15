@@ -179,8 +179,13 @@ async fn fixture() -> Fixture {
 #[tokio::test]
 async fn a_camera_sized_picture_runs_and_the_original_stays_whole() {
     // A machine with none of the three resizers cannot derive the copy, and the refusal that
-    // follows is the store's own test. CI has none of them; this box has two.
+    // follows is the store's own test. CI has none of them; this box has two. Skipping is loud,
+    // so a green run says which way it went (the `lsp_client.rs` convention).
     if eclipse_core::attachments::Helper::probe().is_none() {
+        eprintln!(
+            "skipped: a_camera_sized_picture_runs_and_the_original_stays_whole — no image \
+             resizer (magick, convert, Pillow or ffmpeg) on PATH"
+        );
         return;
     }
     let fx = fixture().await;

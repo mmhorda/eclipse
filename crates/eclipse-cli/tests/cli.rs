@@ -1739,7 +1739,7 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     // SAFETY: the closure only calls async-signal-safe libc functions (sigemptyset,
     // sigaddset, pthread_sigmask), in the forked child between fork and exec.
     unsafe { cmd.pre_exec(unblock_ctrl_c) };
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
     arrived
         .recv_timeout(Duration::from_secs(10))
         .expect("the run never reached the provider");
@@ -1751,6 +1751,22 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     let started = std::time::Instant::now();
     // SAFETY: the pid is this test's own child and is still alive.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    // `#1977`: `wait_with_output` here waited on a child the hanging provider keeps alive, so a
+    // cancellation that never happened hung the runner instead of reaching the diagnostic below.
+    // Bounded: a child still running at the deadline is killed, and the elapsed assertion says so.
+    let deadline = started + Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
     let out = child.wait_with_output().unwrap();
     let elapsed = started.elapsed();
     // #911: SigBlk bit i-1 is signal i, so 0b110 is SIGINT (2) and SIGQUIT (3). The harness clears
@@ -2226,6 +2242,31 @@ fn gateway_in_the_repl_reports_the_unit_the_port_and_the_jobs() {
     );
 }
 
+/// Accept one connection, but not for ever (`#1979`): a run that exits before it makes the request
+/// the mock was built to answer used to leave the server thread blocked in `accept()`, so the
+/// test's `join()` hung the whole binary instead of failing. The deadline turns that into a panic
+/// the test reports, with the child's own output already in hand.
+fn accept_within(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no request arrived within 20s: the run exited before it asked"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 /// Serve a tool call and then a reply, handing back the request bodies the CLI sent. The
 /// second body is what the runtime sent after running (or refusing) the tool, which is how a
 /// test can see the tool's result without knowing the session format.
@@ -2242,7 +2283,7 @@ fn serve_tool_then_reply(
     let content = content.to_string();
     let handle = std::thread::spawn(move || {
         for turn in 0..2 {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = accept_within(&listener);
             let mut req = Vec::new();
             let mut chunk = [0u8; 4096];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -3237,7 +3278,7 @@ fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
         "it must name the fix: {err} {out_text}"
     );
     assert!(
-        !out_text.contains("nothing was written") || true,
+        !out_text.contains("nothing was written"),
         "no config may be invented"
     );
     assert!(!home.path().join(".eclipse/config.toml").exists());
@@ -3313,7 +3354,7 @@ fn serve_capturing(content: &str) -> (String, std::thread::JoinHandle<String>) {
     })
     .to_string();
     let handle = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = accept_within(&listener);
         let mut req = Vec::new();
         let mut chunk = [0u8; 4096];
         while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -4113,7 +4154,7 @@ fn serve_models(ids: &[&str]) -> (String, std::thread::JoinHandle<()>) {
     })
     .to_string();
     let handle = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = accept_within(&listener);
         let mut req = Vec::new();
         let mut chunk = [0u8; 2048];
         while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -4547,7 +4588,7 @@ fn serve_replies(
     let (tx, rx) = mpsc::channel::<String>();
     let handle = std::thread::spawn(move || {
         for reply in replies {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = accept_within(&listener);
             let mut req = Vec::new();
             let mut chunk = [0u8; 4096];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -5266,7 +5307,7 @@ fn serve_bodies(bodies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<Str
     let handle = std::thread::spawn(move || {
         let mut seen = Vec::new();
         for body in bodies {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = accept_within(&listener);
             let mut req = Vec::new();
             let mut chunk = [0u8; 4096];
             let split = loop {
@@ -5573,8 +5614,9 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
 }
 
 /// `#596` on the command line: `config set` saved the file and only then loaded it, so an edit the
-/// *loader* refuses — `provider.fallback` naming a route that does not exist, which `parse_text`
-/// does not check — left a config the next command could not read at all.
+/// *loader* refuses — `provider.fallback` naming a route that does not exist — left a config the
+/// next command could not read at all. `parse_text` runs the loader's checks now (`#2040`), and the
+/// loader itself still has the last word, so the refusal is the same either way.
 #[test]
 fn config_set_refuses_a_value_the_loader_would_reject_and_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
@@ -6332,8 +6374,10 @@ fn repl_says_env(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().unwrap();
+    // Written before the spawn (`#1922`): the child opens `ECLIPSE_CONFIG` as it starts, so a
+    // write after `spawn` raced that load.
     std::fs::write(home.join("c.toml"), config_toml).unwrap();
+    let mut child = command.spawn().unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
         write!(stdin, "{input}").unwrap();
@@ -7482,20 +7526,12 @@ fn cron_install_timer_fails_when_the_timer_cannot_be_enabled() {
 }
 
 /// The same rule for the gateway unit. Needs the sibling `eclipse-gateway` binary, which the gate
-/// builds (`verify.sh` builds the workspace before the tests), so a tree that only built this crate
-/// says so instead of failing for the wrong reason.
+/// builds (`verify.sh` builds the workspace before the tests); a tree that only built this crate
+/// fails here, naming the missing binary, rather than passing a test that asserted nothing (`#1980`).
 #[cfg(unix)]
 #[test]
 fn gateway_install_fails_when_the_unit_cannot_be_enabled() {
-    let beside =
-        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
-    if !beside.is_file() {
-        eprintln!(
-            "skipped: {} is not built (run ./verify.sh)",
-            beside.display()
-        );
-        return;
-    }
+    require_gateway_binary();
     let (out, home) = with_fake_systemctl(false, &["gateway", "install"]);
     assert!(
         !out.status.success(),
@@ -7552,6 +7588,24 @@ fn fake_systemd(
     )
     .unwrap();
     (bin, log)
+}
+
+/// The sibling `eclipse-gateway` binary, asserted present instead of silently skipped (`#1980`).
+///
+/// `gateway install` writes a unit whose `ExecStart` is that binary, so a test of the install path
+/// is meaningless without it. Returning `()` from the test said "ok" for three tests that asserted
+/// nothing on a single-crate run; a build order the gate already keeps (`verify.sh` builds the
+/// workspace first) is now a requirement the test states.
+#[cfg(unix)]
+fn require_gateway_binary() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    assert!(
+        beside.is_file(),
+        "{} is not built — build the workspace (`cargo build --workspace`, or ./verify.sh) so \
+         `gateway install` has a binary to point the unit at",
+        beside.display()
+    );
 }
 
 #[cfg(unix)]
@@ -7627,15 +7681,7 @@ fn gateway_start_on_a_running_enabled_gateway_does_nothing() {
 #[cfg(unix)]
 #[test]
 fn gateway_install_restarts_a_running_gateway() {
-    let beside =
-        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
-    if !beside.is_file() {
-        eprintln!(
-            "skipped: {} is not built (run ./verify.sh)",
-            beside.display()
-        );
-        return;
-    }
+    require_gateway_binary();
     let home = tempfile::tempdir().unwrap();
     let (bin, log) = fake_systemd(home.path(), true, true);
 
@@ -7663,15 +7709,7 @@ fn gateway_install_restarts_a_running_gateway() {
 #[cfg(unix)]
 #[test]
 fn gateway_install_does_not_restart_a_stopped_gateway() {
-    let beside =
-        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
-    if !beside.is_file() {
-        eprintln!(
-            "skipped: {} is not built (run ./verify.sh)",
-            beside.display()
-        );
-        return;
-    }
+    require_gateway_binary();
     let home = tempfile::tempdir().unwrap();
     let (bin, log) = fake_systemd(home.path(), false, false);
 
@@ -8239,10 +8277,9 @@ fn a_killed_background_task_reads_died_not_running() {
         &base,
         "/bg wait for a model that never answers\n/quit\n",
     );
-    assert!(
-        out.status.success() || !out.status.success(),
-        "the REPL exited"
-    );
+    // `#1981`: `success() || !success()` asserted nothing; `/quit` leaving the background task to
+    // its own process is a clean exit, and the sibling test above says the same.
+    assert!(out.status.success(), "{out:?}");
     let registry = registry_of(home.path());
     let live = wait_for_task(&registry, "the child to start working", |t| {
         t.state == eclipse_core::tasks::State::Running
@@ -9354,7 +9391,10 @@ fn flares_list_and_cancel_say_what_they_found() {
 fn flares_run_write_flag_requests_isolated_worktree_writes() {
     let home = tempfile::tempdir().unwrap();
     write_config(home.path(), "[provider]\nbase_url = \"\"\nmodel = \"m\"\n");
-    let (base, server) = serve_one_reply("1. edit a\n2. edit b");
+    // `#1982`: the stub's canned reply said nothing about `--write`, so a flag that stopped
+    // reaching the request still passed. The prompt is what `--write` changes — it asks for
+    // write-capable jobs in isolated worktree branches — so the request body is the assertion.
+    let (base, server) = serve_capturing("1. edit a\n2. edit b");
     let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args([
             "flares",
@@ -9372,13 +9412,18 @@ fn flares_run_write_flag_requests_isolated_worktree_writes() {
         .env("ECLIPSE_MODEL", "m")
         .output()
         .unwrap();
-    server.join().unwrap();
+    let asked = server.join().unwrap();
     assert!(
         out.status.success(),
         "flares run --write --dry-run failed: {}",
         stderr(&out)
     );
     assert!(stdout(&out).contains("1. edit a"), "{}", stdout(&out));
+    assert!(
+        asked.contains("write-capable") && asked.contains("isolated git worktree"),
+        "`--write` must reach the split prompt: {asked}"
+    );
+    assert!(asked.contains("edit a and b"), "{asked}");
 }
 
 #[test]

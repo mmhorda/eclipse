@@ -265,6 +265,21 @@ impl Store {
         }
     }
 
+    /// Forget everything this run holds about `path`: its undelivered note *and* the verdict the
+    /// next check would diff against.
+    ///
+    /// `clear_note` alone leaves `Held.verdict` in `entries`, and a verdict about a file that is
+    /// gone is not a baseline: a recreated file diffed against the pre-delete text instead of
+    /// `Before::Missing`, which hid the errors the new file already had (`#1936`).
+    pub fn forget(&self, path: &Path) {
+        {
+            let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+            notes.retain(|(held, _)| held != path);
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(held, _)| held != path);
+    }
+
     pub fn has_notes(&self) -> bool {
         !self
             .notes

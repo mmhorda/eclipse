@@ -58,12 +58,13 @@ pub(crate) fn shown(s: &config::Setting) -> String {
 /// `value` is what a person typed: read as TOML when it parses and as a string when it does not,
 /// which is the rule `config set` follows because the two share `parse_value`.
 ///
-/// Nothing is written until the edited text has *loaded*. `set_in_text` already parses the
-/// text it produces, but `parse_text` runs none of the checks the loader runs — `validate_routes`,
-/// `context.validate`, `validate_bots` — so an edit the next start would refuse was saved over the
+/// Nothing is written until the edited text has *loaded*. `set_in_text` proves the text it produces
+/// with `parse_text`, which runs every check the loader runs (`#2040`) — but it cannot apply the
+/// environment, interpolate `${VAR}` or merge the profile's overlay, so the proof that matters is
+/// the loader's own, from a copy. Without it an edit the next start would refuse was saved over the
 /// file that worked, and the refusal arrived as "written, but the file no longer loads" with the
 /// working config already gone (`#596`, `#540`). The guard that cannot go stale is the loader
-/// itself, so the text is loaded from a copy.
+/// itself.
 pub fn set_one(
     path: &Path,
     profile: Option<&str>,
@@ -158,8 +159,12 @@ pub fn set_one_in(place: &Where, key: &str, value: &str, env: EnvFn) -> Result<S
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
     let overlay = read_or_empty(&target)?;
-    let base_text =
-        std::fs::read_to_string(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    // `#1918`: the overlay may not exist yet — that is the whole point of `read_or_empty` above —
+    // and the base it sits on need not exist either (a profile session started before anyone wrote
+    // `~/.eclipse/config.toml`). Reading it with `?` made creating that first overlay fail with
+    // `No such file or directory` on a file the write was never going to touch. An absent base is
+    // an empty base: the overlay is proved against the defaults, exactly as the next start reads it.
+    let base_text = read_or_empty(base)?;
     let typed = config::parse_value(value);
     let (edited, cfg) = config::set_and_prove(&overlay, key, Some(&typed), |edited| {
         Config::load_with_text(
@@ -200,11 +205,10 @@ mod tests {
 
     /// `#1090`: the proof runs with the caller's environment, not `process_env`, so the loader that
     /// proves the edit is the one the caller's next read will use.
-    /// `#596`: the file was saved before anything proved it loads. `set_in_text` parses the text it
-    /// produces, but `parse_text` does not run the checks the *loader* runs — `validate_routes`
-    /// among them — so `provider.fallback = ["nope"]` was accepted, written, and only refused by the
-    /// next start, with the working file already gone (`#540`). Nothing is written until a copy of
-    /// it has loaded the way the next run will load it.
+    /// `#596`: the file was saved before anything proved it loads. `parse_text` ran none of the
+    /// checks the *loader* runs at the time, so `provider.fallback = ["nope"]` was accepted, written,
+    /// and only refused by the next start, with the working file already gone (`#540`). Nothing is
+    /// written until a copy of it has loaded the way the next run will load it.
     #[test]
     fn an_edit_the_loader_refuses_is_not_saved() {
         let before = "[provider]\nmodel = \"m\"\n";
@@ -280,6 +284,41 @@ mod tests {
             std::fs::read_to_string(&base).unwrap(),
             "[provider]\nmodel = \"base-model\"\n",
             "the shared base file is untouched"
+        );
+        assert!(said.contains("profile-model"), "{said}");
+    }
+
+    /// `#1918`: creating the first overlay under a profile whose base `config.toml` does not exist
+    /// yet failed with `No such file or directory` naming the base — a file the write was never
+    /// going to touch. An absent base is an empty base: the overlay is proved against the defaults,
+    /// which is what the next start would load.
+    #[test]
+    fn a_set_in_a_profile_session_writes_the_overlay_when_there_is_no_base_file_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        let place = Where {
+            profile: Some("work".to_string()),
+            config: Some(base.clone()),
+            overlay: None,
+            home: Some(root.clone()),
+            sessions: None,
+        };
+        let env = |k: &str| (k == "HOME").then(|| dir.path().display().to_string());
+
+        let said = set_one_in(&place, "provider.model", "profile-model", &env)
+            .expect("a profile write does not need a base file");
+        let overlay = root.join("profiles/work/config.toml");
+        assert!(
+            std::fs::read_to_string(&overlay)
+                .unwrap()
+                .contains("model = \"profile-model\""),
+            "the overlay was created and holds the edit"
+        );
+        assert!(
+            !base.exists(),
+            "and the write created nothing at the base path it never touched"
         );
         assert!(said.contains("profile-model"), "{said}");
     }

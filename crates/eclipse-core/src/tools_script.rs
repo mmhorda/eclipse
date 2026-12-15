@@ -114,6 +114,36 @@ fn read_head(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// How many lines of a script the approval card prints before it stops (`#1951`).
+const PREVIEW_LINES: usize = 12;
+
+/// The opening of a script, for the approval card: its shebang and first lines, cut with the cut
+/// named.
+///
+/// `#1951`: `script` runs a file `write_file` (`Allow`) may have written a moment ago, so the card
+/// that named only the path asked a person to approve a program they had never seen. Control
+/// characters are dropped for the same reason the `execute_code` card drops them: the card is a
+/// terminal surface, and what the model wrote drives it. The count of the lines left out is not
+/// given because [`read_head`] reads a bounded head — the card says `more not shown` rather than
+/// quote a number it would be making up.
+fn shown_head(head: &str) -> String {
+    let clean: String = head
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect();
+    let clean = clean.trim_end();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = clean.lines().collect();
+    let shown = if lines.len() <= PREVIEW_LINES {
+        clean.to_string()
+    } else {
+        format!("{}\n… more not shown …", lines[..PREVIEW_LINES].join("\n"))
+    };
+    format!("\n---\n{shown}")
+}
+
 #[cfg(unix)]
 fn is_executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -582,15 +612,23 @@ impl Tool for ScriptTool {
             return "list the scripts".to_string();
         }
         let name = args.get("name").and_then(Value::as_str).unwrap_or("?");
+        // `#1951`: the card has to show what will run, not only where it lives. `write_file` is
+        // `Allow`, so the file this name points at may have been written by the model a moment ago;
+        // a person approving a program they were never shown is approving a signature.
+        let head = locate_file(&self.dir, name)
+            .ok()
+            .and_then(|path| read_head(&path))
+            .map(|head| shown_head(&head))
+            .unwrap_or_default();
         match args
             .get("args")
             .filter(|a| a.as_array().is_some_and(|a| !a.is_empty()))
         {
             Some(a) => format!(
-                "run script {name:?} with arguments {a} from {}",
+                "run script {name:?} with arguments {a} from {}{head}",
                 self.dir.display()
             ),
-            None => format!("run script {name:?} from {}", self.dir.display()),
+            None => format!("run script {name:?} from {}{head}", self.dir.display()),
         }
     }
 
@@ -731,6 +769,26 @@ mod tests {
 
     fn tool(dir: &Path) -> ScriptTool {
         ScriptTool::new(dir.to_path_buf(), Duration::from_secs(10), 4096)
+    }
+
+    /// `#1951`: `script` runs a file `write_file` (`Allow`) may have written a moment ago, and the
+    /// card named only the path — so the person approving it had never seen the program.
+    #[test]
+    fn the_card_shows_the_program_the_script_will_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        write_script(&scripts, "run.sh", "#!/bin/sh\necho hello\n", 0o700);
+        let card = tool(&scripts).describe_call(&json!({"name": "run.sh"}));
+        assert!(card.contains("run.sh"), "{card}");
+        assert!(
+            card.contains("#!/bin/sh"),
+            "the interpreter is what the card is for: {card}"
+        );
+        assert!(card.contains("echo hello"), "and the program: {card}");
+        // A name nothing answers to is still a card — it says where it looked, and nothing it would
+        // have to invent.
+        let missing = tool(&scripts).describe_call(&json!({"name": "gone.sh"}));
+        assert!(!missing.contains("---"), "{missing}");
     }
 
     async fn call(tool: &ScriptTool, args: Value) -> Result<String, ToolError> {

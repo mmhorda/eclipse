@@ -60,7 +60,7 @@ pub const MAX_ATTEMPTS: usize = 2;
 /// Both outlive a turn, because a retry *is* another turn (`#1377`). `attempts` is the budget a
 /// failing phase may spend; `held` records that this run has already been read against a declared
 /// recipe, which is what separates a promise the run is making from a promise it is rewriting.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Budget {
     /// Retries handed back to the model so far, bounded by [`MAX_ATTEMPTS`].
     pub attempts: usize,
@@ -75,6 +75,9 @@ pub struct Budget {
     /// still be refused, with the gate's own advice impossible to follow. What a recipe *says* is
     /// the promise; this is what it said when the run agreed to run it.
     pub promise: Option<u64>,
+    /// The recipe this run is held to, so a later write into a *different* project with no
+    /// recipe of its own is not mistaken for that recipe having been deleted (`#2019`).
+    pub held_path: Option<PathBuf>,
 }
 
 /// Whether this run may execute a shell command it did not type.
@@ -159,6 +162,9 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
     // The run wrote the recipe. It stated nothing before the work and everything after, which is
     // the shape of a model grading its own homework - so it is said, it is never a pass, and it is
     // never sent back for a fix: there is nothing to fix, the next run is held to it.
+    //
+    // This is the *fresh* recipe. A report that says the same about a recipe the run was already
+    // being held to is a rewrite, and `gate` answers that one before it gets here (`#1957`).
     if report.written_this_run {
         return Decision::Notify(fresh_recipe_sentence(&report.recipe));
     }
@@ -264,18 +270,31 @@ pub async fn gate(
         // does not comply still ends the run with the sentence said, so the two modes differ in who
         // is asked, never in whether the reader is told.
         Ok(None) => {
-            let sentence = no_recipe_sentence(&root, workspace);
             // `#1677`: if this run is already being held to a recipe, it was there a moment ago and
             // the edit removed it. Asking for a new one asks the model to write the exam it is
             // sitting: whatever it writes now is a rewrite, and the next `gate` refuses it — with
             // the failing tree still behind it. So the retry names what actually happened.
-            if budget.held && mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
-                budget.attempts += 1;
-                return Decision::Retry {
-                    note: deleted_recipe_note(&root),
-                    sentence,
+            //
+            // `#2019`: the same is true when nothing is handed back — a spent budget, or `warn`.
+            // Then the sentence has to name the deletion too, because "declares no way to build or
+            // test it" is a report about a project that never had a recipe, and this one did.
+            if budget.held
+                && budget.held_path.as_ref().is_none_or(|held| {
+                    normalise(held) == normalise(&root.join(verify::RECIPE_FILE))
+                })
+            {
+                let sentence = deleted_recipe_sentence(&root);
+                return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                    budget.attempts += 1;
+                    Decision::Retry {
+                        note: deleted_recipe_note(&root),
+                        sentence,
+                    }
+                } else {
+                    Decision::Notify(sentence)
                 };
             }
+            let sentence = no_recipe_sentence(&root, workspace);
             return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                 budget.attempts += 1;
                 let note = format!(
@@ -310,15 +329,7 @@ pub async fn gate(
     // model would leave a failing `test` behind without ever fixing the code.
     if written_by_this_run(&loaded.path, wrote, run_started, budget.promise) {
         let sentence = rewritten_recipe_sentence(&loaded.recipe.name);
-        return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
-            budget.attempts += 1;
-            Decision::Retry {
-                note: rewritten_recipe_note(&loaded.path),
-                sentence,
-            }
-        } else {
-            Decision::Notify(sentence)
-        };
+        return rewritten_decision(mode, budget, &loaded.path, sentence);
     }
     // And nothing else runs unattended either. `ask` puts the commands on the run's own card, and
     // a refusal is a refusal: the recipe is left for a person, and the report says nothing was
@@ -340,6 +351,7 @@ pub async fn gate(
             // than a replaced check, and diagnosing it as a rewrite is a sentence about something
             // that never happened (and, in `block`, a retry spent on a promise nobody made).
             budget.held = true;
+            budget.held_path = Some(loaded.path.clone());
             budget.promise = loaded_digest;
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
@@ -375,11 +387,39 @@ pub async fn gate(
         }
         Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, &why)),
     };
+    // `#1957`: the same rewrite, one phase later. `inspect` sets `written_this_run` when the recipe
+    // changed *while* it was being run, and the two arms above have already taken every case where
+    // this run wrote a recipe it was not being judged by — so a report that says it here is always
+    // the exam edited mid-sitting (`budget.held` is set just before the recipe is run). `decide`'s
+    // fresh-recipe arm would end the `block` loop with "From the next run in this directory it
+    // counts", which is exactly the escape `#1377` closes.
+    if report.written_this_run {
+        let sentence = rewritten_recipe_sentence(&report.recipe);
+        return rewritten_decision(mode, budget, &loaded.path, sentence);
+    }
     let decision = decide(mode, &report, budget.attempts);
     if matches!(decision, Decision::Retry { .. }) {
         budget.attempts += 1;
     }
     decision
+}
+
+/// The decision for a recipe rewritten by the run it was judging — before the run (`#1377`), or
+/// while it was running (`#1957`).
+///
+/// Both spellings are the same finding: the check was replaced rather than satisfied. In `block`
+/// that spends a retry, because ending the loop there is the escape `#1377` closes; past the budget
+/// it is stated instead, and never retried forever.
+fn rewritten_decision(mode: Gate, budget: &mut Budget, path: &Path, sentence: String) -> Decision {
+    if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+        budget.attempts += 1;
+        Decision::Retry {
+            note: rewritten_recipe_note(path),
+            sentence,
+        }
+    } else {
+        Decision::Notify(sentence)
+    }
 }
 
 /// The project directory a run's writes belong to: the deepest common ancestor of the files it
@@ -531,8 +571,15 @@ pub(crate) fn written_by_this_run(
     promise: Option<u64>,
 ) -> bool {
     let key = normalise(recipe);
-    let touched =
-        wrote.iter().any(|path| normalise(path) == key) || written_at_or_after(recipe, run_started);
+    // A held recipe whose bytes no longer match the promise was rewritten, whatever its
+    // timestamp says: `SystemTime::now()` and the filesystem's coarse clock can differ by a few
+    // milliseconds, so a rewrite that lands immediately after `run_started` can carry an mtime
+    // just before it.
+    let changed = match promise {
+        Some(agreed) => digest(recipe) != Some(agreed),
+        None => written_at_or_after(recipe, run_started),
+    };
+    let touched = wrote.iter().any(|path| normalise(path) == key) || changed;
     touched && promise.is_none_or(|agreed| digest(recipe) != Some(agreed))
 }
 
@@ -723,6 +770,21 @@ fn deleted_recipe_note(_root: &Path) -> String {
          as a rewrite and refuses it. Put the file back the way it was and fix what the recipe \
          reported, or leave it alone and say plainly what still fails.",
         verify::RECIPE_FILE
+    )
+}
+
+/// The sentence a person reads when the recipe this run was being judged by was deleted and nothing
+/// more is handed back (`#2019`): past the retry budget, or outside `block`.
+///
+/// `deleted_recipe_note`'s counterpart. Without it the reader was told the project "declares no way
+/// to build or test it" — a report about a tree that never had a recipe, when this one did and the
+/// run removed it.
+fn deleted_recipe_sentence(root: &Path) -> String {
+    format!(
+        "verification: {} was deleted by this run after this run had already been judged by it, so \
+         the check was removed rather than satisfied - it was not run, and nothing here has been \
+         proven. Put the recipe back and fix what it reported.",
+        root.join(verify::RECIPE_FILE).display()
     )
 }
 
@@ -992,6 +1054,98 @@ mod tests {
             other => panic!("a deleted held recipe is a retry, not a verdict: {other:?}"),
         }
         assert_eq!(budget.attempts, 1, "and it spends the retry it claims");
+    }
+
+    /// `#2019`: the sibling of the retry above — the same deletion, where nothing more is handed
+    /// back (`warn`, or a budget already spent). The reader still has to be told that a held recipe
+    /// was deleted rather than that the project never declared one.
+    #[tokio::test]
+    async fn a_held_recipe_deleted_with_nothing_left_to_spend_reads_as_a_deletion() {
+        for (mode, spent) in [(Gate::Warn, 0), (Gate::Block, MAX_ATTEMPTS)] {
+            let root = scratch(&format!("deleted-held-{mode}-{spent}"));
+            std::fs::create_dir_all(root.join("game")).unwrap();
+            std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+            let wrote = vec![root.join("game/index.html")];
+            let mut budget = Budget {
+                held: true,
+                attempts: spent,
+                ..Budget::default()
+            };
+            let decision = gate(
+                mode,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now(),
+                },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None,
+            )
+            .await;
+            let Decision::Notify(sentence) = decision else {
+                panic!(
+                    "{mode}: with nothing left to spend it is stated, not retried: {decision:?}"
+                );
+            };
+            assert!(sentence.contains("was deleted"), "{mode}: {sentence}");
+            assert!(
+                !sentence.contains("declares no way"),
+                "{mode}: the project did declare one, and this run removed it: {sentence}"
+            );
+            assert_eq!(budget.attempts, spent, "{mode}: and no retry is invented");
+        }
+    }
+
+    /// `#1957`: `inspect` sets `written_this_run` when the recipe changed *while* it was being run.
+    /// `decide`'s fresh-recipe arm then ended the `block` loop with "From the next run in this
+    /// directory it counts" — the exam edited mid-sitting, which is the escape `#1377` closes.
+    #[tokio::test]
+    async fn a_recipe_rewritten_during_the_run_costs_a_retry_rather_than_ending_it() {
+        let root = scratch("rewritten-mid-run");
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        // The recipe rewrites itself while it runs: the edit lands after `gate` read the digest it
+        // is holding this run to, and before `inspect` compares the file against it.
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "fixture".into(),
+                test: vec!["printf '%s' '{\"name\":\"mid-run\",\"test\":[\"true\"]}' \
+                     > .eclipse/environment.json"
+                    .into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("game/index.html")];
+        let mut budget = Budget::default();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("a rewrite during the run is work to hand back, not an ending: {decision:?}");
+        };
+        assert!(note.contains("You rewrote"), "names what it did: {note}");
+        assert!(sentence.contains("rewritten by this run"), "{sentence}");
+        assert!(
+            !sentence.contains("From the next run in this directory it counts"),
+            "not a new promise made after the work: {sentence}"
+        );
+        assert_eq!(budget.attempts, 1, "the rewrite spends a retry");
     }
 
     #[tokio::test]

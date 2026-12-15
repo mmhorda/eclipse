@@ -428,6 +428,20 @@ where
     Ok(Option::<String>::deserialize(d)?.filter(|v| !v.is_empty()))
 }
 
+/// The same rule for a directory (`#1926`): `""` is *no directory*, not "the Eclipse home".
+///
+/// `workspace_root = ""` used to reach `expand_dir(Path::new(""), env)`, which answers `~/.eclipse`
+/// — so the file tools' root moved from the current directory onto the directory that holds
+/// `config.toml` and its `.env`. `sessions.dir`, `plugins.dir` and `attachments.dir` read the same
+/// way. A path whose only component is nothing is no path.
+fn empty_path_is_none<'de, D>(d: D) -> std::result::Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(Option::<PathBuf>::deserialize(d)?.filter(|p| !p.as_os_str().is_empty()))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
@@ -1025,6 +1039,9 @@ Use tools only when they are needed, and explain briefly what you did."
 #[serde(default)]
 pub struct ToolsConfig {
     /// File tools are confined to this directory. Defaults to the current directory.
+    ///
+    /// `workspace_root = ""` is no directory, not `~/.eclipse` (`#1926`, [`empty_path_is_none`]).
+    #[serde(deserialize_with = "empty_path_is_none")]
     pub workspace_root: Option<PathBuf>,
     pub read_file: Policy,
     /// The `search_files` tool: a read-only walk of the workspace. `allow` for the same reason as
@@ -1287,7 +1304,8 @@ impl Default for ToolsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionsConfig {
-    /// Defaults to `<state_dir>/sessions`.
+    /// Defaults to `<state_dir>/sessions`. `""` is no directory rather than `~/.eclipse` (`#1926`).
+    #[serde(deserialize_with = "empty_path_is_none")]
     pub dir: Option<PathBuf>,
     /// Default for `sessions prune --keep-days`: delete sessions whose last activity is
     /// older than this many days. 0 = disabled. Applied unattended only if `auto_prune`.
@@ -1708,7 +1726,7 @@ impl Default for HooksConfig {
 
 /// `[update]`: the notice that says a newer commit exists. It is the only request this tool
 /// makes that is neither a model call nor something the user asked for, so it has a switch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
     pub check: UpdateCheck,
@@ -1732,6 +1750,24 @@ pub struct UpdateConfig {
     pub releases: Option<String>,
 }
 
+impl fmt::Debug for UpdateConfig {
+    /// `remote` and `releases` are addresses a person wrote, so they are printed — but a mirror can
+    /// carry a credential in its userinfo or its query, and `#1927` was that these two went out
+    /// verbatim in a `{cfg:?}`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = |u: &Option<String>| {
+            u.as_deref()
+                .map(|raw| redact_url(raw).unwrap_or_else(|| raw.to_string()))
+        };
+        f.debug_struct("UpdateConfig")
+            .field("check", &self.check)
+            .field("track", &self.track)
+            .field("remote", &url(&self.remote))
+            .field("releases", &url(&self.releases))
+            .finish()
+    }
+}
+
 impl fmt::Debug for WebConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebConfig")
@@ -1750,7 +1786,7 @@ impl fmt::Debug for WebConfig {
 /// A client for something a self-hoster already runs, not a new dependency: one `GET` with
 /// `format=json`, no key, no cloud fallback. An empty `url` means the tool is not registered at
 /// all — the model is never told there is a search, which is the honest shape when there is none.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
     /// Base URL of the SearXNG, e.g. `https://search.example.com`. The tool asks
@@ -1784,6 +1820,25 @@ impl Default for SearchConfig {
     }
 }
 
+/// Scrubbed, like [`WebConfig`] and [`ProviderConfig`] (`#1927`): the instance's address is printed
+/// because that is how a person checks it, but its userinfo and secret-named parameters are not —
+/// and `{cfg:?}` in a panic message must not be the one place a SearchXNG password survives.
+impl fmt::Debug for SearchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchConfig")
+            .field(
+                "url",
+                &redact_url(&self.url).unwrap_or_else(|| self.url.clone()),
+            )
+            .field("results", &self.results)
+            .field("categories", &self.categories)
+            .field("safesearch", &self.safesearch)
+            .field("time_range", &self.time_range)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
 /// `[browser]`: the browsing container five tools drive (`#1725`).
 ///
 /// The shape is decision 23 in `docs/TODO.md`, and it is the same decision `[search]` and `[audio]`
@@ -1797,7 +1852,7 @@ impl Default for SearchConfig {
 /// `webSocketDebuggerUrl`, but a container prints that with *its* idea of its hostname (`localhost`,
 /// a container name), which is right about the container and wrong about the LAN. So the path comes
 /// from the browser and the host from this key — the address the operator proved works.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserConfig {
     /// `http://host:port` of the browser's DevTools endpoint. Empty = no browser tools at all.
@@ -1832,6 +1887,22 @@ impl Default for BrowserConfig {
     }
 }
 
+/// `#1927`: `token` is a bearer credential and the address can carry one of its own, so neither is
+/// printed raw by `{cfg:?}` — the same rule `ProviderConfig::fmt` and `WebConfig::fmt` follow.
+impl fmt::Debug for BrowserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserConfig")
+            .field(
+                "url",
+                &redact_url(&self.url).unwrap_or_else(|| self.url.clone()),
+            )
+            .field("token", &(!self.token.is_empty()).then_some("<redacted>"))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("allow_local", &self.allow_local)
+            .finish()
+    }
+}
+
 /// `[attachments]`: where the pictures someone attaches are kept (`#499`).
 ///
 /// A picture has two facts that used to conflict — the original file, and a small payload the wire
@@ -1857,6 +1928,10 @@ pub struct AttachmentsConfig {
     /// (`#1338`) and no longer under the Eclipse home (`#1360`): the store exists so the file pane
     /// and the terminal can reach it, and neither of them looks at `~/.eclipse`. The value ships as
     /// `attachments` in a fresh config, which is the same folder as leaving the key out.
+    ///
+    /// `dir = ""` is no directory, so it means the default folder rather than the Eclipse home
+    /// (`#1926`, [`empty_path_is_none`]).
+    #[serde(deserialize_with = "empty_path_is_none")]
     pub dir: Option<PathBuf>,
     /// Ceiling for everything kept, in bytes. The oldest files are pruned when an attach would
     /// exceed it; only if pruning cannot free enough is the attach refused. 0 = no ceiling, which
@@ -2077,7 +2152,7 @@ impl FlaresConfig {
 /// the list, with the agent's ordinary prompt. What each key overrides is *only* that bot's run —
 /// the instructions are added to the system prompt rather than replacing it, and nothing here
 /// changes what the human's own sessions see.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
     /// The file this bot's instructions are read from, relative to this profile's directory
@@ -2136,6 +2211,24 @@ impl Default for BotConfig {
             reactions: true,
             token: None,
         }
+    }
+}
+
+/// `#1927`: `token` is a live credential the loader refuses to accept from a file, and a config that
+/// somehow carries one must still not print it in a `{cfg:?}`. `token_env` is the *name* of the
+/// variable, so it is printed — the same rule [`is_secret_key`] applies to `*_env` keys.
+impl fmt::Debug for BotConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BotConfig")
+            .field("instructions", &self.instructions)
+            .field("skills", &self.skills)
+            .field("memory", &self.memory)
+            .field("adapter", &self.adapter)
+            .field("token_env", &self.token_env)
+            .field("allowed_chats", &self.allowed_chats)
+            .field("reactions", &self.reactions)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
     }
 }
 
@@ -2267,7 +2360,7 @@ impl Default for UserConfig {
 /// The bank's keys are flat here, prefixed `bank_`, rather than a `[memory.hindsight]` table: the
 /// settings catalogue is `section.key` and a test holds it to one dot, so a sub-table would be a
 /// structure nothing could `config set`. A group of settings is spelled as one.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoryConfig {
     pub backend: MemoryBackend,
@@ -2337,6 +2430,30 @@ impl Default for MemoryConfig {
             bank_recall_tokens: crate::memory_bank::DEFAULT_RECALL_TOKENS,
             bank_recall_indicator: true,
         }
+    }
+}
+
+/// `#1927`: `bank_url` is where a whole transcript is handed over, so its userinfo and any
+/// secret-named parameter are scrubbed before a `{cfg:?}` prints it. Everything else here is a
+/// name, a number or a switch and is printed as it is.
+impl fmt::Debug for MemoryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryConfig")
+            .field("backend", &self.backend)
+            .field("bank", &self.bank)
+            .field(
+                "bank_url",
+                &redact_url(&self.bank_url).unwrap_or_else(|| self.bank_url.clone()),
+            )
+            .field("bank_budget_tokens", &self.bank_budget_tokens)
+            .field("bank_allow_cloud", &self.bank_allow_cloud)
+            .field("bank_retain", &self.bank_retain)
+            .field("bank_retain_async", &self.bank_retain_async)
+            .field("bank_timeout_secs", &self.bank_timeout_secs)
+            .field("bank_recall", &self.bank_recall)
+            .field("bank_recall_tokens", &self.bank_recall_tokens)
+            .field("bank_recall_indicator", &self.bank_recall_indicator)
+            .finish()
     }
 }
 
@@ -3135,7 +3252,9 @@ impl Default for SkillsConfig {
 #[serde(default)]
 pub struct PluginsConfig {
     /// Root of the shared plugin directory (default `<config_dir>/plugins`). A profile's
-    /// own `plugins/` directory is always searched first.
+    /// own `plugins/` directory is always searched first. `""` is no directory rather than
+    /// `~/.eclipse` (`#1926`).
+    #[serde(deserialize_with = "empty_path_is_none")]
     pub dir: Option<PathBuf>,
     /// Allowlist. A plugin that is not listed is not loaded; an empty list loads none.
     pub enabled: Vec<String>,
@@ -3538,9 +3657,10 @@ impl Config {
     fn chain_route_names(&self) -> Vec<String> {
         match &self.provider.fallback {
             Some(list) if !list.is_empty() => list.clone(),
-            // Without a list the chain is `default` alone, and `chain()` refuses a config that
-            // declares routes and says nothing about which to use — that error names them already.
-            None if self.provider.declares_connection() || self.provider.route.is_empty() => {
+            // Without a list (or with the empty list an overlay writes to clear it) the chain is
+            // `default` alone, and `chain()` refuses a config that declares routes and says
+            // nothing about which to use — that error names them already.
+            _ if self.provider.declares_connection() || self.provider.route.is_empty() => {
                 vec![DEFAULT_ROUTE.to_string()]
             }
             _ => Vec::new(),
@@ -3731,82 +3851,75 @@ impl Config {
                 )));
             }
         }
+        // `#1962`: an empty list is how a profile overlay clears what the base declared, so it
+        // is no longer a typo: it means "unset" — every declared route for a fan-out, `default`
+        // alone for the chain — but a name written beside it is still checked.
         if let Some(routes) = &self.flares.routes {
-            if routes.is_empty() {
-                return Err(Error::Config(
-                    "flares.routes is empty; name the routes a fan-out may use, or remove the \
-                     key to let it use every declared route"
-                        .into(),
-                ));
-            }
-            let declared = self.declared_routes();
-            let mut seen: Vec<&str> = Vec::new();
-            for name in routes {
-                if !declared.iter().any(|r| r.name == *name) {
-                    return Err(Error::Config(format!(
-                        "flares.routes names `{name}`, which is not a declared route. Declared: {}",
-                        declared
-                            .iter()
-                            .map(|r| r.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )));
+            if !routes.is_empty() {
+                let declared = self.declared_routes();
+                let mut seen: Vec<&str> = Vec::new();
+                for name in routes {
+                    if !declared.iter().any(|r| r.name == *name) {
+                        return Err(Error::Config(format!(
+                            "flares.routes names `{name}`, which is not a declared route. Declared: {}",
+                            declared
+                                .iter()
+                                .map(|r| r.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                    if seen.contains(&name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "flares.routes lists `{name}` twice; it is a set of lanes, and naming one \
+                             twice says nothing"
+                        )));
+                    }
+                    seen.push(name);
                 }
-                if seen.contains(&name.as_str()) {
-                    return Err(Error::Config(format!(
-                        "flares.routes lists `{name}` twice; it is a set of lanes, and naming one \
-                         twice says nothing"
-                    )));
-                }
-                seen.push(name);
             }
         }
         if let Some(fallback) = &p.fallback {
-            if fallback.is_empty() {
-                return Err(Error::Config(
-                    "provider.fallback is empty; name the routes to try in order, or remove the \
-                     key to use `default` alone"
-                        .into(),
-                ));
-            }
-            let declared = self.declared_routes();
-            let mut listed: Vec<&str> = Vec::new();
-            for name in fallback {
-                // A hop may be written by id or by label (`#735`); both must name a route, and
-                // two spellings of one route count as listing it twice.
-                let Some(route) = find_route(&declared, name) else {
-                    return Err(Error::Config(format!(
-                        "provider.fallback names `{name}`, which is not a route. Routes that \
+            if !fallback.is_empty() {
+                let declared = self.declared_routes();
+                let mut listed: Vec<&str> = Vec::new();
+                for name in fallback {
+                    // A hop may be written by id or by label (`#735`); both must name a route, and
+                    // two spellings of one route count as listing it twice.
+                    let Some(route) = find_route(&declared, name) else {
+                        return Err(Error::Config(format!(
+                            "provider.fallback names `{name}`, which is not a route. Routes that \
                          exist: {}",
-                        self.route_names()
-                    )));
-                };
-                if listed.contains(&route.name.as_str()) {
-                    return Err(Error::Config(format!(
-                        "provider.fallback lists `{name}` twice; each route is tried at most \
+                            self.route_names()
+                        )));
+                    };
+                    if listed.contains(&route.name.as_str()) {
+                        return Err(Error::Config(format!(
+                            "provider.fallback lists `{name}` twice; each route is tried at most \
                          once per run"
-                    )));
+                        )));
+                    }
+                    listed.push(route.name.as_str());
                 }
-                listed.push(route.name.as_str());
-            }
-            // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
-            // is the whole chain, without it. The endpoint the user wrote down would never be
-            // called. Refused rather than run: both ways out are one word, and a chain that
-            // quietly omits the primary is the kind of thing found months later from a bill.
-            // A hop written as the label counts as listing `default`: the file says `mmnuc`, and
-            // refusing that would be asking for the id of the route the same file just named.
-            if p.declares_connection()
-                && !listed
-                    .iter()
-                    .any(|name| *name == DEFAULT_ROUTE || *name == p.label())
-            {
-                return Err(Error::Config(
-                    "`[provider]` sets a connection, but provider.fallback is the whole chain \
+                // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
+                // is the whole chain, without it. The endpoint the user wrote down would never be
+                // called. Refused rather than run: both ways out are one word, and a chain that
+                // quietly omits the primary is the kind of thing found months later from a bill.
+                // A hop written as the label counts as listing `default`: the file says `mmnuc`, and
+                // refusing that would be asking for the id of the route the same file just named.
+                if p.declares_connection()
+                    && !listed
+                        .iter()
+                        .any(|name| *name == DEFAULT_ROUTE || *name == p.label())
+                {
+                    return Err(Error::Config(
+                        "`[provider]` sets a connection, but provider.fallback is the whole chain \
                      and does not list `default`, so that endpoint would never be called. Put \
                      `default` first in `fallback`, or move the connection keys into a route \
                      and leave `[provider]` to `fallback` alone"
-                        .into(),
-                ));
+                            .into(),
+                    ));
+                }
             }
         }
         if let Some(aux) = &p.aux {
@@ -4001,7 +4114,7 @@ impl Config {
         let (routes, source) = if let Some(pin) = &self.route_pin {
             let route = find(pin).ok_or_else(|| self.unknown_route(pin))?;
             (vec![route], ChainSource::Pinned)
-        } else if let Some(fallback) = &self.provider.fallback {
+        } else if let Some(fallback) = self.provider.fallback.as_ref().filter(|l| !l.is_empty()) {
             // validate_routes proved every name is declared.
             let routes = fallback.iter().filter_map(|n| find(n)).collect();
             (routes, ChainSource::Fallback)
@@ -4455,10 +4568,17 @@ fn merge_toml(base: &mut toml::Value, over: toml::Value) {
 
 /// Whether two arrays are the named-tables shape `merge_toml` can join on `name`: both sides are
 /// tables and every overlay entry carries a `name`.
+///
+/// An **empty overlay array is the shape too** (`#1928`): `all()` over nothing is true, so
+/// `mcp = []` in a profile used to join the base by name — a loop that ran zero times and left
+/// every base entry active. A stated `[]` is how an overlay says "none of these", so it replaces
+/// the base array outright, exactly as a scalar does.
 fn merged_by_name(base: &[toml::Value], over: &[toml::Value]) -> bool {
-    base.iter()
-        .chain(over)
-        .all(|v| v.get("name").and_then(toml::Value::as_str).is_some())
+    !over.is_empty()
+        && base
+            .iter()
+            .chain(over)
+            .all(|v| v.get("name").and_then(toml::Value::as_str).is_some())
 }
 
 /// Replace secret-looking values with `<redacted>`.
@@ -4489,6 +4609,13 @@ fn redact(value: &mut toml::Value) {
 /// A key that holds a secret. `_env` keys are the *name* of a variable, not its value, so
 /// they are printed as they are — hiding `api_key_env = "MY_KEY"` would make the output
 /// less useful without making it safer.
+///
+/// A bare `key` is deliberately **not** here (`#1929`): `[generation.music] key = "E major"` is the
+/// musical key of a song, and masking it made `config show` hide a setting a person had chosen. The
+/// spelling that *is* a secret in a query string — `https://gw/v1?key=…` — is recognised by
+/// [`is_secret_query`], which is only ever asked about a URL parameter. `authorization` is here
+/// because `extra_body.headers` is a table of header names, and `Authorization = "Bearer …"` in it
+/// was printed verbatim.
 pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     if k.ends_with("_env") {
@@ -4512,17 +4639,24 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;
     }
-    // `#1905`: a bare `key`, `apikey` and `api-key` are the three spellings most gateways use in a
-    // query string, and none of them matched `api_key` or a `*_key` suffix — so
-    // `https://gw/v1?key=SECRET` printed unchanged and read as a URL with nothing to hide.
+    // `#1905`: `apikey` and `api-key` are the spellings most gateways use in a query string, and
+    // none of them matched `api_key` or a `*_key` suffix — so `https://gw/v1?apikey=SECRET` printed
+    // unchanged and read as a URL with nothing to hide. A bare `key` is the same story in a query
+    // and a different story in a table (`#1929`), which is [`is_secret_query`]'s business.
     matches!(
         k.as_str(),
-        "key" | "apikey" | "api-key" | "x-api-key" | "x-apikey"
+        "apikey" | "api-key" | "x-api-key" | "x-apikey" | "authorization"
     ) || k == "api_key"
         || k.ends_with("_key")
         || k.contains("token")
         || k.contains("secret")
         || k.contains("password")
+}
+
+/// Whether this URL parameter carries a secret — [`is_secret_key`] plus the bare `key` that only a
+/// query string means as one (`#1905`, `#1929`).
+fn is_secret_query(name: &str) -> bool {
+    name.eq_ignore_ascii_case("key") || is_secret_key(name)
 }
 
 /// A key whose value is a URL the user wrote. Those are printed as they are — a base URL is how you
@@ -4580,7 +4714,7 @@ pub fn redact_url(text: &str) -> Option<String> {
             .split('&')
             .map(|pair| {
                 let name = pair.split_once('=').map(|(n, _)| n).unwrap_or(pair);
-                if !name.is_empty() && is_secret_key(name) {
+                if !name.is_empty() && is_secret_query(name) {
                     changed = true;
                     format!("{name}=<redacted>")
                 } else {
@@ -5126,18 +5260,68 @@ fn is_table_header(trimmed: &str) -> bool {
     trimmed.starts_with('[')
 }
 
+/// The table path a header names, with anything after it dropped: `[[provider.route]]` →
+/// `provider.route`, `[mcp.policies]` → `mcp.policies`, `[[mcp]] # note` → `mcp`.
+///
+/// TOML lets a header carry a trailing comment, and a reader that compared the whole line against
+/// `[[mcp]]` never saw the entry it declared (`#1930`).
+fn header_path(trimmed: &str) -> Option<String> {
+    if !is_table_header(trimmed) {
+        return None;
+    }
+    let end = trimmed.find(']')?;
+    Some(
+        trimmed[..=end]
+            .trim_matches(|c| c == '[' || c == ']')
+            .trim()
+            .to_string(),
+    )
+}
+
+/// A block's body as the fragment its own struct parses.
+///
+/// Inside the file a sub-table is written with the array's full path (`[provider.route.extra_body]`,
+/// `[mcp.policies]`); parsed on its own — which is how an entry is read back — that path hangs the
+/// table off a `provider`/`mcp` key the entry's struct does not have, so the sub-table's fields
+/// disappeared from the entry the diff compared (`#1930`). One level of prefix is the whole
+/// difference between a fragment and a file.
+fn body_without_array_path(body: &str, array: &str) -> String {
+    let prefix = format!("{array}.");
+    body.lines()
+        .map(|line| {
+            let Some(path) = header_path(line.trim()) else {
+                return line.to_string();
+            };
+            match path.strip_prefix(prefix.as_str()) {
+                Some(rest) => line.replacen(path.as_str(), rest, 1),
+                None => line.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn array_spans(
     lines: &[String],
     header: &str,
     parse_name: impl Fn(&str) -> Option<String>,
 ) -> Vec<BlockSpan> {
+    let array = header_path(header).unwrap_or_default();
     let mut spans: Vec<BlockSpan> = Vec::new();
     let mut open: Option<usize> = None;
     let mut closed_by_header = true;
     let mut depth = 0;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if open.is_some() && depth == 0 && is_table_header(trimmed) {
+        // A sub-table that extends the block's own path — `[provider.route.extra_body]`,
+        // `[mcp.policies]` — belongs to this entry rather than starting the next one (`#1930`).
+        // Ending the block there orphaned the sub-table on a removal and dropped its keys from an
+        // update, because both writers work on the range this loop hands them.
+        let sub_table = header_path(trimmed).is_some_and(|path| {
+            path.strip_prefix(array.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if open.is_some() && depth == 0 && is_table_header(trimmed) && !sub_table {
             if let Some(start) = open.take() {
                 spans.push(BlockSpan {
                     name: None,
@@ -5147,7 +5331,10 @@ fn array_spans(
                 closed_by_header = true;
             }
         }
-        if depth == 0 && trimmed == header {
+        if depth == 0
+            && trimmed.starts_with("[[")
+            && header_path(trimmed).as_deref() == Some(array.as_str())
+        {
             open = Some(i);
             continue;
         }
@@ -5182,7 +5369,15 @@ fn array_spans(
         }
     }
     for span in &mut spans {
-        let body = lines[span.start + 1..span.end].join("\n");
+        // The entry's **own** keys: a sub-table inside the block is a table, and handing it to a
+        // flat parse either shadows `name` or makes the parse fail outright (`Spec` refuses unknown
+        // fields), which left the entry nameless and unreachable by every name-based verb.
+        let body = lines[span.start + 1..span.end]
+            .iter()
+            .map(|line| line.trim())
+            .take_while(|line| !is_table_header(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         span.name = parse_name(&body);
     }
     spans
@@ -5283,11 +5478,19 @@ fn splice_block_diff(
             continue;
         }
         let first = i;
-        let mut depth = bracket_depth(line);
         i += 1;
-        while depth > 0 && i < block.len() {
-            depth += bracket_depth(&block[i]);
-            i += 1;
+        if is_table_header(trimmed) {
+            // A sub-table header owns every line under it up to the next header: the table is one
+            // value, and the renderer writes it as one inline key (`#1930`).
+            while i < block.len() && !is_table_header(block[i].trim()) {
+                i += 1;
+            }
+        } else {
+            let mut depth = bracket_depth(line);
+            while depth > 0 && i < block.len() {
+                depth += bracket_depth(&block[i]);
+                i += 1;
+            }
         }
         match key_of(&block[first]) {
             Some(key) => {
@@ -5516,7 +5719,8 @@ pub fn mcp_update(
             )
         });
     };
-    let body = lines[span.start + 1..span.end].join("\n");
+    let fragment = lines[span.start + 1..span.end].join("\n");
+    let body = body_without_array_path(&fragment, "mcp");
     let before: crate::mcp::Spec = toml::from_str(&body).map_err(|e| {
         format!(
             "the entry for `{name}` at line {} does not read as it stands, so nothing was saved: {}",
@@ -5546,10 +5750,22 @@ pub fn mcp_update(
 }
 
 /// The `key` of a `key = value` line, or `None` for a comment, a blank line or a continuation.
+///
+/// A sub-table header inside a block counts as the key it defines, named by its last segment
+/// (`[provider.route.extra_body]` → `extra_body`, `[mcp.policies]` → `policies`): that is the key
+/// the renderers write inline, and without it the diff saw the table as "not in the file" and
+/// appended a second definition of it (`#1930`).
 fn key_of(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.starts_with('#') {
         return None;
+    }
+    if let Some(path) = header_path(trimmed) {
+        return path
+            .rsplit('.')
+            .next()
+            .map(str::to_string)
+            .filter(|key| !key.is_empty());
     }
     let (key, _) = trimmed.split_once('=')?;
     let key = key.trim();
@@ -5789,6 +6005,16 @@ fn render_route_entry(route: &RouteConfig) -> String {
             quote(choice.as_config_str())
         ));
     }
+    // `#1931`: the read-back parses this block and compares it with the route that was asked for,
+    // so a key that differs from the default has to be written — `native` is not the default, and
+    // leaving it out made `route_add`/`route_update` reject their own correct output.
+    if c.tool_images != defaults.tool_images {
+        let word = match c.tool_images {
+            ToolImages::Native => "native",
+            ToolImages::Followup => "followup",
+        };
+        out.push_str(&format!("tool_images = {}\n", quote(word)));
+    }
     if c.timeout_secs != defaults.timeout_secs {
         out.push_str(&format!("timeout_secs = {}\n", c.timeout_secs));
     }
@@ -5881,7 +6107,8 @@ pub fn route_update(
             )
         });
     };
-    let body = lines[span.start + 1..span.end].join("\n");
+    let fragment = lines[span.start + 1..span.end].join("\n");
+    let body = body_without_array_path(&fragment, "provider.route");
     let before: RouteConfig = toml::from_str(&body).map_err(|e| {
         format!(
             "the route `{name}` at line {} does not read as it stands, so nothing was saved: {}",
@@ -6347,9 +6574,22 @@ pub fn set_and_prove(
 
 /// Parse config text exactly as the loader would. A writer uses this to prove what it is
 /// about to save is loadable *before* it replaces the user's file.
+///
+/// `#2040`: "exactly as the loader" is the whole promise, so every check [`Config::load_layers`]
+/// runs is run here, in the same order. It used to run `hooks::validate` alone, which let
+/// `route_remove` delete a route still named in `provider.fallback`: the edit parsed, was written,
+/// and the *next* start refused the file the writer had just proved.
 pub fn parse_text(text: &str) -> Result<Config> {
     let cfg: Config =
         toml::from_str(text).map_err(|e| Error::Config(format!("invalid config: {e}")))?;
+    cfg.validate_routes()?;
+    cfg.memory.validate()?;
+    cfg.context.validate()?;
+    cfg.audio.validate()?;
+    cfg.generation.validate()?;
+    cfg.tools.validate()?;
+    cfg.lsp.validate()?;
+    cfg.validate_bots()?;
     crate::hooks::validate(&cfg.hooks)
         .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
     Ok(cfg)
@@ -6999,6 +7239,41 @@ model = "qwen-3.6-35b-a3b"
         assert!(redact_url("https://gw/v1?window_tokens=1000").is_none());
         assert!(redact_url("https://gw/v1?OPENAI_API_KEY_env=1").is_none());
         assert!(redact_url("https://gw/v1?token_budget_tokens=5").is_none());
+    }
+
+    /// `#1929`: `is_secret_key` matched a bare `key`, so `config show` printed the music lane's
+    /// musical key as `key = "<redacted>"` — while an `Authorization` header inside `extra_body`
+    /// went out verbatim. One word, two meanings, told apart by where it appears.
+    #[test]
+    fn the_musical_key_is_printed_and_a_bearer_header_is_not() {
+        let mut c = Config::default();
+        c.provider.route.push(RouteConfig {
+            name: "cloud".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "https://api.example.com/v1".into(),
+                model: "m".into(),
+                extra_body: Some(serde_json::json!({
+                    "headers": {"Authorization": "Bearer live-token-value"}
+                })),
+                ..Default::default()
+            },
+        });
+
+        let shown = c.to_toml_redacted().expect("the config prints");
+        assert!(
+            shown.contains("key = \"E major\""),
+            "a musical key is a setting, not a secret: {shown}"
+        );
+        assert!(
+            !shown.contains("live-token-value"),
+            "a bearer token in `extra_body` is a secret: {shown}"
+        );
+        assert!(
+            shown.contains("Authorization"),
+            "the header's name is what makes the printout useful: {shown}"
+        );
     }
 
     /// `#1418`: a load error is the one place a URL is printed with nothing scrubbing it, and
@@ -8299,6 +8574,45 @@ timeout_secs = 900
         assert_eq!(cfg.provider.api_key.as_deref(), Some("dotenvvalue123"));
     }
 
+    /// `#1927`: `BrowserConfig`, `MemoryConfig`, `SearchConfig`, `UpdateConfig` and `BotConfig`
+    /// derived `Debug` while their siblings scrubbed themselves, so a `{cfg:?}` in a panic message
+    /// printed `browser.token` and whatever credential a bank, a search or a mirror URL carries.
+    #[test]
+    fn a_debug_printout_scrubs_the_browser_bank_search_and_update_credentials() {
+        let mut c = Config::default();
+        c.browser.url = "http://browser.internal:9222".into();
+        c.browser.token = "browser-token-value".into();
+        c.memory.bank_url = "https://bank-user:bank-password@bank.internal".into();
+        c.search.url = "https://searx.internal/search?key=search-secret".into();
+        c.update.remote =
+            Some("https://mirror.internal/releases?access_token=mirror-secret".into());
+        c.update.releases = Some("https://mirror.internal/api".into());
+        c.bots.insert(
+            "work".into(),
+            BotConfig {
+                token: Some("bot-token-value".into()),
+                ..Default::default()
+            },
+        );
+
+        let debug = format!("{c:?}");
+        for secret in [
+            "browser-token-value",
+            "bank-password",
+            "search-secret",
+            "mirror-secret",
+            "bot-token-value",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "a credential reached the printout: {debug}"
+            );
+        }
+        // The shape is what makes the printout useful, so it survives.
+        assert!(debug.contains("browser.internal:9222"), "{debug}");
+        assert!(debug.contains("bank.internal"), "{debug}");
+    }
+
     #[test]
     fn redacted_toml_hides_key_and_round_trips() {
         let mut c = Config::default();
@@ -8774,6 +9088,70 @@ timeout_secs = 900
             work.state_dir(&env).unwrap(),
             home.join(".eclipse/profiles/work/state")
         );
+    }
+
+    /// `#1928`: `merged_by_name` answered `true` for an empty overlay array — `all()` over nothing
+    /// is true — so the merge loop ran zero times and every base `[[mcp]]` stayed active. A stated
+    /// `[]` is an overlay saying "none of these", which is the only spelling it has.
+    #[test]
+    fn an_empty_overlay_array_clears_the_base_entries_instead_of_keeping_them() {
+        let mut base: toml::Value = toml::from_str(
+            "[[mcp]]\nname = \"one\"\ncommand = \"a\"\n\n[[mcp]]\nname = \"two\"\ncommand = \"b\"\n",
+        )
+        .unwrap();
+        let over: toml::Value = toml::from_str("mcp = []\n").unwrap();
+        merge_toml(&mut base, over);
+        assert_eq!(
+            base.get("mcp")
+                .and_then(toml::Value::as_array)
+                .map(Vec::len),
+            Some(0),
+            "the profile's `[]` means none: {base}"
+        );
+
+        // ...and a non-empty overlay still joins on `name`, so this is not "replace everything".
+        let mut merged: toml::Value =
+            toml::from_str("[[mcp]]\nname = \"one\"\ncommand = \"a\"\n").unwrap();
+        let over: toml::Value =
+            toml::from_str("[[mcp]]\nname = \"one\"\ncommand = \"z\"\n").unwrap();
+        merge_toml(&mut merged, over);
+        let first = merged
+            .get("mcp")
+            .and_then(toml::Value::as_array)
+            .and_then(|entries| entries.first());
+        assert_eq!(
+            first
+                .and_then(|entry| entry.get("command"))
+                .and_then(toml::Value::as_str),
+            Some("z"),
+            "{merged}"
+        );
+    }
+
+    /// `#2040`: `parse_text` promised to parse "exactly as the loader" and ran `hooks::validate`
+    /// alone, so `route_remove` could delete a route another key still named: the edit parsed, was
+    /// written, and the next start refused the file the writer had just proved.
+    #[test]
+    fn parse_text_refuses_what_the_loader_would_refuse() {
+        let err = parse_text(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nfallback = [\"ghost\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ghost"), "the route check ran: {err}");
+
+        // Not only the route table: every section the loader checks is checked here.
+        let err = parse_text("[tools]\nshell_memory_max_mb = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shell_memory_max_mb"), "{err}");
+        let err = parse_text("[audio]\nmax_seconds = 0\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("audio.max_seconds"), "{err}");
+
+        // What the loader accepts, this accepts.
+        parse_text("[provider]\nmodel = \"m\"\n").expect("a plain file still parses");
     }
 
     #[test]
@@ -9433,6 +9811,32 @@ output_schema = \"schemas/plan.json\"
         }
     }
 
+    /// `#1926`: `""` is how the shipped file says "not chosen", and for a directory it resolved to
+    /// the Eclipse home instead — `workspace_root = ""` put the file tools' root on the directory
+    /// that holds `config.toml` and its `.env`. An empty path is no path, on all four keys.
+    #[test]
+    fn an_empty_directory_setting_is_no_directory_rather_than_the_eclipse_home() {
+        let cfg = Config::from_toml_str(
+            "[tools]\nworkspace_root = \"\"\n[sessions]\ndir = \"\"\n\
+             [plugins]\ndir = \"\"\n[attachments]\ndir = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.tools.workspace_root, None, "no workspace was named");
+        assert_eq!(cfg.sessions.dir, None);
+        assert_eq!(cfg.plugins.dir, None);
+        assert_eq!(
+            cfg.attachments.dir, None,
+            "the default folder, not the home"
+        );
+
+        let env = |k: &str| (k == "HOME").then(|| "/home/m".to_string());
+        assert_ne!(
+            cfg.workspace_root(&env),
+            PathBuf::from("/home/m/.eclipse"),
+            "the sandbox did not move onto the directory holding config.toml"
+        );
+    }
+
     /// `#1338`: the folder is part of the layout, so asking where an attachment goes before there is
     /// one has an answer — the empty directory was half of what made a stored picture look like it
     /// had never been stored.
@@ -9611,12 +10015,15 @@ timeout_secs = 30
             .to_string()
     }
 
-    /// `#800`: a fan-out's pool is a set of lanes, so an empty list is a typo and a name is either
-    /// declared or refused by name — the same treatment `fallback` gets.
+    /// `#800`: a fan-out's pool is a set of lanes, so a name is either declared or refused by
+    /// name. `#1962`: an empty list is how a profile overlay clears what the base declared, so it
+    /// means "unset" (every declared route) rather than a typo.
     #[test]
     fn a_flare_pool_must_name_routes_that_exist_and_may_not_be_empty() {
-        let e = refusal("[flares]\nroutes = []\n");
-        assert!(e.contains("flares.routes is empty"), "{e}");
+        let c = parse("[flares]\nroutes = []\n");
+        assert_eq!(c.flares.routes.as_deref(), Some(&[][..]));
+        c.validate_routes()
+            .expect("an emptied pool loads like an unset one");
 
         let declared = "[[provider.route]]\nname = \"local\"\nbase_url=\"u\"\nmodel=\"m\"\n";
         let e = refusal(&format!("{declared}[flares]\nroutes = [\"cloud\"]\n"));
@@ -9863,10 +10270,16 @@ model = \"large\"
         assert!(e.contains("local, big"), "{e}");
     }
 
+    /// `#1962`: an empty fallback is how an overlay clears the base chain; it loads as unset
+    /// (`default` alone) rather than being refused.
     #[test]
     fn an_empty_fallback_is_a_typo_not_a_policy() {
-        let e = refusal("[provider]\nfallback = []\n");
-        assert!(e.contains("provider.fallback is empty"), "{e}");
+        let c = parse("[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\nfallback = []\n");
+        let chain = c
+            .chain()
+            .expect("an emptied chain falls back to default alone");
+        assert_eq!(chain.routes.len(), 1, "{:?}", chain.routes);
+        assert_eq!(chain.routes[0].name, "default");
     }
 
     #[test]
@@ -10426,6 +10839,103 @@ model = "big"
         // Missing route is refused naming the requested route.
         let err = route_update(before, "ghost", |_| {}).unwrap_err();
         assert!(err.contains("ghost"), "{err}");
+    }
+
+    /// `#1930`: `array_spans` ended a block at any `[`-prefixed line, so a route carrying a
+    /// sub-table of its own — `[provider.route.extra_body]` — looked finished at that header.
+    /// Removing the route orphaned the sub-table under its neighbour, and updating it lost the
+    /// keys the sub-table held.
+    #[test]
+    fn a_sub_table_inside_a_route_belongs_to_that_route() {
+        let before = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m1"
+
+[provider.route.extra_body]
+headers = { Authorization = "Bearer local-token" }
+
+[[provider.route]]
+name = "cloud"
+base_url = "https://api.example.com/v1"
+model = "big"
+"#;
+        let lines: Vec<String> = before.lines().map(str::to_string).collect();
+        let spans = route_spans(&lines);
+        let names: Vec<Option<&str>> = spans.iter().map(|span| span.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec![Some("local"), Some("cloud")],
+            "two routes, and the sub-table is not an entry of its own"
+        );
+
+        // Removing the route takes the sub-table with it, instead of leaving it attached to
+        // whatever entry comes next.
+        let removed = route_remove(before, "local").expect("removing `local` succeeds");
+        assert!(
+            !removed.contains("extra_body") && !removed.contains("local-token"),
+            "the sub-table went with the route it described: {removed}"
+        );
+        let cfg = parse_text(&removed).expect("the result still loads");
+        let left: Vec<&str> = cfg.provider.route.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(left, ["cloud"]);
+
+        // An edit keeps the sub-table where it is, and the entry still reads back equal — which is
+        // what an update that dropped its fields could not do.
+        let updated = route_update(before, "local", |r| r.config.model = "m2".into())
+            .expect("updating `local` succeeds");
+        assert!(
+            updated.contains("[provider.route.extra_body]") && updated.contains("local-token"),
+            "the sub-table stayed: {updated}"
+        );
+        let cfg = parse_text(&updated).expect("the result still loads");
+        assert_eq!(cfg.provider.route[0].config.model, "m2");
+        assert!(
+            cfg.provider.route[0].config.extra_body.is_some(),
+            "and the entry still carries what the sub-table said"
+        );
+    }
+
+    /// `#1931`: `render_route_entry` never wrote `tool_images`, so `route_add` and `route_update`
+    /// rejected their own output whenever the route asked for `native` — the read-back parsed the
+    /// default back and refused the save.
+    #[test]
+    fn a_route_that_asks_for_native_tool_images_is_written_and_reads_back() {
+        let mut route = RouteConfig {
+            name: "local".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "http://127.0.0.1:8081/v1".into(),
+                model: "m".into(),
+                tool_images: ToolImages::Native,
+                ..Default::default()
+            },
+        };
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"main\"\n";
+        let out = route_add(text, &route).expect("a route with native tool images is added");
+        assert!(
+            out.contains("tool_images = \"native\""),
+            "the key is written, not assumed: {out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.provider.route[0], route);
+
+        // An edit to it is written the same way, and the route still reads back.
+        route.config.model = "other".into();
+        let edited = route_update(&out, "local", |r| r.config.model = "other".into())
+            .expect("the edit is written");
+        assert_eq!(
+            parse_text(&edited)
+                .expect("the result loads")
+                .provider
+                .route[0],
+            route
+        );
     }
 
     #[test]

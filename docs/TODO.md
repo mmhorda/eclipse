@@ -69,11 +69,11 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
-| **0.30.0** | The front decides who answers: a Telegram lane holds a pointer per chat, `origin` becomes provenance rather than routing, and `-s` refuses an id the store does not hold |
-| **0.29.2** | `/new`'s confirmation is one row rather than a card, and the read-out that replaces it is a message with no token to delete |
-| **0.29.1** | The Telegram lane's `/new` confirmation and welcome card are drawn in the lane's own grammar, and the welcome stops offering a model step |
-| **0.29.0** | The audit sweep: 82 fixes and one critical — an upload name that could traverse, `javascript:` in a link target, a password redaction refused to parse, the parent's whole environment reaching `/bin/sh -c`, and a `[[hook]]` that ran unasked |
-| **0.28.5** | A file a turn was handed is one the agent can open; a drop is routed by kind; the store lives under the workspace; the pane previews and writes behind `[web] files_write`; a retain that times out no longer reads as an outage |
+| **0.36.0** | The two reference modes the generation epic was missing: `generate_image` edits a picture on the source's own canvas, `generate_video` keeps a subject's identity from a `ref_image`, and `eclipse generation templates` says which graph each lane runs and exports the shipped ones |
+| **0.35.17** | The generation epic: Eclipse draws pictures, renders clips and writes songs on a local ComfyUI — four lanes, the graphs as editable template files, the GPU hand-off pair — and two Telegram ordering bugs on top |
+| **0.35.12** | The last seven findings of the `0.35.2` delta audit: a Telegram card whose side effects ran before its answer was on screen, a formatter that left its wrapper's children running, a trash slot two removals could choose at once, a redaction exemption a full stop could switch off, and a browser that was a second, ungated way out |
+| **0.35.11** | Sixteen small repairs from the same delta audit, one commit each, a test per fix watched failing first — a guard that names the signal instead of the reason, a redactor that misses a clause, a walk with no bound |
+| **0.35.10** | Six repairs to one rule: a tool answer's byte ceiling includes the sentence that explains the cut, so a capped page no longer comes back over its own cap |
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next

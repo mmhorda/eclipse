@@ -104,8 +104,8 @@ impl Phase {
     ///
     /// `start` is deliberately **not** here: an undeclared start is a project with no server, not
     /// a missing check, and counting it would make every library and every static tree unverified
-    /// forever. A *declared* start is reported where the phase is run, and reports `Unverified`
-    /// while this build cannot execute it.
+    /// forever. A *declared* start is reported where the phase is run — `serve` spawns it, polls
+    /// `127.0.0.1:<port>` until it answers, and the phase passes or fails on that answer.
     fn is_evidence(self) -> bool {
         matches!(self, Phase::Build | Phase::Test)
     }
@@ -535,12 +535,16 @@ pub fn detect(root: &Path) -> Option<Recipe> {
             // takes every `<script …>…</script>` body and joins them; a body-less element
             // (`src`, or an empty tag) contributes nothing and never leaves the group empty, which
             // is the `None.group()` crash this recipe used to hand back (`#1375`).
+            //
+            // The parser's status is carried past the cleanup (`#1956`): `rm -f` succeeds, so a
+            // trailing `; rm -f` replaced a failing `node --check` with exit 0 and the phase read
+            // as a pass. A `node --check` that fails must fail the build.
             build: vec!["js=$(python3 -c \"import os,re,tempfile;\
                  h=open('index.html').read();\
                  b=[s for s in re.findall(r'<script\\b[^>]*>(.*?)</script>',h,re.S) if s.strip()];\
                  f=tempfile.mkstemp(prefix='eclipse-verify-app-',suffix='.js');\
                  os.write(f[0],'\\n'.join(b).encode());os.close(f[0]);print(f[1])\") \
-                 && node --check \"$js\"; rm -f \"$js\""
+                 && { node --check \"$js\"; rc=$?; rm -f \"$js\"; exit $rc; }"
                 .into()],
             evidence: vec![
                 "index.html in the project root".into(),
@@ -808,10 +812,13 @@ impl Default for Options {
 
 /// Run a recipe in `root` and report every phase.
 ///
-/// `start` is deliberately not executed in this build: it needs a readiness poll and a teardown
-/// that survives a phase which leaves a server behind, and a phase that silently did nothing is
-/// worse than one that says so. A recipe that declares `start` therefore reports `Unverified` —
-/// which is the three-verdict rule doing its job rather than a special case.
+/// A declared `start` is spawned and polled, not skipped: `serve` runs it in its own process
+/// group, waits for something to answer on `127.0.0.1:<port>` — a TCP connect, plus an HTTP
+/// request when the recipe names a `readiness_path` — and the phase passes on that answer and
+/// fails when the process exits or `ready_timeout` expires. What it started then stays up for the
+/// phases after it and is torn down when the report is done (`#1231`). A `start` that declares no
+/// `port` has nothing to poll and reports `Unverified`: a server that has only been launched is
+/// not a server that answers.
 pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
     let mut phases = Vec::new();
     // A `start` that answered stays up for the phases after it, and is torn down once they are all
@@ -1924,6 +1931,45 @@ mod tests {
             report.verdict,
             Verdict::Pass,
             "a parsed file is not a working one, whatever the parser said"
+        );
+    }
+
+    /// `#1956`: the static build's cleanup must not answer for the parser.
+    ///
+    /// `rm -f` succeeds, so a trailing `; rm -f "$js"` replaced a failing `node --check` with exit
+    /// 0 and the phase read as a pass. `node` is not a dependency of this suite: the exact shell
+    /// shape the recipe runs is kept and only the parser call is swapped for one that fails the way
+    /// a syntax error does.
+    #[test]
+    fn a_static_build_reports_a_failed_syntax_check_rather_than_the_cleanup_status() {
+        let root = scratch("static-rc");
+        std::fs::write(
+            root.join("index.html"),
+            "<!DOCTYPE html><html><body><script>const a = ;</script></body></html>",
+        )
+        .unwrap();
+        let mut recipe = detect(&root).expect("a single-file app is a recognised shape");
+        assert_eq!(recipe.kind, "static-html");
+        recipe.build = recipe
+            .build
+            .iter()
+            .map(|command| command.replace("node --check \"$js\"", "(exit 7)"))
+            .collect();
+        let report = run(&root, &recipe, &Options::default());
+        assert_eq!(
+            report.verdict,
+            Verdict::Fail,
+            "a failed parse is a failed build: {report:?}"
+        );
+        let build = report
+            .phases
+            .iter()
+            .find(|outcome| outcome.phase == Phase::Build)
+            .expect("the build phase ran");
+        assert_eq!(
+            build.exit_code,
+            Some(7),
+            "the check's status survived the cleanup: {build:?}"
         );
     }
 

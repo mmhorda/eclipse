@@ -463,9 +463,17 @@ pub fn set_in_text(
     // typed as `a,b` is a list. Normalise to the spelling the file will hold before the kind check
     // and before the readback, so both compare like with like.
     let normalised;
+    // `#1989`: the turn budget accepts a handful of words for "no cap" (`none`, `inf`, `∞`, …), but
+    // the file has exactly one spelling of it. Left as typed, the read-back compares `"inf"` against
+    // the `"unlimited"` the loader resolves and refuses a value it had already accepted.
+    let unlimited = word_default(&setting.path()).is_some() && is_unlimited(value);
     let value = match (&setting.kind, value) {
         (Kind::Float, toml::Value::Integer(n)) => {
             normalised = toml::Value::Float(*n as f64);
+            &normalised
+        }
+        _ if unlimited => {
+            normalised = toml::Value::String("unlimited".to_string());
             &normalised
         }
         (_, toml::Value::Integer(n)) if *n <= 0 && word_default(&setting.path()).is_some() => {
@@ -518,87 +526,9 @@ pub fn set_in_text(
             one_line(&e.to_string())
         )
     })?;
-    // `parse_text` reads the file; it does not run the route checks `load` runs. So a
-    // `vision.route` that names nothing was written happily and the *next* load failed (`#385`).
-    // Only the keys that name a route are checked here: refusing an unrelated edit because the
-    // file was already broken elsewhere would trap the person who is trying to fix it.
-    if names_a_route(&setting) {
-        checked.validate_routes().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    // `provider.name` is not a route *name* but a label the route checks look at (`#735`): it must
-    // not repeat a route's id and it is capped in length, so the same refusal applies before the
-    // file is written — otherwise `config set provider.name cloud` saves a config the next load
-    // rejects.
-    if setting.path() == "provider.name" {
-        checked.validate_routes().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    // `[context]` is the other block whose keys are checked at load — a share outside 0..=1, a
-    // handoff too small to compile. Unchecked here, `config set context.compact_at 1.5` saved and
-    // every later command died in `load_with_profile` (#540).
-    if setting.section == "context" {
-        checked.context.validate().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    if setting.section == "audio" {
-        checked.audio.validate().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-        checked.validate_routes().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    // `[tools]` checks `shell_memory_max_mb` and `shell_pids_max` at load (`#242`), so refuse
-    // absurd ceilings here before saving an unloadable file.
-    if setting.section == "tools" {
-        checked.tools.validate().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    // `[memory]` refuses a bank with no address, a URL with a path, and `retain = "settled"` on the
-    // file backend at load (`#978`-`#981`). Without this arm the writer accepted what the loader
-    // then refused, and the dashboard saved it before finding out (#998).
-    if setting.section == "memory" {
-        checked.memory.validate().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
-    // `[generation]` and its lane tables are checked at load too — a `max_bytes` of zero, a clip
-    // longer than the model renders, an `H major` key. Without this arm `config set` wrote a file
-    // that every later `Config::load` refused.
-    if setting.section == "generation" || setting.section.starts_with("generation.") {
-        checked.generation.validate().map_err(|e| {
-            format!(
-                "that would not load, so nothing was saved: {}",
-                one_line(&e.to_string())
-            )
-        })?;
-    }
+    // The loader's own checks are the proof: `parse_text` runs every one of them (`#2040`), so
+    // this function needs no arms of its own. The refusals it produces still read "that would not
+    // load, so nothing was saved", because that is what happened — nothing was.
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -858,7 +788,7 @@ pub fn about(path: &str) -> &'static str {
         ("flares.max_iterations", "Default turn cap per flare when the job sets none (0 is read as 1)"),
         ("flares.total_iterations", "Total turn budget across all flares in a run (0 is read as 1; not raised to `max_iterations`)"),
         ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
-        ("flares.routes", "Ordered routes a flare fan-out may use; unset = every declared route; empty, duplicate or unknown name refused at load"),
+        ("flares.routes", "Ordered routes a flare fan-out may use; unset or empty = every declared route; duplicate or unknown name refused at load"),
         // [tools]
         ("tools.compose", "Tools one `execute_code` execution may call under its single approval card (`[]` = none); durable-state names are dropped with a sentence"),
         ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),
@@ -1160,10 +1090,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
 }
 
 /// Whether this key names a provider route, in the shape the checks care about.
-fn names_a_route(setting: &Setting) -> bool {
-    names_a_route_path(&setting.path())
-}
-
+#[cfg(test)]
 fn names_a_route_path(path: &str) -> bool {
     // `provider.fallback` names routes as surely as `provider.aux` does, and an unchecked write of
     // it broke every later load (#540).
@@ -1333,6 +1260,40 @@ mod tests {
             edited.contains("prompt_blocks = [\"task-completion\", \"parallel-tool-calls\"]"),
             "the list is written as one: {edited}"
         );
+    }
+
+    /// `#1989`: the other words for "no cap" passed the kind check and were then written as typed,
+    /// so the read-back compared `inf` against the `unlimited` the loader resolves and refused a
+    /// value it had already accepted. The file has one spelling, so every synonym is normalised to
+    /// it before either check runs.
+    #[test]
+    fn every_word_for_no_turn_limit_is_stored_as_unlimited() {
+        let text = crate::config::starter_config().unwrap();
+        for word in [
+            "unlimited",
+            "none",
+            "null",
+            "inf",
+            "infinite",
+            "infinity",
+            "∞",
+        ] {
+            let typed = toml::Value::String(word.to_string());
+            let edited = set_in_text(&text, "agent.max_iterations", &typed)
+                .unwrap_or_else(|e| panic!("`{word}` means no cap: {e}"));
+            assert!(
+                edited.contains("max_iterations = \"unlimited\""),
+                "`{word}` is stored as the word the file reads: {edited}"
+            );
+            assert_eq!(
+                crate::config::parse_text(&edited)
+                    .unwrap()
+                    .agent
+                    .max_iterations,
+                usize::MAX,
+                "`{word}` reads back as no cap"
+            );
+        }
     }
 
     #[test]
