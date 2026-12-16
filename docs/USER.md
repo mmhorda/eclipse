@@ -35,13 +35,25 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with fifteen built-in tools, thirteen of them with a policy you set (`deny`,
-  `ask` or `allow`): `read_file`, `view_image`, `write_file`, `patch`, `shell`, `fetch`, `script`,
-  `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
-  `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
-  when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
-  hand, kept per session with which one is being done. `plan` writes one row in the session store
-  and nothing else, so there is nothing for a policy to refuse: it is always on;
+- an agent loop with a built-in tool set you do not install: the file tools (`read_file`,
+  `search_files`, `write_file`, `patch`), `view_image`, the shell and what it runs (`shell`,
+  `script`, `execute_code`, `diagnostics`), the network (`fetch`, `web_search`, the five
+  `browser_*` tools), `delegate` and `flares`, durable state (`memory`, `skill_manage`,
+  `cronjob_manage`), the readers (`skill_view`, `skill_search`, `session_search`, `docs`, `plan`,
+  `question`, `transcribe`), the writers `speak` and `generate_image`, and the deferral trio
+  `tool_search` / `tool_describe` / `tool_call`. Most carry a policy you set (`deny`, `ask` or
+  `allow`) as a `[tools]` key: `read_file` (with `view_image` and `transcribe` under it),
+  `search_files`, `write_file` (with `speak` and `generate_image` under it), `patch`,
+  `diagnostics`, `memory`, `shell`, `fetch`, `search` (`web_search`), `browser` (all five),
+  `script`, `execute_code`, `delegate`, and the three deferral tools. The rest have a fixed
+  policy and no key at all: `skill_view`, `skill_search`, `session_search`, `docs`, `plan` and
+  `question` are always `allow` — each only reads, or writes one row in the session's own store,
+  so a gate would have nothing to refuse — and `skill_manage` and `cronjob_manage` are always
+  `ask`. `plan` is the steps of the job in hand, kept per session with which one is being done.
+  What a machine cannot do is not offered: `web_search` without `[search] url`, the browser
+  without `[browser] url`, `transcribe`/`speak`/`generate_image` without their endpoints,
+  `delegate`/`flares` without a route for a child, and the deferral trio only when
+  `[tools] deferred` matches something (`plugin:mcp:*` is the shipped default);
 - a conversation store: one SQLite database under your state directory
   (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
   written by older builds as `<id>.jsonl` are imported once and left on disk.
@@ -609,9 +621,13 @@ and permission changes. The prompt names **why**, not just that something looked
 the command segment by segment, so `cat x | xargs /bin/rm` is caught while
 `grep -rn 'rm -rf' docs/` — which only mentions it — is not.
 
-`write_file` and `patch` do not ask at all: they refuse every path outside the workspace, so a
-refusal is what a mistake meets. `[tools] shell_ask = "always"` restores a prompt for every
-command, and `shell = "allow"` removes them entirely, for a machine you do not mind losing.
+`write_file` and `patch` are the two the shipped file pins to `ask`: `config init`, `install.sh`
+and `setup`'s `standard` preset all write `write_file = "ask"` and `patch = "ask"` through
+`SHIPPED_SPELLING`, because a fresh install that wrote files without a prompt would be a
+regression. A config that names neither falls back to the struct default, which is `allow` for
+both. Either way they refuse every path outside the workspace, so a refusal is what a mistake
+meets. `[tools] shell_ask = "always"` restores a prompt for every command, and `shell = "allow"`
+removes them entirely, for a machine you do not mind losing.
 
 ### When something is wrong: `eclipse doctor`
 
@@ -3844,16 +3860,16 @@ The model can call:
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). Anything that is not a regular file — a directory, a socket, a FIFO — is refused before it is opened, because reading a FIFO with no writer blocks for ever; and a file that is not UTF-8 is an error at any size, not lossy text. A file cut at the cap keeps the text up to the character the cut landed in. |
 | `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
-| `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
-| `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
+| `write_file` | `ask` shipped / `allow` unset | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
+| `patch` | `ask` shipped / `allow` unset | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
-| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
-| `generate_image` | `allow` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `speak` | `ask` shipped / `allow` unset | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `ask` shipped / `allow` unset | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -3861,10 +3877,14 @@ The model can call:
 | `docs` | always | Answer "how does X work here" from Eclipse's own documentation and source, with a `path:line` citation, and check a citation before the answer is stated (see [The program's own docs](#the-programs-own-docs-docs)). Same two facts as `plan` — it reads, it writes nothing — so no key, no approval. |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking. `plan` and `docs` are the
-built-ins with no key at all: `plan` writes a row in the store the session already owns and `docs`
-reads the manual that ships beside the config, so a gate would have nothing to refuse — and a
-preset that forgot to allow either would silently break a list or a citation the model relies on.
+only if the front-end approver says yes; `allow` runs it without asking. A row that names two
+values gives what a fresh install's `config.toml` writes first and, after the slash, the
+built-in default for a file that sets nothing: `write_file` and `patch` are pinned to `ask` by
+`SHIPPED_SPELLING` (and `setup`'s `standard` preset), while `speak` and `generate_image` inherit
+`write_file` because they write. `plan` and `docs` are the built-ins with no key at all: `plan`
+writes a row in the store the session already owns and `docs` reads the manual that ships beside
+the config, so a gate would have nothing to refuse — and a preset that forgot to allow either
+would silently break a list or a citation the model relies on.
 
 ### A plan the session keeps
 

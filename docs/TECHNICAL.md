@@ -188,7 +188,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
-| `repl` | Line reader: `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
+| `repl` | Line reader: `rustyline` history (the most recent `[cli] history_size` entries, default `1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | The ANSI painter over `eclipse_core::md` (only used when stdout is a colour TTY): an SGR code per span kind, and the `┌`/`│`/`└` frame a fenced block is drawn in. It decides nothing about what a line *is* — that is `md`'s job, so the interface and the dashboard cannot disagree with it. |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
@@ -1781,7 +1781,7 @@ moves the anchors the model's next `patch` depends on.
 
 **The child gets a recipe command's environment.** `childenv::scrub` plus the recipe's declared
 `env` names, the same two calls `verify::execute` makes, so a formatter needs `PATH` and a toolchain
-in `CARGO_HOME` needs the project to have said so. `doctor` probes the six binaries once and prints
+in `CARGO_HOME` needs the project to have said so. `doctor` probes the nine binaries once and prints
 `formatters: rustfmt 1.8.0, prettier absent`, so a project that gets no formatting says why.
 
 
