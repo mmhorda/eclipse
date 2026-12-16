@@ -297,6 +297,16 @@ impl Docs {
                 out.push_str(&format!("  looked in: {}\n", root.display()));
             }
         }
+        // `#1764`: the index described every file the install reads and grew with the tree. It ends
+        // on a line now, saying so, instead of being cut by the registry.
+        let notice = format!(
+            "\n… more than {}-bytes of index; ask a narrower question, or read one file with \
+             `search`\n",
+            self.max_bytes
+        );
+        // `#2319`: the notice's own bytes come out of the budget before the first row is formatted,
+        // so a big tree stops being described here instead of being described in full and cut.
+        let room = self.max_bytes.saturating_sub(notice.len() + 1);
         let mut lines_total = 0usize;
         for leaf in &prose {
             let lines = leaf.text.lines().count();
@@ -307,12 +317,17 @@ impl Docs {
                 .find(|line| !line.trim().is_empty())
                 .unwrap_or("")
                 .trim();
-            out.push_str(&format!(
+            let row = format!(
                 "  {:<24} {:>7} lines  {}\n",
                 leaf.cite,
                 lines,
                 clip(first, 70)
-            ));
+            );
+            if out.len() + row.len() > room {
+                out.push_str(&notice);
+                return out;
+            }
+            out.push_str(&row);
         }
         if !prose.is_empty() {
             out.push_str(&format!(
@@ -340,17 +355,7 @@ impl Docs {
                  cannot be answered here; the documentation above is what this build ships\n",
             ),
         }
-        // `#1764`: the index described every file the install reads and grew with the tree. It ends
-        // on a line now, saying so, instead of being cut by the registry.
-        cap_lines(
-            &out,
-            self.max_bytes,
-            &format!(
-                "\n… more than {}-bytes of index; ask a narrower question, or read one file with \
-                 `search`\n",
-                self.max_bytes
-            ),
-        )
+        cap_lines(&out, self.max_bytes, &notice)
     }
 
     fn search(&self, query: &str, scope: Scope, limit: usize) -> String {
@@ -529,9 +534,29 @@ impl Docs {
             ));
         }
         let mut rows = Vec::new();
+        let mut used = 0usize;
         let (mut holds, mut unchecked, mut flagged) = (0usize, 0usize, 0usize);
+        let total = citations.len();
+        let notice = format!(
+            "\n… more citations than fit a {}-byte answer; check them in smaller batches\n",
+            self.max_bytes
+        );
+        // `#2319`: the header this answer opens with and the notice it ends with are weighed out of
+        // the budget before the first citation is read, so a long list stops here instead of
+        // reading and checking every file to have the tail cut afterwards.
+        let header_len = format!(
+            "flagged: {total} of {total} citation(s) do not hold against the tree — do not state \
+             the part they carry until the citation and the claim agree.\n"
+        )
+        .len();
+        let room = self.max_bytes.saturating_sub(notice.len() + header_len + 1);
+        let mut checked = 0usize;
         for (index, entry) in citations.iter().enumerate() {
+            if used > room {
+                break;
+            }
             let position = index + 1;
+            checked = position;
             let object = entry.as_object().ok_or_else(|| {
                 ToolError::InvalidArgs(format!("citation {position} is not an object"))
             })?;
@@ -550,36 +575,40 @@ impl Docs {
 
             let Some((cite, file)) = self.resolve(path) else {
                 flagged += 1;
-                rows.push(format!(
+                let row = format!(
                     "{position}. {path}:{line} — does not hold: the tree this install can read has \
                      no {path}"
-                ));
+                );
+                push_row(&mut rows, &mut used, row);
                 continue;
             };
             let Some(text) = read_text(&file) else {
                 flagged += 1;
-                rows.push(format!(
+                let row = format!(
                     "{position}. {cite}:{line} — does not hold: the file is not readable as text"
-                ));
+                );
+                push_row(&mut rows, &mut used, row);
                 continue;
             };
             let lines: Vec<&str> = text.lines().collect();
             if line == 0 || line > lines.len() {
                 flagged += 1;
-                rows.push(format!(
+                let row = format!(
                     "{position}. {cite}:{line} — does not hold: {cite} has {} line(s); there is no \
                       line {line}",
                     lines.len()
-                ));
+                );
+                push_row(&mut rows, &mut used, row);
                 continue;
             }
             let cited = match quote {
                 None => {
                     unchecked += 1;
-                    rows.push(format!(
+                    let row = format!(
                         "{position}. {cite}:{line} — unchecked (no `quote`): the line reads: {}",
                         clip(lines[line - 1].trim(), ROW_CHARS)
-                    ));
+                    );
+                    push_row(&mut rows, &mut used, row);
                     continue;
                 }
                 Some(quote) => quote,
@@ -587,52 +616,55 @@ impl Docs {
             let span = end.unwrap_or(line);
             if span_holds(&lines, line, span, cited) {
                 holds += 1;
-                rows.push(format!(
+                let row = format!(
                     "{position}. {cite}:{line} — holds: {}",
                     clip(lines[line - 1].trim(), ROW_CHARS)
-                ));
+                );
+                push_row(&mut rows, &mut used, row);
                 continue;
             }
             flagged += 1;
-            match find_span(&lines, cited) {
-                Some(at) => rows.push(format!(
+            let row = match find_span(&lines, cited) {
+                Some(at) => format!(
                     "{position}. {cite}:{line} — does not hold there: those words are at line \
                      {at}. Cite {cite}:{at}."
-                )),
-                None => rows.push(format!(
+                ),
+                None => format!(
                     "{position}. {cite}:{line} — does not hold: {cite} has {} line(s) and none of \
                      them says \"{}\". The sentence is not in this tree.",
                     lines.len(),
                     clip(cited.trim(), 160)
-                )),
-            }
+                ),
+            };
+            push_row(&mut rows, &mut used, row);
         }
-        let total = citations.len();
+        let out_counts = if checked < total { checked } else { total };
         let mut out = if flagged > 0 {
             format!(
-                "flagged: {flagged} of {total} citation(s) do not hold against the tree — do not \
-                 state the part they carry until the citation and the claim agree.\n"
+                "flagged: {flagged} of {out_counts} citation(s) do not hold against the tree — do \
+                 not state the part they carry until the citation and the claim agree.\n"
             )
         } else if unchecked > 0 {
             format!(
-                "checked: {holds} citation(s) hold; {unchecked} of {total} named no quote, so only \
-                 the line was read.\n"
+                "checked: {holds} citation(s) hold; {unchecked} of {out_counts} named no quote, so \
+                 only the line was read.\n"
             )
         } else {
-            format!("ok: {total} citation(s) hold against the tree.\n")
+            format!("ok: {out_counts} citation(s) hold against the tree.\n")
         };
         for row in rows {
             out.push_str(&row);
             out.push('\n');
         }
-        Ok(cap_lines(
-            &out,
-            self.max_bytes,
-            &format!(
-                "\n… more citations than fit a {}-byte answer; check them in smaller batches\n",
-                self.max_bytes
-            ),
-        ))
+        if checked < total {
+            // The walk stopped at the budget, so the notice measured above names the citations
+            // that were never read (`#2319`); `cap_lines` trims the rows it still needs room from.
+            if out.len() + notice.len() <= self.max_bytes {
+                out.push_str(&notice);
+                return Ok(out);
+            }
+        }
+        Ok(cap_lines(&out, self.max_bytes, &notice))
     }
 }
 
@@ -916,10 +948,36 @@ fn read_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// One row of a `check` answer, with the running byte count its budget is measured against.
+///
+/// `#2319`: `check` used to format every citation and hand the lot to [`cap_lines`]; counting each
+/// row as it lands is what lets the walk stop at the ceiling instead.
+fn push_row(rows: &mut Vec<String>, used: &mut usize, row: String) {
+    *used += row.len() + 1;
+    rows.push(row);
+}
+
 /// `text` on one line, cut to `max` characters.
 ///
 /// A row is a sentence out of a document, so its own indentation and line breaks are noise: the
 /// squeeze makes a wrapped mechanism one row and a code line readable at the left margin.
+fn clip(text: &str, max: usize) -> String {
+    let flat = squeeze(text);
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max).collect();
+    // A cut mid-word reads as a typo; back up to the last space unless that would lose most of the
+    // row (a minified line has none).
+    if let Some(at) = out.rfind(' ') {
+        if at > max / 2 {
+            out.truncate(at);
+        }
+    }
+    out.push('…');
+    out
+}
+
 /// `text` cut to `max_bytes` on a line boundary, with `notice` saying what was left out.
 ///
 /// `#1764`: `index` and `check` answered with every file or every citation the tree had — thousands
@@ -1088,6 +1146,54 @@ mod tests {
             out.len()
         );
         assert!(out.contains("smaller batches"), "the cut is named: {out}");
+    }
+
+    /// `#2319`: `check` weighs its header and its notice before it reads the first citation, and
+    /// the walk stops at the budget — so the count the answer opens with is the number of rows it
+    /// actually read, not the number it was handed.
+    #[tokio::test]
+    async fn check_stops_reading_citations_at_the_byte_budget() {
+        let files: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("docs/f{i:02}.md"),
+                    format!("# Doc {i}\n\nbody {i}\n"),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let dir = tree(&refs);
+        let docs = Docs::new(
+            Sources {
+                install_docs: Some(dir.path().join("docs")),
+                checkout: None,
+            },
+            "0.0.0-test",
+            600,
+        );
+        let cites: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({"path": format!("docs/f{i:02}.md"), "line": 3, "quote": format!("body {i}")})
+            })
+            .collect();
+        let out = docs
+            .call(json!({"action": "check", "citations": cites}))
+            .await
+            .unwrap();
+        assert!(out.len() <= 600, "{} bytes: {out}", out.len());
+        assert!(out.contains("smaller batches"), "the cut is named: {out}");
+        let rows = out
+            .lines()
+            .filter(|line| line.starts_with(char::is_numeric))
+            .count();
+        assert!(rows > 0 && rows < 40, "{rows} rows: {out}");
+        assert!(
+            out.starts_with(&format!("ok: {rows} citation(s) hold against the tree.")),
+            "{rows} rows but the header says otherwise: {out}"
+        );
     }
 
     /// `#2122`: the "n more line(s) answer it" sentence is reserved in its **widest** form before
