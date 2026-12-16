@@ -365,12 +365,17 @@ pub async fn gate(
     // written by this run, so for a file that is not the held one the promise cannot answer
     // "untouched": the question is asked again without it, of provenance alone, because nothing this
     // run wrote is executed.
+    //
+    // `#2355`: which is why the promise is only handed over for the file it is a promise *about*.
+    // Given to another path, "the bytes differ from the held recipe's" is true of every pre-existing
+    // recipe in every other project, and the gate refused to run a committed recipe it had never
+    // touched — or spent the `block` retry telling the model to put it back.
     let promise_is_this_file = budget
         .held_path
         .as_ref()
         .is_none_or(|held| normalise(held) == normalise(&loaded.path));
-    let rewritten = written_by_this_run(&loaded.path, wrote, run_started, budget.promise)
-        || (!promise_is_this_file && written_by_this_run(&loaded.path, wrote, run_started, None));
+    let promise = budget.promise.filter(|_| promise_is_this_file);
+    let rewritten = written_by_this_run(&loaded.path, wrote, run_started, promise);
     if rewritten && !held_here {
         return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
@@ -1501,8 +1506,12 @@ mod tests {
         std::fs::create_dir_all(other.join(".eclipse")).unwrap();
         std::fs::create_dir_all(other.join("game")).unwrap();
         std::fs::write(other.join("game/index.html"), "<script>x</script>").unwrap();
-        // `project_b` declared its recipe before the run; `project_a`'s is the one the run was
-        // already being judged by.
+        // `#2355`: `project_b`'s recipe is written *during* this run, which is the provenance this
+        // test is about; `project_a`'s is the one the run was already being judged by. Written
+        // before the run started, the file was an untouched recipe at another path, and the held
+        // promise's digest alone was enough to call it a rewrite.
+        let run_started = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let declared = verify::save_local(
             &other,
             &verify::Recipe {
@@ -1525,7 +1534,7 @@ mod tests {
             Evidence {
                 wrote: &wrote,
                 workspace: &base,
-                run_started: SystemTime::now(),
+                run_started,
             },
             &mut budget,
             Consent::Granted,
@@ -1544,6 +1553,76 @@ mod tests {
         assert_eq!(
             budget.attempts, 0,
             "and it does not spend the retry a rewrite costs"
+        );
+    }
+
+    /// `#2355`: a recipe committed in another project before the run began is not this run's
+    /// writing. The gate passed the *held* recipe's digest to `written_by_this_run` for whatever
+    /// path it had resolved, and any different bytes read as a rewrite — so a run that had been held
+    /// to `project_a`'s recipe refused to execute `project_b`'s committed one.
+    #[tokio::test]
+    async fn a_committed_recipe_in_another_project_is_run_not_called_a_rewrite() {
+        let base = scratch("committed-recipe-elsewhere");
+        let held_project = base.join("project_a");
+        let held = verify::save_local(
+            &held_project,
+            &verify::Recipe {
+                name: "held".into(),
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let other = base.join("project_b");
+        std::fs::create_dir_all(other.join("game")).unwrap();
+        std::fs::write(other.join("game/index.html"), "<script>x</script>").unwrap();
+        let marker = other.join("ran.txt");
+        // Committed before the run: older than `run_started`, and not among the paths the run's
+        // tools reported writing.
+        let declared = verify::save_local(
+            &other,
+            &verify::Recipe {
+                name: "committed".into(),
+                test: vec![format!("touch {}", marker.display())],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(declared, other.join(verify::RECIPE_FILE));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![other.join("game/index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: digest(&held),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &base,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        assert_eq!(
+            decision,
+            Decision::Silent,
+            "a committed recipe that passes is no finding"
+        );
+        assert!(
+            marker.exists(),
+            "the gate refused to run a recipe this run had never written"
+        );
+        assert_eq!(
+            budget.attempts, 0,
+            "and it spends no retry on a file it did not touch"
         );
     }
 

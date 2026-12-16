@@ -10,8 +10,9 @@
 //! The notice is the only request this tool makes that is neither a model call nor something
 //! the user asked for. It is bounded accordingly: at most one `GET` per `[update] check` period,
 //! a 2 s timeout, no credentials, every failure silent, and `check = "off"` makes no request at
-//! all. It also only runs for an install that has an `install.json` with a commit, because
-//! without one there is nothing to compare the answer to.
+//! all. It also only runs for an install whose `install.json` can answer for its own channel — a
+//! `commit` for a `source` install, a `version` for a `release` one — because without one there is
+//! nothing to compare the answer to.
 //!
 //! The notice and the badge are two readings of one comparison. The notice happens once per
 //! answer (`notified`); the badge is the comparison itself, [`behind`], and lasts as long as the
