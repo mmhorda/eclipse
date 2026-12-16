@@ -4568,6 +4568,17 @@ impl Agent {
         // `#482`: the taint window is one run (including any resumed calls and all iterations of
         // this turn). It is the run scope's own buffer, created fresh for this run, so nothing
         // has to be cleared and no other run can empty it (`#549`).
+        //
+        // `#2249`: the *write* ledger is per run too (`#1620`), so the run that deferred an approval
+        // took its writes with the scope even when half its batch had already run. A resume is the
+        // same run picking up where it stopped, so the ledger is read back out of the rows that turn
+        // committed — otherwise the gate judged a run that had written nothing, and the edit made
+        // before the deferral went unverified under `verify_gate = "block"`.
+        if opts.resume {
+            for path in interrupted_writes(&history) {
+                scope.writes.push(path);
+            }
+        }
         self.resume_tool_calls(
             session_id,
             &mut history,
@@ -4579,14 +4590,18 @@ impl Agent {
         )
         .await?;
         if !opts.resume {
-            if let Some(reason) = self
-                .hooks
-                .run_start(crate::hooks::RunStart {
+            // `#2247`: the `#2110` rule — a hook is outside code, and a stop has to reach the run
+            // through it. Awaited inline, a slow `on_run_start` held both session locks (and the
+            // cross-process lock file) until it returned, so the session stalled behind it.
+            let started = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                started = self.hooks.run_start(crate::hooks::RunStart {
                     session: session_id,
                     prompt,
-                })
-                .await
-            {
+                }) => started,
+            };
+            if let Some(reason) = started {
                 // Nothing is stored: a run a hook refused before it began leaves no half-session.
                 return Err(Error::Stopped(reason));
             }
@@ -4713,6 +4728,11 @@ impl Agent {
         let mut asked: std::collections::HashMap<(String, String), (usize, u64)> =
             std::collections::HashMap::new();
         let mut write_epoch: u64 = 0;
+        // `#2250`: the arguments of the last successful write to each path. A write that puts back
+        // exactly what the write before it put there did not move the world, and the epoch below
+        // is a claim that it did.
+        let mut write_args: std::collections::HashMap<std::path::PathBuf, String> =
+            std::collections::HashMap::new();
         let mut poll_warned: std::collections::HashSet<((String, String), u64)> =
             std::collections::HashSet::new();
         // Whether this run already spent its one retry on a reply that was not the right shape.
@@ -4823,11 +4843,20 @@ impl Agent {
             // Let the hooks shape this turn's request. A patch is not sticky: this fires again
             // on the next turn and produces a fresh answer, which is why a hook that sets
             // `tool_choice: required` every time has built a loop rather than a policy.
-            let mut patch = match self
-                .hooks
-                .completion_call(session_id, turn + 1, &messages, &specs)
-                .await
-            {
+            //
+            // `#2247`: raced against the stop flag like `hooks.dispatch` below, so a slow
+            // `on_completion_call` cannot hold both session locks past a Stop.
+            let hooked = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    *turns = turn + 1;
+                    return Err(Error::Cancelled);
+                }
+                hooked = self
+                    .hooks
+                    .completion_call(session_id, turn + 1, &messages, &specs) => hooked,
+            };
+            let mut patch = match hooked {
                 Ok(patch) => patch,
                 Err(reason) => {
                     *turns = turn + 1;
@@ -5247,6 +5276,28 @@ impl Agent {
                 // `#1421`: a typed run's reply is a value somebody parses, so `text` stays
                 // byte-identical and every sentence takes the event channel instead.
                 let parsed = validate.is_some() || opts.output_schema.is_some();
+                // `#2248`: a retry runs this turn again, so its `continue` throws away `text` and
+                // everything announced before it. Nothing may be said until the verdict is known:
+                // `announce` used to store an orphan `assistant` row that `history` never carried,
+                // and `lsp_notes` drained the buffer the retrying turn is the one that reads.
+                let decided = match decided {
+                    crate::verify_gate::Decision::Retry { note, sentence } => {
+                        gate_miss = Some(sentence);
+                        // This run's own build had already been made, so it rides on the retry
+                        // note: `diagnose` records the run as diagnosed, and dropping it here is
+                        // how the edit a failing recipe just complained about went unexplained.
+                        let note = match &diagnosis {
+                            Some(block) => format!("{note}\n\n{block}"),
+                            None => note,
+                        };
+                        let note = Message::user(note);
+                        self.store.append(session_id, &note)?;
+                        history.push(note);
+                        *turns = turn + 1;
+                        continue;
+                    }
+                    other => other,
+                };
                 // `#1621`: nothing will run again this turn, so whatever the language server still
                 // owes the model is said here — before the gate's verdict, because it is about the
                 // edits and the verdict is about the whole recipe.
@@ -5282,14 +5333,8 @@ impl Agent {
                             &sentence,
                         )?;
                     }
-                    crate::verify_gate::Decision::Retry { note, sentence } => {
-                        gate_miss = Some(sentence);
-                        let note = Message::user(note);
-                        self.store.append(session_id, &note)?;
-                        history.push(note);
-                        *turns = turn + 1;
-                        continue;
-                    }
+                    // Answered above, before anything was announced (`#2248`).
+                    crate::verify_gate::Decision::Retry { .. } => {}
                 }
                 on_event(AgentEvent::Message(text.clone()));
                 *turns = turn + 1;
@@ -5583,13 +5628,25 @@ impl Agent {
                 // rewrote, or a write that failed still counted — and the gate then judged a
                 // directory this run never wrote into. Deferred calls `continue` above and never
                 // reach here; an error or an unusable call names no file that changed.
+                let mut wrote_here = false;
                 if !outcome.is_error && !outcome.malformed {
                     if let Some(path) = written_path(name, &outcome.output) {
+                        // `#2250`: the same write to the same path as the one before it puts back
+                        // what is already there — the file never changed, so nothing a re-run asks
+                        // about has changed either. Counted as a new epoch it made `(lap,
+                        // write_epoch)` fresh on every lap of a cycle that held one, which is how
+                        // an idempotent write dodged both `cycle_stop` and `poll_stop` for as long
+                        // as the model cared to repeat itself.
+                        let unchanged = write_args.get(&path) == Some(&call.function.arguments);
+                        write_args.insert(path.clone(), call.function.arguments.clone());
                         scope.writes.push(path);
-                        // `#1745`: the world moved, so an identical call after this one is asking a
-                        // new question even though its arguments did not change.
-                        write_epoch = write_epoch.wrapping_add(1);
+                        wrote_here = !unchanged;
                     }
+                }
+                if wrote_here {
+                    // `#1745`: the world moved, so an identical call after this one is asking a
+                    // new question even though its arguments did not change.
+                    write_epoch = write_epoch.wrapping_add(1);
                 }
                 // `#2165`: the verdict was decided for the whole batch before the first row was
                 // written, so this loop only applies it. Nothing here can end the run half way
@@ -5769,8 +5826,10 @@ impl Agent {
             // here would sit between this batch's `tool` rows and the ones `resume_tool_calls`
             // adds for the deferred call — `assistant → tool → user → tool`, the order `#1685`
             // exists to prevent — and a stop here would orphan the row that call just recorded.
-            // The approvals row is this turn's answer; the guards are read again on the turn that
-            // answers it, from counters that outlive both.
+            // The approvals row is this turn's answer; the guards below are read again on the turn
+            // that answers it — from counters this `drive` owns, which a resumed run builds afresh
+            // (`#2249`: they do not outlive the run), so nothing is stopped here on a sentence
+            // nobody will ever see.
             if !deferred.is_empty() {
                 *turns = turn + 1;
                 return Err(Error::AwaitingApproval(crate::approvals::Waiting {
@@ -5919,6 +5978,59 @@ fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
         _ => return None,
     };
     Some(std::path::PathBuf::from(path))
+}
+
+/// The paths an interrupted turn wrote, read back from the rows already committed.
+///
+/// `#2249`: the run's write ledger belongs to one run (`#1620`), so a turn that ended
+/// `AwaitingApproval` took it with the scope — even though part of its batch had already run and
+/// written. The resumed run is handed a fresh ledger, and the gate then judged a run that had
+/// written nothing: under `verify_gate = "block"` a pre-deferral edit went unverified, and
+/// `diagnostics` was never asked about it. The rows are still in the transcript — the last
+/// `tool_calls` message and the results under it are the interrupted turn — so the ledger is read
+/// back from them rather than believed empty.
+fn interrupted_writes(history: &[Message]) -> Vec<std::path::PathBuf> {
+    let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
+        return Vec::new();
+    };
+    // Only a turn nothing has answered yet can be interrupted: every row after the calls is a
+    // result. Once an answer follows, the turn was finished, and its writes belong to a ledger this
+    // run is not rebuilding — a `--resume` that continues a session, rather than picking up a
+    // deferral, wrote nothing yet.
+    if !history[last_call + 1..]
+        .iter()
+        .all(|m| m.role == crate::message::Role::Tool)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for result in &history[last_call + 1..] {
+        let Some(call_id) = result.tool_call_id.as_deref() else {
+            continue;
+        };
+        let Some(call) = history[last_call]
+            .tool_calls
+            .iter()
+            .find(|c| c.id == call_id)
+        else {
+            continue;
+        };
+        // An error, an unusable call, and the `interrupted before the tool finished` stand-in all
+        // name no file that changed — `written_path` only answers for the two write tools' own
+        // sentences, and it answers with the path the tool resolved. The first line, because the
+        // row may carry a language server's note after it (`#1621`) and that is not part of the
+        // path.
+        let said = result
+            .content
+            .as_deref()
+            .and_then(|text| text.lines().next());
+        if let Some(path) = said.and_then(|line| written_path(&call.function.name, line)) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 /// `rest` without the write tool's own parenthesis, and nothing else (`#1775`).
@@ -7545,6 +7657,95 @@ mod tests {
         assert!(!marker.exists(), "the call the hook was gating ran anyway");
     }
 
+    /// `#2247`: the same rule at the two sites `#2110` left inline. `on_run_start` and
+    /// `on_completion_call` are awaited with the in-process session mutex *and* the cross-process
+    /// lock file held, so a slow one kept the run — and every later run on that session — waiting
+    /// until the hook returned, however early the person pressed Stop.
+    #[tokio::test]
+    async fn a_stop_reaches_the_run_while_on_run_start_is_running() {
+        struct SlowStart;
+        #[async_trait]
+        impl crate::hooks::LoopHook for SlowStart {
+            async fn on_run_start(
+                &self,
+                _ev: crate::hooks::RunStart<'_>,
+            ) -> crate::hooks::RunStartAction {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                crate::hooks::RunStartAction::Proceed
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default())
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(SlowStart)]));
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = a
+            .run_cancellable(None, "hello", &DenyAll, &|_| {}, &cancel)
+            .await;
+        match outcome {
+            Err(Error::Cancelled) => {}
+            Err(other) => panic!("the stop is the answer, not the hook: {other:?}"),
+            Ok(_) => panic!("the run began while its start hook was still running"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the stop waited out the hook: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// `#2247`: and at the other inline await — the hook that shapes each turn's request.
+    #[tokio::test]
+    async fn a_stop_reaches_the_run_while_on_completion_call_is_running() {
+        struct SlowShape;
+        #[async_trait]
+        impl crate::hooks::LoopHook for SlowShape {
+            async fn on_completion_call(
+                &self,
+                _ev: crate::hooks::CallEvent<'_>,
+            ) -> crate::hooks::CallAction {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                crate::hooks::CallAction::Proceed
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default())
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(SlowShape)]));
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = a
+            .run_cancellable(None, "hello", &DenyAll, &|_| {}, &cancel)
+            .await;
+        match outcome {
+            Err(Error::Cancelled) => {}
+            Err(other) => panic!("the stop is the answer, not the hook: {other:?}"),
+            Ok(_) => panic!("the turn was requested while its shaping hook was still running"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the stop waited out the hook: {:?}",
+            started.elapsed()
+        );
+    }
+
     // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------
 
     const FAKE_KEY: &str = "sk-ant-api03-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
@@ -8188,6 +8389,81 @@ mod tests {
                 .is_some_and(|c| c.contains("identical `read_file` calls in a row"))),
             "a cycle is not a streak: {saved:#?}"
         );
+    }
+
+    /// `#2250`: a cycle that holds a write is still a cycle when the write puts back what was
+    /// already there. `write_file("out.txt", "x")` answers `wrote 1 bytes to …` on every lap, so
+    /// `trailing_cycle` saw the same lap each time — but the write also moved `write_epoch`, so
+    /// `(lap, write_epoch)` was new on every lap: the sentence was stored again and again, `asked`
+    /// was reset before any count could reach the stop, and neither `cycle_stop` nor `poll_stop`
+    /// could ever name the lap it had warned about. The run burned to its iteration cap instead.
+    #[tokio::test]
+    async fn an_idempotent_write_inside_a_cycle_still_reaches_the_cycle_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "A").unwrap();
+        let step = |n: usize| {
+            let mut reply = Message::assistant("same again");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: if n.is_multiple_of(2) {
+                        "write_file"
+                    } else {
+                        "read_file"
+                    }
+                    .into(),
+                    arguments: if n.is_multiple_of(2) {
+                        r#"{"path":"out.txt","content":"x"}"#.into()
+                    } else {
+                        r#"{"path":"a.txt"}"#.into()
+                    },
+                },
+            }];
+            reply
+        };
+        let p = Scripted::new((0..20).map(step).collect());
+        let a = agent_cfg(
+            p,
+            dir.path(),
+            40,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_max_identical_calls(3);
+        let err = a
+            .run(None, "write it again", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(reason.contains("laps of the same 2 tool calls"), "{reason}");
+                assert!(reason.contains("after a warning"), "{reason}");
+            }
+            other => panic!("expected the cycle guard, got {other:?}"),
+        }
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        let warnings = saved
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("run the same 2 calls"))
+            })
+            .count();
+        assert_eq!(warnings, 1, "one sentence per cycle, not one per lap");
     }
 
     /// `#1745`: the other half of the same failure — a poll whose result *moves*. The cycle guard
@@ -11987,6 +12263,83 @@ mod tests {
         );
     }
 
+    /// `#2249`: a batch that carried a permitted write *and* a call nobody answered ended
+    /// `AwaitingApproval`, and the ledger went with the scope. The resumed run was handed a fresh,
+    /// empty one — so the edit made before the deferral was never judged, even under
+    /// `verify_gate = "block"`, and `diagnostics` was never asked about it. The rows are in the
+    /// transcript, and the resumed run reads the ledger back out of them.
+    #[tokio::test]
+    async fn a_write_made_before_a_deferral_reaches_the_resumed_runs_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let cfg = ToolsConfig {
+            write_file: Policy::Allow,
+            read_file: Policy::Ask,
+            ..ToolsConfig::default()
+        };
+        {
+            // First process: one reply, two calls — the write is permitted and runs, the read is
+            // deferred, so the turn ends awaiting an answer with the write already on disk.
+            let mut reply = Message::assistant("both at once");
+            reply.tool_calls = vec![
+                crate::message::ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "write_file".into(),
+                        arguments: r#"{"path":"out.txt","content":"hi"}"#.into(),
+                    },
+                },
+                crate::message::ToolCall {
+                    id: "c2".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"out.txt"}"#.into(),
+                    },
+                },
+            ];
+            let p = Scripted::new(vec![reply]);
+            let a = agent_cfg(p, dir.path(), 4, cfg.clone());
+            assert!(a.run(Some("s1"), "do both", &Defer, &|_| {}).await.is_err());
+        }
+        assert!(
+            dir.path().join("ws/out.txt").exists(),
+            "the permitted half of the batch never ran"
+        );
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        // Second process: the model asks what this run wrote, which is the ledger's own answer.
+        let p = Scripted::new(vec![
+            tool_call("c3", "diagnostics", "{}"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_cfg(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 4, cfg);
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the resumed run finishes");
+        let seen = p.seen.lock().unwrap();
+        let last =
+            serde_json::to_string(seen.last().expect("the request after the resume")).unwrap();
+        assert!(
+            !last.contains("has not written any files"),
+            "the write made before the deferral is missing from the resumed ledger: {last}"
+        );
+    }
+
     /// `#1945`: a stop that lands while an approved call is replaying drops that call's future.
     /// `resume_tool_calls` awaited `dispatch_scoped` with nothing racing the cancel, so a person
     /// who pressed Stop stayed blocked — holding the session's in-process slot — until the tool
@@ -13305,6 +13658,78 @@ memory = {memory:?}
         );
     }
 
+    /// `#2248`: the notes a turn ends with were announced *before* the gate's verdict was known, so
+    /// a `Retry` threw them away — `continue` discards `text`, nothing reached a surface when the
+    /// answer had not streamed, and the store kept an `assistant` row the history never carried, so
+    /// the retrying turn never read it. The run's own build had also already been made and marked
+    /// diagnosed, so dropping it lost it for good. A retry is answered first now, and the diagnosis
+    /// rides on the note the model actually reads.
+    #[tokio::test]
+    async fn a_retry_reads_the_diagnosis_instead_of_announcing_it_to_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse").join("environment.json"),
+            serde_json::json!({
+                "version": 1,
+                "recipe": { "name": "broken", "build": ["exit 3"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = serde_json::json!({ "path": "notes.md", "content": "x" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+                Message::assistant("done"),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws);
+        // The recipe fails, so the first verdict is a retry: what the run said about its own edits
+        // has to be in what the model reads next, and not in a sentence about a discarded answer.
+        let _ = a.run(None, "write it", &DenyAll, &|_| {}).await;
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        let diagnosed = |m: &Message| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("<diagnostics>"))
+        };
+        assert!(
+            saved
+                .iter()
+                .any(|m| m.role == crate::message::Role::User && diagnosed(m)),
+            "the diagnosis the retrying turn needed is missing: {saved:#?}"
+        );
+        // Only the final verdict (after `MAX_ATTEMPTS` retries) may announce the diagnosis as an
+        // assistant row; a retry turn's announcement would be an orphan the history never carries.
+        let announced = saved
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant && diagnosed(m))
+            .count();
+        assert_eq!(
+            announced, 1,
+            "a retry turn announced a diagnosis it then discarded: {saved:#?}"
+        );
+    }
+
     /// `#1620`: a build that outlasts the run-end rung's budget ends the turn with a sentence,
     /// never with a turn that waits for a compiler. The child is torn down by `verify::run`'s own
     /// timeout, so the suite is not left holding a `sleep` either.
@@ -13468,6 +13893,48 @@ memory = {memory:?}
         );
         assert_eq!(written_path("write_file", "refused: nope"), None);
         assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
+    }
+
+    /// `#2249`: the resumed run's ledger is read back from the interrupted turn's own rows. The half
+    /// of the batch that ran before the deferral is in them, with whatever a language server added
+    /// after the sentence — and a turn that was answered is not the interrupted one.
+    #[test]
+    fn the_resumed_ledger_reads_the_writes_of_the_unanswered_turn() {
+        let mut reply = Message::assistant("both at once");
+        reply.tool_calls = vec![
+            ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: r#"{"path":"a.txt","content":"x"}"#.into(),
+                },
+            },
+            ToolCall {
+                id: "c2".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                },
+            },
+        ];
+        let mut history = vec![
+            reply,
+            Message::tool_result(
+                "c1",
+                "wrote 1 bytes to /w/a.txt\n\n<diagnostics>\nnothing to report\n</diagnostics>",
+            ),
+        ];
+        assert_eq!(
+            interrupted_writes(&history),
+            vec![std::path::PathBuf::from("/w/a.txt")]
+        );
+        history.push(Message::assistant("done"));
+        assert!(
+            interrupted_writes(&history).is_empty(),
+            "an answered turn's writes are not this run's"
+        );
     }
 
     /// `#1687`: a path may itself contain `" ("` — a copy suffix is not a formatter note. The

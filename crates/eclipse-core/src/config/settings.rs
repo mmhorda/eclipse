@@ -294,6 +294,13 @@ fn absent_default(section: &str, key: &str) -> Option<toml::Value> {
 fn render(value: &toml::Value) -> String {
     match value {
         toml::Value::String(s) => super::toml_string(s),
+        // A list is one line for the same reason, and for its **elements**: `Value`'s `Display`
+        // writes an element holding a newline as a `"""` block, which puts a `[Chorus]` inside a
+        // list on a line of its own — and every reader here reads that as a table header (`#2261`).
+        toml::Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(render).collect::<Vec<_>>().join(", ")
+        ),
         other => other.to_string(),
     }
 }
@@ -1522,6 +1529,30 @@ mod tests {
             .setting("provider.model")
             .expect("model is a setting");
         assert!(!plain.secret);
+    }
+
+    /// `#2261`: a list is one line, its elements included. `Value`'s `Display` wrote an element
+    /// holding a newline as a `"""` block, which put a `[Chorus]` line inside a list — and every
+    /// reader here reads such a line as a table header.
+    #[test]
+    fn a_list_holding_a_newline_is_written_on_one_line() {
+        let list = toml::Value::Array(vec![toml::Value::String("a\n[Chorus]".into())]);
+        let edited = set_in_text(
+            "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
+            "provider.stop",
+            &list,
+        )
+        .expect("a list holding a newline is settable");
+        assert!(
+            !edited.contains("\"\"\""),
+            "no block string is written:\n{edited}"
+        );
+        assert!(
+            edited.contains("stop = [\"a\\n[Chorus]\"]"),
+            "the element stays escaped, on the one line:\n{edited}"
+        );
+        let cfg = super::super::parse_text(&edited).expect("the result loads");
+        assert_eq!(cfg.provider.stop, Some(vec!["a\n[Chorus]".to_string()]));
     }
 
     /// `#2186`: a secret is never printed, and a write refused on readback is no exception. A

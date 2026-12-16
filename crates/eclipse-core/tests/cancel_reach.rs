@@ -128,8 +128,11 @@ async fn cancelling_a_run_hangs_up_on_the_request_it_had_in_flight() {
         .expect("the run ended at the cancel, not at the 120 s provider timeout")
     };
     canceller.abort();
+    // Not "any failure will do": a transport or provider error after the Stop is a different bug,
+    // and `run.is_err()` accepted it as proof the cancel was reported (`#2299`). The sibling test
+    // below states the same fact the same way.
     assert!(
-        format!("{run:?}").contains("Cancel") || run.is_err(),
+        matches!(run, Err(eclipse_core::Error::Cancelled)),
         "a cancelled run reports a failure: {run:?}"
     );
     assert!(

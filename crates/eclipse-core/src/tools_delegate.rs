@@ -1132,7 +1132,16 @@ impl DelegateTool {
         // only delegates never had its child's writes looked at, and a child ignored
         // `[provider] tool_images = "native"`. Both come from the tool that built it.
         child = child
-            .with_verify_gate(self.gate.0, self.gate.1.clone())
+            // `#2257`: a flare with `write: true` gives its child a worktree under
+            // `env::temp_dir`, and the gate was still pointed at the lead's tree — the review then
+            // inspected a directory the child never wrote, dropped every edited path as outside it
+            // and returned `Silent`. The tree that is gated is the tree the child edits.
+            .with_verify_gate(
+                self.gate.0,
+                job.workspace
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| self.gate.1.clone()),
+            )
             .with_tool_images(self.tool_images);
 
         let usage = Mutex::new(Usage::default());
@@ -1635,6 +1644,65 @@ for line in sys.stdin:
         assert!(
             answer.contains("declares no way to build or test it"),
             "the child's write went unverified, so it did not inherit the gate: {answer}"
+        );
+    }
+
+    /// `#2257`: a write-capable flare runs its child in a worktree beside the lead's tree, and the
+    /// gate was anchored on the lead's workspace — so the child's paths fell outside it,
+    /// `project_root` dropped them all and the gate returned `Silent` on every flare edit. The tree
+    /// that is gated is the tree the child writes.
+    #[tokio::test]
+    async fn a_write_capable_child_is_gated_on_the_worktree_it_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lead = tmp.path().join("lead");
+        let worktree = tmp.path().join("flare-1");
+        std::fs::create_dir_all(&lead).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let provider = Recording::new(
+            vec![
+                Ok(assistant_calling(
+                    "write_file",
+                    &json!({"path": "notes.txt", "content": "the child wrote this"}).to_string(),
+                )),
+                Ok(Message::assistant("wrote notes.txt")),
+            ],
+            None,
+        );
+        let tool = tool_with(vec![("local", Arc::clone(&provider))], "local", &lead)
+            .with_verify_gate(crate::verify_gate::Gate::Warn, lead.clone());
+        tool.store.append("parent", &Message::user("go")).unwrap();
+        let child_tools = Arc::new(ToolRegistry::from_config(
+            &ToolsConfig::default(),
+            worktree.clone(),
+        ));
+        let outcome = tool
+            .run_child(
+                child_tools,
+                ChildJob {
+                    session_id: "flare-child",
+                    prompt: "write the note",
+                    system: None,
+                    route: "local",
+                    worker: None,
+                    workspace: Some(worktree.as_path()),
+                    budget: 4,
+                    origin: ChildOrigin::Subagent {
+                        parent: "parent",
+                        route: "local",
+                    },
+                },
+                &AllowAll,
+                &crate::cancel::Cancel::new(),
+            )
+            .await;
+        let answer = outcome.answer.unwrap_or_else(|why| panic!("{why}"));
+        assert!(
+            worktree.join("notes.txt").is_file(),
+            "the child wrote inside its worktree"
+        );
+        assert!(
+            answer.contains("declares no way to build or test it"),
+            "the worktree it wrote is the tree the gate judged: {answer}"
         );
     }
 

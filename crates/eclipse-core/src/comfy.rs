@@ -2071,6 +2071,13 @@ fn read_host_output(
             return None;
         }
         path.push(part);
+        // `#2285`: a *directory* symlink inside `dir` is not a subfolder. The leaf check below sees
+        // the regular file on the far side of it, so `subfolder` could walk out of the output
+        // directory and hand back somebody else's file under a name that read as an artifact.
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
     }
     path.push(leaf);
     if !path.starts_with(dir) {
@@ -3009,6 +3016,41 @@ mod tests {
         );
         assert!(read.is_none(), "the symlink was followed");
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2285`: the same refusal one level up. A symlinked *directory* inside the output directory
+    /// passed the lexical prefix check, and the leaf was a regular file on the far side of it — so
+    /// a `subfolder` in a server's answer could read a file outside `output_dir`.
+    #[test]
+    fn a_symlinked_subfolder_in_the_output_directory_is_not_an_artifact() {
+        let tag = crate::token::random_hex(4).unwrap_or_else(|_| "0000".into());
+        let dir = std::env::temp_dir().join(format!("eclipse-subdir-{tag}"));
+        let outside = std::env::temp_dir().join(format!("eclipse-subdir-outside-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), b"SECRET").unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        std::fs::write(outside.join("nested/secret.png"), b"SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        // A real subfolder is still read; it is only the link that is not a subfolder.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/shot.png"), b"PNG").unwrap();
+
+        let started = std::time::SystemTime::UNIX_EPOCH;
+        assert!(
+            read_host_output(&dir, "link", "secret.png", started, 1 << 20).is_none(),
+            "the directory symlink was followed"
+        );
+        assert!(
+            read_host_output(&dir, "link/nested", "secret.png", started, 1 << 20).is_none(),
+            "one level deeper is still on the far side of the link"
+        );
+        assert_eq!(
+            read_host_output(&dir, "sub", "shot.png", started, 1 << 20).as_deref(),
+            Some(&b"PNG"[..])
+        );
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

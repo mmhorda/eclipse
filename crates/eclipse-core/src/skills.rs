@@ -33,7 +33,11 @@ pub const SUPPORT_DIRS: [&str; 3] = ["references", "scripts", "templates"];
 /// How many directory levels below a root are searched. Hermes groups skills in category
 /// folders (`skills/<category>/<skill>/SKILL.md`), so one level of grouping has to work; past
 /// that the walk is a guard against a pathological tree, not a feature.
-const MAX_DEPTH: usize = 3;
+///
+/// `pub(crate)` for `skills_install`, which has to ask the same question of the installed tree
+/// that discovery asks of it (`#2271`): a shadow hiding in a category folder is one `place` must
+/// refuse.
+pub(crate) const MAX_DEPTH: usize = 3;
 /// Ceiling on the linked files listed for one skill, for the same reason.
 const MAX_LINKED: usize = 200;
 const MAX_LINKED_DEPTH: usize = 4;

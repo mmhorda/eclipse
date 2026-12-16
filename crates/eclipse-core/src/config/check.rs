@@ -71,6 +71,12 @@ const KNOWN_WHEN_EMPTY: &[(&str, &str)] = &[
     ("web", "default_profile"),
     ("update", "remote"),
     ("update", "releases"),
+    // `#2262`: a path setting cleared to `""` is *no* directory (`empty_path_is_none`), so the field
+    // loads as `None` and the round trip below cannot see the key it was written as.
+    ("tools", "workspace_root"),
+    ("sessions", "dir"),
+    ("attachments", "dir"),
+    ("plugins", "dir"),
 ];
 
 /// The one table whose entries carry another table's whole surface.
@@ -292,6 +298,21 @@ mod tests {
         ] {
             let text = format!("[provider]\n{line}\n");
             assert_eq!(keys(&text), [] as [String; 0], "{line}");
+        }
+    }
+
+    /// `#2262`: a path setting cleared to `""` is *no* directory (`empty_path_is_none`), so it loads
+    /// as `None` and the round trip cannot see the key that was written. Read as an unknown key it
+    /// made `config set tools.workspace_root ""` produce a file the checker then complained about.
+    #[test]
+    fn a_path_setting_cleared_to_nothing_is_not_reported_as_unknown() {
+        for text in [
+            "[tools]\nworkspace_root = \"\"\n",
+            "[sessions]\ndir = \"\"\n",
+            "[attachments]\ndir = \"\"\n",
+            "[plugins]\ndir = \"\"\n",
+        ] {
+            assert_eq!(keys(text), [] as [String; 0], "{text}");
         }
     }
 

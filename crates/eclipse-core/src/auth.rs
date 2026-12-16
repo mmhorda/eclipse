@@ -285,16 +285,30 @@ pub fn write_env_vars(path: &std::path::Path, pairs: &[(&str, &str)]) -> Result<
     };
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
     for (key, value) in pairs {
-        let prefix = format!("{key}=");
         let mut found = false;
-        for line in lines.iter_mut() {
-            let body = line.trim_start();
-            let body = body.strip_prefix("export ").unwrap_or(body);
-            if body.starts_with(&prefix) {
-                *line = format!("{key}={value}");
+        let mut kept: Vec<String> = Vec::with_capacity(lines.len() + 1);
+        for line in lines {
+            // `#2255`: the match reads the line the way the loader does (`dotenv::parse`) — the
+            // same `strip_export`, the same key trim — because `export  KEY=…` and `KEY = …` are
+            // the same assignment to it. Matching `KEY=` byte for byte left those lines in place
+            // and appended a second value for a key the doc above says this function keeps single.
+            let body = crate::dotenv::strip_export(line.trim_start());
+            let matches = body
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim() == *key);
+            if matches {
+                if found {
+                    // A second assignment for the same key is the two-values file the doc comment
+                    // above says this function exists to avoid; the first line takes the value.
+                    continue;
+                }
+                kept.push(format!("{key}={value}"));
                 found = true;
+            } else {
+                kept.push(line);
             }
         }
+        lines = kept;
         if !found {
             // Appended, not inserted: the file's own order is somebody's reading order.
             lines.push(format!("{key}={value}"));
@@ -449,5 +463,43 @@ mod tests {
         assert!(!token.check("", "the-toke", "the-token"));
 
         assert_eq!(token.mode(), "token");
+    }
+
+    /// `#2255`: `.env` is read by `dotenv::parse`, which accepts `export  KEY=…` (any whitespace
+    /// after `export`) and `KEY = …` (whitespace around the `=`). A rewrite that matched `KEY=`
+    /// byte for byte left those lines in place and appended a second value for the same key —
+    /// the two-values file the doc comment above [`write_env_vars`] says it prevents.
+    #[test]
+    fn write_env_vars_replaces_every_form_the_loader_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        let hash = "pbkdf2-sha256$600000$aabb$ccdd";
+        std::fs::write(
+            &path,
+            format!(
+                "# somebody's notes\nOTHER=kept\nexport  {USER_VAR}=alice\n{USER_VAR} = alice\n\
+                 export\t{USER_VAR}=alice\n{HASH_VAR} = stale\n"
+            ),
+        )
+        .unwrap();
+
+        write_env_vars(&path, &[(USER_VAR, "max"), (HASH_VAR, hash)]).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# somebody's notes") && text.contains("OTHER=kept"),
+            "everything else is left byte for byte: {text}"
+        );
+        // Read back with the loader's own parser: one assignment per key, or the file is the one
+        // this function exists to avoid.
+        let parsed = crate::dotenv::parse(&text).unwrap();
+        for (key, want) in [(USER_VAR, "max"), (HASH_VAR, hash)] {
+            let seen: Vec<&str> = parsed
+                .iter()
+                .filter(|a| a.key == key)
+                .map(|a| a.value.as_str())
+                .collect();
+            assert_eq!(seen, vec![want], "{key} in:\n{text}");
+        }
     }
 }

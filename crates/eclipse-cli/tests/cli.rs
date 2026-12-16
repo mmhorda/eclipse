@@ -2023,12 +2023,23 @@ fn a_monitor_that_has_not_moved_skips_the_run() {
     let root = home.path().join(".eclipse");
     std::fs::create_dir_all(root.join("cron")).unwrap();
     let watch = home.path().join("watch.txt");
-    std::fs::write(&watch, "a").unwrap();
+    std::fs::write(&watch, "a\n").unwrap();
+    // A reading written here, with shell builtins only, not `/bin/cat`: the run gets no `PATH` to
+    // find `cat` on, and a non-FHS host need not have that path at all (`#2088`, `#2289`).
+    use std::os::unix::fs::PermissionsExt;
+    let read = home.path().join("read");
+    std::fs::write(
+        &read,
+        "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&read, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         root.join("cron/jobs.toml"),
         format!(
             "[[job]]\nname = \"watch\"\nschedule = \"every 1h\"\nprompt = \"say it\"\n\
-             monitor = [\"/bin/cat\", \"{}\"]\n",
+             monitor = [\"{}\", \"{}\"]\n",
+            read.display(),
             watch.display()
         ),
     )
@@ -2062,7 +2073,7 @@ fn a_monitor_that_has_not_moved_skips_the_run() {
     assert_eq!(doc["ran"], 0, "{doc}");
 
     // The body moves: the next tick runs, and the prompt carries what moved.
-    std::fs::write(&watch, "b").unwrap();
+    std::fs::write(&watch, "b\n").unwrap();
     rewind();
     let third = run(home.path(), &["cron", "run", "--json"]);
     let doc: serde_json::Value = serde_json::from_str(&stdout(&third)).unwrap();
@@ -3196,10 +3207,12 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
         .replace("timeout_secs = 120", "timeout_secs = 999");
     std::fs::write(&cfg, &edited).unwrap();
 
-    // Second run: keep the preset, the URL and the model, add a key, keep the rest.
-    let (base2, server2) = serve_models_and_replies(&["small"], "ok", 1);
+    // Second run: keep the preset, the URL and the model, add a key, keep the rest. The saved URL is
+    // the first run's server, and that one has stopped: the re-run keeps the address it was given
+    // even with nothing answering it, which is the point of the empty line (`#2288` — a second
+    // server here was started and its address thrown away, so its thread only waited out the
+    // accept deadline).
     let answers = "1\n\nsk-typed\n\n\n\n\n\n\n\n";
-    let _ = base2;
     let out = run_with_stdin(home.path(), &["setup"], answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -3218,7 +3231,6 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
     assert!(secrets.contains("ECLIPSE_API_KEY=sk-typed"), "{secrets}");
     // The key itself never lands in the config.
     assert!(!text.contains("sk-typed"), "{text}");
-    drop(server2);
 }
 
 #[test]
@@ -3244,9 +3256,9 @@ fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     assert!(hand_set.contains("profile = \"acme\""), "{hand_set}");
     std::fs::write(&cfg, &hand_set).unwrap();
 
-    // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
-    let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
-    let _ = base2;
+    // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten. The
+    // saved URL is the first run's server, which has stopped — the same dead probe the previous
+    // test reads, and no second server to start and throw away (`#2288`).
     let out = run_with_stdin(home.path(), &["setup"], "1\n\n\n\n\n\n\n\n\n\n\n");
     assert!(out.status.success(), "{out:?}");
 
@@ -3877,26 +3889,35 @@ fn a_context_file_over_the_total_budget_is_dropped_and_said_so() {
     );
 }
 
-/// How many tools a plain config registers, and how many of them it offers to the model: the
-/// `tools list --json` counts with nothing configured. The `tools list` tests assert their numbers
-/// as a delta from this, so adding a built-in moves one baseline instead of breaking a hardcoded
-/// integer in every listing test (`#2086`).
+/// The tools a plain config registers, and how many of them it offers to the model.
+///
+/// Read from the registry the listing is drawn from — `runtime::registry_for`, the one the agent
+/// itself is built with, given the same `HOME` a run gets — not from `tools list --json`. A
+/// baseline derived from the command under test moves with its bugs: a listing that dropped or
+/// doubled a row kept every delta below green, and the count never said which tools it counted.
+/// The `tools list` tests assert their numbers as a delta from this, so adding a built-in still
+/// moves one baseline instead of breaking a hardcoded integer in every listing test (`#2086`,
+/// `#2287`).
 #[cfg(unix)]
-fn plain_tool_counts() -> (usize, usize) {
+fn plain_tools() -> (Vec<String>, usize) {
     let home = tempfile::tempdir().unwrap();
     write_config(
         home.path(),
         "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
     );
-    let out = run(home.path(), &["tools", "list", "--json"]);
-    assert!(out.status.success(), "{out:?}");
-    let described: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    let rows = described.as_array().expect("a list of descriptors");
-    let offered = rows
-        .iter()
-        .filter(|row| row.get("advertised").and_then(|v| v.as_bool()) == Some(true))
-        .count();
-    (rows.len(), offered)
+    let env = |key: &str| match key {
+        "HOME" => Some(home.path().display().to_string()),
+        _ => None,
+    };
+    let cfg_path = home.path().join(".eclipse/config.toml");
+    let cfg = eclipse_core::config::Config::load_with_profile(Some(&cfg_path), None, &env)
+        .expect("the plain config loads");
+    let plugins = eclipse_core::plugins::load(&[], &[]);
+    let mut problems = Vec::new();
+    let workspace = cfg.workspace_root(&env);
+    let registry =
+        eclipse_core::runtime::registry_for(&cfg, &plugins, &workspace, &env, &mut problems);
+    (registry.names(), registry.advertised_names().len())
 }
 
 #[cfg(unix)]
@@ -3963,11 +3984,11 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     // The counts are a delta from a plain config, not a number to edit whenever a built-in is
     // added: the plugin contributes one tool of its own, and `shell` is disabled here and so
     // leaves the offered set — the two cancel out (`#2086`).
-    let (tools, offered) = plain_tool_counts();
+    let (tools, offered) = plain_tools();
     assert!(
         listed.contains(&format!(
             "{} tools, {} offered to the model",
-            tools + 1,
+            tools.len() + 1,
             offered
         )),
         "{listed}"
@@ -4032,11 +4053,11 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     // One built-in is deferred and the three tools that reach it are registered: the deferred one
     // leaves the offered set and the bridge joins it, so the deltas against a plain config are +3
     // registered and +2 offered (`#2086`).
-    let (tools, offered) = plain_tool_counts();
+    let (tools, offered) = plain_tools();
     assert!(
         listed.contains(&format!(
             "{} tools, {} offered to the model",
-            tools + 3,
+            tools.len() + 3,
             offered + 2
         )),
         "{listed}"
@@ -4053,11 +4074,33 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    // With nothing deferred there is no bridge to add, so the plain config's own counts — derived
-    // from the same `--json` document — appear unchanged (`#2086`).
+    // With nothing deferred there is no bridge to add, so the plain config's own counts appear
+    // unchanged (`#2086`) — and the listing has to name exactly the registry's tools, once each:
+    // a row the command dropped or doubled is the bug, not a moved baseline (`#2287`).
     assert!(
-        listed.contains(&format!("{tools} tools, {offered} offered to the model")),
+        listed.contains(&format!(
+            "{} tools, {offered} offered to the model",
+            tools.len()
+        )),
         "{listed}"
+    );
+    let out = run(plain.path(), &["tools", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let described: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let named: Vec<String> = described
+        .as_array()
+        .expect("a list of descriptors")
+        .iter()
+        .map(|row| {
+            row["name"]
+                .as_str()
+                .expect("every row names its tool")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        named, tools,
+        "`tools list --json` and the registry disagree about what is registered"
     );
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:

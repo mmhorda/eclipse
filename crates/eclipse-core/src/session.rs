@@ -2378,8 +2378,9 @@ impl SessionStore {
         validate_id(id)?;
         // An unknown id is an error rather than an empty transcript: "there is nothing
         // here" and "this session does not exist" are different answers, and the second
-        // one is what a mistyped id deserves.
-        if !self.exists(id) {
+        // one is what a mistyped id deserves. `#2267`: a store that will not open is not
+        // that second answer, so the probe hands its failure back instead of swallowing it.
+        if !self.try_exists(id)? {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         let from = from.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
@@ -2461,7 +2462,7 @@ impl SessionStore {
             // `#563`: "the row is there but the write did not land" is not "there is no such
             // session" — blaming the id sends the reader looking for a session that is open in
             // front of them.
-            return Err(Error::Session(if self.exists(id) {
+            return Err(Error::Session(if self.try_exists(id)? {
                 format!("session {id:?} did not accept the rename")
             } else {
                 format!("no such session {id:?}")
@@ -2826,7 +2827,7 @@ impl SessionStore {
     /// is holding it.
     pub fn delete(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        if !self.exists(id) {
+        if !self.try_exists(id)? {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         // Held for the whole delete, not probed. `is_busy` releases the lock before it answers, so
@@ -4460,6 +4461,29 @@ mod tests {
             !err.contains("no such session"),
             "save_memory does the same: {err}"
         );
+
+        // `#2267`: `delete` and `records` — and so `load` and `export`, which read through it —
+        // asked the yes/no probe, so the same store failure came back as an id that never was.
+        let err = store.delete("abc").unwrap_err().to_string();
+        assert!(
+            !err.contains("no such session"),
+            "delete surfaces the store failure instead of inventing a missing session: {err}"
+        );
+        let err = store.load_records("abc").unwrap_err().to_string();
+        assert!(
+            !err.contains("no such session"),
+            "records does the same for a reader: {err}"
+        );
+        let err = store.load("abc").unwrap_err().to_string();
+        assert!(
+            !err.contains("no such session"),
+            "and load, which reads through records: {err}"
+        );
+        let err = store
+            .export("abc", ExportFormat::Json)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("no such session"), "and export: {err}");
     }
 
     #[test]

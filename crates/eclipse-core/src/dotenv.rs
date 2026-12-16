@@ -55,7 +55,7 @@ fn parse_inner(text: &str) -> std::result::Result<Vec<Assignment>, String> {
 
 /// `export` only counts as a prefix when whitespace follows, so a variable literally named
 /// `export` (`export=1`) still parses.
-fn strip_export(s: &str) -> &str {
+pub(crate) fn strip_export(s: &str) -> &str {
     match s.strip_prefix("export") {
         Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
         _ => s,

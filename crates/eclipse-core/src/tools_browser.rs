@@ -185,7 +185,10 @@ impl Endpoint {
             "ws"
         };
         let mut authority = String::new();
-        if !base.username().is_empty() {
+        // `#2256`: `http://:secret@host:9222` is a URL the parser accepts and `http` carried,
+        // while this branch required a username and dropped the password with it — the probe
+        // authenticated and the handshake did not. An empty user with a password is still userinfo.
+        if !base.username().is_empty() || base.password().is_some() {
             authority.push_str(base.username());
             if let Some(password) = base.password() {
                 authority.push(':');
@@ -2186,6 +2189,24 @@ mod tests {
         assert_eq!(
             endpoint.socket("ws://127.0.0.1:9222/devtools/browser/abc?token=t"),
             "ws://browser.internal:9222/devtools/browser/abc?token=t"
+        );
+    }
+
+    /// `#2256`: a URL with an empty username and a password is one the parser accepts, and the HTTP
+    /// probes carried it while the WebSocket address did not — so a CDP attach was unauthenticated
+    /// on a config that had proved reachable.
+    #[test]
+    fn a_password_only_userinfo_survives_the_socket_address() {
+        let secret = endpoint("http://:secret@browser.internal:9222");
+        assert_eq!(
+            secret.socket("ws://127.0.0.1:9222/devtools/browser/abc"),
+            "ws://:secret@browser.internal:9222/devtools/browser/abc"
+        );
+        // Both addresses carry it, so a probe that succeeded and the handshake that follows
+        // authenticate with the same credentials.
+        assert_eq!(
+            secret.http("/json/version"),
+            "http://:secret@browser.internal:9222/json/version"
         );
     }
 

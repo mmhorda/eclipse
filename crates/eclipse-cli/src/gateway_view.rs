@@ -29,6 +29,10 @@ use std::time::Duration;
 /// firewall that drops, a host that is not there).
 const PORT_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// What an answer `systemctl` did not give means, in the one sentence both cases share: it did not
+/// run at all, or it ran and said nothing because the user bus is not there (`#2279`).
+const NO_ANSWER: &str = "systemctl did not answer — systemd may not be running for this user";
+
 /// One row of the platform table.
 ///
 /// There are none: the gateway carries the dashboard API and the scheduler, and no messaging front
@@ -179,7 +183,7 @@ pub enum Unit {
     Inactive(String),
     /// No unit file: nothing was installed, so nothing is scheduled to bring it back.
     NotInstalled(PathBuf),
-    /// systemctl did not run at all.
+    /// systemctl did not run, or ran and said nothing at all — a dead user bus either way.
     Unknown(String),
 }
 
@@ -283,10 +287,12 @@ pub fn probe(host: &dyn Host, env: EnvFn, here: Option<&Where>) -> Snapshot {
             pid: shown.pid,
         },
         (_, Some(path)) if !path.exists() => Unit::NotInstalled(path.clone()),
+        // `#2279`: an empty answer is not systemd's word for "inactive". A `systemctl` that spawned
+        // and could not reach the user bus exits non-zero with nothing on stdout, and calling that
+        // `Inactive("")` printed `gateway: down ()` beside `fix eclipse gateway start`.
+        (Some(shown), _) if shown.state.is_empty() => Unit::Unknown(NO_ANSWER.to_string()),
         (Some(shown), _) => Unit::Inactive(shown.state),
-        (None, _) => Unit::Unknown(
-            "systemctl did not answer — systemd may not be running for this user".to_string(),
-        ),
+        (None, _) => Unit::Unknown(NO_ANSWER.to_string()),
     };
 
     let (endpoint, endpoint_trouble) = match &serves.reads {
@@ -731,6 +737,42 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("  fix       eclipse gateway start"), "{text}");
+    }
+
+    /// `#2279`: a `systemctl` that spawned and could not reach the user bus exits non-zero with
+    /// nothing on stdout. That is not systemd's word for `inactive` — reporting `gateway: down ()`
+    /// beside `fix eclipse gateway start` sent a person to start a unit nobody could ask about.
+    #[test]
+    fn a_systemctl_that_says_nothing_is_unknown_not_down() {
+        let home = tempfile::tempdir().unwrap();
+        install(home.path(), 8787);
+        write_unit(
+            home.path(),
+            "[Service]\nExecStart=/usr/bin/eclipse-gateway\n",
+        );
+        let env = env_with(home.path());
+        let env_fn: EnvFn = &env;
+        let snapshot = probe(
+            &Fake {
+                show: Some(String::new()),
+                uptime: Some(500.0),
+                listening: None,
+            },
+            env_fn,
+            None,
+        );
+        assert_eq!(snapshot.unit, Unit::Unknown(NO_ANSWER.to_string()));
+        let said = text(&snapshot, None);
+        assert!(
+            said.starts_with("gateway: unknown — systemctl did not answer"),
+            "{said}"
+        );
+        assert!(said.contains("  up for    unknown\n"), "{said}");
+        assert!(!said.contains("down ()"), "no empty word: {said}");
+        assert!(
+            said.contains("  fix       eclipse gateway status"),
+            "{said}"
+        );
     }
 
     /// A gateway someone started by hand (`eclipse gateway run`) answers on the port while the
