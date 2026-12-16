@@ -739,21 +739,22 @@ pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
     }
 }
 
-/// Whether a schedule names a moment in local time rather than counting from the last run.
-fn calendar(schedule: &Schedule) -> bool {
-    !matches!(schedule, Schedule::Every(_))
-}
-
 /// Replace a job's `[[job]]` block in place, leaving every other byte of the file alone.
 ///
 /// This is what `pause` and `resume` need: rewriting the whole file from the parsed jobs would
 /// be correct and would also delete the comments and formatting a person put next to their
 /// other jobs.
 ///
-/// A retimed job is re-anchored (#771). `every 30m` counts from its last run, so moving it to
-/// `daily 07:30` kept an anchor the calendar meaning never had: the job was due the moment it was
-/// edited, and one whose entry had no anchor at all (`every`, never run) could never fall due
+/// A retimed job is re-anchored (#771, #2361). `every 30m` counts from its last run, so moving it
+/// to `daily 07:30` kept an anchor the calendar meaning never had: the job was due the moment it
+/// was edited, and one whose entry had no anchor at all (`every`, never run) could never fall due
 /// again — `due` answers "not yet" for a calendar job with no anchor, forever.
+///
+/// `#2361`: every schedule change re-anchors, not only a move between an interval and a calendar.
+/// A `daily` job moved to another clock time kept a `last_started_ms` its new moment had never
+/// seen (so it fired on the next tick), and a re-armed `once` whose new moment was at or before
+/// that stale start never fired at all. A calendar job is anchored at the edit; `every` counts
+/// from its last run and a `once` is anchored by its own moment, so both go back to no anchor.
 pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let path = jobs_path(root);
     let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
@@ -765,13 +766,16 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
         .and_then(|jobs| jobs.into_iter().find(|j| j.name == job.name));
     crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io_write(&path, e))?;
     let Some(before) = before else { return Ok(()) };
-    if calendar(&before.schedule) == calendar(&job.schedule) {
+    if before.schedule == job.schedule {
         return Ok(());
     }
     let Ok(mut state) = load_state(root) else {
         return Ok(());
     };
-    let anchor = calendar(&job.schedule).then(|| crate::session::now_ms() as i64);
+    let anchor = match job.schedule {
+        Schedule::Every(_) | Schedule::Once { .. } => None,
+        _ => Some(crate::session::now_ms() as i64),
+    };
     let touched = match state.jobs.get_mut(&job.name) {
         Some(entry) => {
             entry.last_started_ms = anchor;
@@ -2456,6 +2460,94 @@ mod tests {
         assert!(
             due(&jobs, &mut after, now).is_empty(),
             "a job retimed to 07:30 at noon is not due now"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#2361`: retiming *inside* the calendar is a retime too. A `daily` job moved from 07:30 to
+    /// 09:45 kept the start of its old moment, so the new one read as already overdue and the job
+    /// fired on the next tick.
+    #[test]
+    fn a_daily_job_retimed_to_another_clock_time_is_anchored_at_the_edit() {
+        let root = temp_root();
+        append_job(&root, &job("brief", "daily 07:30")).unwrap();
+        let now = crate::session::now_ms() as i64;
+        let mut state = State::default();
+        state.jobs.insert(
+            "brief".into(),
+            JobState {
+                last_started_ms: Some(now - 3 * 3600 * 1000),
+                ..Default::default()
+            },
+        );
+        save_state(&root, &state).unwrap();
+        replace_job(&root, &job("brief", "daily 09:45")).unwrap();
+        let mut after = load_state(&root).unwrap();
+        let anchor = after
+            .get("brief")
+            .last_started_ms
+            .expect("a calendar job needs an anchor");
+        assert!(
+            anchor >= now - 5_000,
+            "the anchor must be the edit, not the old clock time: {anchor} vs {now}"
+        );
+        let jobs = load(&root).unwrap();
+        assert!(
+            due(&jobs, &mut after, now).is_empty(),
+            "a job retimed to a later clock time is not due on the next tick"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#2361`: a `once` job re-armed to a new moment kept the start it had run at, so a moment at
+    /// or before that start never fired — `due` asks `last < at_ms`, and the stale start was later
+    /// than the moment itself.
+    #[test]
+    fn a_once_job_rearmed_to_a_new_moment_fires_at_it() {
+        let root = temp_root();
+        let now = crate::session::now_ms() as i64;
+        let first = now + 60_000;
+        append_job(
+            &root,
+            &job("ping", &Schedule::Once { at_ms: first }.describe()),
+        )
+        .unwrap();
+        let mut state = State::default();
+        state.jobs.insert(
+            "ping".into(),
+            JobState {
+                // A run recorded later than the moment the job is moved to, which is what a job
+                // that ran late (or a clock that moved) leaves behind.
+                last_started_ms: Some(first + 3_600_000),
+                ..Default::default()
+            },
+        );
+        save_state(&root, &state).unwrap();
+        let rearmed = Schedule::Once {
+            at_ms: now + 10 * 60 * 1000,
+        };
+        replace_job(&root, &job("ping", &rearmed.describe())).unwrap();
+
+        let mut after = load_state(&root).unwrap();
+        assert_eq!(
+            after.get("ping").last_started_ms,
+            None,
+            "a once job is anchored by its own moment, not by the run it replaced"
+        );
+        let jobs = load(&root).unwrap();
+        let at_ms = match jobs.iter().find(|j| j.name == "ping").unwrap().schedule {
+            Schedule::Once { at_ms } => at_ms,
+            other => panic!("expected `once`, got `{}`", other.describe()),
+        };
+        assert!(
+            due(&jobs, &mut after, at_ms - 1_000).is_empty(),
+            "a once job does not fire before its moment"
+        );
+        assert!(
+            due(&jobs, &mut after, at_ms)
+                .iter()
+                .any(|j| j.name == "ping"),
+            "the re-armed job fires at its new moment"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

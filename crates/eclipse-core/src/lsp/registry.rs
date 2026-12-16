@@ -153,7 +153,8 @@ impl Registry {
             // wait out their `publish_after` budget and read `None`, which is a write verdict that
             // silently stops for the rest of the session. The dead client is *not* shut down here:
             // its reader task and child are already gone, and another root may still hold the
-            // `Arc`. `clients` first, then `last_used`, never both at once (`reap_idle`'s order).
+            // `Arc`. `clients` first, then `last_used`, never both at once — the order `reap_idle`
+            // takes them in, under the gate it shares with this function.
             self.clients.lock().await.remove(&key);
             self.last_used.lock().await.remove(&key);
         }
@@ -278,11 +279,18 @@ impl Registry {
     /// `initialize`, which is precisely the cost this feature is not allowed to add.
     pub async fn reap_idle(&self, idle: Duration) -> Vec<Key> {
         let now = Instant::now();
-        let idle_keys: Vec<Key> = {
-            let used = self.last_used.lock().await;
-            self.clients
-                .lock()
-                .await
+        // `#2359`: `client_for` holds `gate` from the cached lookup through the insert of the key
+        // it returns, so the reaper holds it too. Collecting the idle keys and removing them is one
+        // step: a client handed out (or attached to a new root) in between must not be shut down,
+        // and a key inserted there must not be left pointing at a server this loop killed. The
+        // gate is dropped before `shutdown`, which waits on a child process.
+        //
+        // `clients` before `last_used`, the order `shutdown_all` uses, so two reapers cannot deadlock.
+        let (idle_keys, doomed) = {
+            let _gate = self.gate.lock().await;
+            let mut clients = self.clients.lock().await;
+            let mut used = self.last_used.lock().await;
+            let idle_keys: Vec<Key> = clients
                 .keys()
                 .filter(|key| {
                     used.get(*key)
@@ -291,26 +299,27 @@ impl Registry {
                         .unwrap_or(true)
                 })
                 .cloned()
-                .collect()
-        };
-        for key in &idle_keys {
-            let client = self.clients.lock().await.remove(key);
-            self.last_used.lock().await.remove(key);
-            let Some(client) = client else { continue };
-            // `#1656`: one `Arc<Client>` can be attached to several roots (a server that declares
-            // `workspaceFolders`), and reaping one key must not kill the server another root is
-            // still editing through — the check in flight there would read `None` from
-            // `publish_after`, which reads as clean, and the key left behind would point at a dead
-            // process for the rest of the session. The process goes when the last key does.
-            let still_held = self
-                .clients
-                .lock()
-                .await
-                .values()
-                .any(|other| Arc::ptr_eq(other, &client));
-            if !still_held {
-                client.shutdown().await;
+                .collect();
+            let mut doomed: Vec<Arc<Client>> = Vec::new();
+            for key in &idle_keys {
+                used.remove(key);
+                let Some(client) = clients.remove(key) else {
+                    continue;
+                };
+                // `#1656`: one `Arc<Client>` can be attached to several roots (a server that declares
+                // `workspaceFolders`), and reaping one key must not kill the server another root is
+                // still editing through — the check in flight there would read `None` from
+                // `publish_after`, which reads as clean, and the key left behind would point at a dead
+                // process for the rest of the session. The process goes when the last key does.
+                let still_held = clients.values().any(|other| Arc::ptr_eq(other, &client));
+                if !still_held {
+                    doomed.push(client);
+                }
             }
+            (idle_keys, doomed)
+        };
+        for client in doomed {
+            client.shutdown().await;
         }
         idle_keys
     }
@@ -420,5 +429,27 @@ mod tests {
         assert_eq!(project_root(&loose, workspace), workspace);
         // A file outside the workspace roots at the workspace, never at its own directory.
         assert_eq!(project_root(Path::new("/etc/hosts"), workspace), workspace);
+    }
+
+    /// `#2359`: `client_for` holds `gate` from the cached lookup through the insert of the key it
+    /// returns, so the reaper has to hold the same gate — otherwise it could collect a client
+    /// `client_for` had just handed out (or was attaching under a new root) and shut it down,
+    /// leaving that key on a dead server. Here the gate stands in for a `client_for` in flight: the
+    /// reaper must not pass it.
+    #[tokio::test]
+    async fn the_reaper_waits_for_the_gate_a_client_is_handed_out_under() {
+        let registry = Arc::new(Registry::new());
+        let gate = registry.gate.lock().await;
+        let reaper = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move { registry.reap_idle(Duration::ZERO).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !reaper.is_finished(),
+            "reap_idle removed keys while the gate a client is handed out under was held"
+        );
+        drop(gate);
+        assert!(reaper.await.unwrap().is_empty());
     }
 }
