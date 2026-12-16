@@ -31,15 +31,142 @@ use std::sync::Arc;
 /// lag is invisible and a tighter poll would read the disk for nothing.
 const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a shutdown waits for a turn the sweeper fired before letting the process go (`#2275`).
+///
+/// A turn is a whole agent run, so this is far longer than the five-second sweep interval — and
+/// still shorter than a `systemctl stop`'s own `TimeoutStopSec`: a provider that has stopped
+/// answering must not hold the unit's stop past the point where systemd gives up and kills it.
+const TURN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Start the sweeper. Called once, by whatever serves the dashboard, and it runs for the life of
 /// the process: an ended loop writes `Ended` to its record, so there is nothing to cancel per loop.
-pub fn spawn(st: Shared) {
-    tokio::spawn(async move {
-        loop {
-            sweep(&st).await;
-            tokio::time::sleep(POLL).await;
+///
+/// The handle it returns is not a convenience. `#2275`: a turn a pass fires is a task on this
+/// process's runtime, so returning from `serve` aborts it wherever it stood — no `RunScope`
+/// cleanup, no tool process groups reaped, no session write. [`Sweeper::drain`] is what keeps that
+/// from happening, and it needs the handle to do it.
+pub fn spawn(st: Shared) -> Sweeper {
+    // `false` until a shutdown asks the clock to stop. A `watch` rather than a plain flag because
+    // the clock is asleep between passes, and it has to wake on the ask instead of serving out the
+    // rest of `POLL`.
+    let (stop, mut asked) = tokio::sync::watch::channel(false);
+    let turns = LiveTurns::default();
+    let clock = tokio::spawn({
+        let turns = turns.clone();
+        async move {
+            loop {
+                if *asked.borrow() {
+                    break;
+                }
+                sweep(&st, &turns).await;
+                // `Ok` is `drain` flipping the switch; `Err` is every sender gone, and a `watch`
+                // nobody can signal answers `changed()` at once — waiting again would spin.
+                if asked.changed().await.is_err() {
+                    break;
+                }
+            }
         }
     });
+    Sweeper { stop, turns, clock }
+}
+
+/// A running [`spawn`]ed clock: the switch that stops it, the turns it has fired, and the task
+/// itself (`#2275`).
+pub struct Sweeper {
+    /// `true` stops the clock; `watch` for the reason [`spawn`] gives.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// The turns already fired. Kept here rather than by the clock's own task because the clock
+    /// ends first, and a turn outlives the pass that started it.
+    turns: LiveTurns,
+    clock: tokio::task::JoinHandle<()>,
+}
+
+impl Sweeper {
+    /// The stop switch, cloned — so the shutdown future can flip it while `serve` still owns the
+    /// handle it is going to [`drain`](Sweeper::drain).
+    pub fn stopper(&self) -> tokio::sync::watch::Sender<bool> {
+        self.stop.clone()
+    }
+
+    /// Stop the clock, then wait for the turns it had already fired.
+    ///
+    /// `#2275`: this is the fix for the turn `SIGTERM` used to cut in half. The clock stops first,
+    /// so no new turn is started into a process that is leaving; the ones in flight are waited for,
+    /// which is what lets `loop_tick_end` and `record_goal_failure` write their records instead of
+    /// losing them with the runtime.
+    ///
+    /// Bounded, for [`TURN_DRAIN`]'s reason.
+    pub async fn drain(self) {
+        let _ = self.stop.send(true);
+        // The clock wakes on the stop, so this costs the pass in progress and not another `POLL`.
+        let _ = self.clock.await;
+        if !self.turns.wait_idle(TURN_DRAIN).await {
+            eprintln!(
+                "stopping: a turn the sweeper fired did not end within {TURN_DRAIN:?}; \
+                 leaving anyway"
+            );
+        }
+    }
+}
+
+/// The turns the sweeper has fired and not yet seen end, so a shutdown can wait for them
+/// (`#2275`).
+///
+/// A turn is not the sweep that fired it: the sweep spawns and moves on, which is what lets a slow
+/// turn in one session not delay the next tick of another. Counting the turns here is what makes
+/// "moves on" survivable — the shutdown waits for this count to reach zero.
+#[derive(Clone, Default)]
+struct LiveTurns(Arc<LiveTurnsInner>);
+
+#[derive(Default)]
+struct LiveTurnsInner {
+    count: std::sync::Mutex<usize>,
+    /// A permit rather than a waiter: `notify_one` leaves one behind when nothing is waiting, so a
+    /// turn that ends between a waiter's count read and its await is not missed.
+    idle: tokio::sync::Notify,
+}
+
+impl LiveTurns {
+    /// Count one turn as running until the guard is dropped.
+    fn enter(&self) -> LiveTurn {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        LiveTurn(Arc::clone(&self.0))
+    }
+
+    /// How many turns are running right now.
+    fn running(&self) -> usize {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until no turn is running, no longer than `limit`. `false` on the timeout.
+    async fn wait_idle(&self, limit: std::time::Duration) -> bool {
+        tokio::time::timeout(limit, async {
+            loop {
+                if self.running() == 0 {
+                    return;
+                }
+                self.0.idle.notified().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+/// One running turn; dropping it is the turn ending.
+struct LiveTurn(Arc<LiveTurnsInner>);
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        let idle = {
+            let mut count = self.0.count.lock().unwrap_or_else(|e| e.into_inner());
+            *count = count.saturating_sub(1);
+            *count == 0
+        };
+        if idle {
+            self.0.idle.notify_one();
+        }
+    }
 }
 
 /// One pass: everything due, fired off. Each tick runs in its own task so a slow turn in one
@@ -49,13 +176,13 @@ pub fn spawn(st: Shared) {
 /// `next_due_ms` has passed, and a `/goal` row that is active and under its budget (`#172`). A
 /// goal is "due" the moment the previous turn was judged "continue", which is why it needs no
 /// clock — the row is the schedule.
-async fn sweep(st: &Shared) {
-    sweep_goals(st).await;
-    sweep_loops(st).await;
+async fn sweep(st: &Shared, turns: &LiveTurns) {
+    sweep_goals(st, turns).await;
+    sweep_loops(st, turns).await;
 }
 
 /// `#172`: every active goal that owes a turn gets one.
-async fn sweep_goals(st: &Shared) {
+async fn sweep_goals(st: &Shared, turns: &LiveTurns) {
     // `#775`: `live_goals` is a SQLite query behind the store mutex, and the sweep runs every five
     // seconds for the life of the process — on a runtime worker that the whole server shares. It
     // goes to the blocking pool, as every other store call in the dashboard does.
@@ -85,7 +212,11 @@ async fn sweep_goals(st: &Shared) {
         }
         let st = st.clone();
         let prompt = goal.continuation_prompt();
+        // `#2275`: counted before the spawn, dropped when the turn ends however it ends — that
+        // guard is what the shutdown waits on.
+        let turn = turns.enter();
         tokio::spawn(async move {
+            let _turn = turn;
             goal_turn(st.clone(), &session, &prompt).await;
             st.release_tick(&session);
         });
@@ -188,7 +319,7 @@ fn spend_failed_turn(goal: &mut eclipse_core::goals::Goal, why: &str, now_ms: i6
 }
 
 /// `#173`: every loop record whose next tick has passed.
-async fn sweep_loops(st: &Shared) {
+async fn sweep_loops(st: &Shared, turns: &LiveTurns) {
     let Some(root) = st.cron_root.clone() else {
         return;
     };
@@ -222,7 +353,10 @@ async fn sweep_loops(st: &Shared) {
         }
         let st = st.clone();
         let root = root.clone();
+        // `#2275`: the tick is counted as a turn for the same reason the goal turn above is.
+        let turn = turns.enter();
         tokio::spawn(async move {
+            let _turn = turn;
             tick(st.clone(), root, state, now).await;
             st.release_tick(&session);
         });
@@ -560,14 +694,18 @@ mod tests {
             "sys".into(),
             3,
         );
-        Arc::new(AppState::new(
+        let state = AppState::new(
             Some(Arc::new(agent)),
             store,
             "stub-model".into(),
             None,
             "0123456789abcdef0123456789abcdef".into(),
             std::time::Duration::from_secs(3_600),
-        ))
+        )
+        // `#2275`: the sweeper's own path is what the shutdown test drives, and it reads the
+        // records from the cron root.
+        .with_cron_root(dir.to_path_buf());
+        Arc::new(state)
     }
 
     /// A due one-minute loop for `session`, armed as the sweep would find it.
@@ -769,6 +907,60 @@ mod tests {
         assert!(
             note.contains("the model was unreachable"),
             "the row still says why it never finished: {note}"
+        );
+    }
+
+    /// `#2275`: a pass fires its tick on a task of its own and moves on, so the turn was never
+    /// awaited by anything. `serve` returning dropped the runtime and the turn with it — no
+    /// `loop_tick_end`, no session write. The turn is counted until it ends, and waiting on the
+    /// count is waiting for the record to be written.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_the_loop_turn_that_is_still_running() {
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(600);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let st = dashboard(&root, PAUSE);
+        let now = eclipse_core::session::now_ms() as i64;
+        loops::save(&root, &due("slow-turn", now)).unwrap();
+
+        // One pass, made the way the clock makes it: the tick is spawned and `sweep` returns
+        // without waiting for it.
+        let turns = LiveTurns::default();
+        sweep(&st, &turns).await;
+        assert_eq!(turns.running(), 1, "the pass did not fire the due tick");
+
+        assert!(
+            turns.wait_idle(TURN_DRAIN).await,
+            "the wait gave up on a turn that was still running"
+        );
+        assert_eq!(turns.running(), 0, "the count did not come back to zero");
+
+        let stored = loops::load(&root, "slow-turn")
+            .expect("the record")
+            .expect("it is still there");
+        assert_eq!(
+            stored.fired, 1,
+            "the turn was dropped rather than finished: {stored:?}"
+        );
+        assert!(
+            stored.next_due_ms > now,
+            "the tick was never recorded: {stored:?}"
+        );
+    }
+
+    /// `#2275`: the clock wakes on the stop rather than serving out the rest of `POLL`, so a
+    /// `systemctl stop` costs the turn in flight and not five seconds on top of it.
+    #[tokio::test]
+    async fn a_drained_sweeper_stops_without_waiting_out_the_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = dashboard(dir.path(), std::time::Duration::ZERO);
+        let sweeper = spawn(st);
+        let started = std::time::Instant::now();
+        sweeper.drain().await;
+        assert!(
+            started.elapsed() < POLL,
+            "the clock slept out the poll before it noticed the stop: {:?}",
+            started.elapsed()
         );
     }
 }
