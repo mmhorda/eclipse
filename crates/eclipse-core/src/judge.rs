@@ -337,6 +337,11 @@ const OUTSIDE: [&str; 6] = [
 
 /// Whether the reason says a path is outside the workspace while the facts place it inside.
 ///
+/// `#2266`: "inside what this run may read" is wider than the workspace, and a fact for a root
+/// beyond it says so in those words. A denial about such a path names it, so the sibling check for
+/// unnamed claims cannot fire — both kinds of fact have to count as inside here, or the refusal
+/// stands as final.
+///
 /// The subject of the claim is recovered the way [`contradicts_facts`] recovers it for absence:
 /// the nearest path before the phrase, else the nearest after it. Positions are read off the
 /// lowercased copy, which `to_ascii_lowercase` keeps byte-for-byte, and the paths are taken from
@@ -344,7 +349,10 @@ const OUTSIDE: [&str; 6] = [
 fn claims_a_path_is_outside(reason: &str, lowered: &str, facts: &[String]) -> bool {
     let inside: Vec<&str> = facts
         .iter()
-        .filter(|fact| fact.contains("inside the workspace"))
+        .filter(|fact| {
+            fact.contains("inside the workspace")
+                || fact.contains("inside a directory this run may read")
+        })
         .filter_map(|fact| fact.split('`').nth(1))
         .collect();
     if inside.is_empty() {
@@ -1185,6 +1193,30 @@ mod tests {
         assert!(!contradicts_facts(
             "`/tmp/x` is outside the working directory, so `src/main.rs` is not the subject",
             &mixed
+        ));
+    }
+
+    /// `#2266`: a path under a read root beyond the workspace is inside what the run may read, and
+    /// the fact line says so in those words. A denial that calls it "outside the workspace" names
+    /// the path, so the sibling check for unnamed claims stays quiet — this check is the only one
+    /// that can turn that refusal into a question, and it must.
+    #[test]
+    fn a_denial_about_a_path_under_an_extra_read_root_reaches_the_person() {
+        let shared = vec![
+            "`/shared/doc.md`: exists, 40 bytes, inside a directory this run may read".to_string(),
+        ];
+        assert!(contradicts_facts(
+            "`/shared/doc.md` is outside the workspace, so the call needs a person",
+            &shared
+        ));
+        // The page that agrees still settles it: a path beyond every root keeps its refusal.
+        let outside = vec![
+            "`/shared/doc.md`: exists, 40 bytes, outside every directory this run may read"
+                .to_string(),
+        ];
+        assert!(!contradicts_facts(
+            "`/shared/doc.md` is outside the workspace",
+            &outside
         ));
     }
 
