@@ -191,8 +191,13 @@ impl Drop for TelegramAdapters {
 /// Bots whose `token_env` resolves to the same Telegram token share one lane — one poller thread,
 /// one `getUpdates` offset, and the lane's single-lead rule. A bot missing its token variable is
 /// logged and skipped rather than failing startup, so the web dashboard stays reachable.
-pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec> {
-    let base = api_base.trim_end_matches('/').to_string();
+///
+/// `default_api_base` is the cloud root; a bot's own `api_base` (`#2311`) replaces it, so one bot
+/// can poll a self-hosted `telegram-bot-api --local` server while the rest stay on Telegram. Two
+/// bots that share a token but name different bases cannot share the single poller an offset
+/// needs, so the second is refused with a line naming both sides rather than silently polled
+/// twice.
+pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, default_api_base: &str) -> Vec<LaneSpec> {
     let mut lanes: Vec<LaneSpec> = Vec::new();
     for (name, bot) in &cfg.bots {
         if bot.adapter.as_deref() != Some("telegram") {
@@ -212,6 +217,15 @@ pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec
             );
             continue;
         };
+        // Absent or empty is the cloud; anything else is this lane's own Bot API root.
+        let base = bot
+            .api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(default_api_base)
+            .trim_end_matches('/')
+            .to_string();
         // No allowlist, no lane (#754). Silently starting one would mean any Telegram account that
         // found the bot's @name could spend the owner's budget and drive its allow-policy tools;
         // this is loud instead, and names the key that fixes it.
@@ -225,6 +239,16 @@ pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec
             continue;
         }
         if let Some(existing) = lanes.iter_mut().find(|lane| lane.token == token) {
+            if existing.api_base != base {
+                eprintln!(
+                    "[telegram] bot `{name}`: `api_base = \"{base}\"` but `{}` already polls this \
+                     token against `{}`; one token is one `getUpdates` offset, so two bases cannot \
+                     share it. Give the bots different tokens, or the same `api_base`",
+                    existing.label(),
+                    existing.api_base
+                );
+                continue;
+            }
             existing.bots.push(name.clone());
             existing.allowed.insert(name.clone(), allowed);
             existing.reactions.insert(name.clone(), bot.reactions);
@@ -12275,6 +12299,94 @@ allowed_chats = []
             !lanes.iter().any(|l| l.token == "333:unlisted"),
             "a bot with no allowed_chats must not reach Telegram"
         );
+    }
+
+    /// `#2311`: a lane polls the Bot API root its own bot names, so one bot can run against a
+    /// self-hosted `telegram-bot-api --local` server — larger downloads, no cloud HTTP ceiling —
+    /// while the rest stay on `api.telegram.org`. A token shared across two bases cannot be polled
+    /// twice, so the second bot is refused rather than silently stealing the offset.
+    #[test]
+    fn a_bot_polls_the_api_base_its_own_config_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[bots.blank]
+adapter = "telegram"
+token_env = "TOKEN_BLANK"
+allowed_chats = [42]
+api_base = ""
+
+[bots.cloud]
+adapter = "telegram"
+token_env = "TOKEN_CLOUD"
+allowed_chats = [42]
+
+[bots.local]
+adapter = "telegram"
+token_env = "TOKEN_LOCAL"
+allowed_chats = [42]
+api_base = "http://127.0.0.1:8090/"
+
+[bots.split]
+adapter = "telegram"
+token_env = "TOKEN_SPLIT"
+allowed_chats = [42]
+api_base = "http://127.0.0.1:8090"
+
+[bots.split-peer]
+adapter = "telegram"
+token_env = "TOKEN_SPLIT"
+allowed_chats = [42]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join(".env"),
+            "TOKEN_BLANK=111:blank\nTOKEN_CLOUD=222:cloud\nTOKEN_LOCAL=333:local\n\
+             TOKEN_SPLIT=444:split\n",
+        )
+        .unwrap();
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+
+        let lanes = build_lanes(&cfg, &env, DEFAULT_API_BASE);
+        let base_of = |token: &str| {
+            lanes
+                .iter()
+                .find(|lane| lane.token == token)
+                .unwrap_or_else(|| panic!("no lane for {token}"))
+                .api_base
+                .clone()
+        };
+        assert_eq!(
+            base_of("111:blank"),
+            DEFAULT_API_BASE,
+            "an empty `api_base` is the cloud, like an absent one"
+        );
+        assert_eq!(
+            base_of("222:cloud"),
+            DEFAULT_API_BASE,
+            "a bot that names no base keeps polling Telegram"
+        );
+        assert_eq!(
+            base_of("333:local"),
+            "http://127.0.0.1:8090",
+            "the bot's own base wins, and its trailing slash is trimmed"
+        );
+        // One token is one `getUpdates` offset: the first base keeps the lane, the other is not
+        // polled a second time against a server that never sees those updates.
+        assert_eq!(
+            base_of("444:split"),
+            "http://127.0.0.1:8090",
+            "`split` (which names the base) keeps the lane"
+        );
+        let split = lanes.iter().find(|lane| lane.token == "444:split").unwrap();
+        assert_eq!(split.bots, vec!["split"]);
     }
 
     #[tokio::test]

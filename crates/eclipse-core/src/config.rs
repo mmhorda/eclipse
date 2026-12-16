@@ -2198,6 +2198,14 @@ pub struct BotConfig {
     /// the same token share one Telegram lane under the single-lead rule.
     #[serde(deserialize_with = "empty_is_none")]
     pub token_env: Option<String>,
+    /// The Bot API root this bot polls and downloads from (`#2311`). Absent or empty means
+    /// `https://api.telegram.org`; a self-hosted `telegram-bot-api --local` server is
+    /// `http://127.0.0.1:8090`. One base covers both paths — `{base}/bot{token}/…` for calls and
+    /// `{base}/file/bot{token}/…` for files — so a local server's larger download ceiling applies
+    /// to the lane as a whole. Two bots that resolve to the same token must name the same base:
+    /// one token is one `getUpdates` offset, and two pollers on it would steal each other's
+    /// updates.
+    pub api_base: Option<String>,
     /// The Telegram chats this bot answers, by numeric chat id (`#754`).
     ///
     /// Required for `adapter = "telegram"`: a bot with no list refuses to poll. The token is a
@@ -2229,6 +2237,7 @@ impl Default for BotConfig {
             memory: None,
             adapter: None,
             token_env: None,
+            api_base: None,
             allowed_chats: Vec::new(),
             reactions: true,
             token: None,
@@ -2247,6 +2256,7 @@ impl fmt::Debug for BotConfig {
             .field("memory", &self.memory)
             .field("adapter", &self.adapter)
             .field("token_env", &self.token_env)
+            .field("api_base", &self.api_base)
             .field("allowed_chats", &self.allowed_chats)
             .field("reactions", &self.reactions)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -4254,6 +4264,27 @@ impl Config {
                     )));
                 }
             }
+            // `#2311`: the lane polls whatever root this names, so a typo must not become a poller
+            // that retries a host that can never answer. Empty is the cloud default, not an error.
+            if let Some(base) = bot
+                .api_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ok = (base.starts_with("http://") || base.starts_with("https://"))
+                    && reqwest::Url::parse(base)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_string))
+                        .is_some_and(|host| !host.is_empty());
+                if !ok {
+                    return Err(Error::Config(format!(
+                        "bots.{name}.api_base: must be the Bot API root as an `http://` or \
+                         `https://` URL (e.g. `http://127.0.0.1:8090` for a local server); leave \
+                         it out to poll `https://api.telegram.org`"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -5291,7 +5322,9 @@ pub fn append_route(text: &str, route: &NewRoute<'_>) -> String {
 /// the real one; otherwise the key is added under the section header, and the section itself
 /// is appended if it was missing.
 pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> String {
-    toml_set_value(text, section, key, &format!("\"{}\"", escape_toml(value)))
+    // `toml_string`, not a bare pair of quotes: a value holding a newline, a tab or a control
+    // character has to stay one escaped line, or the file stops parsing (`#2327`).
+    toml_set_value(text, section, key, &toml_string(value))
 }
 
 /// Set `[section] key = <value>` where `value` is already TOML — `9000`, `true`, `["a", "b"]`,
@@ -5565,7 +5598,7 @@ fn rendered_key_lines(rendered: &str) -> Vec<(String, String)> {
     rendered
         .lines()
         .skip(1) // the `[[...]]` header, which stays where it is
-        .filter_map(|line| key_of(line).map(|key| (key, line.to_string())))
+        .filter_map(|line| key_of(line, None).map(|key| (key, line.to_string())))
         .collect()
 }
 
@@ -5586,6 +5619,9 @@ fn splice_block_diff(
     // entry still says in the same place.
     let block: Vec<String> = lines[start..end].to_vec();
     let inside = multiline_lines(&block);
+    // The array prefix the block's own header spells (`provider.route`, `mcp`): a sub-table header
+    // below it names a field of this entry, not a key of its own (`#2324`).
+    let array = header_path(lines[span.start].trim());
     let mut rebuilt: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut i = 0;
@@ -5608,14 +5644,27 @@ fn splice_block_diff(
         i += 1;
         if is_table_header(trimmed) {
             // A sub-table header owns every line under it up to the next header: the table is one
-            // value, and the renderer writes it as one inline key (`#1930`).
-            while i < block.len() && !is_table_header(block[i].trim()) {
-                i += 1;
+            // value, and the renderer writes it as one inline key (`#1930`). The scan skips a
+            // `[...]` that is text inside a `"""`/`'''` block or a continuation of a value still
+            // open above it, so such a line neither ends this table nor gets a new key spliced
+            // into it (`#2326`).
+            i = next_table_line(&block, &inside, first + 1).unwrap_or(block.len());
+            // A nested sub-table naming the same field — `[provider.route.extra_body.chat_template_kwargs]`
+            // beside `[provider.route.extra_body]` — is part of that one value, not a second key
+            // (`#2324`).
+            if let Some(field) = key_of(trimmed, array.as_deref()) {
+                while i < block.len()
+                    && !inside[i]
+                    && is_table_header(block[i].trim())
+                    && key_of(&block[i], array.as_deref()).as_deref() == Some(field.as_str())
+                {
+                    i = next_table_line(&block, &inside, i + 1).unwrap_or(block.len());
+                }
             }
         } else {
             i = value_end(&block, first);
         }
-        match key_of(&block[first]) {
+        match key_of(&block[first], array.as_deref()) {
             Some(key) => {
                 seen.push(key.clone());
                 match (old.get(&key), new.get(&key)) {
@@ -5645,10 +5694,8 @@ fn splice_block_diff(
         }
     }
     if !added.is_empty() {
-        let at = rebuilt
-            .iter()
-            .position(|line| is_table_header(line.trim()))
-            .unwrap_or(rebuilt.len());
+        let rebuilt_inside = multiline_lines(&rebuilt);
+        let at = next_table_line(&rebuilt, &rebuilt_inside, 0).unwrap_or(rebuilt.len());
         rebuilt.splice(at..at, added);
     }
     lines.splice(start..end, rebuilt);
@@ -5906,21 +5953,31 @@ pub fn mcp_update(
 
 /// The `key` of a `key = value` line, or `None` for a comment, a blank line or a continuation.
 ///
-/// A sub-table header inside a block counts as the key it defines, named by its last segment
-/// (`[provider.route.extra_body]` → `extra_body`, `[mcp.policies]` → `policies`): that is the key
-/// the renderers write inline, and without it the diff saw the table as "not in the file" and
-/// appended a second definition of it (`#1930`).
-fn key_of(line: &str) -> Option<String> {
+/// A sub-table header inside a block counts as the field it sets on the entry: the first segment
+/// after the array's own path (`array`), because that is the key the renderers write inline.
+/// `[mcp.policies]` is `policies`, `[provider.route.extra_body]` is `extra_body` — and so is
+/// `[provider.route.extra_body.chat_template_kwargs]`, which is that same `extra_body` value
+/// spelled one level deeper. Reading the last segment instead made the nested table a key the
+/// renderer never writes: it was never marked seen, a duplicate inline `extra_body` was spliced in
+/// above it, and the read-back refused the save (`#1930`, `#2324`).
+fn key_of(line: &str, array: Option<&str>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.starts_with('#') {
         return None;
     }
     if let Some(path) = header_path(trimmed) {
-        return path
-            .rsplit('.')
+        let field = match array {
+            Some(array) => path
+                .strip_prefix(array)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(path.as_str()),
+            None => path.as_str(),
+        };
+        return field
+            .split('.')
             .next()
-            .map(str::to_string)
-            .filter(|key| !key.is_empty());
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
     }
     let (key, _) = trimmed.split_once('=')?;
     let key = key.trim();
@@ -6061,11 +6118,46 @@ fn value_end(lines: &[String], i: usize) -> usize {
                     open = scan_multiline(tail, None);
                 }
             }
-            None => depth += bracket_depth(&lines[end]),
+            // A line that opens nothing on the key's own line can still open a `"""`/`'''`
+            // block: `stop = [` followed by an element written as a block string. Without
+            // carrying that opener out of this arm, a `]` inside the block was read as value
+            // syntax, `depth` fell to zero and the rest of the string was left dangling
+            // (`#2325`).
+            None => {
+                depth += bracket_depth(&lines[end]);
+                open = scan_multiline(&lines[end], None);
+            }
         }
         end += 1;
     }
     end
+}
+
+/// The first line at or after `from` that opens a table, ignoring a `[...]` that is text inside a
+/// `"""`/`'''` block (`inside`) or a continuation of a value still open above it (`#2326`).
+///
+/// A bare `is_table_header` walks by eye, not by TOML: a `[Chorus]` line in a lyric block, or an
+/// array element written `["a"],` on its own line, both start with `[`. Reading one as a header
+/// ended a sub-table early or spliced a new key into somebody's string, and the read-back then
+/// refused the save.
+fn next_table_line(lines: &[String], inside: &[bool], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < lines.len() {
+        if inside[i] {
+            i += 1;
+            continue;
+        }
+        let trimmed = lines[i].trim();
+        if is_table_header(trimmed) {
+            return Some(i);
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        i = value_end(lines, i);
+    }
+    None
 }
 
 /// The guard every writer here shares, in `set_in_text`'s voice: the text must load, and the entry
@@ -6804,10 +6896,6 @@ pub(crate) fn key_value(trimmed: &str) -> Option<(&str, String)> {
         None => v.to_string(),
     };
     Some((k, unquoted))
-}
-
-fn escape_toml(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn join_lines(lines: Vec<String>) -> String {
@@ -7906,6 +7994,55 @@ total_iterations = 2
             BOT_ADAPTERS.contains(&"telegram"),
             "slice 3 wires telegram into BOT_ADAPTERS"
         );
+    }
+
+    /// `#2311`: `api_base` is the lane's Bot API root, so a value that is not an `http(s)` URL is
+    /// refused at load — naming the key — instead of becoming a poller that retries a host that
+    /// can never answer. Empty is the cloud default, not an error, and a local server needs no
+    /// flag of its own.
+    #[test]
+    fn a_bot_api_base_must_be_an_http_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+             api_base = \"127.0.0.1:8090\"\n",
+        )
+        .unwrap();
+        let err = Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect_err("an api_base that is not a URL must be refused")
+            .to_string();
+        assert!(
+            err.contains("bots.nox.api_base") && err.contains("http://"),
+            "the refusal names the key and the spelling it wants: {err}"
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+             api_base = \"http://127.0.0.1:8090\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+        assert_eq!(
+            cfg.bots["nox"].api_base.as_deref(),
+            Some("http://127.0.0.1:8090"),
+            "a local Bot API server is a plain url, with no opt-in flag to set"
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\napi_base = \"\"\n",
+        )
+        .unwrap();
+        Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect("an empty api_base is the cloud default, not an error");
     }
 
     #[test]
@@ -11256,6 +11393,173 @@ model = "big"
             cfg.provider.route[0].config.extra_body.is_some(),
             "and the entry still carries what the sub-table said"
         );
+    }
+
+    /// `#2324`: `[provider.route.extra_body.chat_template_kwargs]` is the entry's `extra_body`
+    /// table spelled one level deeper, not a key called `chat_template_kwargs`. `key_of` read the
+    /// last path segment, so `extra_body` was never marked seen and the diff spliced a second
+    /// `extra_body = { … }` above the sub-table; TOML then read the table twice and the read-back
+    /// refused the save.
+    #[test]
+    fn a_nested_sub_table_is_the_field_it_belongs_to() {
+        let before = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m1"
+
+[provider.route.extra_body.chat_template_kwargs]
+enable_thinking = false
+"#;
+        let updated = route_update(before, "local", |r| r.config.model = "m2".into())
+            .expect("a route whose extra_body is a nested sub-table is editable");
+        assert_eq!(
+            updated.matches("extra_body").count(),
+            1,
+            "one definition of the field, no inline duplicate spliced above the header:\n{updated}"
+        );
+        assert!(
+            updated.contains("[provider.route.extra_body.chat_template_kwargs]"),
+            "the nested header is untouched:\n{updated}"
+        );
+        let cfg = parse_text(&updated).expect("the result loads");
+        assert_eq!(cfg.provider.route[0].config.model, "m2");
+        assert_eq!(
+            cfg.provider.route[0]
+                .config
+                .extra_body
+                .as_ref()
+                .and_then(|body| body.get("chat_template_kwargs"))
+                .and_then(|kwargs| kwargs.get("enable_thinking"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "and the entry still carries the nested table"
+        );
+
+        // Clearing `extra_body` takes both headers and their bodies, not the field alone.
+        let cleared = route_update(before, "local", |r| r.config.extra_body = None)
+            .expect("clearing a nested extra_body is editable");
+        assert!(
+            !cleared.contains("chat_template_kwargs"),
+            "the nested sub-table went with the field it belonged to:\n{cleared}"
+        );
+        let cfg = parse_text(&cleared).expect("the result loads");
+        assert!(cfg.provider.route[0].config.extra_body.is_none());
+    }
+
+    /// `#2325`: an array element written as a `"""` block may hold a `]`. `value_end` counted that
+    /// `]` as the array's close because the block's opener sat on a continuation line, so the edit
+    /// replaced only part of the array and left the rest of the string dangling.
+    #[test]
+    fn a_bracket_inside_a_block_string_on_a_continuation_line_does_not_end_the_value() {
+        let text = r#"[provider]
+stop = [
+"""
+] not the end
+""",
+"x",
+]
+model = "main"
+"#;
+        let edited = toml_set_value(text, "provider", "stop", "stop = [\"a\"]");
+        assert_eq!(
+            edited, "[provider]\nstop = [\"a\"]\nmodel = \"main\"\n",
+            "the whole array is replaced and the file after it is untouched"
+        );
+        let cfg = parse_text(&edited).expect("the result loads");
+        assert_eq!(cfg.provider.stop.as_deref(), Some(&["a".to_string()][..]));
+        assert_eq!(cfg.provider.model, "main");
+    }
+
+    /// `#2326`: a `[Chorus]` line inside a `"""` block is text, whoever asks. The sub-table span
+    /// and the "first header in rebuilt" lookup both used `is_table_header` alone, so a span ended
+    /// at that line and a new key was spliced into the string — each edit produced a file the
+    /// read-back refused.
+    #[test]
+    fn a_bracketed_line_inside_a_multiline_string_is_never_a_sub_table() {
+        // A new key goes above `[mcp.policies]`, not inside the lyric block held in `args`.
+        let text = r#"[[mcp]]
+name = "box"
+command = "run"
+args = [
+"""
+[Chorus]
+""",
+]
+
+[mcp.policies]
+"read" = "deny"
+"#;
+        let out = mcp_update(text, "box", |entry| entry.disabled = true)
+            .expect("an entry whose args hold a lyric block is editable");
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is missing:\n{out}"))
+        };
+        assert!(
+            at("disabled = true") < at("[mcp.policies]"),
+            "the new key is above the sub-table, not spliced into the string:\n{out}"
+        );
+        assert!(
+            out.contains("args = [\n\"\"\"\n[Chorus]\n\"\"\",\n]"),
+            "the lyric block is byte for byte:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].args.len(), 1);
+        assert_eq!(cfg.mcp[0].args[0], "[Chorus]\n");
+        assert!(cfg.mcp[0].disabled);
+
+        // A sub-table whose value is a block string is one value: clearing `extra_body` takes the
+        // header and every line under it, `[Chorus]` and the closing quotes included.
+        let route = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m"
+
+[provider.route.extra_body]
+chat_template = """
+[Chorus]
+"""
+"#;
+        let cleared = route_update(route, "local", |r| r.config.extra_body = None)
+            .expect("a sub-table holding a block string is editable");
+        assert!(
+            !cleared.contains("Chorus"),
+            "the block string went with the sub-table it belonged to:\n{cleared}"
+        );
+        let cfg = parse_text(&cleared).expect("the result loads");
+        assert!(cfg.provider.route[0].config.extra_body.is_none());
+    }
+
+    /// `#2327`: a value holding a newline, a tab or a control character stays one escaped line.
+    /// `escape_toml` escaped only `\` and `"`, so `toml_set_string` wrote a raw newline inside a
+    /// basic string and the file stopped parsing.
+    #[test]
+    fn a_value_holding_a_newline_is_written_as_one_escaped_string() {
+        let out = toml_set_string("[agent]\n", "agent", "system_prompt", "one\ntwo\t\"three\"");
+        assert_eq!(
+            out, "[agent]\nsystem_prompt = \"one\\ntwo\\t\\\"three\\\"\"\n",
+            "the newline and the tab are escapes, not raw bytes"
+        );
+        assert_eq!(
+            parse_text(&out).unwrap().agent.system_prompt.as_deref(),
+            Some("one\ntwo\t\"three\"")
+        );
+
+        // A control character is spelled `\u00XX`, which TOML reads back as the same character.
+        let out = toml_set_string("[agent]\n", "agent", "system_prompt", "bell\u{7}");
+        assert!(
+            out.contains("system_prompt = \"bell\\u0007\""),
+            "a control character is escaped too:\n{out}"
+        );
+        parse_text(&out).expect("the result loads");
     }
 
     /// `#2180`: the "before" entry is parsed the way the read-back parses it — with `${VAR}`
