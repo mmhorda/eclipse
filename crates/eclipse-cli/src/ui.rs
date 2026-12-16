@@ -233,6 +233,10 @@ impl EventPrinter {
             } => {
                 state.close_line(out);
                 *state = PrintState::default();
+                // `#2207`: the name is a plugin's or an MCP server's, and both display modes put
+                // it on the diagnostic stream — escaped, like the arguments beside it, so a `\r`
+                // in it cannot overwrite the line it is printed on.
+                let name = sanitize(name, false);
                 match self.tool_display {
                     eclipse_core::config::ToolDisplay::Hidden => {}
                     eclipse_core::config::ToolDisplay::Folded => {
@@ -599,6 +603,32 @@ mod tests {
         );
         // And the default is folded: a printer built without a word draws what it always drew.
         assert_eq!(render_as(Default::default(), &events), folded);
+    }
+
+    /// `#2207`: the call's name reaches stderr in both drawn modes, so it is escaped like the
+    /// arguments beside it — a `\r` in a plugin's tool name must not rewrite the line under it.
+    #[test]
+    fn a_tool_call_name_is_escaped_in_every_drawn_mode() {
+        let call = || AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "evil\x1b[2K\rread".into(),
+            arguments: "{}".into(),
+        };
+        for display in [
+            eclipse_core::config::ToolDisplay::Folded,
+            eclipse_core::config::ToolDisplay::Full,
+        ] {
+            let line = render_as(display, &[call()]);
+            assert!(line.contains("→ evil"), "{display:?}: {line:?}");
+            assert!(
+                !line.contains('\x1b') && !line.contains('\r'),
+                "{display:?}: control characters reached stderr: {line:?}"
+            );
+            assert!(
+                line.contains("\\u{1b}") && line.contains("\\r"),
+                "{display:?}: {line:?}"
+            );
+        }
     }
 
     fn render(events: &[AgentEvent]) -> (String, String) {

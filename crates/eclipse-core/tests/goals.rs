@@ -286,7 +286,7 @@ async fn pausing_and_clearing_stop_further_turns_immediately() {
 async fn the_judge_question_carries_the_goal_and_the_reply_and_not_the_transcript() {
     let fx = fixture(&["done"]).await;
     goals::manage(fx.agent.store(), "s1", "ship the release", 0).unwrap();
-    drive(&fx, "s1", 2).await;
+    let prompts = drive(&fx, "s1", 2).await;
     let bodies = fx.stub.seen.lock().unwrap().clone();
     let judged: Vec<&String> = bodies.iter().filter(|b| b.contains("GOAL:")).collect();
     assert_eq!(judged.len(), 1, "one judgement for one turn");
@@ -295,6 +295,17 @@ async fn the_judge_question_carries_the_goal_and_the_reply_and_not_the_transcrip
     assert!(
         body.contains("still working on it"),
         "the reply is what it judges: {body}"
+    );
+    // `#2239`: the other half of the name, which nothing asserted. The turn's prompt is the row of
+    // the transcript this run continued, and a judge handed that transcript would be reading the
+    // work instead of the answer it has to judge.
+    let asked = prompts
+        .first()
+        .and_then(|prompt| prompt.lines().next())
+        .expect("the turn was asked for a continuation prompt");
+    assert!(
+        !body.contains(asked),
+        "the turn's prompt reached the judge: {body}"
     );
     drop(fx.dir);
 }

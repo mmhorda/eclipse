@@ -266,7 +266,11 @@ impl Check {
             .expect("set from the routing above")
             .clone();
 
-        let baseline = match self.store.baseline(&self.path) {
+        // `#2219`: the recorded verdict is only a baseline for the text it was computed for. The
+        // text this write replaces is what that text has to be, or the file was edited (or
+        // deleted and recreated) outside this run — and then the server's opinion of the text on
+        // disk is the honest baseline, asked for below.
+        let baseline = match self.store.baseline(&self.path, self.before.as_text()) {
             Some(verdict) => verdict,
             None => match &self.before {
                 // First edit of this file in this session: the server's opinion of the text that
@@ -305,7 +309,7 @@ impl Check {
         if added.is_empty() {
             // Whatever was queued for this path is answered by this verdict, which does not contain
             // it: the edit that followed fixed it, or it was never there.
-            self.store.record(&self.path, filtered, None);
+            self.store.record(&self.path, filtered, None, &self.after);
             self.store.clear_note(&self.path);
             self.deliver(None).await;
             return;
@@ -315,7 +319,7 @@ impl Check {
         // supersedes this one inherits it, so this edit's error survives into the newer diff
         // instead of becoming part of its baseline.
         self.store
-            .record(&self.path, filtered, Some(baseline.clone()));
+            .record(&self.path, filtered, Some(baseline.clone()), &self.after);
         self.deliver(Some(note)).await;
     }
 
@@ -457,11 +461,11 @@ mod tests {
 
     /// Wait for a check still in flight to finish, so the next write is not racing it for the
     /// per-path lock. The first check of a file has to ask the server about the old text, so it can
-    /// outlive the write that spawned it; the baseline appearing is the proof it finished (`#1977`
+    /// outlive the write that spawned it; the verdict appearing is the proof it finished (`#1977`
     /// family: a fixed sleep loses on a loaded runner where the fake server is slow to start).
     async fn settled(hook: &Hook, path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while hook.store().baseline(path).is_none() && Instant::now() < deadline {
+        while !hook.store().holds(path) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -521,7 +525,7 @@ mod tests {
             code: None,
             source: None,
         }];
-        store.record(&path, after.clone(), Some(Vec::new()));
+        store.record(&path, after.clone(), Some(Vec::new()), "");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let check = Check {
             cfg: LspConfig::default(),
@@ -539,7 +543,7 @@ mod tests {
             Some("lsp: 1 new error in a.rs")
         );
         assert_eq!(
-            store.baseline(&path),
+            store.baseline(&path, Some("")),
             Some(after),
             "the next edit must diff against this verdict, not against the text it replaced"
         );
@@ -572,7 +576,7 @@ mod tests {
         // `Check::run` records the verdict and the baseline it was diffed against before `deliver`
         // looks at the disk; the file is deleted in that window.
         std::fs::write(&path, "fn a() {}\n").unwrap();
-        store.record(&path, after.clone(), Some(before.clone()));
+        store.record(&path, after.clone(), Some(before.clone()), "fn a() {}\n");
         std::fs::remove_file(&path).unwrap();
 
         let check = Check {
@@ -594,7 +598,7 @@ mod tests {
             "a note about a path that is gone is not news"
         );
         assert_eq!(
-            store.baseline(&path),
+            store.baseline(&path, Some("fn a() {}\n")),
             None,
             "a deleted file keeps no verdict: the recreated one diffs against Before::Missing, \
              so its own errors are new"

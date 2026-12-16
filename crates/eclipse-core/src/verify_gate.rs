@@ -255,6 +255,12 @@ pub async fn gate(
         // project is not the one this run is being judged by; the guard is the sibling arm's, and
         // the sentence names the held recipe when nothing more is handed back instead of the bare
         // parse error.
+        //
+        // `#2218`: the retry and the verdict are the same finding, so both carry
+        // `broken_recipe_sentence`. The retry used to say only `verification: {why}`, and a retry
+        // that turned out to be the run's last turn surfaced that as the run's ending — the bare
+        // parse error, without the sentence the deletion arm gives the same edit. The note names
+        // the file the run was held to, which may be an ancestor's or the store's, not `root`'s own.
         Err(why) => {
             if budget.held
                 && budget
@@ -262,14 +268,14 @@ pub async fn gate(
                     .as_ref()
                     .is_none_or(|held| holds_recipe_at(held, &root, workspace))
             {
-                if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                let sentence = broken_recipe_sentence(budget.held_path.as_deref(), &why);
+                let note = unreadable_recipe_note(&root, budget.held_path.as_deref(), &why);
+                return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                     budget.attempts += 1;
-                    return Decision::Retry {
-                        note: unreadable_recipe_note(&root, &why),
-                        sentence: format!("verification: {why}"),
-                    };
-                }
-                return Decision::Notify(broken_recipe_sentence(budget.held_path.as_deref(), &why));
+                    Decision::Retry { note, sentence }
+                } else {
+                    Decision::Notify(sentence)
+                };
             }
             return Decision::Notify(format!("verification: {why}"));
         }
@@ -305,7 +311,7 @@ pub async fn gate(
                 return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
                     budget.attempts += 1;
                     Decision::Retry {
-                        note: deleted_recipe_note(&root),
+                        note: deleted_recipe_note(&root, budget.held_path.as_deref()),
                         sentence,
                     }
                 } else {
@@ -343,12 +349,28 @@ pub async fn gate(
     // `budget.held` made the new file's digest disagree with the old promise, so the gate read a
     // brand-new recipe as the exam being rewritten and spent a retry telling the model to put back
     // a file it had never touched.
-    let rewritten = written_by_this_run(&loaded.path, wrote, run_started, budget.promise);
+    //
+    // `#2217`: and "the same recipe" is `holds_recipe_at`, not path equality. A recipe read from an
+    // ancestor directory (`workspace/.eclipse/environment.json` covering `workspace/game/`) is the
+    // check this run is being judged by, so a closer recipe written under `root` shadows that check
+    // rather than making a new promise — in `block` it has to cost a retry, or the loop is ended by
+    // writing the exam. The two arms above ask the same question of the same helper.
     let held_here = budget.held
         && budget
             .held_path
             .as_ref()
-            .is_none_or(|held| normalise(held) == normalise(&loaded.path));
+            .is_none_or(|held| holds_recipe_at(held, &root, workspace));
+    // `#2216`: the promise is the *bytes of the held recipe*, and "put it back the way it was" is
+    // advice about that file only. A new recipe at another path holding the same bytes was still
+    // written by this run, so for a file that is not the held one the promise cannot answer
+    // "untouched": the question is asked again without it, of provenance alone, because nothing this
+    // run wrote is executed.
+    let promise_is_this_file = budget
+        .held_path
+        .as_ref()
+        .is_none_or(|held| normalise(held) == normalise(&loaded.path));
+    let rewritten = written_by_this_run(&loaded.path, wrote, run_started, budget.promise)
+        || (!promise_is_this_file && written_by_this_run(&loaded.path, wrote, run_started, None));
     if rewritten && !held_here {
         return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
@@ -826,13 +848,17 @@ fn rewritten_recipe_note(path: &Path) -> String {
 /// `rewritten_recipe_note`'s other spelling: the file is gone, so there is nothing to read the
 /// next time, and a freshly written recipe would be a rewrite by provenance. The way out is the
 /// same — put the check back and fix what it reported.
-fn deleted_recipe_note(_root: &Path) -> String {
+fn deleted_recipe_note(root: &Path, held: Option<&Path>) -> String {
+    // `#2218`: the recipe may have been read from an ancestor directory or from the store, so the
+    // file the model is told to put back is the one this run was held to — `root`'s own file names
+    // a recipe that may never have existed while the real one stays deleted.
+    let recipe = held.map_or_else(|| root.join(verify::RECIPE_FILE), Path::to_path_buf);
     format!(
         "{} was deleted during this run, and it is the recipe this run is already being held to. \
          Writing a new one replaces the check instead of passing it, and the next `gate` reads it \
          as a rewrite and refuses it. Put the file back the way it was and fix what the recipe \
          reported, or leave it alone and say plainly what still fails.",
-        verify::RECIPE_FILE
+        recipe.display()
     )
 }
 
@@ -870,13 +896,16 @@ fn broken_recipe_sentence(held: Option<&Path>, why: &str) -> String {
     )
 }
 
-fn unreadable_recipe_note(root: &Path, why: &str) -> String {
+fn unreadable_recipe_note(root: &Path, held: Option<&Path>, why: &str) -> String {
+    // `#2218`: as in `deleted_recipe_note` — the file to put back is the one the run was held to,
+    // which is `root`'s own only when the walk read it there.
+    let recipe = held.map_or_else(|| root.join(verify::RECIPE_FILE), Path::to_path_buf);
     format!(
         "{} cannot be read any more, and it is the recipe this run is already being held to: {why}. \
          Breaking it replaces the check instead of passing it, which is why nothing was run. Put it \
          back the way it was and fix what the recipe reported, or leave it alone and say plainly \
          what still fails.",
-        root.join(verify::RECIPE_FILE).display()
+        recipe.display()
     )
 }
 
@@ -1359,6 +1388,106 @@ mod tests {
         assert_eq!(spent.attempts, MAX_ATTEMPTS, "and it spends nothing more");
     }
 
+    /// `#2218`: the breakage is the same finding whether it is handed back or stated, so the retry
+    /// carries `broken_recipe_sentence` too — a retry that turns out to be the run's last turn used
+    /// to surface as the bare parse error — and the note names the recipe the run was held to, which
+    /// is an ancestor's here, not `root`'s own file.
+    #[tokio::test]
+    async fn an_unreadable_held_recipe_retry_names_the_recipe_it_was_held_to() {
+        let workspace = scratch("unreadable-retry-names-held");
+        let game = workspace.join("game");
+        std::fs::create_dir_all(workspace.join(".eclipse")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("index.html"), "x").unwrap();
+        let held = workspace.join(verify::RECIPE_FILE);
+        std::fs::write(&held, "{ not a recipe").unwrap();
+        let wrote = vec![game.join("index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: Some(7),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("the held recipe's breakage is work to hand back: {decision:?}");
+        };
+        assert!(
+            sentence.contains("was broken"),
+            "the retry states what the ending states: {sentence}"
+        );
+        assert!(
+            sentence.contains(&held.display().to_string()),
+            "and names the recipe it was held to: {sentence}"
+        );
+        assert!(
+            note.contains(&held.display().to_string()),
+            "the note names the file to put back: {note}"
+        );
+        assert_eq!(budget.attempts, 1, "and it spends the retry");
+    }
+
+    /// `#2218`'s other half: a deleted held ancestor recipe's note names the file to restore instead
+    /// of `root`'s own, which may be a recipe that never existed.
+    #[tokio::test]
+    async fn a_deleted_held_recipe_note_names_the_recipe_it_was_held_to() {
+        let workspace = scratch("deleted-note-names-held");
+        let held = verify::save_local(
+            &workspace,
+            &verify::Recipe {
+                name: "workspace".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let game = workspace.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("index.html"), "x").unwrap();
+        std::fs::remove_file(&held).unwrap();
+        let wrote = vec![game.join("index.html")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: Some(1),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, .. } = decision else {
+            panic!("a deleted held recipe is a retry, not a verdict: {decision:?}");
+        };
+        assert!(
+            note.contains(&held.display().to_string()),
+            "names the file to put back: {note}"
+        );
+        assert_eq!(budget.attempts, 1, "and it spends the retry");
+    }
+
     /// `#2132`: a recipe this run wrote into a *different* project is a new promise, not the exam
     /// rewritten. `budget.held` alone said "rewrite", so the digest of a brand-new file disagreed
     /// with the old promise and `block` spent a retry telling the model to put back a file it had
@@ -1415,6 +1544,141 @@ mod tests {
         assert_eq!(
             budget.attempts, 0,
             "and it does not spend the retry a rewrite costs"
+        );
+    }
+
+    /// `#2216`: the promise is the bytes of the *held* recipe, so it can only answer "untouched"
+    /// about that file. A recipe this run wrote at another path holding identical bytes compared
+    /// equal to the promise and was executed — the one thing the gate exists to refuse.
+    #[tokio::test]
+    async fn an_identical_recipe_at_another_path_is_still_written_by_this_run() {
+        let workspace = scratch("identical-bytes-elsewhere");
+        let marker = workspace.join("ran.txt");
+        let held = verify::save_local(
+            &workspace,
+            &verify::Recipe {
+                name: "declared".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let bytes = std::fs::read(&held).unwrap();
+        let sub = workspace.join("sub");
+        std::fs::create_dir_all(sub.join(".eclipse")).unwrap();
+        let run_started = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // The retry turn copies the same bytes into a subdirectory: the digest says the promise is
+        // whole, the path and the timestamp say this run wrote it.
+        std::fs::write(sub.join("index.html"), "x").unwrap();
+        let written = sub.join(verify::RECIPE_FILE);
+        std::fs::write(&written, &bytes).unwrap();
+        let wrote = vec![sub.join("index.html"), written.clone()];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: digest(&held),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("a recipe this run wrote does not run, whatever it says: {decision:?}");
+        };
+        assert!(
+            note.contains("You rewrote"),
+            "names the file the run wrote: {note}"
+        );
+        assert!(
+            sentence.contains("rewritten by this run"),
+            "the check was replaced rather than the promise kept: {sentence}"
+        );
+        assert!(
+            !marker.exists(),
+            "the gate executed a recipe this run wrote"
+        );
+        assert_eq!(budget.attempts, 1, "and it costs the retry a rewrite costs");
+    }
+
+    /// `#2217`: a recipe written under a project already held to an ancestor's recipe shadows that
+    /// check instead of making a new promise — path equality let the model leave the `block` loop,
+    /// failing ancestor and all, by writing a closer recipe. The two sibling arms ask
+    /// `holds_recipe_at`; this one now asks it too.
+    #[tokio::test]
+    async fn a_recipe_written_under_a_held_ancestor_costs_a_retry_rather_than_ending_the_run() {
+        let workspace = scratch("held-ancestor-shadowed");
+        let held = verify::save_local(
+            &workspace,
+            &verify::Recipe {
+                name: "workspace".into(),
+                build: vec!["true".into()],
+                test: vec!["exit 1".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let game = workspace.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("app.rs"), "fn main() {}").unwrap();
+        let run_started = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(
+            &game,
+            &verify::Recipe {
+                name: "game".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let wrote = vec![game.join("app.rs"), game.join(verify::RECIPE_FILE)];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: digest(&held),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("shadowing a held ancestor is a rewrite, not a new promise: {decision:?}");
+        };
+        assert!(
+            note.contains("was already the recipe this run was being held to"),
+            "says which promise was replaced: {note}"
+        );
+        assert!(sentence.contains("rewritten by this run"), "{sentence}");
+        assert!(
+            !sentence.contains("From the next run in this directory it counts"),
+            "the loop is not escapable by writing a closer recipe: {sentence}"
+        );
+        assert_eq!(
+            budget.attempts, 1,
+            "and it spends the retry a rewrite costs"
         );
     }
 

@@ -41,6 +41,10 @@ pub struct Prepared {
     pub cfg: Config,
     pub state: Shared,
     pub addr: SocketAddr,
+    /// `#2204`: bound in [`prepare`], before the binaries spend the maintenance marker or start a
+    /// Telegram poller, a schedule or the `/loop` sweeper. A second instance now fails here, on the
+    /// port, instead of competing with the first for a few seconds before `serve` gave up.
+    pub listener: tokio::net::TcpListener,
 }
 
 /// The config the dashboard serves: `[web] default_profile` decides which profile when the
@@ -133,8 +137,21 @@ fn probe_window_in_background(agent: Arc<Agent>, cfg: Config) {
     });
 }
 
-/// Load the config, build the agent and the store, and decide the address. Shared by the
-/// dashboard and the gateway so the two can never disagree about what a profile means.
+/// Bind the listener the process will serve on.
+///
+/// `#2204`: this used to happen inside [`serve`], after the binaries had already consumed the
+/// one-shot maintenance announcement, started the Telegram pollers and launched the schedules —
+/// so an instance that lost the port race did all of that and then exited. Bound while `prepare`
+/// still has nothing to lose, the loser stops at the port.
+pub async fn bind_listener(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind {addr}"))
+}
+
+/// Load the config, build the agent and the store, decide the address, and take the port.
+/// Shared by the dashboard and the gateway so the two can never disagree about what a profile
+/// means.
 pub async fn prepare(opts: &Options) -> Result<Prepared> {
     let cfg = dashboard_config(
         opts.config.as_deref(),
@@ -152,6 +169,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         opts.host.as_deref().unwrap_or(&cfg.web.host),
         opts.port.unwrap_or(cfg.web.port),
     )?;
+    // `#2204`: the port is taken first, while nothing has been started and nothing spent. A second
+    // instance then stops here instead of consuming the maintenance marker and launching its own
+    // pollers and schedules only to exit on `cannot bind`.
+    let listener = bind_listener(addr).await?;
 
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
     let mut model_name = cfg.provider.model.clone();
@@ -237,6 +258,7 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         cfg,
         state: Arc::new(state),
         addr,
+        listener,
     })
 }
 
@@ -247,9 +269,9 @@ pub async fn serve(prepared: Prepared, router: axum::Router, banner: &str) -> Re
     // sweeper is started with the server and lives as long as it does, which is what makes
     // `/loop` here a timer rather than a promise the window has to keep open.
     crate::loops_gateway::spawn(prepared.state.clone());
-    let listener = tokio::net::TcpListener::bind(prepared.addr)
-        .await
-        .with_context(|| format!("cannot bind {}", prepared.addr))?;
+    // `#2204`: bound by `prepare`, before the pollers and the marker — not here, where a second
+    // instance had already done both before learning the port was taken.
+    let listener = prepared.listener;
     println!("{} on http://{}", banner, listener.local_addr()?);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
@@ -414,5 +436,21 @@ mod tests {
             started.elapsed()
         );
         hold.abort();
+    }
+
+    /// `#2204`: the port is taken in `prepare`, so a second instance fails there — before the
+    /// one-shot maintenance marker is spent or a poller, a schedule and the `/loop` sweeper are
+    /// started. `serve` used to be the first thing to bind, after all of that.
+    #[tokio::test]
+    async fn the_port_is_taken_before_anything_is_started() {
+        let first = bind_listener(bind_addr("127.0.0.1", 0).unwrap())
+            .await
+            .expect("a free port binds");
+        let addr = first.local_addr().unwrap();
+        let err = bind_listener(addr)
+            .await
+            .expect_err("the second instance cannot take the port the first holds")
+            .to_string();
+        assert!(err.contains("cannot bind"), "{err}");
     }
 }

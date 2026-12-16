@@ -14,7 +14,8 @@
 //!
 //! [`RecordingProvider`] wraps another provider: everything it sends is recorded in order,
 //! along with what came back. Recording is invisible — the run cannot tell the difference
-//! except that it is slightly slower.
+//! except that it is slightly slower. The exception is a request patch (`#2191`): a cassette has
+//! no slot for it, so a patched turn is refused rather than recorded as though it were unpatched.
 //!
 //! # Replay
 //!
@@ -263,6 +264,18 @@ impl ChatProvider for RecordingProvider {
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
     ) -> Result<(Message, Option<TurnUsage>)> {
+        // A cassette has no slot for a patch, and its recorded reply is checked against
+        // `(messages, tools)` alone — so a patched turn recorded here would replay as an *unpatched*
+        // one and answer with a reply only the patch could have produced (`#2191`). `ReplayProvider`
+        // refuses a patch for the same reason; refusing at record time says so before a cassette
+        // exists, instead of at the replay nobody expected to differ.
+        if !patch.is_empty() {
+            return Err(Error::provider(format!(
+                "a cassette recording cannot store a request patch ({} set); record with the hook \
+                 observing only, or replay the patched call without a cassette",
+                patch.describe()
+            )));
+        }
         let reply = self
             .inner
             .chat_stream_patched(messages, tools, on_delta, patch)
@@ -812,5 +825,72 @@ mod tests {
             .unwrap();
         assert_eq!(reply.content.as_deref(), Some("hello"));
         assert!(usage.is_none(), "a recording carries no usage");
+    }
+
+    /// `#2191`: a patched turn was recorded as if it were unpatched, and `same_request` keys only on
+    /// `(messages, tools)` — so replaying that cassette through `chat`/`chat_stream` returned a reply
+    /// only the patch could have produced. Recording refuses a patch now, as playback does, and
+    /// refuses it before asking the provider, so no cassette is written around a call it cannot
+    /// describe.
+    #[tokio::test]
+    async fn a_patched_recording_refuses_the_patch_it_cannot_store() {
+        /// A provider that would happily take a patch — so the refusal is the recorder's, not the
+        /// trait default's.
+        struct AcceptsPatch(std::sync::atomic::AtomicUsize);
+
+        #[async_trait]
+        impl ChatProvider for AcceptsPatch {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(msg("hello"))
+            }
+
+            async fn chat_stream_patched(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                _: DeltaFn<'_>,
+                _: &crate::hooks::RequestPatch,
+            ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok((msg("hello"), None))
+            }
+        }
+
+        let inner = Arc::new(AcceptsPatch(std::sync::atomic::AtomicUsize::new(0)));
+        let recorder = RecordingProvider::new(inner.clone());
+        let sink = |_: crate::stream::Delta| {};
+        let patch = crate::hooks::RequestPatch {
+            temperature: Some(0.2),
+            ..Default::default()
+        };
+        let err = recorder
+            .chat_stream_patched(&[Message::user("hi")], &[], &sink, &patch)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("cannot store a request patch"), "{text}");
+        assert!(
+            text.contains("temperature"),
+            "it names what was set: {text}"
+        );
+        assert_eq!(
+            inner.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the provider was never asked"
+        );
+
+        // An empty patch *is* an unpatched run, and that one records like any other turn.
+        let (reply, usage) = recorder
+            .chat_stream_patched(
+                &[Message::user("hi")],
+                &[],
+                &sink,
+                &crate::hooks::RequestPatch::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hello"));
+        assert!(usage.is_none());
+        assert_eq!(recorder.effects().len(), 1);
     }
 }

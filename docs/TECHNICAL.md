@@ -77,7 +77,7 @@ never learns exists.
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
-| `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered or the turn count — fails the run with the effect named. |
+| `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered or the turn count — fails the run with the effect named. A recording also refuses a request patch (`#2191`): a cassette has no slot for one, so a patched turn would replay as an unpatched request and answer with a reply only the patch produced. |
 | `mcp` | MCP: model tools from a server that speaks JSON-RPC, over a pipe or over Streamable HTTP. Three messages do the work — `initialize`, `tools/list`, `tools/call` — and the rest of the protocol (resources, prompts, sampling, roots) is deliberately absent. |
 | `mcp_oauth` | `#803`: OAuth for `[[mcp]]` HTTP entries — discovery, dynamic registration, the PKCE loopback flow `eclipse mcp auth <name>` runs, the `0600` token file it writes, and the refresh the request path performs on a `401`. |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
@@ -188,7 +188,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
-| `repl` | Line reader: `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
+| `repl` | Line reader: `rustyline` history (the most recent `[cli] history_size` entries, default `1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | The ANSI painter over `eclipse_core::md` (only used when stdout is a colour TTY): an SGR code per span kind, and the `┌`/`│`/`└` frame a fenced block is drawn in. It decides nothing about what a line *is* — that is `md`'s job, so the interface and the dashboard cannot disagree with it. |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
@@ -244,7 +244,8 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   `list`, `skill_view` — caps it on a line boundary at the same size before the registry ever sees
   it, so a long answer is cut where it is made rather than after it was all allocated (`#2014`).
   `skill_view` caps both halves of its answer this way: the body it renders and the linked file a
-  `path` names (`#2127`).
+  `path` names (`#2127`). The plan's header, demoted ids and revision line are measured against that
+  same cap as the steps, so the summary survives any list (`#2176`).
 - **A turn's calls are gated, not raced.** At most `tools.concurrency` of them (default
   `1`, `0` read as `1`) run at once through a `tokio::Semaphore`, but the results are
   committed strictly in the order the model emitted the calls — completion order would
@@ -257,6 +258,12 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   `shell` child is killed on drop) and *nothing* from that turn is persisted, so the next
   run answers every dangling call instead of replaying half an answer. At concurrency `1`
   this means a call that completed just before the cancel is not stored either.
+- **A turn's results are committed together or not at all (`#2165`).** The hook verdicts and the
+  malformed-call guard are read for the whole batch before the first `tool` row is written, so a
+  `Stop` cannot leave half a turn in the transcript: the calls that already ran keep the writes they
+  made in the run's ledger, and none of their results is stored beside them. The approval rows are
+  the one thing that pass still writes, because a call nobody answered is the intent a later turn
+  has to pick up (`#547`).
 - Exceeding the run's budget (minimum 1; `agent.max_iterations` unless the run overrides it)
   raises `Error::MaxIterations(budget)`, carrying the number that actually applied.
   Messages are persisted as they happen, so a failed run leaves the transcript up to that
@@ -372,6 +379,12 @@ The three notes are the same mechanism as the streak's (a `Message::user` append
 result of the turn, `#1685`) and only one is written per turn — the cycle's, then the streak's, then
 the poll's — because a transcript carrying three sentences about one lap is noise, and the cycle is
 the sharpest description of what the model just did.
+
+**Every stop names a warning the model was actually sent (`#2168`).** The sentence is stored — and
+marked told — at the end of the turn that earned it, and only the note that won the one-note rule is
+marked: a note that rule dropped is said again on the next call, and a turn that ends on an approval
+neither stores the note nor stops. A stop may therefore not claim a warning the model never read,
+which is what a flag set before the sentence existed used to do.
 
 A script's licence is the third of these guarantees rather than a setting
 (`tools_compose.rs`, `#1639`). A call from inside `execute_code` reaches the registry through
@@ -938,7 +951,7 @@ callers can ask questions: the retry loop wants `is_retryable()`, and the operat
 | `Unauthorized(HttpFailure)` | 401 / 403 | no |
 | `InvalidRequest(HttpFailure)` | 400 / 404 / 405 / 422 | no |
 | `Http(HttpFailure)` | any other non-2xx | 408, 429, 5xx only |
-| `Truncated { message, streamed_chars }` | the reply broke off before the model finished | once, and only if nothing was shown |
+| `Truncated { message, streamed_chars }` | the reply broke off before the model finished | once, and only if nothing was shown and `retry_after_send` |
 | `Response { message, body }` | a 2xx we cannot read | no |
 
 `HttpFailure` keeps `status`, the server's `body` (clipped to 600 characters),
@@ -969,10 +982,12 @@ status check:
   immediately rather than stalling the agent.
 - A final failure says how many attempts were spent (`4 attempts, with backoff`), so "it
   failed" never hides "it retried four times".
-- A stream that breaks **after** it started is retried exactly **once**, and only when
-  nothing has been handed to the reader: `stream_with` counts the deltas it forwarded, and
-  a retry with text already on screen would print the beginning of the answer twice. One
-  retry rather than `max_retries`, because each attempt is a whole model call. A connection
+- A stream that breaks **after** it started is retried exactly **once**, and only when nothing
+  has been handed to the reader and `provider.retry_after_send = true` (`#2187`):
+  `stream_with` counts the deltas it forwarded, and a retry with text already on screen would print
+  the beginning of the answer twice. One retry rather than `max_retries`, because each attempt is a
+  whole model call — and the request had already gone out, so repeating it is the same billed
+  decision as a dropped request, which is why the key is the one that answers both. A connection
   that drops after the headers is the same failure — a reply that did not finish
   (`Truncated`), whether it broke before or after the first byte arrived.
 
@@ -1781,7 +1796,7 @@ moves the anchors the model's next `patch` depends on.
 
 **The child gets a recipe command's environment.** `childenv::scrub` plus the recipe's declared
 `env` names, the same two calls `verify::execute` makes, so a formatter needs `PATH` and a toolchain
-in `CARGO_HOME` needs the project to have said so. `doctor` probes the six binaries once and prints
+in `CARGO_HOME` needs the project to have said so. `doctor` probes the nine binaries once and prints
 `formatters: rustfmt 1.8.0, prettier absent`, so a project that gets no formatting says why.
 
 
@@ -1932,11 +1947,19 @@ the run's store, which the runtime drains.
 recorded for it and — while a note about it is undelivered — **the baseline that note was diffed
 against**. A check with no note pending diffs against the recorded verdict, which is the previous
 edit's post-write text (nothing else wrote the file: the edit lock held it), so the common case costs
-no extra round trip and can be inline. A check whose predecessor's note is still queued inherits that
-predecessor's baseline instead, and **replaces** the note: this is what keeps an error the first edit
-introduced in the report after the second edit, reported once. A file whose first edit this is has no
-recorded verdict, so the pre-write text is synced to establish one — in the deferred half, where
-nothing waits. A file that did not exist has an empty baseline, correctly.
+no extra round trip and can be inline. A digest of the baseline text is stored with the verdict and
+checked before it is used (`#2219`), so a file changed or deleted outside this run establishes a
+fresh baseline from the text on disk instead of being diffed against a verdict about other bytes.
+A check whose predecessor's note is still queued inherits that predecessor's baseline instead, and
+**replaces** the note: this is what keeps an error the first edit introduced in the report after the
+second edit, reported once. A file whose first edit this is has no recorded verdict, so the pre-write
+text is synced to establish one — in the deferred half, where nothing waits. A file that did not exist
+has an empty baseline, correctly.
+
+**The block is bounded as a block (`#2220`).** The compact note budgets its header, its fence tags and
+its `…and N more` line against `MAX_BLOCK_CHARS` as well as its findings: charged only to the finding
+lines, the wrapper put the block over the ceiling by exactly the bytes it spent, which is a block a
+reader counts as too long while the code says it fits.
 
 **Delivery.** The runtime appends any drained note to the next tool result
 (`ToolRegistry::lsp_attach`) and, in the run-end branch, announces what is left as the turn's closing
@@ -2286,15 +2309,16 @@ never fill the queue they were given.
 
 ## Context management
 
-**On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;
-otherwise the rail is `[context] compact_at` (0.85) times the window the endpoint advertised, or
-`[context] window_tokens` when the endpoint states none. Only two things turn compaction off:
-`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess. The 15% the
-default leaves is not a nicety: `used` is the server's own count while the budget is
-`ceil(chars / 4)`, and tool output tokenizes nearer 3.3 characters per token, so a rail pinned at
-the window has no headroom to absorb that error. The loop still honours such a rail, but no surface
-draws it as a tripwire — the read-out names it at 100% of the window, and `doctor` warns when a
-stated window leaves the rail less than a tenth free.
+**On by default, at 70% of the window.** `provider.context_budget_tokens` wins when it is set;
+otherwise the rail is `[context] compact_at` (**0.70**) times the model's window — `[context]
+window_tokens` when a person stated one, else what the endpoint advertised. Only two things turn
+compaction off: `compact_at = 0`, or a window nobody stated — a request is never shortened on a
+guess. The 30% the default leaves absorbs the estimator's error: `used` is the server's own count
+while the budget is `ceil(chars / 4)`, and tool output tokenizes nearer 3.0–3.1 characters per token,
+so a live session put a 0.85 rail at 103% of a real 327,680-token window — which is why the default
+is 0.70 (`#2164`). A rail pinned at the window is still honoured, but no surface draws it as a
+tripwire — the read-out names it at 100% of the window, and `doctor` warns when a stated window
+leaves the rail less than a tenth free.
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
@@ -2389,7 +2413,11 @@ stated window leaves the rail less than a tenth free.
   over `context_budget()` the overrun is charged to the history and the plan is remade
   (`Agent::retrim_for_overflow`): the note and the documents are paid for out of older turns rather
   than out of the model's window, and the note is recompiled for the wider drop so its
-  `compiled N older turns` line stays true. A first plan that dropped nothing is no exception —
+  `compiled N older turns` line stays true. The rebuilt request is measured again and the plan is
+  remade while it is still over, bounded so a note that keeps growing cannot be made to fit by
+  dropping more turns (`#2167`), and a hook-supplied `history` is not re-planned at all because
+  `apply_patch` puts it back a line later, which would discard the re-trim in the same breath.
+  A first plan that dropped nothing is no exception —
   it is the case a late addition breaks (`#2061`) — and the second plan is taken only when it
   drops more than the first, which is what says there is nothing left to give. The newest turn
   and the first one are still never cut — that rule stays in `plan`, which is why the answer is a
@@ -4330,7 +4358,9 @@ a value flag ending the cluster: the rest of the token after it is its attached 
 `#2058`). A flag is read with the shell's quotes and backslashes off, because `nice \-n 5 rm …` and
 `env '-S' 'rm -rf build'` are the same words to it (`#2057`). So the flags walk and the operand walk
 repeat until neither moves. Each miss was a destructive command behind a wrapper that read as
-harmless.
+harmless. A flag whose argument is optional and attached only — `xargs -e`/`--eof`/`--replace`,
+`env --block-signal`/`--default-signal`/`--ignore-signal` — is a boolean to the walk (`#2173`,
+`#2174`): it takes no separate word, so the word after it is the program rather than its value.
 
 Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
 `of=/dev/sda`, `chmod -R 777 /`, `-delete`/`--delete` wherever it appears (`find . -delete` and
@@ -4409,7 +4439,9 @@ directory over 50,000 files is declined, and a file over `max_file_size_mb` is e
 pathspec *before* `git add` reads it — unstaging it afterwards would leave its blob in the object
 store, which is the disk the cap exists to save. The per-project cap runs after every snapshot (one
 `log`), and the store-wide sweep — retention, size cap, `gc` — is throttled by
-`min_interval_hours`.
+`min_interval_hours`. A rollback's own `before rollback` snapshot defers that prune and sweep until
+its `git checkout` is done (`#2225`), so the snapshot being restored cannot be the one the prune
+drops.
 
 **Why the agent-write ledger exists.** A safe restore has to tell "the agent's content" from "what
 the person typed afterwards", and no file can answer that on its own. After a landed call,
@@ -4672,13 +4704,14 @@ line owns it) and folds it into a `Status`.
 `short_tokens`, `bar`, `bar_marked` and a `Reading { used, denominator, marker }` with
 `pieces(width)` / `text(width)` produce `ctx 12.3K/328K ██░░░░░░│░░ 4%`. `Reading::new` is the only
 place that decides what the denominator is, so the three surfaces cannot drift: `Agent::
-context_reading(used)` builds one from `context_window()` (the model's advertised window, else
-`[context] window_tokens`) and `context_budget()` (the *tripwire*, which is a mark inside the bar
-and never its end). The dashboard used to divide by the rail — the only number its `stats` event
-carried — so it drew `30.0K/279K` beside a terminal drawing `30.0K/328K`, and the rail's own share
-of the window was drawn nowhere. `Reading::pieces` exists for the two surfaces that colour: they
-take the numbers, the bar and the percentage and style them, and no surface computes a percentage
-of its own. No denominator is `ctx 12.3K tokens · no budget` in words, never a guess.
+context_reading(used)` builds one from `context_window()` — `[context] window_tokens` when a person
+stated one, else the model's advertised window (`#2171`) — and `context_budget()` (the *tripwire*,
+which is a mark inside the bar and never its end). The dashboard used to divide by the rail — the
+only number its `stats` event carried — so it drew `30.0K/279K` beside a terminal drawing
+`30.0K/328K`, and the rail's own share of the window was drawn nowhere. `Reading::pieces` exists for
+the two surfaces that colour: they take the numbers, the bar and the percentage and style them, and
+no surface computes a percentage of its own. No denominator is `ctx 12.3K tokens · no budget` in
+words, never a guess.
 
 **`Status::effort` is the dial's answer, copied once per turn** (#264). `Dial::in_force_report(default)`
 gives an `InForce { label, in_force, session, by_default, resolved }` — the `default` argument is
@@ -5097,7 +5130,10 @@ mitigated and not tested.
   hook like every other result.
 - A non-2xx is an error naming `[search] url` and the URL; a 403 adds the sentence about
   `format=json` and `search.formats`. A zero-result answer says `no results for "…"` and names the
-  instance, because an empty list is a fact about the query, not about the instance.
+  instance, because an empty list is a fact about the query, not about the instance. The URL those
+  sentences name is redacted by the same `config::redact_url` rule `[browser]` follows (`#2177`):
+  `[search] url` may carry basic-auth userinfo or a secret-named query parameter, and the tool
+  description quotes the address too.
 - `probe(base, timeout)` is the same request `setup` and `eclipse doctor` make, so the three
   cannot disagree about what "the instance answers" means. `doctor --offline` skips it.
 - **No `web_extract`.** `fetch` already turns a page into text, has a policy and a timeout, and a
@@ -5596,7 +5632,10 @@ answered, because a chat id the allowlist lacks cannot be discovered from outsid
 **Buttons (`#1095`, `#1143`).** `getUpdates` subscribes to `message` and `callback_query`. A
 press is acknowledged with `answerCallbackQuery` before the press does any work — Telegram spins
 the client until it arrives, and its window is seconds while `press` can spend more than that on
-the network; the card carries the outcome afterwards. A press is never treated as a prompt.
+the network; the card carries the outcome afterwards. A press is never treated as a prompt. A
+provider press is acknowledged before `models_on` is asked, and a `✖ Close` sends its `deleteMessage`
+only once the answer has gone out (`#2198`), so neither network call sits on the way to the
+acknowledgement that stops the spinner.
 `answerCallbackQuery`, `editMessageText` and `deleteMessage` go through the same retry policy
 `sendMessage` has (`attempt`/`call_with_retry`: three tries, `retry_after` honoured), because a
 429 used to be a plain failure for all three. `SendMessagePayload` carries `message_thread_id`, so a forum topic
@@ -6050,7 +6089,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/context` | login + CSRF | `{"name": "user", "text": "…"}` writes that one file and answers with the row it now stands as, plus `applies`. The name is looked up in `context_files::editable`, so a path, a traversal or a typo is a **400** before the disk is touched; `MEMORY.md` goes through `memory::Memory` (lock, budget, rename), the two prose files through `memory::write_file_atomically` (#268) |
 | `GET /api/settings` | login | `{settings: [row], profile, path, section_order}` — `path` is the `~`-shortened write target and `section_order` is the catalogue's section order; one row per key: `key`, `section`, `value` (`null` for a secret or an unset optional key, never `"(not set)"`), `default`, `is_default`, `optional`, `set`, `secret`, `applies`, `kind` (`str`/`integer`/`float`/`bool`/`list`/`datetime`), `about`, `about_group` (from `config::section_about`), `choices` and `words` (non-numeric spellings accepted by a numeric key, such as `unlimited` for `agent.max_iterations`) (#267) |
 | `POST /api/settings` | login + CSRF | `{"key": "agent.max_iterations", "value": "40"}` writes that one key and answers with the row the file now holds; `{"value": null}` comments the line out so the key falls back to its default (the browser's `config unset`), and a body with no `value` at all is **400** — `Option<Option<String>>` again, so a forgotten field cannot read as a reset. An unknown key or a value of the wrong shape is **400** in the writer's own sentence; nothing is answered until the file has been re-read, and a `NextRun` key triggers a live runtime reload (#267) |
-| `GET /api/routes` | login | `{profile, path, configured, routes, roles, wire_profiles}` — every declared route (`default` plus `[[provider.route]]`), its `api_key_status` (`env`/`.env`/`literal`/`unset`), `api_key_literal`, `in_chain`, `roles`, `defined_in` (`base`/`overlay`/`both`), redacted `base_url` userinfo, configured + effective role assignments, and built-in plus plugin wire profiles; never returns a literal API key |
+| `GET /api/routes` | login | `{profile, path, configured, routes, roles, wire_profiles}` — every declared route (`default` plus `[[provider.route]]`), its `api_key_status` (`env`/`.env`/`literal`/`unset`), `api_key_literal`, `in_chain`, `roles`, `defined_in` (`base`/`overlay`/`both`), redacted `base_url` userinfo, configured + effective role assignments, and built-in plus plugin wire profiles; never returns a literal API key, though `api_key_literal` says *whether* one is written — and when a profile overlay writes `[provider] api_key` (a literal, a `${VAR}` or `""`), `default`'s answer is the overlay's, not the base's (`#2201`) |
 | `POST /api/routes` | login + CSRF | Creates one `[[provider.route]]` block (`add_to_fallback` writes `fallback = ["default", "<name>"]` when `fallback` is unset and `[provider]` declares a connection), proves via `Config::load_with_text` + `validate_routes`, writes `0600`, rebuilds the live runtime, and answers **201** `{route, roles, applies, reload_error}` (**400** naming the field on bad input, **409** on duplicate name) |
 | `PUT /api/routes/:name` | login + CSRF | Edits a route in place (`default` edits `[provider]`, including its `name` label); refuses a rename (**400**), preserves untouched keys (`extra_body`, `stop`, `tool_choice`, `top_p`, `seed`, `parallel_tool_calls`, retry keys), applies secret semantics on `api_key` (absent/`null` keeps, `""` clears, value replaces), proves, writes `0600`, and rebuilds the live runtime |
 | `DELETE /api/routes/:name` | login + CSRF | Refuses `default` (**400**), refuses a base-only route under a profile overlay (**409**), and refuses a route named by any role key (**409** with `referenced_by`) unless `?detach=true`, which detaches and removes in one proved edit (`route_detach_and_remove`), writes `0600`, and rebuilds the live runtime |
@@ -6084,12 +6123,16 @@ lines whose rendered values changed. Every edit is proved in memory with `Config
 plus `Config::validate_routes` before `save_config_text` writes mode `0600`.
 
 **Live runtime reload (`RwLock<Runtime>`).** `AppState` holds its live `Runtime` (`agent`, `bots`,
-`model`, `error`, `approval_timeout`) inside a single `std::sync::RwLock`. Accessors (`agent()`,
-`bots()`, `model()`, `config_error()`) clone the `Arc` or `String` out and drop the read guard
-immediately — never across an `.await`. After `apply_setting` writes a key whose `Applies` is
-`NextRun` or after any `/api/routes*` write succeeds, `reload_runtime` runs on the blocking pool
+`model`, `error`, `approval_timeout`, `checkpoints`) inside a single `std::sync::RwLock`. Accessors
+(`agent()`, `bots()`, `model()`, `config_error()`, `checkpoints()`) clone the `Arc` or `String` out
+and drop the read guard immediately — never across an `.await`. The checkpoint store is part of that
+list rather than a startup snapshot (`#2202`): it is read off the live agent's registry, so a
+dashboard that started before `[checkpoints]` was on — or before the agent could build at all —
+draws `write_file` diffs as soon as a later reload gives it a store, with no restart. After
+`apply_setting` writes a key whose `Applies` is `NextRun` or after any `/api/routes*` write succeeds,
+`reload_runtime` runs on the blocking pool
 to rebuild `Agent::from_config_reporting` and `Bots::build` (without re-running startup's
-`probe_advertised_window`, which runs on a task of its own so that `serve` binds the listener
+`probe_advertised_window`, which runs on a task of its own so that `prepare` binds the listener
 whatever the provider is doing — `#2152`) and swaps the `Runtime` atomically. A failed rebuild
 keeps the previous runtime in place so the dashboard stays up and reports the reason in
 `reload_error`; an in-flight
@@ -6097,6 +6140,11 @@ turn keeps the `Arc<Agent>` it began with, and the next message gets the new one
 `[gateway]` keys (`Applies::RestartProcess`) skip reload and still require restarting the process.
 The MCP pane's four writes take the same path (`#1961`), so a `[[mcp]]` edit is live for the next
 message rather than for the next process.
+
+**The listener is taken before anything a losing process would spend (`#2204`).** `prepare` binds the
+port itself — the bind moved out of `serve` — before the one-shot maintenance announcement is
+consumed, before the Telegram pollers start and before any background schedule is launched, so a
+second instance exits at the bind instead of doing all of that and then finding the port taken.
 
 **Everything that parses the config or reads a file is off the async worker (`#775`).** One request
 slot held across a TOML parse is a stall for every other request on the runtime, `/healthz` included,
@@ -6118,6 +6166,10 @@ empty list must stay on screen — `open_menu` refused empty lists, which is why
 become a row rather than no menu). `menu_dismissed` is the one piece of state Esc owns: `refilter`
 returns early while it is set, and only `open_menu` clears it, which is reached from `Tab` alone.
 `take()` and `kill_line()` clear it too, because the line it was about is gone.
+
+**A card owns the keyboard too (`#2213`).** An approval or question card clears the command menu when
+it arrives: a menu left under it would come back stale the moment the card is answered, filtered for
+the word the card arrived over rather than for what the line holds by then.
 
 **`/cron` in the composer (#230).** One renderer, two surfaces. `cron_cli::table(root, style)` and
 `log_text(root, name, limit, style)` return text; `cron list` and `cron logs` print it, and
@@ -6337,9 +6389,12 @@ the dashboard used to print in full are folds now, and neither touches what is s
   is `×N` on one row, and the count is decided in `repeated_calls` before the row is printed —
   collapsing only while the leader is still on screen (`i >= app.printed`), because a terminal
   cannot rewrite a row it has already printed and skipping the second copy there would drop a call
-  nobody would see. `#1611`: when the call draws no rows — it is still running, or the store could
-  not say what it replaced — `phrase.preview` is drawn in its place as a dim `│`-gutter run, so the
-  terminal shows the file while the write is happening and the diff once it has happened; `App`
+  nobody would see. `#2212`: a repeat is the same call and the same face — the two outcomes, the
+  verdict and the diff rows — so a declined call and a failure never share a row, which is what a
+  key of `(name, args, state)` let them do. `#1611`: when the call draws no rows — it is still
+  running, or the store could not say what it replaced — `phrase.preview` is drawn in its place as a
+  dim `│`-gutter run, so the terminal shows the file while the write is happening and the diff once
+  it has happened; `App`
   takes the store with `set_checkpoints` (and `blocks_from` takes it too, so a resume draws the rows
   the live run did).
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a

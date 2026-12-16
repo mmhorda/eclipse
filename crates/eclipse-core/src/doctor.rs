@@ -583,11 +583,12 @@ fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 
 /// A compaction rail with no headroom (`#1304`).
 ///
-/// `provider.context_budget_tokens` is honoured by the loop whatever it says, but the 15% the
+/// `provider.context_budget_tokens` is honoured by the loop whatever it says, but the headroom the
 /// default `compact_at` leaves is what absorbs the estimator's error: the budget is
-/// `ceil(chars / 4)` while a prompt full of tool output tokenizes nearer 3.3 characters per token.
-/// A rail at the window has nothing to absorb it with, and no surface could say so before this
-/// check — the bar simply had no tripwire on it.
+/// `ceil(chars / 4)` while a prompt full of tool output tokenizes nearer 3.0–3.1 characters per
+/// token, which is why the shipped rail is 0.70 of the window rather than the 0.85 a 3.3
+/// characters-per-token calibration allowed (`#2164`). A rail at the window has nothing to absorb
+/// it with, and no surface could say so before this check — the bar simply had no tripwire on it.
 ///
 /// Only a **stated** window can be compared: `check` does no network call, so an install that lets
 /// the endpoint advertise the window is judged by the runtime's read-out instead (`eclipse context
@@ -633,7 +634,7 @@ fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
             .fix(format!(
                 "lower `provider.context_budget_tokens` to about {}, or drop it and let \
                  `context.compact_at` take a share of the window",
-                (window as f64 * 0.85) as usize
+                (window as f64 * crate::config::ContextPolicyConfig::default().compact_at) as usize
             )),
         );
     }
@@ -2713,9 +2714,18 @@ mod tests {
         let said = &found[0].detail;
         assert!(said.contains("327680"), "{said}");
         assert!(said.contains("100%"), "{said}");
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("229376"),
+            "`#2164`: the fix suggests the shipped 0.70 share, not the old 85%: {:?}",
+            found[0].fix
+        );
 
-        // The default shape: 85% of the window, quiet.
-        cfg.provider.context_budget_tokens = 278_528;
+        // The default shape: 70% of the window, quiet.
+        cfg.provider.context_budget_tokens = 229_376;
         let mut found = Vec::new();
         check_context_rail(&cfg, &mut found);
         assert!(found.is_empty(), "{found:?}");

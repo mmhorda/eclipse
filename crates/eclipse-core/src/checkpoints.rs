@@ -361,6 +361,23 @@ impl Checkpoints {
     }
 
     fn take(&self, dir: &Path, reason: &str, taken_at: i64) -> Result<(), String> {
+        self.take_with(dir, reason, taken_at, true)
+    }
+
+    /// [`Self::take`], with the per-project prune and the store sweep it ends in made optional.
+    ///
+    /// `#2225`: `restore_with` snapshots the tree it is about to overwrite, and that snapshot must
+    /// not prune. `max_snapshots` can drop the very commit the rollback is about to check out from
+    /// `refs/eclipse/<hash>`, and `maybe_sweep`'s `gc --prune=now` then deletes it before
+    /// `git checkout` names it. The caller runs [`Self::sweep_after_write`] once the checkout is
+    /// done instead.
+    fn take_with(
+        &self,
+        dir: &Path,
+        reason: &str,
+        taken_at: i64,
+        sweep: bool,
+    ) -> Result<(), String> {
         let store = self.store();
         self.init()?;
         if count_files(dir) > MAX_FILES {
@@ -482,14 +499,23 @@ impl Checkpoints {
         self.record_project(dir, &hash);
         // Released before the sweep: `prune` takes the same lock, and a lock never nests.
         drop(lock);
-        // The per-project cap is cheap (one log call) and is what keeps a long session's store
-        // linear; the store-wide sweep costs a `du` and a possible `gc`, so it is throttled.
-        // A per-project cap that cannot be enforced is a warning, not the edit's failure.
+        if sweep {
+            self.sweep_after_write(dir);
+        }
+        Ok(())
+    }
+
+    /// The per-project cap and the throttled store sweep, after a snapshot or a restore has
+    /// finished writing.
+    ///
+    /// The per-project cap is cheap (one log call) and is what keeps a long session's store
+    /// linear; the store-wide sweep costs a `du` and a possible `gc`, so it is throttled. A
+    /// per-project cap that cannot be enforced is a warning, not the edit's failure.
+    fn sweep_after_write(&self, dir: &Path) {
         if let Err(why) = self.prune_project(dir) {
             tracing::warn!(why, "checkpoint store prune failed");
         }
         self.maybe_sweep();
-        Ok(())
     }
 
     /// The files the size cap leaves out, decided before `git add` reads them.
@@ -990,7 +1016,10 @@ impl Checkpoints {
         // means the newest snapshot already holds the tree as it stands, which is the same thing the
         // snapshot taken here would have recorded. Every other failure still stops the restore
         // before a byte is rewritten, because a rollback that cannot be undone is not one to start.
-        match self.take(&dir, "before rollback", now_secs()) {
+        // `#2225`: the snapshot taken here must not prune. `max_snapshots` may drop `commit` —
+        // the one the checkout below names — from `refs/eclipse/<hash>`, and the sweep that follows
+        // would `gc --prune=now` it. Both run after the checkout instead.
+        match self.take_with(&dir, "before rollback", now_secs(), false) {
             Ok(()) => {}
             Err(why) if why == UNCHANGED => {}
             Err(why) => {
@@ -1056,6 +1085,11 @@ impl Checkpoints {
             }
             self.save_ledger(&dir, &updated)?;
         }
+        // `#2225`: the snapshot taken before the rollback deferred its prune and sweep, so neither
+        // could drop and `gc` the commit the checkout above names. They run here, outside the lock
+        // `prune_project` takes.
+        drop(_lock);
+        self.sweep_after_write(&dir);
         if let Some(why) = failure {
             return Err(why);
         }
@@ -2043,11 +2077,19 @@ fn count_files(root: &Path) -> usize {
 /// Whether a directory entry name is excluded. A file pattern (`*.log`) is spelled without a
 /// trailing slash in [`EXCLUDES`], and git applies those to directories too, so the name is
 /// matched against every pattern without the slash.
+///
+/// Three shapes: a leading wildcard (`*.log`), a trailing one (`agent-browser-chrome-*`, `.env.*`)
+/// and an exact name. The trailing-wildcard form used to be compared as an exact name, so a
+/// browser-profile directory was walked into `MAX_FILES` and an existing `.env.production` was
+/// read as `Before::Absent` — an overwrite rendered as all additions (`#2224`).
 fn excluded(name: &str) -> bool {
     EXCLUDES.iter().any(|pattern| {
         let pattern = pattern.trim_end_matches('/');
-        match pattern.strip_prefix("*.") {
-            Some(ext) => name.ends_with(&format!(".{ext}")),
+        if let Some(ext) = pattern.strip_prefix("*.") {
+            return name.ends_with(&format!(".{ext}"));
+        }
+        match pattern.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
             None => name == pattern,
         }
     })
@@ -3637,5 +3679,57 @@ mod tests {
             Removal::Done,
             "gone already is what the caller asked for"
         );
+    }
+
+    /// `#2224`: `EXCLUDES` is what `before_write` and `count_files` honour, and two of its entries
+    /// are prefix patterns (`.env.*`, `agent-browser-chrome-*/`). Compared as exact names they
+    /// excluded nothing: an existing `.env.production` was read as `Before::Absent` — an overwrite
+    /// drawn as all additions — and a browser profile was walked into `MAX_FILES`.
+    #[test]
+    fn the_prefix_patterns_in_excludes_are_matched() {
+        assert!(excluded(".env.production"));
+        assert!(excluded(".env.local"));
+        assert!(excluded(".env"));
+        assert!(excluded("agent-browser-chrome-131.0"));
+        assert!(excluded("chrome_cdp_profile"));
+        // The entries that are not prefix patterns still behave.
+        assert!(excluded("build.log"));
+        assert!(excluded(".DS_Store"));
+        assert!(!excluded(".environment"));
+        assert!(!excluded("browser-chrome-131.0"));
+    }
+
+    /// `#2225`: the snapshot a rollback takes of the tree it is about to overwrite used to prune.
+    /// With `max_snapshots = 1` that dropped the commit being checked out from the ref, and the
+    /// sweep behind it `gc --prune=now`'d the object, so `git checkout` failed on a rollback whose
+    /// whole point was a snapshot that was still on disk.
+    #[test]
+    fn a_rollback_checks_out_the_snapshot_the_prune_would_have_dropped() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("restore-prune-target");
+        let cfg = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 1,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 7,
+            // The sweep is due immediately: the throttle is what would otherwise hide the bug.
+            min_interval_hours: 0,
+        };
+        let cp = Checkpoints::new(&cfg, work.0.join(".store"), work.0.clone());
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        cp.take(&work.0, "first", now_secs()).expect("first");
+        fs::write(&file, "two\n").unwrap();
+
+        // `1` is the only snapshot, so the rollback's own `before rollback` snapshot is the one a
+        // prune keeps, and the target is the one it drops.
+        let report = cp
+            .restore(&work.0, "1", None, false)
+            .expect("a rollback to the snapshot the prune must not drop");
+        assert_eq!(report.restored, vec!["a.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
     }
 }

@@ -536,6 +536,13 @@ pub fn set_in_text(
         // not be written at all — `config set … ""` and a migration adding `aux = ""` both fail on
         // their own correct output.
         Some(after) if is_empty_string(value) && after.value.is_none() => Ok(edited),
+        // `#2186`: a secret is never printed (`Setting::secret`), and a refused write is no
+        // exception. A `${VAR}` value reads back resolved, so this arm is reachable for exactly the
+        // keys whose text is a credential — the message names the key and says nothing else.
+        Some(_) if setting.secret => Err(format!(
+            "the file would read `{}` back as a different value; nothing was saved",
+            setting.path()
+        )),
         Some(after) => Err(format!(
             "the file would read `{}` back as {}, not {}; nothing was saved",
             setting.path(),
@@ -1515,6 +1522,27 @@ mod tests {
             .setting("provider.model")
             .expect("model is a setting");
         assert!(!plain.secret);
+    }
+
+    /// `#2186`: a secret is never printed, and a write refused on readback is no exception. A
+    /// `${VAR}` value reads back resolved, so the mismatch path is exactly where a credential sits
+    /// — the message names the key, says nothing was saved, and carries no value.
+    #[test]
+    fn a_secret_refused_on_readback_is_not_printed() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\n";
+        let err = set_in_text(
+            text,
+            "provider.api_key",
+            &toml::Value::String("${PATH}s3cret".into()),
+        )
+        .expect_err("a value that reads back expanded is not the one that was typed");
+        assert!(err.contains("provider.api_key"), "{err}");
+        assert!(err.contains("a different value"), "{err}");
+        assert!(err.contains("nothing was saved"), "{err}");
+        assert!(
+            !err.contains("s3cret") && !err.contains("${"),
+            "the secret is not printed: {err}"
+        );
     }
 
     /// Found by running `config keys` on a real install: `window_tokens` was `«redacted»`

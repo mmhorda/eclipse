@@ -1352,9 +1352,14 @@ impl SessionStore {
         }
     }
 
-    pub fn exists(&self, id: &str) -> bool {
+    /// Whether a session row exists, with a store failure surfaced as one.
+    ///
+    /// [`exists`](Self::exists) answers a yes/no a caller may only be printing; a caller about to
+    /// write needs the difference between "no row" and "the database would not open", or a lock
+    /// timeout is reported to the user as `no such session` (`#2192`).
+    fn try_exists(&self, id: &str) -> Result<bool> {
         if validate_id(id).is_err() {
-            return false;
+            return Ok(false);
         }
         self.with_db(|db| {
             let found: Option<i64> = db
@@ -1365,7 +1370,10 @@ impl SessionStore {
                 .optional()?;
             Ok(found.is_some())
         })
-        .unwrap_or(false)
+    }
+
+    pub fn exists(&self, id: &str) -> bool {
+        self.try_exists(id).unwrap_or(false)
     }
 
     /// Record the calls of one assistant message as waiting for an answer.
@@ -2193,7 +2201,7 @@ impl SessionStore {
     /// transcript, and a pointer to nothing is how a turn ends up filed under an id nobody has
     /// (`#1495` is the same mistake on the other front).
     pub fn point_lane(&self, bot: &str, chat: i64, id: &str) -> Result<()> {
-        if !self.exists(id) {
+        if !self.try_exists(id)? {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         self.with_db(|db| {
@@ -2788,7 +2796,7 @@ impl SessionStore {
     pub fn save_memory(&self, id: &str, memory: &Memory) -> Result<()> {
         validate_id(id)?;
         memory.validate().map_err(Error::Session)?;
-        if !self.exists(id) {
+        if !self.try_exists(id)? {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         let body = serde_json::to_string(memory).map_err(|e| Error::Session(e.to_string()))?;
@@ -4415,6 +4423,43 @@ mod tests {
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(messages[2].content.as_deref(), Some("file contents"));
         assert_eq!(messages[3], Message::assistant("done"));
+    }
+
+    /// `#2192`: `exists` answers a yes/no for a caller that is only printing one, so it keeps
+    /// swallowing the error — but a caller about to *write* used to get the same `false`, and
+    /// reported a store that would not open (or a lock timeout) as `no such session`. The internal
+    /// probe keeps the failure, and `point_lane` / `save_memory` hand it back as it is.
+    #[test]
+    fn a_store_that_cannot_open_is_not_an_absent_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        // A regular file where the store's directory belongs: opening the database cannot work.
+        std::fs::write(&root, b"not a directory").unwrap();
+        let store = SessionStore::new(root);
+
+        assert!(
+            !store.exists("abc"),
+            "the yes/no probe still answers yes/no"
+        );
+        let err = store.try_exists("abc").unwrap_err().to_string();
+        assert!(
+            !err.contains("no such session"),
+            "the store failure is not a missing row: {err}"
+        );
+
+        let err = store.point_lane("bot", 1, "abc").unwrap_err().to_string();
+        assert!(
+            !err.contains("no such session"),
+            "point_lane surfaces the store failure instead of inventing a missing session: {err}"
+        );
+        let err = store
+            .save_memory("abc", &memory("a handoff", 1, 2))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("no such session"),
+            "save_memory does the same: {err}"
+        );
     }
 
     #[test]

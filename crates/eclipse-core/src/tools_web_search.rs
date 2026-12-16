@@ -88,9 +88,13 @@ impl WebSearch {
             ));
         }
         let results = cfg.results.clamp(1, MAX_RESULTS);
+        // `#2177`: this description is sent with every request, so the address in it is the
+        // redacted one — `[search] url` can carry a basic-auth userinfo or a token in its query,
+        // and the tool description is the one place a credential would be repeated unattended.
+        let printed = shown(base);
         let description = format!(
-            "Search the web through SearXNG at {base}. Returns up to {results} result(s) by default \
-             as rows of title, URL and snippet; read one with `fetch`. The instance is {base} — \
+            "Search the web through SearXNG at {printed}. Returns up to {results} result(s) by default \
+             as rows of title, URL and snippet; read one with `fetch`. The instance is {printed} — \
              write queries for what it indexes, and say so if it returns nothing."
         );
         Ok(Self {
@@ -116,7 +120,7 @@ impl WebSearch {
     }
 
     async fn ask(&self, url: &reqwest::Url) -> Result<Vec<Hit>, ToolError> {
-        fetch_hits(url, self.timeout, &self.base).await
+        fetch_hits(url, self.timeout, &shown(&self.base)).await
     }
 }
 
@@ -130,10 +134,11 @@ fn endpoint(
     time_range: &str,
 ) -> Result<reqwest::Url, String> {
     let mut url = reqwest::Url::parse(base)
-        .map_err(|e| format!("`[search] url` = {base} is not a URL: {e}"))?;
+        .map_err(|e| format!("`[search] url` = {} is not a URL: {e}", shown(base)))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
-            "`[search] url` = {base} must be http:// or https://"
+            "`[search] url` = {} must be http:// or https://",
+            shown(base)
         ));
     }
     let path = format!("{}/search", url.path().trim_end_matches('/'));
@@ -158,11 +163,15 @@ fn endpoint(
 }
 
 /// One `GET`, the instance's JSON, and the hits inside it. Errors carry `[search] url` and the
-/// configured URL, because a sentence a person can act on starts with where to look.
+/// address it names, because a sentence a person can act on starts with where to look.
+///
+/// `#2177`: `printed` is that address as a sentence may show it — the callers pass `shown(base)`,
+/// never the raw `[search] url`, whose userinfo or query token must not reach the model in an error
+/// it will read and quote back.
 async fn fetch_hits(
     url: &reqwest::Url,
     timeout: Duration,
-    base: &str,
+    printed: &str,
 ) -> Result<Vec<Hit>, ToolError> {
     const READ_CAP: usize = 1024 * 1024;
     let mut resp = crate::http::get(
@@ -176,13 +185,17 @@ async fn fetch_hits(
         // #779: a refused connection, an unknown host or a bad certificate used to be reported as
         // "did not answer within N s" — the one message that sends a person to the timeout setting
         // instead of to the URL. `HttpError` keeps what `reqwest` knew.
+        //
+        // `#2177`: what it keeps ends in `for url (…)` with the address the client was handed, and
+        // that address is the configured one — so the detail is scrubbed, not printed as it came.
+        let why = quiet(&e.to_string());
         ToolError::Failed(if e.timed_out() {
             format!(
-                "`[search] url` = {base} did not answer within {} s: {e}",
+                "`[search] url` = {printed} did not answer within {} s: {why}",
                 timeout.as_secs()
             )
         } else {
-            format!("`[search] url` = {base} could not be reached: {e}")
+            format!("`[search] url` = {printed} could not be reached: {why}")
         })
     })?;
     let status = resp.status();
@@ -190,30 +203,31 @@ async fn fetch_hits(
         return Err(ToolError::Failed(
             if status == reqwest::StatusCode::FORBIDDEN {
                 format!(
-                "`[search] url` = {base} answered 403 to `format=json`: enable it on the instance \
+                "`[search] url` = {printed} answered 403 to `format=json`: enable it on the instance \
                  (`search.formats` in its settings.yml must include `json`)"
             )
             } else {
-                format!("`[search] url` = {base} answered {status}")
+                format!("`[search] url` = {printed} answered {status}")
             },
         ));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ToolError::Failed(format!("`[search] url` = {base} cut the answer: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        ToolError::Failed(format!(
+            "`[search] url` = {printed} cut the answer: {}",
+            quiet(&e.to_string())
+        ))
+    })? {
         body.extend_from_slice(&chunk);
         if body.len() > READ_CAP {
             return Err(ToolError::Failed(format!(
-                "`[search] url` = {base} sent more than {READ_CAP} bytes for one search"
+                "`[search] url` = {printed} sent more than {READ_CAP} bytes for one search"
             )));
         }
     }
     let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
         ToolError::Failed(format!(
-            "`[search] url` = {base} answered, but not the JSON `format=json` returns: {e}"
+            "`[search] url` = {printed} answered, but not the JSON `format=json` returns: {e}"
         ))
     })?;
     // An empty list with engines named as unresponsive is not "nothing matched": the instance
@@ -221,7 +235,7 @@ async fn fetch_hits(
     // (#866). A partial answer keeps its results and says nothing.
     if answer.results.is_empty() && !answer.unresponsive_engines.is_empty() {
         return Err(ToolError::Failed(format!(
-            "`[search] url` = {base} answered, but its engines did not: {}. This is not \
+            "`[search] url` = {printed} answered, but its engines did not: {}. This is not \
              \"nothing matched\" — the query was never fully asked. Retry, or tell the instance's \
              operator",
             engines(&answer.unresponsive_engines)
@@ -282,7 +296,7 @@ pub async fn probe(base: &str, timeout: Duration) -> Result<usize, String> {
         return Err("`[search] url` is empty".into());
     }
     let url = endpoint(base, "eclipse", &[], 0, "")?;
-    match fetch_hits(&url, timeout, base).await {
+    match fetch_hits(&url, timeout, &shown(base)).await {
         Ok(hits) => Ok(hits.len()),
         Err(ToolError::Failed(why)) => Err(why),
         Err(other) => Err(other.to_string()),
@@ -350,7 +364,10 @@ impl Tool for WebSearch {
         if hits.is_empty() {
             // An empty list is a fact about the query, so it quotes the query it sent. The instance
             // answered — that is what makes this different from the timeout above.
-            return Ok(format!("no results for {query:?} from {}", self.base));
+            return Ok(format!(
+                "no results for {query:?} from {}",
+                shown(&self.base)
+            ));
         }
         let mut out = String::new();
         for (i, hit) in hits.iter().enumerate() {
@@ -403,6 +420,45 @@ fn categories_arg(args: &Value) -> Result<Option<Vec<String>>, ToolError> {
             "`categories` must be an array of strings, e.g. [\"general\"]".into(),
         )),
     }
+}
+
+/// A configured address as a sentence may print it (`#2177`).
+///
+/// `[search] url` can carry a userinfo (`https://user:secret@search.example.com`) or a token in its
+/// query, and these sentences are read by the model, in a terminal, and in a bug report pasted from
+/// either. The redactor keeps the shape and drops the credential; the request itself still uses the
+/// configured URL, because that is what authenticates.
+fn shown(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
+/// A `reqwest` detail with every URL inside it redacted (`#2177`).
+///
+/// `reqwest::Error`'s `Display` ends in `for url (…)` with the address the client was handed, so a
+/// sentence that quoted one repeated the raw `[search] url` — its userinfo and query token
+/// included — beside a redacted copy of the same address. The detail is scanned rather than
+/// trusted, because `reqwest` writes the URL's own spelling and this module cannot assume it is
+/// byte-for-byte the string it passed in. The same rule as `tools_browser` (`#2049`).
+fn quiet(text: &str) -> String {
+    /// Where a URL ends in prose: whitespace, the punctuation a sentence wraps it in.
+    fn ends(c: char) -> bool {
+        c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | '<' | '>' | ',' | ';')
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        // The scheme is the run of URL characters before `://`; everything from there to the first
+        // character that cannot be part of a URL is one address.
+        let start = rest[..at].rfind(ends).map_or(0, |i| i + 1);
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(ends).unwrap_or(tail.len());
+        let (url, after) = tail.split_at(end);
+        out.push_str(&shown(url));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whitespace collapsed: a snippet is a sentence, and the instance's newlines inside it would make
@@ -581,6 +637,63 @@ mod tests {
         assert!(
             out.output.contains("`[search] url`") && out.output.contains("http://127.0.0.1:9"),
             "{}",
+            out.output
+        );
+    }
+
+    /// `#2177`: `[search] url` can carry a basic-auth userinfo or a token in its query. The
+    /// description is sent to the model on every turn and the `no results` answer is a sentence it
+    /// reads and quotes back, so both print the redacted address while the request still carries
+    /// the configured one.
+    #[tokio::test]
+    async fn a_credential_in_the_search_url_is_never_printed() {
+        let (base, _request) = mock("200 OK", r#"{"query":"nothing","results":[]}"#).await;
+        let secret = base.replacen("http://", "http://scout:s3cr3t@", 1);
+        let found = tool(&secret);
+        assert!(
+            !found.description().contains("s3cr3t"),
+            "the description goes out on every request: {}",
+            found.description()
+        );
+        assert!(
+            found.description().contains("<redacted>"),
+            "the address is still named, without the credential: {}",
+            found.description()
+        );
+        let out = dispatch(found, json!({"query": "nothing at all"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !out.output.contains("s3cr3t"),
+            "an answer the model reads must not repeat the credential: {}",
+            out.output
+        );
+        assert!(out.output.contains("<redacted>"), "{}", out.output);
+        assert!(
+            out.output.contains("127.0.0.1"),
+            "redacting the userinfo keeps the host the sentence is about: {}",
+            out.output
+        );
+    }
+
+    /// The other half of `#2177`: a failure's detail is `reqwest`'s own `Display`, which ends in the
+    /// address the client was handed — so the cause is scrubbed too, not just the sentence around
+    /// it.
+    #[tokio::test]
+    async fn an_unreachable_instance_does_not_repeat_the_credential_in_the_cause() {
+        let out = dispatch(
+            tool("http://scout:s3cr3t@127.0.0.1:9"),
+            json!({"query": "x"}),
+        )
+        .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("`[search] url`") && out.output.contains("<redacted>"),
+            "{}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("s3cr3t"),
+            "the cause repeats the configured address verbatim if it is not scrubbed: {}",
             out.output
         );
     }

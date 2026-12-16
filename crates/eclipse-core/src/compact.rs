@@ -1426,7 +1426,10 @@ impl<'a> Walker<'a> {
     }
 
     fn assistant(&mut self, message: &Message, reference: &str) {
-        let raw = strip_think(message.content.as_deref().unwrap_or_default());
+        // The label and `seen` text of an attached picture are part of what the turn said: the
+        // log and the digest are read back later by a person, and a screenshot with no label
+        // reads as a turn that said nothing (`#2193`).
+        let raw = strip_think(&message.text_with_pictures());
         let text = clean(&raw, self.limits.assistant_chars);
         if !text.is_empty() {
             self.proj.add_line(
@@ -1507,8 +1510,24 @@ impl<'a> Walker<'a> {
             .as_ref()
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "tool".to_string());
+        // `#2193`: a tool result can be a picture (a screenshot tool, a rendered page), and its label
+        // and `seen` text are what the log has to carry — `content` alone does not have them. The
+        // structured reading still comes from `content`, so a JSON result keeps its files and exit
+        // code instead of becoming opaque text with a label glued onto the end of it.
         let raw = message.content.as_deref().unwrap_or_default();
-        let result = result_from(raw, self.limits);
+        let mut result = result_from(raw, self.limits);
+        let pictures = message.text_with_pictures();
+        if let Some(labels) = pictures.strip_prefix(raw) {
+            let labels = labels.trim();
+            if !labels.is_empty() {
+                let labels = clean(labels, self.limits.result_chars);
+                result.excerpt = if result.excerpt.is_empty() {
+                    labels
+                } else {
+                    format!("{} {labels}", result.excerpt)
+                };
+            }
+        }
 
         if let Some((call, paths, ..)) = consumed.as_ref().map(|(c, r, p, _)| (c, p, r)) {
             self.commit_paths(call, paths, Some(result.ok));
@@ -2580,8 +2599,52 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
             return tight;
         }
     }
-    // Last resort, and it says so by cutting on a word boundary rather than mid-token. What is cut
-    // is the tight rendering of a projection the judgement block has already left.
+    // `#2194`: this used to be `elide(&tight, budget)` and nothing else, which cut the *middle* of
+    // the rendered document — dropping a `→` call while keeping the `←` result that answered it,
+    // and saying nothing about how much went. The log goes first, whole and counted: the pairs
+    // `trim_oldest` protects are exactly what a mid-document cut breaks, and the note already
+    // knows how to say how many rows left.
+    let log_rows = working
+        .lines
+        .iter()
+        .filter(|l| l.kind != Kind::Note)
+        .count();
+    if log_rows > 0 {
+        let already = working
+            .lines
+            .first()
+            .filter(|l| l.kind == Kind::Note)
+            .and_then(|l| leading_count(&l.text))
+            .unwrap_or(0);
+        working.lines = vec![omission_note(already + log_rows)];
+        tight = render_with(&working, session_id, limits, &working.lines, true);
+        if spent(&tight) <= budget {
+            return tight;
+        }
+    }
+    // Then the prose fields, in the order a reader can do without them: the goal is the first
+    // request (the task restates it), the plan is re-readable with `plan`, and the task is the one
+    // field a handoff cannot do without, so it is cut last. Each is cut on a word boundary by
+    // `elide`; a field is one line, so its `…` is the marker and there is no count to give.
+    for _ in 0..12 {
+        if spent(&tight) <= budget {
+            return tight;
+        }
+        let field = [&mut working.goal, &mut working.plan, &mut working.task]
+            .into_iter()
+            .find(|field| spent(field.as_str()) > 40);
+        let Some(field) = field else {
+            break;
+        };
+        let next = elide(field.as_str(), spent(field.as_str()) * 2 / 3);
+        *field = next;
+        tight = render_with(&working, session_id, limits, &working.lines, true);
+    }
+    if spent(&tight) <= budget {
+        return tight;
+    }
+    // Something outside those fields is still over — a ledger line, a long session id — and this is
+    // the cut `elide` exists for. Nothing here is a call/result pair: the log is already gone.
     elide(&tight, budget)
 }
 

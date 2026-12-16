@@ -117,8 +117,42 @@ impl Endpoint {
         })
     }
 
+    /// A URL at `path` under the configured address (`#2178`).
+    ///
+    /// `[browser] url` may carry its token in a query (`https://browser.example.com?token=secret`,
+    /// which [`Self::socket`] exists for), and plain concatenation put the API path *inside* the
+    /// token's value — `https://browser.example.com?token=secret/json/version` — so CDP and
+    /// camoufox probing and every command failed for that config. The base is parsed here, so the
+    /// path is a path and the query stays a query.
     fn http(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+        let Ok(mut url) = reqwest::Url::parse(&self.base) else {
+            // `from_config` refuses an address that does not parse, so this is a value built by
+            // hand; plain concatenation is all a string can do with it.
+            return format!("{}{path}", self.base);
+        };
+        let (path, asked) = match path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path, None),
+        };
+        let joined = format!("{}{path}", url.path().trim_end_matches('/'));
+        url.set_path(&joined);
+        let configured = url
+            .query()
+            .filter(|query| !query.is_empty())
+            .map(str::to_string);
+        let query = match (configured, asked) {
+            (Some(configured), Some(asked)) if !asked.is_empty() => {
+                Some(format!("{configured}&{asked}"))
+            }
+            (Some(configured), _) => Some(configured),
+            (_, Some(asked)) if !asked.is_empty() => Some(asked.to_string()),
+            _ => None,
+        };
+        match query {
+            Some(query) => url.set_query(Some(&query)),
+            None => url.set_query(None),
+        }
+        url.to_string()
     }
 
     /// The debugging socket for a URL the browser printed, re-hosted against the configured
@@ -138,15 +172,47 @@ impl Endpoint {
                 Err(_) => return printed.to_string(),
             },
         };
-        let (scheme, rest) = if let Some(rest) = self.base.strip_prefix("https://") {
-            ("wss", rest)
-        } else {
-            (
-                "ws",
-                self.base.strip_prefix("http://").unwrap_or(&self.base),
-            )
+        // `#2178`: a query on `[browser] url` is part of the address — a token the container wants
+        // on the handshake — and it cannot be carried through by string concatenation, which put
+        // the socket path inside the token's value. The authority is built from the parsed base and
+        // the base's query comes first, in front of whatever the browser printed.
+        let Ok(base) = reqwest::Url::parse(&self.base) else {
+            return printed.to_string();
         };
-        format!("{scheme}://{rest}{tail}")
+        let scheme = if base.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        };
+        let mut authority = String::new();
+        if !base.username().is_empty() {
+            authority.push_str(base.username());
+            if let Some(password) = base.password() {
+                authority.push(':');
+                authority.push_str(password);
+            }
+            authority.push('@');
+        }
+        authority.push_str(base.host_str().unwrap_or_default());
+        if let Some(port) = base.port() {
+            authority.push_str(&format!(":{port}"));
+        }
+        let (path, printed_query) = match tail.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (tail.as_str(), None),
+        };
+        let mut out = format!("{scheme}://{authority}{path}");
+        match (base.query(), printed_query) {
+            (Some(configured), Some(browser)) if !configured.is_empty() && !browser.is_empty() => {
+                out.push_str(&format!("?{configured}&{browser}"));
+            }
+            (Some(configured), _) if !configured.is_empty() => {
+                out.push_str(&format!("?{configured}"));
+            }
+            (_, Some(browser)) if !browser.is_empty() => out.push_str(&format!("?{browser}")),
+            _ => {}
+        }
+        out
     }
 
     fn auth(&self) -> Vec<(&'static str, String)> {
@@ -2079,6 +2145,33 @@ mod tests {
         assert!(registry.names().is_empty(), "{:?}", registry.names());
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("http(s)"), "{problems:?}");
+    }
+
+    /// `#2178`: `[browser] url` may carry its token in a query (which is what `socket` exists to
+    /// re-host), and concatenation put the API path *inside* the token's value, so CDP and
+    /// camoufox probing and every command failed for that config.
+    #[test]
+    fn a_query_on_the_configured_url_survives_the_paths_built_from_it() {
+        let tokenised = endpoint("https://browser.example.com?token=secret");
+        assert_eq!(
+            tokenised.http("/json/version"),
+            "https://browser.example.com/json/version?token=secret"
+        );
+        assert_eq!(
+            tokenised.socket("/devtools/browser/abc"),
+            "wss://browser.example.com/devtools/browser/abc?token=secret"
+        );
+        // The browser's own query follows the configured one instead of replacing it.
+        assert_eq!(
+            tokenised.socket("ws://127.0.0.1:9222/devtools/browser/abc?ws=1"),
+            "wss://browser.example.com/devtools/browser/abc?token=secret&ws=1"
+        );
+        // A base with a trailing slash and a path still joins to one URL.
+        let slashed = endpoint("http://192.168.1.120:9222/?token=t");
+        assert_eq!(
+            slashed.http("/json/version"),
+            "http://192.168.1.120:9222/json/version?token=t"
+        );
     }
 
     /// A socket printed as a relative reference is joined onto the configured address (`#1757`)

@@ -351,6 +351,11 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         // `-i` is absent on purpose: GNU `xargs -i cmd` runs `cmd`, with the replacement string
         // attached to the flag when one is wanted (`-i{}`).
+        // `#2173`: `-e`, `--eof` and `--replace` are absent for the same reason — GNU `xargs` takes
+        // their argument only attached (`-eEOF`, `--eof=EOF`, `--replace={}`), so a space-separated
+        // `rm` after them is the program. Read as value flags they swallowed `rm`, `-rf` followed,
+        // and `build` was classified: the `rm` ran with no approval card. `-E` stays: it takes a
+        // separate argument.
         // `#1085`: the long spellings were missing, and the loop above skips an unknown `-flag`
         // as a boolean — so `--unset HOME` consumed the flag, broke on `HOME`, and read the value
         // as the program.
@@ -363,15 +368,12 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
             "-E",
             "-d",
             "-a",
-            "-e",
             "--max-args",
             "--delimiter",
             "--arg-file",
             "--max-procs",
             "--max-lines",
             "--max-chars",
-            "--eof",
-            "--replace",
             // `#1915`: `--process-slot-var NAME` is `xargs`'s other value flag; read as a boolean,
             // `NAME` became the program and the command behind it was never classified.
             "--process-slot-var",
@@ -379,15 +381,11 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
         "nice" => &["-n", "--adjustment"],
         // `-u NAME`, `-C DIR` take a value; `-i` and `-0` do not. `-S STRING` is absent on purpose:
         // the string it takes is a command line, walked by [`wrapper_payloads`] (`#1146`).
-        "env" => &[
-            "-u",
-            "-C",
-            "--unset",
-            "--chdir",
-            "--block-signal",
-            "--default-signal",
-            "--ignore-signal",
-        ],
+        // `#2174`: `--block-signal`, `--default-signal` and `--ignore-signal` are absent too — GNU
+        // `env` takes their `=SIG` only attached, so a space-separated `rm` or a glued `-S'…'`
+        // after one is the program. Read as value flags they swallowed it and the `rm` behind the
+        // wrapper ran with no approval card.
+        "env" => &["-u", "-C", "--unset", "--chdir"],
         "exec" => &["-a"],
         "time" => &["-f", "-o", "--format", "--output"],
         // `timeout 5 cmd`: the duration is a bare word, counted by [`wrapper_operands`].
@@ -941,6 +939,37 @@ mod tests {
         assert_eq!(danger("env -i cargo build"), None);
         assert_eq!(danger("env -u HOME make"), None);
         assert_eq!(danger("xargs -i echo {}"), None);
+    }
+
+    /// `#2173`/`#2174`: a GNU flag whose argument is optional *and* attached only — `xargs -e`,
+    /// `--eof`, `--replace`, `env --block-signal`, `--default-signal`, `--ignore-signal` — is not a
+    /// value flag. Read as one, the walk swallowed `rm` as its value, classified `build`, and the
+    /// `rm` ran with no approval card.
+    #[test]
+    fn an_optional_argument_flag_does_not_swallow_the_program() {
+        for cmd in [
+            "echo a | xargs -e rm -rf build",
+            "echo a | xargs --eof rm -rf build",
+            "echo a | xargs --replace rm -rf build",
+            "env --block-signal rm -rf build",
+            "env --default-signal rm -rf build",
+            "env --ignore-signal rm -rf build",
+            "env --block-signal -S'rm -rf build'",
+            // `-E` really does take a separate argument, so the walk still steps over it.
+            "echo a | xargs -E EOF rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // The attached spellings carry their own argument, so the next word is the program.
+        for cmd in [
+            "echo a | xargs -eEOF printf '[%s]'",
+            "echo a | xargs --eof=EOF printf '[%s]'",
+            "echo a | xargs --replace={} echo {}",
+            "env --block-signal=SIG make",
+            "env --ignore-signal=SIG,INT make",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
     }
 
     /// `bash -o pipefail -c '…'` used to end the search at `pipefail`, so the payload was never

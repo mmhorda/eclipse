@@ -21,9 +21,9 @@ use crate::tools::{CallScope, Tool, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-/// How much of the answer the summary lines at the end may take, kept back from the cap so a long
-/// list cannot push its own revision count off the end (`#2014`).
-const PLAN_TAIL_BYTES: usize = 512;
+/// The bytes a trimmed list of demoted ids spends saying how many were left out
+/// (`, … 999 more)`), reserved before the ids are measured (`#2176`).
+const DEMOTED_NOTICE_BYTES: usize = 16;
 
 pub struct PlanTool {
     store: SessionStore,
@@ -114,50 +114,80 @@ impl PlanTool {
     fn render(&self, plan: &Plan, demoted: &[String]) -> String {
         let counts = plan.counts();
         let (finished, total) = plan.progress();
-        let mut out = format!("plan {finished}/{total}");
+        let mut header = format!("plan {finished}/{total}");
         match plan.current() {
-            Some(current) => out.push_str(&format!(" · next {}", current.id)),
-            None if total > 0 => out.push_str(" · none in progress"),
+            Some(current) => header.push_str(&format!(" · next {}", current.id)),
+            None if total > 0 => header.push_str(" · none in progress"),
             None => {}
         }
         if plan.items.is_empty() {
-            out.push_str("\n(no steps)");
+            header.push_str("\n(no steps)");
         }
-        // The panel a surface draws is its own business; this is the list a model reads back,
-        // so it is one line per step with the status in one column.
-        let mut steps = String::new();
-        for item in &plan.items {
-            steps.push_str(&format!(
-                "\n{} {} {}",
-                item.status.mark(),
-                item.id,
-                item.content
-            ));
-            if let Some(parent) = &item.parent {
-                steps.push_str(&format!(" (in {parent})"));
-            }
-        }
-        // `#2014`: the steps are the unbounded half — a plan of two hundred long items used to be
-        // built in full and then cut by the caller's cap, mid-line. The room `PLAN_TAIL_BYTES` keeps
-        // back is for the summary below, so a long list cannot push its own revision count off the
-        // end of the answer.
-        crate::tools::cap_lines(&mut steps, self.max_bytes.saturating_sub(PLAN_TAIL_BYTES));
-        out.push_str(&steps);
+        let revision = format!(
+            "\nrevision {} · {} pending, {} in progress, {} done, {} cancelled",
+            plan.revision, counts.pending, counts.in_progress, counts.done, counts.cancelled
+        );
+        // `#2176`: what the steps must not eat is measured, not guessed. The header, the demoted
+        // ids and the revision line are added *after* the steps, so their real bytes come out of
+        // the budget first; `PLAN_TAIL_BYTES` reserved a flat 512, which a long demoted list and a
+        // small `max_bytes` both overflowed, and the registry then cut the revision line off.
+        let mut tail = String::new();
         if !demoted.is_empty() {
-            out.push_str(&format!(
-                "\nonly one step can be `in_progress`: {} demoted to `pending` ({})",
+            let lead = format!(
+                "\nonly one step can be `in_progress`: {} demoted to `pending` (",
                 if demoted.len() == 1 {
                     "it was"
                 } else {
                     "they were"
-                },
-                demoted.join(", ")
-            ));
+                }
+            );
+            // The ids are the unbounded half of this notice, so the notice may take a quarter of
+            // the answer at most: the step list is what the tool is for, and the ids that do not
+            // fit are counted instead of printed (`#2176`).
+            let room = (self.max_bytes / 4).saturating_sub(lead.len() + DEMOTED_NOTICE_BYTES);
+            let mut listed = String::new();
+            let mut kept = 0;
+            for id in demoted {
+                let extra = id.len() + usize::from(!listed.is_empty()) * 2;
+                if listed.len() + extra > room {
+                    break;
+                }
+                if !listed.is_empty() {
+                    listed.push_str(", ");
+                }
+                listed.push_str(id);
+                kept += 1;
+            }
+            if kept < demoted.len() {
+                listed.push_str(&format!(", … {} more", demoted.len() - kept));
+            }
+            tail.push_str(&lead);
+            tail.push_str(&listed);
+            tail.push(')');
         }
-        out.push_str(&format!(
-            "\nrevision {} · {} pending, {} in progress, {} done, {} cancelled",
-            plan.revision, counts.pending, counts.in_progress, counts.done, counts.cancelled
-        ));
+        // The panel a surface draws is its own business; this is the list a model reads back,
+        // so it is one line per step with the status in one column.
+        let room = self
+            .max_bytes
+            .saturating_sub(header.len() + tail.len() + revision.len());
+        let mut steps = String::new();
+        for item in &plan.items {
+            let mut line = format!("\n{} {} {}", item.status.mark(), item.id, item.content);
+            if let Some(parent) = &item.parent {
+                line.push_str(&format!(" (in {parent})"));
+            }
+            steps.push_str(&line);
+            // `#2014`/`#2176`: stop formatting at the room the header and the tail leave, so a
+            // plan of two hundred long items is never built in full to be cut afterwards.
+            if steps.len() > room {
+                crate::tools::cap_lines(&mut steps, room);
+                break;
+            }
+        }
+        let mut out = header;
+        out.push_str(&steps);
+        out.push_str(&tail);
+        out.push_str(&revision);
         out
     }
 }
@@ -571,6 +601,47 @@ mod tests {
             "the summary is not the part that gets cut: {out}"
         );
         assert!(out.contains("[ ] s0 "), "the first steps are kept: {out}");
+    }
+
+    /// `#2176`: the header, the demoted ids and the revision line are appended after the steps, so
+    /// a flat reservation for them let a long demoted list push the answer past `max_bytes` and the
+    /// registry then cut the revision line off. Their real bytes come out of the budget now, and
+    /// the ids that do not fit are counted instead of printed.
+    #[tokio::test]
+    async fn a_plan_with_a_long_demoted_list_still_fits_the_cap() {
+        let f = fixture();
+        let tool = PlanTool::new(f.store.clone()).with_max_bytes(700);
+        let registry = ToolRegistry::new(4096);
+        let run = RunScope::new("s1");
+        let scope = CallScope {
+            approver: &AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+            authority: Default::default(),
+        };
+        let items: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({
+                    "id": format!("demoted-step-{i:02}"),
+                    "content": "y".repeat(40),
+                    "status": "in_progress"
+                })
+            })
+            .collect();
+        let out = tool
+            .call_scoped(json!({ "items": items }), &scope)
+            .await
+            .unwrap();
+        assert!(out.len() <= 700, "{} bytes: {out}", out.len());
+        assert!(
+            out.contains("revision 1 ·"),
+            "the revision line is not the part that gets cut: {out}"
+        );
+        assert!(
+            out.contains("more)"),
+            "the ids that did not fit are counted, not dropped silently: {out}"
+        );
     }
 
     /// `#2017`: two merges at once must both land. `plan` and `set_plan` are two locked calls of the
