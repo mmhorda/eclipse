@@ -1869,6 +1869,17 @@
     streaming = null;
     // `#1688`: the rows behind `hidden` name calls of the session that just left.
     hiddenRows.clear();
+    // `#2294`: both card maps outlive the nodes they point at — a fuse ticks against a note no
+    // longer in the page, and `paintJump()` counts `pendingApprovals` — so they are stopped and
+    // emptied with the pane. Only `staleCards()` cleared them, and only a dropped stream calls it;
+    // a session left after `done` with a card still waiting kept a count for cards that were gone.
+    for (const p of pendingApprovals.values()) p.stop();
+    pendingApprovals.clear();
+    for (const p of pendingQuestions.values()) p.stop();
+    pendingQuestions.clear();
+    // `#2294`: words held for a `session` event that never arrived belong to the run of the session
+    // this pane just left, and the next run's `session` event would steer them into itself.
+    held = null;
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
     pinned = true;
@@ -2801,10 +2812,10 @@
       head.className = 'phead';
       head.setAttribute('aria-expanded', open ? 'true' : 'false');
       // The header is the server's own string — the count and the worst state, in the words the
-      // terminal's region prints — with the fold mark in front of it.
+      // terminal's region prints — with the fold mark in front of it. `#2297`: the mark is the CSS
+      // glyph (`.phead .mark::before`, keyed on `aria-expanded`); writing it here drew it twice.
       const mark = document.createElement('span');
       mark.className = 'mark';
-      mark.textContent = open ? '▾' : '▸';
       head.append(mark, document.createTextNode(section.header));
       head.addEventListener('click', () => {
         panelOpen[section.kind] = !open;
@@ -6083,7 +6094,12 @@
         if (deferredLine) { userMessage(deferredLine); deferredLine = null; }
         // `#657`: a run in a *new* session has no plan yet, so the panel must not keep the previous
         // session's list. A run continuing the session already on screen keeps what it shows.
-        if (sessionId !== data.session_id) paintPanel(null);
+        // `#2296`: `+ New session` and `/new` clear `?session=`, so the id a run creates has to be
+        // written here — the address names the session on screen, and a reload must land on it.
+        if (sessionId !== data.session_id) {
+          paintPanel(null);
+          writeUrl(data.session_id);
+        }
         sessionId = data.session_id;
         runId = data.run_id || null;
         if (runId && busy) {
@@ -7492,8 +7508,10 @@
   // The server's `now_ms` when the Cron tab was drawn. `#576` — the Bots column used to measure
   // against this too, and before Scheduled Jobs had ever been opened it was 0, so every bot said
   // "just now"; the browser's clock is the fallback so a caller that comes first is still right.
-  function agoWords(ms) {
-    const delta = (cronNow || Date.now()) - ms;
+  // `#2295`: a caller that brings its own clock (the gateway panel's `Date.now()`) passes it, since
+  // `cronNow` is the last Scheduled Jobs fetch and freezes the moment that tab was closed.
+  function agoWords(ms, now) {
+    const delta = (now || cronNow || Date.now()) - ms;
     if (delta < 60000) return 'just now';
     const mins = Math.floor(delta / 60000);
     if (mins < 60) return mins + 'm ago';
@@ -8777,12 +8795,13 @@
   }
 
   // A lane's own word, plus how long ago it was true. "polling 40m ago" is the line that catches a
-  // thread which died while still claiming to be alive — the word cannot be trusted alone.
+  // thread which died while still claiming to be alive — the word cannot be trusted alone. `#2295`:
+  // the age is measured against the clock the caller is painting with, not `agoWords`'s frozen one.
   function laneLine(lane, now) {
     if (lane.state === 'failed') return 'failed' + (lane.error ? ': ' + lane.error : '');
     if (lane.state === 'backoff') return 'retrying' + (lane.error ? ': ' + lane.error : '');
     if (lane.state === 'stopped') return 'not polling yet';
-    return 'polling' + (lane.last_poll_ms ? ' ' + agoWords(lane.last_poll_ms) : '');
+    return 'polling' + (lane.last_poll_ms ? ' ' + agoWords(lane.last_poll_ms, now) : '');
   }
 
   // `ok`, `warn` or `bad` — the word the row is drawn in, decided in one place so the button's dot
