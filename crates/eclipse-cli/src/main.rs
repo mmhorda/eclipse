@@ -302,7 +302,8 @@ enum Cmd {
     /// Call a tool through the bridge of the run that started this program
     ///
     /// This is what a script or `execute_code` program uses: `eclipse tool patch '{"path": …}'`.
-    /// Outside a run there is no bridge and the command exits 2.
+    /// Outside a run there is no bridge and the command exits 2; a plugin's own tool can be
+    /// checked outside a run with `eclipse plugins test <tool> [args]`.
     #[command(name = "tool")]
     ToolCall {
         /// The tool to call
@@ -566,6 +567,19 @@ enum PluginsCmd {
         name: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one plugin tool outside a run, with the exact stdin envelope a real call sends
+    ///
+    /// Use it to check a plugin's runtime contract: prints stdout, stderr and the exit code,
+    /// and exits 1 when the command did not exit 0.
+    Test {
+        /// The tool name, as `plugins list` shows it
+        tool: String,
+        /// Its arguments as JSON. Reads stdin when omitted.
+        #[arg(default_value = "")]
+        arguments: String,
         #[arg(long)]
         json: bool,
     },
@@ -4191,6 +4205,18 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
                 plugins_cli::update(&cfg, &style, name.as_deref(), *all, *json)?;
+            }
+            PluginsCmd::Test {
+                tool,
+                arguments,
+                json,
+            } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                let code = plugins_cli::test(&cfg, &style, tool, arguments, *json).await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
             }
         },
         Some(Cmd::Mcp { action }) => {

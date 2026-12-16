@@ -17,10 +17,10 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.3**, dated **2026-12-16** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release repairing the 57 findings
-  of the whole-tree audit that followed 0.37.2 and marking the provider and model in force in
-  Telegram's `/model` picker (`#2246`). The config shape does not move: it stays **33**.
+- **0.37.4**, dated **2026-12-16** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release adding `eclipse plugins
+  test <tool>`, which runs one plugin command tool outside a run with the real stdin envelope
+  (`#2307`). The config shape does not move: it stays **33**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -67,6 +67,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.4** | `eclipse plugins test <tool> [args]` runs one plugin command tool outside a run with the exact stdin envelope a real call sends, so a driver that rejects it fails a one-second check instead of a live turn (`#2307`) |
 | **0.37.3** | The 57 findings of the audit-0372 whole-tree audit, repaired, plus the Telegram `/model` picker marking the provider and model in force (`#2246`): runtime guards and resumed writes, config walkers, risk wrappers and redaction, compaction, tools, Telegram cards, CLI and dashboard, web shutdown, and docs/tests |
 | **0.37.2** | All 78 findings of the 0.37.1 whole-tree audit, repaired, plus the default compaction rail at 70% of the window (`#2164`): runtime guard and retrim accounting, config walkers, tool redaction and wrappers, dashboard script, Telegram cards, CLI/TUI, skill installs, verification gate and docs |
 | **0.37.1** | All 112 findings of the 0.37.0 whole-tree audit, repaired: runtime cycle guard and rail accounting, dashboard run lifecycle and page script, Telegram card and turn paths, config redaction/interpolation, tool caps and confinement, the verification gate, the CLI/TUI and the docs that describe them |
@@ -80,11 +81,9 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.3 is released**, a bug-fix release carrying the 57 findings of the whole-tree audit that
-followed 0.37.2 — runtime guards and resumed writes, config walkers, risk wrappers and redaction,
-compaction, tools, Telegram cards, CLI and dashboard, web shutdown, and the prose and tests that
-describe them — plus the Telegram `/model` picker marking the provider and model in force
-(`#2246`). The config shape does not move: it stays **33**.
+**0.37.4 is released**, a bug-fix release adding `eclipse plugins test <tool> [args]`, which runs
+one plugin command tool outside a run with the exact stdin envelope a real call sends, and says
+whether the driver accepted it (`#2307`). The config shape does not move: it stays **33**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work

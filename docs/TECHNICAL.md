@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.3`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.4`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -2672,6 +2672,11 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
 | env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the payload, only when it fits in 64 KiB — one env string cannot exceed 131072 bytes and a bigger one made `spawn` fail with `E2BIG`, `#371`; `ECLIPSE_ARGS_BYTES` states the size when it does not), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
+
+`Plugins::run_tool` (`#2307`) runs one `[[tool]]` command through that same `run_command` and
+`command_payload` outside a run, for `eclipse plugins test`: no model, no policy prompt, no
+`ToolRegistry`, and the command's own exit code, stdout and stderr are returned raw. It is the
+contract check `doctor`/`plugins list` cannot be, because they only read the manifest.
 
 An argument is one element and never a command line to split: the desktop example built
 `-window <name>` by splitting a string on spaces, so a window title containing one went out as two
