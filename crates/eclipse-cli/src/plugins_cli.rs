@@ -72,6 +72,113 @@ pub fn install(
     Ok(())
 }
 
+/// `eclipse plugins test <tool> [args]` (`#2307`): run one plugin command outside a run, with the
+/// exact stdin envelope a real call sends, and print what it answered.
+///
+/// Exits 0 when the command exited 0, 1 when it failed (or the tool could not be resolved), so a
+/// script can gate on the plugin's own contract.
+pub async fn test(
+    cfg: &Config,
+    style: &Style,
+    tool: &str,
+    arguments: &str,
+    as_json: bool,
+) -> Result<i32> {
+    use eclipse_core::plugins;
+    let arguments = if arguments.trim().is_empty() {
+        use std::io::Read;
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        buf
+    } else {
+        arguments.to_string()
+    };
+    let args: serde_json::Value = if arguments.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                let why = format!(
+                    "arguments are not JSON: {e}. Pass an object, e.g. '{{\"image\": \"...\"}}'"
+                );
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"tool": tool, "ok": false, "error": why})
+                    );
+                } else {
+                    eprintln!("{} {why}", style.red("error:"));
+                }
+                return Ok(1);
+            }
+        }
+    };
+    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+        .with_scripts_dir(cfg.scripts_dir(&process_env));
+    let workspace = cfg.workspace_root(&process_env);
+    let run = match loaded
+        .run_tool(tool, &args, &workspace, cfg.tools.max_output_bytes)
+        .await
+    {
+        Ok(run) => run,
+        Err(e) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::json!({"tool": tool, "ok": false, "error": e})
+                );
+            } else {
+                eprintln!("{} {e}", style.red("error:"));
+            }
+            return Ok(1);
+        }
+    };
+    let ok = run.code == Some(0);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": ok,
+                "plugin": run.plugin,
+                "tool": run.tool,
+                "command": run.command,
+                "cwd": run.cwd.display().to_string(),
+                "payload": run.payload,
+                "stdout": run.stdout,
+                "stderr": run.stderr,
+                "exit_code": run.code,
+                "truncated": run.stdout_cut,
+            }))?
+        );
+        return Ok(if ok { 0 } else { 1 });
+    }
+    let code = run
+        .code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".into());
+    let head = format!("{} › {}: exit {}", run.plugin, run.tool, code);
+    if ok {
+        println!("{}", style.green(&head));
+    } else {
+        println!("{}", style.red(&head));
+    }
+    let stdout = run.stdout.trim_end_matches('\n');
+    if !stdout.is_empty() || run.stdout_cut {
+        println!("--- stdout ---");
+        println!("{stdout}");
+        if run.stdout_cut {
+            println!("[truncated]");
+        }
+    }
+    let stderr = run.stderr.trim_end_matches('\n');
+    if !stderr.is_empty() {
+        println!("--- stderr ---");
+        println!("{stderr}");
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
 pub fn update(
     cfg: &Config,
     style: &Style,

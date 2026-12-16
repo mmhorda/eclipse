@@ -431,7 +431,8 @@ pub async fn call_over_bridge(name: &str, arguments: &str) -> (String, i32) {
             format!(
                 "no tool bridge: {ENV_TOOL_SOCKET} is not set. `eclipse tool` reaches the tools of \
                  the run that started this program; outside a run there is nothing to call — use \
-                 `eclipse run` and let the agent's script call it."
+                 `eclipse run` and let the agent's script call it. A plugin's own tool can be \
+                 checked outside a run with `eclipse plugins test <tool>`."
             ),
             2,
         );

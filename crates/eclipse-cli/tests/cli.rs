@@ -1843,6 +1843,50 @@ fn plugins_list_shows_what_is_installed_enabled_and_broken() {
 
 #[cfg(unix)]
 #[test]
+fn plugins_test_runs_one_tool_with_the_real_envelope() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(
+        home.path(),
+        "echoer",
+        "name = \"echoer\"\nversion = \"0.1.0\"\n\
+         [[tool]]\nname = \"image_edit\"\ndescription = \"echo\"\n\
+         command = [\"sh\", \"-c\", \"cat\"]\npolicy = \"ask\"\n\
+         [[tool]]\nname = \"refuser\"\ndescription = \"fail\"\n\
+         command = [\"sh\", \"-c\", \"echo 'image and prompt are required' >&2; exit 4\"]\n\
+         policy = \"ask\"\n",
+    );
+    write_config(home.path(), "[plugins]\nenabled = [\"echoer\"]\n");
+
+    let out = run(
+        home.path(),
+        &[
+            "plugins",
+            "test",
+            "image_edit",
+            r#"{"image":"/abs/src.jpg","prompt":"probe"}"#,
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("echoer › image_edit: exit 0"), "{text}");
+    assert!(
+        text.contains(r#""arguments":{"image":"/abs/src.jpg","prompt":"probe"}"#),
+        "the command got the real envelope: {text}"
+    );
+    assert!(text.contains(r#""plugin":"echoer""#), "{text}");
+
+    let failed = run(home.path(), &["plugins", "test", "refuser", "{}"]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let text = stdout(&failed);
+    assert!(text.contains("refuser: exit 4"), "{text}");
+    assert!(text.contains("image and prompt are required"), "{text}");
+
+    let missing = run(home.path(), &["plugins", "test", "nope", "{}"]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_broken_plugin_warns_but_does_not_stop_a_run() {
     let home = tempfile::tempdir().unwrap();
     write_plugin(home.path(), "bad", "name = \"bad\"\napi = 7\n");

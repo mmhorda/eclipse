@@ -1734,6 +1734,132 @@ async fn stop_group(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+/// The JSON object a command plugin tool receives on stdin, in `ECLIPSE_ARGS`, and as `$args`
+/// (`#2307`). One builder so `eclipse plugins test` and a real call cannot drift apart.
+pub fn command_payload(tool: &str, plugin: &str, workspace: &Path, args: &Value) -> Value {
+    json!({
+        "tool": tool,
+        "arguments": args,
+        "plugin": plugin,
+        "workspace": workspace.display().to_string(),
+    })
+}
+
+/// What one plugin command answered, with the invocation that produced it (`#2307`).
+#[derive(Debug, Clone)]
+pub struct CommandRun {
+    pub plugin: String,
+    pub tool: String,
+    pub command: Vec<String>,
+    pub cwd: PathBuf,
+    /// The exact stdin envelope the command got.
+    pub payload: Value,
+    pub stdout: String,
+    pub stderr: String,
+    /// `None` when the process was killed by a signal (no exit code exists then).
+    pub code: Option<i32>,
+    pub stdout_cut: bool,
+}
+
+impl Plugins {
+    /// Run one `[[tool]]` command the way a real call would, with no run, model or policy prompt
+    /// (`#2307`).
+    ///
+    /// This is the contract check the CLI could not offer: the same `command`, `cwd`, reduced
+    /// environment, timeout and stdin envelope a turn sends, and the raw stdout, stderr and exit
+    /// code back. A driver that reads the envelope wrongly — the usual flat `args.get("image")`
+    /// against a nested `arguments.image` — shows up here in a second instead of mid-conversation.
+    pub async fn run_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        workspace: &Path,
+        max_bytes: usize,
+    ) -> Result<CommandRun, String> {
+        let mut found: Vec<(&Plugin, &ToolDef)> = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for def in &plugin.manifest.tools {
+                if def.name == name {
+                    found.push((plugin, def));
+                }
+            }
+        }
+        let (plugin, def) = match found.as_slice() {
+            [] => {
+                let mut names: Vec<String> = Vec::new();
+                for plugin in &self.plugins {
+                    for def in &plugin.manifest.tools {
+                        if def.kind == Kind::Command {
+                            names.push(def.name.clone());
+                        }
+                    }
+                }
+                names.sort();
+                names.dedup();
+                let available = if names.is_empty() {
+                    "no enabled plugin offers a command tool".to_string()
+                } else {
+                    format!("available: {}", names.join(", "))
+                };
+                return Err(format!("no plugin tool named `{name}`; {available}"));
+            }
+            [(plugin, def)] => (*plugin, *def),
+            many => {
+                let owners: Vec<String> = many.iter().map(|(p, _)| p.name.clone()).collect();
+                return Err(format!(
+                    "tool `{name}` is offered by more than one plugin ({}); give the tool one name",
+                    owners.join(", ")
+                ));
+            }
+        };
+        if def.kind == Kind::Mcp {
+            return Err(format!(
+                "tool `{name}` is an MCP entry, not a command: use `eclipse mcp test {}`",
+                plugin.name
+            ));
+        }
+        if def.command.is_empty() {
+            return Err(format!(
+                "tool `{name}` in plugin `{}` has no `command`",
+                plugin.name
+            ));
+        }
+        let cwd = match def.cwd {
+            Cwd::Workspace => workspace.to_path_buf(),
+            Cwd::Plugin => plugin.dir.clone(),
+        };
+        let payload = command_payload(&def.name, &plugin.name, workspace, args);
+        let out = run_command(
+            &def.command,
+            &cwd,
+            clamp_timeout(def.timeout_secs),
+            Context {
+                plugin_dir: &plugin.dir,
+                workspace,
+                extra_env: &def.env,
+                scripts_dir: self.scripts_dir.as_deref(),
+                max_bytes,
+            },
+            payload.clone(),
+        )
+        .await?;
+        Ok(CommandRun {
+            plugin: plugin.name.clone(),
+            tool: def.name.clone(),
+            command: def.command.clone(),
+            cwd,
+            payload,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            code: out.code,
+            stdout_cut: out.stdout_cut,
+        })
+    }
+}
+
 /// A tool implemented by a plugin command.
 struct CommandTool {
     name: String,
@@ -1769,12 +1895,7 @@ impl Tool for CommandTool {
             Cwd::Workspace => self.workspace.clone(),
             Cwd::Plugin => self.plugin_dir.clone(),
         };
-        let payload = json!({
-            "tool": self.name,
-            "arguments": args,
-            "plugin": self.plugin,
-            "workspace": self.workspace.display().to_string(),
-        });
+        let payload = command_payload(&self.name, &self.plugin, &self.workspace, &args);
         let out = run_command(
             &self.command,
             &cwd,
@@ -2171,6 +2292,87 @@ mod tests {
             "http https://example.test/mcp",
             "nothing to hide, nothing changed"
         );
+    }
+
+    /// `#2307`: one plugin command runs outside a run with the envelope a real call sends, and its
+    /// stdout, stderr and exit code come back raw. This is the check `doctor` and `plugins list`
+    /// could not give: the driver is actually handed `{tool, arguments, plugin, workspace}`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_tool_runs_outside_a_run_with_the_real_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("echoer"),
+            "plugin.toml",
+            "name = \"echoer\"\nversion = \"0.1.0\"\n\
+             [[tool]]\nname = \"image_edit\"\ndescription = \"Echo the envelope\"\n\
+             command = [\"sh\", \"-c\", \"cat\"]\npolicy = \"ask\"\n",
+        );
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let loaded = load(&[dir], &["echoer".into()]);
+        let args = serde_json::json!({"image": "/abs/src.jpg", "prompt": "probe"});
+        let run = loaded
+            .run_tool("image_edit", &args, &workspace, 64 * 1024)
+            .await
+            .expect("the tool runs without a bridge");
+        assert_eq!(run.code, Some(0));
+        assert_eq!(run.plugin, "echoer");
+        assert_eq!(run.tool, "image_edit");
+        assert_eq!(run.cwd, workspace, "cwd defaults to the workspace");
+        let sent: serde_json::Value =
+            serde_json::from_str(run.stdout.trim()).expect("the command echoes the envelope");
+        assert_eq!(sent, run.payload);
+        assert_eq!(sent["arguments"]["image"], "/abs/src.jpg");
+        assert_eq!(sent["arguments"]["prompt"], "probe");
+        assert_eq!(sent["plugin"], "echoer");
+        assert_eq!(sent["tool"], "image_edit");
+        assert_eq!(sent["workspace"], workspace.display().to_string());
+    }
+
+    /// `#2307`: a driver that refuses the envelope is visible here — the exit code and both
+    /// streams come back untouched, which is what a mid-conversation failure never showed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_tool_failure_carries_its_exit_code_and_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("broken"),
+            "plugin.toml",
+            "name = \"broken\"\nversion = \"0.1.0\"\n\
+             [[tool]]\nname = \"image_edit\"\ndescription = \"Refuse everything\"\n\
+             command = [\"sh\", \"-c\", \"echo 'image and prompt are required' >&2; exit 3\"]\n\
+             policy = \"ask\"\n",
+        );
+        let loaded = load(&[dir], &["broken".into()]);
+        let run = loaded
+            .run_tool(
+                "image_edit",
+                &serde_json::json!({"image": "x", "prompt": "y"}),
+                tmp.path(),
+                64 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            run.code,
+            Some(3),
+            "the plugin's own exit code, not a turn error"
+        );
+        assert!(
+            run.stderr.contains("image and prompt are required"),
+            "{:?}",
+            run.stderr
+        );
+        // An unknown name says what does exist rather than only that this one does not.
+        let err = loaded
+            .run_tool("nope", &serde_json::json!({}), tmp.path(), 4096)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no plugin tool named `nope`"), "{err}");
+        assert!(err.contains("image_edit"), "{err}");
     }
 
     fn write(dir: &Path, rel: &str, text: &str) {
