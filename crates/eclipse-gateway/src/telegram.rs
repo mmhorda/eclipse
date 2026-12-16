@@ -722,6 +722,9 @@ fn run_lane_thread(
                     let edit_timeout = timings.send_timeout;
                     let chat = edited.chat.id;
                     let message_id = edited.message_id;
+                    // `#2273`: an edit inside a forum topic is answered in that topic, not in
+                    // General — the same rule the turn path follows.
+                    let thread = edited.message_thread_id;
                     main_handle.spawn(async move {
                         let said =
                             "an edit is not a new message — send it again if the ask changed";
@@ -730,7 +733,7 @@ fn run_lane_thread(
                             &edit_base,
                             &edit_token,
                             chat,
-                            Reply::answer(said, Some(message_id), None),
+                            Reply::answer(said, Some(message_id), thread),
                             edit_timeout,
                         )
                         .await
@@ -1057,9 +1060,14 @@ async fn run_turn(job: TurnJob) {
     // `#1095`: a reply hands files over the way every Eclipse surface does — a
     // `MEDIA:/path` line — and the words that explain them stay in the prose. This
     // is the lane's half of `deliver`; the web's half already existed.
+    //
+    // `#2274`: whether one of them landed is remembered, because a reply that is *only* those
+    // lines has no words left once `answer_messages` strips them, and an empty answer must not
+    // read as a turn that failed after the file reached the chat.
+    let mut delivered_file = false;
     if let LaneAnswer::Text(text) = &answer {
         for path in eclipse_core::deliver::files(text) {
-            if let Err(err) = send_file(
+            match send_file(
                 &turn_client,
                 &turn_base,
                 &turn_token,
@@ -1069,27 +1077,35 @@ async fn run_turn(job: TurnJob) {
             )
             .await
             {
-                let clean = sanitize(&err, &turn_token);
-                eprintln!("[telegram] lane ({turn_label}): could not deliver {path}: {clean}");
-                let said = format!("could not deliver `{path}`: {clean}");
-                let _ = send_message(
-                    &turn_client,
-                    &turn_base,
-                    &turn_token,
-                    chat_id,
-                    Reply::answer(&said, Some(reply_to), thread),
-                    send_timeout,
-                )
-                .await;
+                Ok(()) => delivered_file = true,
+                Err(err) => {
+                    let clean = sanitize(&err, &turn_token);
+                    eprintln!("[telegram] lane ({turn_label}): could not deliver {path}: {clean}");
+                    let said = format!("could not deliver `{path}`: {clean}");
+                    let _ = send_message(
+                        &turn_client,
+                        &turn_base,
+                        &turn_token,
+                        chat_id,
+                        Reply::answer(&said, Some(reply_to), thread),
+                        send_timeout,
+                    )
+                    .await;
+                }
             }
         }
     }
     let chunks = answer_messages(&answer);
     if chunks.is_empty() {
         // Nothing to say is not delivered: a command whose answer was empty says
-        // nothing was answered (`#1773`), and so is a turn with no words.
+        // nothing was answered (`#1773`), and so is a turn with no words. A file that was handed
+        // over is the exception (`#2274`): the reply reached the chat, so the turn is done.
         if let Some(reactor) = command.or(turn.filter(|_| !stopped)) {
-            reactor.finish(Stage::Failed);
+            reactor.finish(if delivered_file && !failed {
+                Stage::Done
+            } else {
+                Stage::Failed
+            });
         }
         return;
     }
@@ -3380,6 +3396,16 @@ impl RouteRow {
             None => self.label.clone(),
         }
     }
+
+    /// The same row wearing the marker (`#2246`): this is the endpoint a run would answer on.
+    ///
+    /// A trailing `· current`, because a Telegram button has no colour and the label is the only
+    /// place the marker can live — and because the count is the reason to pick one endpoint over
+    /// another, so it stays on the row the marker is on. No glyph in front: every row would then
+    /// wear one, which is the decoration `#1123` refused.
+    fn current_text(&self) -> String {
+        format!("{} · current", self.text())
+    }
 }
 
 /// How long one endpoint gets to say how many models it serves. A picker that waits on a dead
@@ -3389,16 +3415,26 @@ const COUNT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// The provider step, in one place, so the first `/model` and a `Back` press cannot drift.
 ///
 /// `current` is the model in force: the same line the first card carries, kept on the way back so
-/// the card a person returns to is the card they left.
+/// the card a person returns to is the card they left. `in_force` is the **row** that model is
+/// answered on (`#2246`) — a route id, not a model name, because two lanes on one endpoint can
+/// serve the same model and a row that happens to come first must not wear the marker (`#718`).
 fn routes_card(
     rows: &[RouteRow],
     token: &str,
     current: Option<&str>,
+    in_force: Option<&str>,
 ) -> (String, serde_json::Value) {
     let buttons: Vec<(String, String)> = rows
         .iter()
         .enumerate()
-        .map(|(i, row)| (row.text(), format!("{token}:{i}")))
+        .map(|(i, row)| {
+            let label = if Some(row.id.as_str()) == in_force {
+                row.current_text()
+            } else {
+                row.text()
+            };
+            (label, format!("{token}:{i}"))
+        })
         .collect();
     let head = match current {
         Some(model) => format!(
@@ -3409,6 +3445,49 @@ fn routes_card(
     };
     // `picker_keyboard` is the one with `✖ Close`: every way into this card has a way out.
     (head, picker_keyboard(&buttons, token))
+}
+
+/// The lane a run would start on (`#2246`): the `/route` pin, or the first route while nothing is
+/// pinned. A pin outside the chain is already first in `route_infos_all` (`#920`), so the fallback
+/// cannot name a second, different lane.
+fn route_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
+    agent
+        .pinned_route()
+        .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone()))
+}
+
+/// The provider row in force, by the id a press would send (`#2246`).
+///
+/// `providers_all` folds every lane on one endpoint into a single row, named after `default` or
+/// the first lane on that address, so a run pinned to a folded lane (`aux` on the endpoint whose
+/// row is `default`) matches no row id at all. The row is therefore the one whose **endpoint**
+/// carries the lane in force — the same grouping the card was drawn from.
+fn provider_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
+    let lead = route_in_force(agent)?;
+    let endpoint = agent
+        .route_infos_all()
+        .into_iter()
+        .find(|r| r.name == lead)?
+        .endpoint;
+    agent
+        .providers_all()
+        .into_iter()
+        .find(|p| p.endpoint.trim_end_matches('/') == endpoint.trim_end_matches('/'))
+        .map(|p| p.name)
+}
+
+/// The model the model step may mark (`#2246`), on the card drawn for `route`.
+///
+/// A model name is meaningful on its route alone: the same name can be served by two lanes, and a
+/// card that would pin another endpoint must not claim a model this press would not pick. So the
+/// marker is the current model only when `route` is the lane in force; `None` for a card that lists
+/// the endpoint in force under no pin (`model_card`'s single-endpoint drawing).
+fn model_in_force(agent: &eclipse_core::runtime::Agent, route: Option<&str>) -> Option<String> {
+    match route {
+        Some(route) if route_in_force(agent).as_deref() == Some(route) => agent.model(),
+        Some(_) => None,
+        None => agent.model(),
+    }
 }
 
 /// The routes the config declares, each with the size of the model list its endpoint reports.
@@ -3454,11 +3533,22 @@ fn model_keyboard(buttons: &[(String, String)], token: &str, back: bool) -> serd
     keyboard_rows(&rows)
 }
 
-fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
+/// The model step's buttons: one per name, and the one a pick would *keep* says so (`#2246`).
+///
+/// The payload stays `"{token}:{i}"` — that is what resolves the press — so the marker lives in
+/// the label, the only field a Telegram button can wear it in.
+fn buttons_for(options: &[String], token: &str, current: Option<&str>) -> Vec<(String, String)> {
     options
         .iter()
         .enumerate()
-        .map(|(i, option)| (option.clone(), format!("{token}:{i}")))
+        .map(|(i, option)| {
+            let label = if Some(option.as_str()) == current {
+                format!("{option} · current")
+            } else {
+                option.clone()
+            };
+            (label, format!("{token}:{i}"))
+        })
         .collect()
 }
 
@@ -3614,7 +3704,12 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                 kind: CardKind::Routes { rows: rows.clone() },
             },
         );
-        let (text, markup) = routes_card(&rows, &token, Some(&current));
+        let (text, markup) = routes_card(
+            &rows,
+            &token,
+            Some(&current),
+            provider_in_force(agent).as_deref(),
+        );
         return LaneAnswer::Card {
             text,
             markup,
@@ -3649,7 +3744,12 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
             );
             LaneAnswer::Card {
                 text: format!("model: {current}\npick the model for `{label}`:"),
-                markup: picker_keyboard(&buttons_for(&models, &token), &token),
+                // One endpoint, and it is the one in force: the model this agent answers with is
+                // the model this card would keep, so the marker is honest here (`#2246`).
+                markup: picker_keyboard(
+                    &buttons_for(&models, &token, model_in_force(agent, None).as_deref()),
+                    &token,
+                ),
                 slot: Some(CardSlot {
                     key: (bot_name.to_string(), chat.to_string()),
                     token,
@@ -4105,10 +4205,19 @@ async fn press(
                         return settled(&card.bot, chat, api_base, token, said.clone(), said);
                     };
                     let back = rows.len() > 1;
+                    // `#2246`: the marker is on the model this agent would keep — but only when
+                    // the route being listed *is* the route in force. A model name is meaningful on
+                    // its route alone: marked on a card that would pin another endpoint, it would
+                    // claim a model that press would not pick.
+                    let current = model_in_force(&agent, route.as_deref());
                     // The model list closes as well as climbs (`#1124`); `Back` is not a way out
                     // of the picker, only of that step of it. Both sit on the last row (`#1128`):
                     // they leave the step, so they are buttons, not two more models.
-                    let markup = model_keyboard(&buttons_for(&models, &token), &token, back);
+                    let markup = model_keyboard(
+                        &buttons_for(&models, &token, current.as_deref()),
+                        &token,
+                        back,
+                    );
                     // `#2029`: the redrawn card is registered only once the message took it. A
                     // token put in `CARDS` (and in the conversation's slot) before the edit is a
                     // token whose buttons are on no screen — the old, dead ones are still up — and
@@ -4175,7 +4284,12 @@ async fn press(
                 // The rows the first card was drawn from, not a second look at the endpoints —
                 // and the same renderer, so the card comes back whole: counts, model line, and
                 // the `✖ Close` the first one had (`#1123`).
-                let (text, markup) = routes_card(&routes, &token, agent.model().as_deref());
+                let (text, markup) = routes_card(
+                    &routes,
+                    &token,
+                    agent.model().as_deref(),
+                    provider_in_force(&agent).as_deref(),
+                );
                 let routes_back = routes.clone();
                 // `#2029`: registered only once the message took the redraw. A `Back` whose edit
                 // failed used to leave the freshly minted token in `CARDS` and in the slot while
@@ -5148,6 +5262,8 @@ async fn bot_turn(
         lane,
         session: session_id.clone(),
         last: std::sync::Mutex::new(None),
+        // `#2272`: the card reads the same key the block does.
+        display,
     };
     let opts = lane_options(images, &progress_tx, &retain_started);
     let result = agent
@@ -5414,13 +5530,17 @@ impl Progress {
                 // wrote — a file's contents for `write_file`, every path it touched — and a group
                 // chat is not the place for either. A group keeps the call row; it just does not
                 // get what the call was handed.
+                //
+                // `#2272`: and `full` is the whole call, not its first 400 units. The block's own
+                // budget is the ceiling a message has to fit, and `render`/`render_clipped` trim it
+                // there; cutting at 400 hid the tail of a command the mode exists to show.
                 if self.display == eclipse_core::config::ToolDisplay::Full
                     && self.dm
                     && call.block.is_none()
                     && arguments.trim() != "{}"
                     && !arguments.trim().is_empty()
                 {
-                    call.block = Some(clip_units(&arguments, 400));
+                    call.block = Some(clip_units(&arguments, PROGRESS_BUDGET_UNITS));
                 }
                 // The same call again — a loop asking for one file forty times — is that row with
                 // a count, not forty rows.
@@ -6490,6 +6610,11 @@ struct TelegramApprover {
     /// log recorded a person's decision as the clock's — the very confusion `#848` was about. The
     /// key makes the answer belong to the question.
     last: std::sync::Mutex<Option<(String, String)>>,
+    /// `#2272`: `[gateway] tool_display` — how much of the call the card carries. `full` hands the
+    /// arguments over whole and lets [`Lane::gate`] clip the message at the API's ceiling, instead
+    /// of stopping at 400 units in the middle of a command the person is deciding on; `hidden`
+    /// draws none, the same calls the progress block silences. A group draws none either way.
+    display: eclipse_core::config::ToolDisplay,
 }
 
 /// Remember that this card was answered by a person, and which card it was.
@@ -6515,10 +6640,19 @@ impl Approver for TelegramApprover {
         // are a command line — a path, a flag, sometimes a credential on one — and this card is
         // sent with `Markdown`, so they appear in a DM, where the person who asked is the only
         // reader, and are left out of a group, where the whole conversation would see them.
-        let args = if self.lane.dm {
-            format!("\n\n{}", markdown_text(&clip(&call.args, 400)))
-        } else {
-            String::new()
+        //
+        // `#2272`: and how much of them is `[gateway] tool_display`'s answer, like the progress
+        // block's. `full` carries the whole call — `Lane::gate` clips the message at the Bot API's
+        // ceiling, which is the guard that keeps a card sendable — while `folded` keeps the 400
+        // units a phone can read and `hidden` draws none of them.
+        let args = match (self.display, self.lane.dm) {
+            (eclipse_core::config::ToolDisplay::Hidden, _) | (_, false) => String::new(),
+            (eclipse_core::config::ToolDisplay::Full, true) => {
+                format!("\n\n{}", markdown_text(&call.args))
+            }
+            (eclipse_core::config::ToolDisplay::Folded, true) => {
+                format!("\n\n{}", markdown_text(&clip(&call.args, 400)))
+            }
         };
         let text = format!(
             "🔐 {} `{}` wants to run\n\n{}{args}",
@@ -6698,6 +6832,17 @@ mod tests {
     impl ChatProvider for Canned {
         async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
             Ok(Message::assistant("dashboard reply"))
+        }
+    }
+
+    /// A provider that answers with exactly one sentence (`#2274`): `NamedEcho` always prefixes
+    /// its name, and a reply whose only content is a `MEDIA:` line has no room for a prefix.
+    struct Says(String);
+
+    #[async_trait]
+    impl ChatProvider for Says {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Ok(Message::assistant(self.0.clone()))
         }
     }
 
@@ -7398,6 +7543,38 @@ mod tests {
         Arc::new(st)
     }
 
+    /// The same state, with the one bot's model answering with exactly `reply` (`#2274`).
+    fn test_state_saying(dir: &std::path::Path, bot: &str, reply: &str) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let main_agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let st = AppState::new(
+            Some(main_agent),
+            store.clone(),
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        let bot_agent = Arc::new(Agent::new(
+            Arc::new(Says(reply.to_string())),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            format!("you are {bot}"),
+            3,
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot(bot, bot_cfg, Ok(bot_agent));
+        Arc::new(st)
+    }
+
     /// A `Shared` over `store`, for the tests that need a store which cannot answer (`#1504`).
     fn state_on(store: SessionStore) -> Shared {
         let agent = Arc::new(Agent::new(
@@ -8041,6 +8218,40 @@ mod tests {
         );
     }
 
+    /// `#2274`: a reply that is only a `MEDIA:` line has handed a file to the chat, which is an
+    /// answer — the message that asked wears 🔥, not 💀. `answer_messages` strips the line, so
+    /// there are no words left to send while the upload succeeded.
+    #[tokio::test]
+    async fn a_reply_that_only_carries_a_file_is_marked_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let plate = dir.path().join("plate.png");
+        std::fs::write(&plate, b"\x89PNG\r\n\x1a\n").unwrap();
+        let st = test_state_saying(dir.path(), "nox", &format!("MEDIA:{}", plate.display()));
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 311,
+            "message": {
+                "message_id": 14,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "send me the plate"
+            }
+        }])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let marks = wait_for_marks(&tg, 2).await;
+        adapters.shutdown().await;
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "the file reached the chat: {uploaded:?}");
+        let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
+        assert_eq!(
+            glyphs,
+            vec![REACT_ACCEPTED, REACT_DONE],
+            "a delivered file is an answer: {marks:?}"
+        );
+    }
+
     /// `#1487`: `reactions = false` is a chat that wants answers and no marks — the reply still
     /// arrives, and not one Bot API call goes out to write on somebody's message.
     #[tokio::test]
@@ -8605,7 +8816,7 @@ mod tests {
         assert_eq!(alone["inline_keyboard"].as_array().unwrap().len(), 2);
         assert_eq!(last, 1, "no Back on the first step: {alone}");
         // The provider step still carries the rows it was drawn from.
-        assert!(routes_card(&rows, "tok", Some("m"))
+        assert!(routes_card(&rows, "tok", Some("m"), Some("default"))
             .0
             .contains("endpoint(s)"));
     }
@@ -8625,6 +8836,167 @@ mod tests {
         assert_eq!(row(None).text(), "default · pc1, aux");
     }
 
+    /// An agent whose chain is one lane per `(id, label, endpoint)`, for the picker's marker tests
+    /// (`#2246`). Hand-built: a card drawn from it never asks an endpoint anything.
+    fn routed_agent(dir: &std::path::Path, lanes: &[(&str, &str, &str)]) -> Agent {
+        let store = SessionStore::new(dir.join("sessions"));
+        Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store,
+            "sys".into(),
+            3,
+        )
+        .with_routes(
+            lanes
+                .iter()
+                .map(|(id, label, endpoint)| eclipse_core::runtime::AgentRoute {
+                    name: (*id).into(),
+                    label: (*label).into(),
+                    config: eclipse_core::config::ProviderConfig {
+                        base_url: format!("http://127.0.0.1:9/{endpoint}/v1"),
+                        model: "small".to_string(),
+                        ..Default::default()
+                    },
+                    provider: Arc::new(Canned),
+                })
+                .collect(),
+            eclipse_core::config::ChainSource::Fallback,
+        )
+    }
+
+    /// The rows a provider card is drawn from, without the endpoint calls `route_rows` makes: the
+    /// same grouping, with a fixed count (`#2246`).
+    fn route_rows_of(agent: &Agent) -> Vec<RouteRow> {
+        agent
+            .providers_all()
+            .into_iter()
+            .map(|p| RouteRow {
+                id: p.name.clone(),
+                label: p.lanes_line(),
+                models: Some(3),
+            })
+            .collect()
+    }
+
+    /// `#2246`: the provider card marks the endpoint a run would answer on — the chain's first
+    /// route while nothing is pinned — and exactly one row wears the marker (`#718`: a route, not
+    /// a model name two lanes can serve).
+    #[test]
+    fn the_provider_in_force_is_marked_on_the_provider_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = routed_agent(
+            dir.path(),
+            &[
+                ("default", "default", "pc1"),
+                ("aux", "aux", "pc1"),
+                ("cloud", "cloud", "cloud"),
+            ],
+        );
+        // Nothing pinned: the first route of the chain is the one a turn starts on.
+        assert_eq!(provider_in_force(&agent).as_deref(), Some("default"));
+
+        let rows = route_rows_of(&agent);
+        assert_eq!(rows.len(), 2, "two endpoints, two rows");
+        let (_, markup) = routes_card(
+            &rows,
+            "tok",
+            Some("small"),
+            provider_in_force(&agent).as_deref(),
+        );
+        let json = markup.to_string();
+        assert_eq!(
+            json.matches("current").count(),
+            1,
+            "one row wears the marker: {json}"
+        );
+        // The count stays on the row it marks: it is the reason to pick one endpoint over another.
+        assert!(
+            json.contains("default · aux · 3 models · current"),
+            "{json}"
+        );
+    }
+
+    /// The folded-lane case of `#2246`: `providers_all` re-groups by endpoint and names the row
+    /// after `default`, so a run pinned to `aux` — a lane on that same endpoint — matches no row
+    /// id. The marker goes on the row whose endpoint carries the pin, and nowhere else.
+    #[test]
+    fn a_pin_to_a_folded_lane_marks_the_row_of_its_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = routed_agent(
+            dir.path(),
+            &[
+                ("default", "default", "pc1"),
+                ("aux", "aux", "pc1"),
+                ("cloud", "cloud", "cloud"),
+            ],
+        );
+        agent.set_route(Some("aux")).unwrap();
+        assert_eq!(
+            provider_in_force(&agent).as_deref(),
+            Some("default"),
+            "a pin to a folded lane is the row of its endpoint"
+        );
+
+        let rows = route_rows_of(&agent);
+        let json = routes_card(
+            &rows,
+            "tok",
+            Some("small"),
+            provider_in_force(&agent).as_deref(),
+        )
+        .1
+        .to_string();
+        assert_eq!(
+            json.matches("current").count(),
+            1,
+            "the pin marked a second row, or none: {json}"
+        );
+        assert!(
+            json.contains("default · aux · 3 models · current"),
+            "the row of the endpoint `aux` answers on: {json}"
+        );
+    }
+
+    /// `#2246`: the model card marks the model in use — the one a press on that row would keep —
+    /// and the payload of every row stays what resolves the press.
+    #[test]
+    fn the_model_in_use_is_marked_on_the_model_step() {
+        let options = vec!["small".to_string(), "big".to_string()];
+        let buttons = buttons_for(&options, "tok", Some("big"));
+        assert_eq!(
+            buttons[1].0, "big · current",
+            "the model a press would keep wears the marker: {buttons:?}"
+        );
+        assert_eq!(buttons[0].0, "small", "and only that one: {buttons:?}");
+        assert_eq!(
+            buttons[0].1, "tok:0",
+            "the payload is untouched — it is what resolves the press"
+        );
+        assert_eq!(buttons[1].1, "tok:1");
+    }
+
+    /// The other half of `#2246`: a model name is meaningful on its route, so a model step drawn
+    /// for *another* endpoint claims no model — only the card for the lane in force marks one.
+    #[test]
+    fn a_model_step_under_another_endpoint_marks_no_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = routed_agent(
+            dir.path(),
+            &[("default", "default", "pc1"), ("cloud", "cloud", "cloud")],
+        );
+        agent.set_model(Some("small".to_string())).unwrap();
+        assert_eq!(
+            model_in_force(&agent, Some("default")).as_deref(),
+            Some("small")
+        );
+        assert_eq!(
+            model_in_force(&agent, Some("cloud")),
+            None,
+            "the card for `cloud` claimed the model `default` answers with"
+        );
+    }
+
     /// `#1123`: one renderer, so the card a person arrives at is the card they return to — no
     /// icons, the model line, and the way out on every drawing of it.
     #[test]
@@ -8641,8 +9013,8 @@ mod tests {
                 models: Some(12),
             },
         ];
-        let first = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"));
-        let back = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"));
+        let first = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"), Some("default"));
+        let back = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"), Some("default"));
         assert_eq!(
             first, back,
             "the first draw and a return to it are the same card"
@@ -9912,6 +10284,37 @@ mod tests {
         );
     }
 
+    /// `#2273`: an edit in a forum topic is answered in that topic. The `edited_message` carries
+    /// its `message_thread_id`, and the reply had been dropping it — the answer landed in General,
+    /// away from the conversation it belonged to.
+    #[tokio::test]
+    async fn an_edit_in_a_forum_topic_is_answered_in_that_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 381,
+            "edited_message": {
+                "message_id": 41,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "deploy the thing",
+                "message_thread_id": 17
+            }
+        }])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown().await;
+
+        assert_eq!(
+            sent[0].thread,
+            Some(17),
+            "the answer stays in the topic: {sent:?}"
+        );
+    }
+
     /// A gate on this lane, pointed at the stub, with a one-second deadline.
     fn gate_on(tg: &FakeTelegram) -> Arc<TelegramApprover> {
         gate_in_session(tg, "s-test")
@@ -9930,6 +10333,32 @@ mod tests {
     /// arguments are the person's business alone.
     fn gate_in_group(tg: &FakeTelegram, session: &str, chat: i64) -> Arc<TelegramApprover> {
         gate_on_lane(tg, session, chat, false)
+    }
+
+    /// The same gate in the bot's own DM with `[gateway] tool_display` chosen (`#2272`): the card
+    /// reads that key for how much of the call it carries.
+    fn gate_showing(
+        tg: &FakeTelegram,
+        session: &str,
+        chat: i64,
+        display: eclipse_core::config::ToolDisplay,
+    ) -> Arc<TelegramApprover> {
+        Arc::new(TelegramApprover {
+            session: session.to_string(),
+            lane: Lane {
+                client: reqwest::Client::new(),
+                api_base: tg.base_url.clone(),
+                token: "111:test-secret".into(),
+                bot: "nox".into(),
+                chat_id: chat,
+                thread: None,
+                timeout: Duration::from_secs(2),
+                gate: Duration::from_secs(1),
+                dm: true,
+            },
+            last: std::sync::Mutex::new(None),
+            display,
+        })
     }
 
     fn gate_on_lane(
@@ -9952,6 +10381,8 @@ mod tests {
                 dm,
             },
             last: std::sync::Mutex::new(None),
+            // The default: what a config that sets nothing draws (`#2272`).
+            display: Default::default(),
         })
     }
 
@@ -10147,6 +10578,74 @@ mod tests {
         assert!(
             sent[0].text.contains("--profile staging /srv/app/app.jar"),
             "a DM card names the arguments it is about to run: {}",
+            sent[0].text
+        );
+        let _ = asked.await.unwrap();
+    }
+
+    /// `#2272`: `[gateway] tool_display = "full"` means the whole call, on the card as in the
+    /// block. The DM card clipped at 400 units regardless, so the tail of a command — the flag,
+    /// the path — was hidden at exactly the moment a person was deciding whether to allow it.
+    #[tokio::test]
+    async fn a_full_tool_display_card_carries_the_arguments_past_four_hundred_units() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_showing(
+            &tg,
+            "s-full-card",
+            73,
+            eclipse_core::config::ToolDisplay::Full,
+        );
+        let tail = "--verify-on-the-far-side-of-the-four-hundredth-unit";
+        let mut args = String::from("--profile staging ");
+        while args.chars().count() < 420 {
+            args.push_str("/srv/app/lib/");
+        }
+        args.push_str(tail);
+        let pending = Pending::new("", "shell", "deploy the app".to_string(), args);
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            sent[0].text.contains(tail),
+            "`full` stopped at 400 units and hid the end of the call: {}",
+            sent[0].text
+        );
+        let _ = asked.await.unwrap();
+    }
+
+    /// The other direction of `#2272`: `tool_display = "hidden"` draws no call in the block, so
+    /// the card draws none of what that call was handed either — it still names the tool and what
+    /// the call touches, which is the question the card asks.
+    #[tokio::test]
+    async fn a_hidden_tool_display_card_carries_no_arguments() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_showing(
+            &tg,
+            "s-hidden-card",
+            74,
+            eclipse_core::config::ToolDisplay::Hidden,
+        );
+        let pending = Pending::new(
+            "",
+            "shell",
+            "read the app secrets".to_string(),
+            "--profile staging /srv/app/app.jar".to_string(),
+        );
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            sent[0].text.contains("read the app secrets"),
+            "the card still asks the question: {}",
+            sent[0].text
+        );
+        assert!(
+            !sent[0].text.contains("staging"),
+            "a hidden call's arguments reached the card: {}",
             sent[0].text
         );
         let _ = asked.await.unwrap();
@@ -12613,6 +13112,25 @@ allowed_chats = []
         assert!(
             !group.contains("the whole file") && !group.contains("\"path\""),
             "a group chat was handed a tool's raw arguments: {group}"
+        );
+    }
+
+    /// `#2272`: `full` is the whole call on the block too, not its first 400 units. The arguments
+    /// were cut there whatever the mode, so the end of a command — the flag, the path — was what
+    /// the mode that exists to show it dropped. The block's own budget is the ceiling it must fit.
+    #[test]
+    fn a_full_block_draws_the_arguments_past_four_hundred_units() {
+        let mut args = String::from(r#"{"path":"/w/notes.txt","content":""#);
+        args.push_str(&"x".repeat(500));
+        args.push_str("\"}");
+        let mut block = Progress::default()
+            .with_display(eclipse_core::config::ToolDisplay::Full)
+            .with_dm(true);
+        block.apply(call_event("c1", "write_file", &args));
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.contains(&"x".repeat(450)),
+            "`full` stopped at 400 units: {html}"
         );
     }
 
