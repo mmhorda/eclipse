@@ -10114,3 +10114,38 @@ fn generation_templates_resolves_each_lane_and_exports_what_ships() {
         "{text}"
     );
 }
+
+/// `#2210`: `--json` is a contract, so "nothing to update" is `[]` and not a sentence a caller
+/// cannot parse. The branch is reachable only with `--all`: a named skill is a one-element list.
+#[test]
+fn skills_update_all_json_with_nothing_installed_is_an_empty_array() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let out = run(home.path(), &["skills", "update", "--all", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout(&out).trim(),
+        "[]",
+        "a --json caller gets an array, not prose"
+    );
+}
+
+/// `#2211`: the same contract for plugins — an empty ledger answers `[]`.
+#[test]
+fn plugins_update_all_json_with_nothing_installed_is_an_empty_array() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let out = run(home.path(), &["plugins", "update", "--all", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout(&out).trim(),
+        "[]",
+        "a --json caller gets an array, not prose"
+    );
+}

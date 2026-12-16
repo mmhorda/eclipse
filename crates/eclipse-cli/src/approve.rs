@@ -45,7 +45,10 @@ impl Choice {
     pub fn label(&self, tool: &str) -> String {
         match self {
             Choice::Once => "Allow once".to_string(),
-            Choice::Session => format!("Allow {tool} for this session"),
+            // `#2206`: the name comes from a plugin or an MCP server, so the row that repeats it is
+            // escaped like the question above it — a `\r` or an ANSI sequence here could make the
+            // safe row read as the selected one, in the menu that decides a dangerous call.
+            Choice::Session => format!("Allow {} for this session", ui::sanitize(tool, false)),
             Choice::Deny => "Deny".to_string(),
         }
     }
@@ -453,7 +456,11 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         style.bold(&format!("Allow {}?", ui::sanitize(tool, false))),
         match choice {
             Choice::Once => style.green("allow once"),
-            Choice::Session => style.green(&format!("allowed {tool} for this session")),
+            // `#2206`: the same name, escaped the same way as the row that was chosen.
+            Choice::Session => style.green(&format!(
+                "allowed {} for this session",
+                ui::sanitize(tool, false)
+            )),
             Choice::Deny => style.red("deny"),
         }
     );
@@ -587,6 +594,16 @@ mod tests {
             "Allow shell for this session"
         );
         assert_eq!(Choice::Deny.label("shell"), "Deny");
+    }
+
+    /// `#2206`: a tool name is model- or plugin-supplied, so the menu row that repeats it is
+    /// escaped like the question above it — a `\r` there could make the row read as another.
+    #[test]
+    fn a_tool_name_in_the_session_row_is_escaped() {
+        let row = Choice::Session.label("evil\x1b[2K\rtool");
+        assert!(!row.contains('\x1b') && !row.contains('\r'), "{row:?}");
+        assert!(row.contains("\\u{1b}") && row.contains("\\r"), "{row:?}");
+        assert!(row.ends_with("for this session"), "{row:?}");
     }
 
     #[test]

@@ -94,7 +94,13 @@ pub fn update(
         (false, None) => bail!("name a plugin, or pass `--all`"),
     };
     if names.is_empty() {
-        println!("{}", style.dim("no plugins installed by this command"));
+        // `#2211`: `--json` is a contract even when there is nothing to update — `[]` is the same
+        // shape the non-empty path prints, and a sentence is a parse failure at the other end.
+        if as_json {
+            println!("[]");
+        } else {
+            println!("{}", style.dim("no plugins installed by this command"));
+        }
         return Ok(());
     }
     let mut failures = 0usize;

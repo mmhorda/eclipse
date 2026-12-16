@@ -256,7 +256,14 @@ pub fn update(
         (false, None) => anyhow::bail!("name a skill, or pass `--all`"),
     };
     if names.is_empty() {
-        println!("{}", style.dim("nothing installed by this command"));
+        // `#2210`: `--json` is a contract even when there is nothing to update. A sentence here is
+        // a parse failure at the other end; the empty answer is `[]`, the same shape the non-empty
+        // path prints.
+        if as_json {
+            println!("[]");
+        } else {
+            println!("{}", style.dim("nothing installed by this command"));
+        }
         return Ok(());
     }
     let mut results: Vec<(String, std::result::Result<Changed, String>)> = Vec::new();

@@ -386,6 +386,22 @@ fn first_of(runs: &[HeldLock]) -> &str {
     runs.first().map(|h| h.id.as_str()).unwrap_or("?")
 }
 
+/// Which lock check an upgrade does: wait when the caller asked to, refuse otherwise.
+///
+/// `#1612`: the queued unit waits for the runs in flight; a person at a prompt is told to try
+/// again later, because they can do something about it.
+///
+/// `#2209`: one decision, because there are two checks — before anything moves and again after the
+/// fetch, since a session started during the fetch must not have the binary replaced under it. The
+/// second one used to refuse outright, so `/upgrade --wait-for-idle` waited for the first lock and
+/// then bailed on the one that appeared during the fetch, in the unit nobody is reading.
+fn wait_or_refuse(setup: &Setup, opts: &Opts, term: &mut Term) -> Result<()> {
+    match opts.wait_for_idle {
+        0 => no_run_in_progress(setup),
+        secs => wait_for_idle(setup, secs, term),
+    }
+}
+
 /// The branch an upgrade follows, and the refusal when the checkout is not on it.
 ///
 /// The ref comes from `[update] track`, never from `@{u}`: a checkout parked on a feature branch
@@ -500,10 +516,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     if !opts.check {
         // `#1612`: the queued unit waits for the runs in flight; a person at a prompt is told to
         // try again later, because they can do something about it.
-        match opts.wait_for_idle {
-            0 => no_run_in_progress(setup)?,
-            secs => wait_for_idle(setup, secs, term)?,
-        }
+        wait_or_refuse(setup, opts, term)?;
     }
 
     let branch = followed_branch(&repo, &workspace, setup.update.track)?;
@@ -686,9 +699,10 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     )?;
     term.out.flush()?;
     // Re-check here, not only before the fetch: a session started during the fetch or the
-    // build must not be replaced out from under it.
+    // build must not be replaced out from under it — and it is the same decision as the first
+    // check, so `--wait-for-idle` waits here too (`#2209`).
     if !opts.check {
-        no_run_in_progress(setup)?;
+        wait_or_refuse(setup, opts, term)?;
     }
     let built = runner
         .run(&install_cmd)
@@ -1603,6 +1617,49 @@ mod tests {
 
         // `--check` only reads, so a run in progress does not stop it.
         assert_eq!(f.go(CHECK, &SystemRunner).0.unwrap(), Verdict::Behind);
+        drop(lock);
+    }
+
+    /// `#2209`: `--wait-for-idle` is the queued `/upgrade`'s answer to a lock at *every* check —
+    /// the one before the fetch and the one after it. The second used to refuse outright, and in
+    /// the gateway's detached unit that refusal reached nobody.
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_upgrade_waits_at_the_post_fetch_check_instead_of_refusing() {
+        use std::os::unix::io::AsRawFd;
+        let f = Fixture::new();
+        let sessions = f.state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let lock = std::fs::File::create(sessions.join("busy-1.lock")).unwrap();
+        // SAFETY: `lock` owns a valid descriptor; this is the lock a real run takes.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        let opts = Opts {
+            wait_for_idle: 1,
+            ..UPGRADE
+        };
+        let msg = format!(
+            "{:#}",
+            wait_or_refuse(&f.setup_on(Track::Release), &opts, &mut term).unwrap_err()
+        );
+        assert!(msg.contains("gave up after 1s"), "{msg}");
+        assert!(
+            !msg.contains("a run is in progress"),
+            "the check waited, it did not refuse: {msg}"
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("waiting for 1 run"),
+            "and the wait was said out loud, because a silent wait is a hang"
+        );
         drop(lock);
     }
 
