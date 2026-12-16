@@ -370,8 +370,7 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         .map(|(w, _)| w as usize)
         .unwrap_or(80)
         .max(20);
-    let summary = ui::sanitize(summary, false);
-    let summary = one_line(&summary, width.saturating_sub(4));
+    let (header, summary, rows, hint) = menu_text(tool, summary, width);
     let mut selected = Choice::default_index();
     let mut drawn = 0usize;
     // A terminal that will not answer is not a terminal that said yes. `event::read` failing once is
@@ -385,21 +384,17 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         block.push_str(&format!(
             "{} {}\r\n",
             style.yellow("?"),
-            style.bold(&format!("Allow {}?", ui::sanitize(tool, false)))
+            style.bold(&header)
         ));
         block.push_str(&format!("  {}\r\n\r\n", style.dim(&summary)));
-        for (i, c) in Choice::ALL.iter().enumerate() {
-            let row = c.label(tool);
+        for (i, row) in rows.iter().enumerate() {
             if i == selected {
-                block.push_str(&format!("  {} {}\r\n", style.cyan("›"), style.bold(&row)));
+                block.push_str(&format!("  {} {}\r\n", style.cyan("›"), style.bold(row)));
             } else {
                 block.push_str(&format!("    {row}\r\n"));
             }
         }
-        block.push_str(&format!(
-            "\r\n  {}\r\n",
-            style.dim("↑↓ move · enter confirm · esc deny")
-        ));
+        block.push_str(&format!("\r\n  {}\r\n", style.dim(&hint)));
 
         if drawn > 0 {
             let _ = write!(err, "\x1b[{drawn}A\x1b[J");
@@ -449,20 +444,23 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     };
 
     // Leave the answer behind, the way a printed prompt would have.
+    // `#2278`: the header is the one already cut to the window, and the verdict is cut with it, so
+    // the line this leaves in the scrollback is a line and not a wrap.
+    let verdict = match choice {
+        Choice::Once => style.green("allow once"),
+        // `#2206`: the same name, escaped the same way as the row that was chosen.
+        Choice::Session => style.green(&one_line(
+            &format!("allowed {} for this session", ui::sanitize(tool, false)),
+            width.saturating_sub(2),
+        )),
+        Choice::Deny => style.red("deny"),
+    };
     let _ = write!(
         err,
         "\x1b[{drawn}A\x1b[J{} {} {}\r\n",
         style.yellow("?"),
-        style.bold(&format!("Allow {}?", ui::sanitize(tool, false))),
-        match choice {
-            Choice::Once => style.green("allow once"),
-            // `#2206`: the same name, escaped the same way as the row that was chosen.
-            Choice::Session => style.green(&format!(
-                "allowed {} for this session",
-                ui::sanitize(tool, false)
-            )),
-            Choice::Deny => style.red("deny"),
-        }
+        style.bold(&header),
+        verdict
     );
     drop(restore);
     let _ = write!(err, "{}", cursor::Show);
@@ -486,6 +484,34 @@ impl Drop for Restore {
 
 fn count_lines(block: &str) -> usize {
     block.matches("\r\n").count()
+}
+
+/// The menu's words, cut to the one row each of them is drawn on.
+///
+/// `#2278`: a redraw moves up `count_lines(&block)` rows and clears to the end of the screen, so
+/// every row in the block has to cost exactly one terminal line. Only the summary was cut before
+/// (`#1416`), which left the `Allow <tool>?` header, the `Allow <tool> for this session` row and the
+/// footer hint free to wrap: a tool name from an MCP server, or a pane 20–37 cells wide, made the
+/// block under-count itself and left stale menu lines above the prompt on every keypress.
+///
+/// Cut against what the row has left after its own gutter — `"? "` on the header, `"  › "` (or four
+/// spaces) on a choice, two spaces on the hint — because the gutter is drawn outside the text and
+/// counts against the width just the same.
+fn menu_text(tool: &str, summary: &str, width: usize) -> (String, String, Vec<String>, String) {
+    let header = one_line(
+        &format!("Allow {}?", ui::sanitize(tool, false)),
+        width.saturating_sub(2),
+    );
+    let summary = one_line(&ui::sanitize(summary, false), width.saturating_sub(4));
+    let rows = Choice::ALL
+        .iter()
+        .map(|c| one_line(&c.label(tool), width.saturating_sub(4)))
+        .collect();
+    let hint = one_line(
+        "↑↓ move · enter confirm · esc deny",
+        width.saturating_sub(2),
+    );
+    (header, summary, rows, hint)
 }
 
 /// The second line and beyond never fit a menu: keep the head, say it was cut.
@@ -639,6 +665,32 @@ mod tests {
         assert_eq!(cut, "日本…");
         // A summary that fits in cells is returned whole, whatever its `char` count.
         assert_eq!(one_line("日本語", 6), "日本語");
+    }
+
+    /// `#2278`: the redraw moves up the rows `count_lines` counted, so a row that wraps is a row
+    /// that leaves a stale line above the prompt. Every row — the `Allow <tool>?` header, the
+    /// session row that repeats the name, and the 38-cell footer hint — fits the window it is
+    /// drawn in, however long the tool name and however narrow the pane.
+    #[test]
+    fn every_menu_row_is_cut_to_the_terminal_width() {
+        let tool = "mcp__eclipse_audit_server__read_the_whole_issue_tracker_and_summarise_it";
+        let summary = "fetch https://example.invalid/a/very/long/path/that/also/does/not/fit";
+        for width in [20usize, 37, 53, 80] {
+            let (header, summary, rows, hint) = menu_text(tool, summary, width);
+            assert_eq!(rows.len(), Choice::ALL.len(), "one row per answer");
+            for row in rows.iter().chain([&header, &summary, &hint]) {
+                assert!(!row.contains('\n') && !row.contains('\r'), "{row:?}");
+                assert!(
+                    UnicodeWidthStr::width(row.as_str()) <= width,
+                    "{width} cells could not hold {row:?}"
+                );
+            }
+        }
+        // A name and a window that fit are still drawn as they are, not decorated with an ellipsis.
+        let (header, _, rows, hint) = menu_text("shell", "ok", 80);
+        assert_eq!(header, "Allow shell?");
+        assert_eq!(rows[1], "Allow shell for this session");
+        assert!(!hint.ends_with('…'), "{hint:?}");
     }
 
     /// `#714`: what a typed line means at the REPL's prompt. A number is the row it names, a label
