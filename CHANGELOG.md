@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.4] — 2026-12-16
+
+A bug-fix release adding one CLI verb: the config shape does not move, and this build ships **33**.
+
+### Plugin tools (`#2307`)
+
+`eclipse plugins test <tool> [args]` runs one command plugin tool outside a run with the exact argv, cwd, environment and `{tool, arguments, plugin, workspace}` stdin envelope a real call sends, and prints the exit code, stdout and stderr (`--json` for a script). `doctor` and `plugins list` read only the manifest, so a driver that rejected the envelope looked healthy until a live turn failed; `Plugins::run_tool` and `command_payload` now share the real call's path, and `eclipse tool`'s no-bridge message points at the new verb.
+
 ## [0.37.3] — 2026-12-16
 
 The whole-tree audit that followed 0.37.2 filed 57 findings (`#2247`–`#2303`), and Telegram's
