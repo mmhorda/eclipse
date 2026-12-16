@@ -5947,6 +5947,20 @@ offers, and — crucially — **why one failed to load**. A broken plugin never 
 agent; it prints a `plugin:` warning and is skipped. Copy-ready examples ship in
 `examples/plugins/`.
 
+**Checking a plugin's runtime contract without a run.** `doctor` and `plugins list` read the
+manifest, so a tool can look healthy while its command fails every call — for example a driver
+that reads the stdin JSON as flat arguments instead of `arguments.<name>`. `eclipse plugins test`
+runs one command the way a real call does — same argv, cwd, reduced environment, timeout and
+stdin envelope — with no model and no approval prompt, and prints what came back:
+
+```sh
+eclipse plugins test image_edit '{"image": "/abs/src.jpg", "prompt": "probe"}'
+eclipse plugins test image_edit --json < args.json     # JSON for a script
+```
+
+It prints the exit code, stdout and stderr, and exits 1 when the command did not exit 0. Unlike
+`eclipse tool`, it needs no run bridge; that command still reaches the tools of a live run only.
+
 ### Manifest
 
 ```toml
