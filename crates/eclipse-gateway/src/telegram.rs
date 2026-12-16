@@ -3966,33 +3966,48 @@ async fn press(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&slot_key(&card.bot, chat, api_base));
-        if let Some(slot) = slot {
-            if let Some(transport) = transport {
-                let deleted = delete_message(
-                    &transport.client,
-                    &transport.api_base,
-                    &transport.token,
-                    chat,
-                    slot.message_id,
-                    transport.timeout,
-                )
-                .await
-                .is_ok();
-                if !deleted {
+        // `#2198`: `deleteMessage` is network I/O, and the press has to be acknowledged before the
+        // work it starts (`#1143`) — so the delete is deferred the way a restart is (`#1612`). The
+        // token is already out of `CARDS`: the right to press the card must not wait for the
+        // network either.
+        let after: Option<After> = match (slot, transport) {
+            (Some(slot), Some(transport)) => Some(Box::new(move || {
+                Box::pin(async move {
+                    let deleted = delete_message(
+                        &transport.client,
+                        &transport.api_base,
+                        &transport.token,
+                        chat,
+                        slot.message_id,
+                        transport.timeout,
+                    )
+                    .await
+                    .is_ok();
+                    if deleted {
+                        return;
+                    }
                     // Older than 48 hours, or not this bot's message: the card stays, so it is
                     // rewritten into the sentence and loses its buttons (`#1205`) — a live button
                     // under a dead token is the lie, and the toast alone never arrived because the
                     // callback had already been answered once.
-                    let said = "closed — the message itself stays".to_string();
-                    return Pressed {
-                        toast: said.clone(),
-                        redraw: Some((said, no_keyboard())),
-                        after: None,
-                    };
-                }
-            }
-        }
-        return closed_press();
+                    let said = "closed — the message itself stays";
+                    let _ = edit_message_text(
+                        &transport.client,
+                        &transport.api_base,
+                        &transport.token,
+                        chat,
+                        slot.message_id,
+                        Reply::redraw(said, &no_keyboard()),
+                        transport.timeout,
+                    )
+                    .await;
+                })
+            })),
+            _ => None,
+        };
+        let mut pressed = closed_press();
+        pressed.after = after;
+        return pressed;
     }
     let picked = |len: usize| -> Option<usize> {
         let i: usize = choice.parse().ok()?;
@@ -4060,7 +4075,17 @@ async fn press(
             let route = rows[i].id.clone();
             // The card this press was on, before the redraw mints its own token (`#2137`).
             let was = token.to_string();
-            match eclipse_web::verb::models_on(&agent, Some(&route)).await {
+            let list = eclipse_web::verb::models_on(&agent, Some(&route)).await;
+            // `#2137`, `#2199`: `models_on` can spend seconds on an endpoint, and `/model`,
+            // `/new` or `/restart` in the same chat can draw a newer card while it runs. When the
+            // list arrives, this press is answering a card the conversation has left — redrawing
+            // it would overwrite the newer one and take its slot. Every way the call can come
+            // back is that same press, so the check is here, before the list is matched — `settled`
+            // included, which leaves a slot it does not name alone but still rewrites the message.
+            if !slot_still_names(&card.bot, chat, api_base, &was) {
+                return stale_press();
+            }
+            match list {
                 Ok(models) if models.is_empty() => settled(
                     &card.bot,
                     chat,
@@ -4070,13 +4095,6 @@ async fn press(
                     format!("route `{route}` lists no models — /model <name> still sets one"),
                 ),
                 Ok(models) => {
-                    // `#2137`: `models_on` can spend seconds on an endpoint, and `/model`,
-                    // `/new` or `/restart` in the same chat can draw a newer card while it runs.
-                    // When the list arrives, this press is answering a card the conversation has
-                    // left — redrawing it would overwrite the newer one and take its slot.
-                    if !slot_still_names(&card.bot, chat, api_base, &was) {
-                        return stale_press();
-                    }
                     // `#1671`: `press` has already taken this card's token out of `CARDS`, so a
                     // mint that fails leaves the message on screen with buttons that reach
                     // nothing, and the conversation's slot naming the token nobody can press. A
@@ -4330,10 +4348,14 @@ async fn press(
 /// Answer one press (`#1095`, `#1143`): acknowledge the client, then do the work.
 ///
 /// `answerCallbackQuery` is what stops the client's spinner, and its window is measured in
-/// seconds — while `press` can spend seconds of its own on the network (a model list, a
-/// model switch, a delete). So the acknowledgement goes first and empty, and the outcome
-/// travels in the card the press rewrites; a press with nothing to rewrite (a stale card, a
-/// closed one) says its piece in a second answer, which is the only channel left to it.
+/// seconds — while `press` can spend seconds of its own on the network (a model list, a delete).
+/// So the acknowledgement goes first and empty, and the outcome travels in the card the press
+/// rewrites; a press with nothing to rewrite (a stale card, a closed one) says its piece in a
+/// second answer, which is the only channel left to it.
+///
+/// `#2198`: both network calls are out of the path to that first answer. A provider press cannot
+/// draw its card before `models_on` returns, so it is acknowledged here, before the list is asked
+/// for; a `✖ Close` deletes the message only once the answer is on its way (`Pressed::after`).
 async fn serve_press(
     state: Shared,
     client: reqwest::Client,
@@ -4371,16 +4393,23 @@ async fn serve_press(
         .unwrap_or_default();
     // A press that names no live card does no work at all — `press` only has a sentence to hand
     // back — so its sentence is the answer, and there is still exactly one.
-    let live = data
-        .split_once(':')
-        .map(|(token, _)| {
-            cards()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(token)
-        })
-        .unwrap_or(false);
-    if !live {
+    //
+    // `#2198`: which card it names also says whether that answer can wait. `Some(true)` is a
+    // provider press that will await `models_on` before it can draw anything — the one press whose
+    // spinner would otherwise turn for the length of somebody else's endpoint.
+    let live = data.split_once(':').and_then(|(token, choice)| {
+        cards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .map(|card| match &card.kind {
+                CardKind::Routes { rows } => {
+                    choice.parse::<usize>().map_or(false, |i| i < rows.len())
+                }
+                _ => false,
+            })
+    });
+    let Some(provider) = live else {
         let pressed = press(state, Some(transport), chat, &api_base, data).await;
         if !pressed.toast.is_empty() {
             let toast = pressed.toast;
@@ -4389,9 +4418,18 @@ async fn serve_press(
                     .await;
         }
         return;
-    }
+    };
+    // `#2198`: empty, and before the list is asked for. A failed answer is not fatal — the press
+    // still draws its card, and `deliver_press` gets a second try at the toast below.
+    let answered = provider
+        && answer_callback_query(&client, &api_base, &token, &query.id, None, timeout)
+            .await
+            .is_ok();
     let pressed = press(state, Some(transport), chat, &api_base, data).await;
-    deliver_press(&client, &api_base, &token, timeout, &label, &query, pressed).await;
+    deliver_press(
+        &client, &api_base, &token, timeout, &label, &query, pressed, !answered,
+    )
+    .await;
 }
 
 /// Answer one press in the chat it came from (`#1095`, `#1143`, `#1666`): acknowledge the client,
@@ -4401,6 +4439,9 @@ async fn serve_press(
 /// sentence that says what the press did, and the work — a restart, an upgrade — replaces the
 /// process that would send it. Split out of `serve_press` so that ordering is one function with one
 /// test, and so the deferred work can be watched without a real queue behind it.
+///
+/// `answer` is false when the press already acknowledged the client itself (`#2198`): exactly one
+/// answer per `callback_query.id` (`#1205`), and there is nothing left to answer with.
 ///
 /// `#1666`: the work is skipped when the card would not take the answer. A restart queued under a
 /// card still showing `Restart the gateway?` is exactly the failure `#1612`'s ordering exists to
@@ -4413,21 +4454,28 @@ async fn deliver_press(
     label: &str,
     query: &CallbackQuery,
     pressed: Pressed,
+    answer: bool,
 ) {
     // `#1205`: exactly one answer per `callback_query.id`, and the toast rides it. The lane used to
     // answer here and then answer *again* with the toast on every path that drew nothing;
     // Telegram refuses the second answer, so "closed — the message itself stays" never appeared.
-    let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
-    if let Err(err) =
-        answer_callback_query(client, api_base, token, &query.id, toast, timeout).await
-    {
-        let clean = sanitize(&err, token);
-        eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
+    if answer {
+        let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
+        if let Err(err) =
+            answer_callback_query(client, api_base, token, &query.id, toast, timeout).await
+        {
+            let clean = sanitize(&err, token);
+            eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
+        }
     }
     // The card becomes the answer: what was chosen, or why nothing was.
     //
     // `#1666`: a press with nothing to redraw has already said its sentence — the answer above
     // carried it (`#1205`) — so only a failed edit leaves the chat untold.
+    //
+    // `#2198`: a press that answered its own client has no second channel, so a stale one (the
+    // conversation has moved to a newer card) says nothing and rewrites nothing — the newer card
+    // is what the chat is looking at, and it is the one that must keep its buttons.
     let mut on_screen = true;
     if let (Some((text, markup)), Some(card)) = (pressed.redraw, query.message.as_ref()) {
         if let Err(err) = edit_message_text(
@@ -7405,6 +7453,7 @@ mod tests {
             "nox",
             &query,
             pressed,
+            true,
         )
         .await;
 
@@ -8749,6 +8798,14 @@ mod tests {
         let pressed = press(st.clone(), Some(transport), 42, conv, &close).await;
 
         assert_eq!(pressed.toast, "closed");
+        // `#2198`: the delete is work, and work waits for the answer. A `✖ Close` whose
+        // `deleteMessage` is slow used to hold the client's spinner open for it.
+        assert!(
+            tg.deleted.lock().unwrap().is_empty(),
+            "the press deleted the card before it was answered: {:?}",
+            tg.deleted.lock().unwrap()
+        );
+        let _ = delivered(pressed).await;
         assert!(
             !tg.deleted.lock().unwrap().is_empty(),
             "the card is deleted from the chat"
@@ -8827,12 +8884,17 @@ mod tests {
             timeout: Duration::from_secs(2),
             message_id: Some(5),
         };
-        let closed = press(
-            st.clone(),
-            Some(transport),
-            chat,
-            &tg.base_url,
-            &format!("{live}:x"),
+        // `#2198`: the delete runs once the press has been answered (`delivered` stands in for
+        // that, as it does for the deferred redraw above).
+        let closed = delivered(
+            press(
+                st.clone(),
+                Some(transport),
+                chat,
+                &tg.base_url,
+                &format!("{live}:x"),
+            )
+            .await,
         )
         .await;
         assert_eq!(closed.toast, "closed");
@@ -8910,6 +8972,7 @@ mod tests {
             "test",
             &query,
             pressed,
+            true,
         )
         .await;
 
@@ -9918,6 +9981,61 @@ mod tests {
             .remove(&slot_key(bot, chat, base));
     }
 
+    /// `#2199`: a provider press whose endpoint came back empty or refused is still a press on a
+    /// card the conversation has left. `settled` left the newer slot alone but returned a redraw,
+    /// so `deliver_press` rewrote the newer card in place and stripped its buttons. The guard
+    /// runs on every way `models_on` can answer, so the older press redraws nothing.
+    #[tokio::test]
+    async fn a_provider_press_that_lost_the_slot_redraws_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let chat = 987_654_903_i64;
+        let api_base = "http://127.0.0.1:9";
+        // A provider card for a route the bot does not have — the shape of a press whose list
+        // never arrives — and the chat has already moved to another card.
+        remember(
+            "tok-2199",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Routes {
+                    rows: vec![RouteRow {
+                        id: "default".into(),
+                        label: "default · pc1".into(),
+                        models: None,
+                    }],
+                },
+            },
+        );
+        // `/model` drew a newer card in the same chat while the list was being asked for.
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, api_base),
+                LiveCard {
+                    token: "tok-newer".into(),
+                    message_id: 88,
+                },
+            );
+
+        let pressed = press(st, None, chat, api_base, "tok-2199:0").await;
+        assert!(
+            pressed.redraw.is_none(),
+            "the older press rewrote the newer card: {:?}",
+            pressed.redraw
+        );
+        assert_eq!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox", chat, api_base))
+                .map(|slot| slot.token.clone())
+                .as_deref(),
+            Some("tok-newer"),
+            "the older press moved the conversation's slot"
+        );
+    }
+
     /// `#1095`: the approval gate is a card. A press is the person's answer — and the log says
     /// so — while a card nobody answers is refused by the lane's clock, which the log says
     /// instead. That is `#848`'s distinction, kept while the lane gained a way to ask.
@@ -10766,6 +10884,7 @@ mod tests {
             "nox",
             &query,
             pressed,
+            true,
         )
         .await;
 
@@ -10836,6 +10955,10 @@ mod tests {
     /// `#1143`: the client is acknowledged before the press does its work. `press` can spend
     /// seconds on the network — a model list, a delete — while `answerCallbackQuery` is what stops
     /// the spinner, so answering afterwards left the card looking stuck for exactly that long.
+    ///
+    /// `#2198`: and neither of those calls is on the way to the answer any more — the delete is
+    /// deferred to `Pressed::after`, so this test now proves the ordering rather than the
+    /// timeout it used to lean on.
     #[tokio::test]
     async fn a_press_is_acknowledged_before_the_work_it_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -10893,6 +11016,68 @@ mod tests {
         assert!(
             acknowledged,
             "the press was acknowledged only after the delete it started"
+        );
+    }
+
+    /// `#2198`: a provider press is the one press that cannot draw its card before the network —
+    /// `models_on` — answers, so its acknowledgement goes out first, empty, from `serve_press`.
+    /// And it goes out exactly once: `deliver_press` has nothing left to answer (`#1205`).
+    #[tokio::test]
+    async fn a_provider_press_is_acknowledged_once_before_the_model_list_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let chat = 987_654_904_i64;
+        let tg = FakeTelegram::start(vec![]).await;
+        remember(
+            "tok-2198",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Routes {
+                    rows: vec![RouteRow {
+                        id: "default".into(),
+                        label: "default · pc1".into(),
+                        models: Some(2),
+                    }],
+                },
+            },
+        );
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", chat, &tg.base_url),
+                LiveCard {
+                    token: "tok-2198".into(),
+                    message_id: 99,
+                },
+            );
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        tg.push(serde_json::json!([{
+            "update_id": 701,
+            "callback_query": {
+                "id": "press-2198",
+                "from": { "id": 7, "is_bot": false },
+                "data": "tok-2198:0",
+                "message": { "message_id": 99, "chat": { "id": chat, "type": "private" } }
+            }
+        }]));
+        let edits = wait_for_edits(&tg, 1).await;
+        adapters.shutdown().await;
+
+        assert_eq!(
+            tg.answered.lock().unwrap().clone(),
+            vec!["press-2198".to_string()],
+            "the provider press answered its client twice, and Telegram refuses the second"
+        );
+        assert_eq!(
+            edits[0].0, 99,
+            "the card that was pressed is the one rewritten"
+        );
+        assert!(
+            edits[0].1.contains("would not list its models"),
+            "the outcome travelled in the card: {}",
+            edits[0].1
         );
     }
 
@@ -13372,6 +13557,7 @@ allowed_chats = []
                 after: Some(after),
                 ..restarting()
             },
+            true,
         )
         .await;
         assert!(
@@ -13394,6 +13580,7 @@ allowed_chats = []
                 after: Some(after),
                 ..restarting()
             },
+            true,
         )
         .await;
         assert!(
