@@ -1346,7 +1346,12 @@ impl OpenAiProvider {
                     // here. Every other failure already ran `send()`'s own retry loop to the end, so
                     // repeating the turn ran it again from zero: `2 * (max_retries + 1)` requests
                     // for a report that still said `max_retries + 1` attempts.
-                    let retry = attempts == 0
+                    // `#2187`: a `Truncated` stream is a failure *after* `send()` answered, so it is
+                    // repeated only when the setting says a sent request may be repeated — the same
+                    // rule `wait_before_retry` applies to one request. Without it a server that took
+                    // the stream and then stalled was re-billed for a generation it had already run.
+                    let retry = self.retry_after_send
+                        && attempts == 0
                         && self.max_retries > 0
                         && shown.load(std::sync::atomic::Ordering::Relaxed) == 0
                         && e.provider_failure()
@@ -4205,17 +4210,44 @@ mod tests {
     #[tokio::test]
     async fn a_stream_cut_before_any_text_is_retried_once_and_can_succeed() {
         // Only a usage chunk arrives before the cut: nothing was shown, so repeating the turn
-        // cannot duplicate anything the reader has seen.
+        // cannot duplicate anything the reader has seen — and `#2187` asks the config first, since
+        // the request *was* sent and the server billed it.
         let (base, server) =
             serve_sse_cut_then_ok("data: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n")
                 .await;
-        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let mut c = cfg(&base);
+        c.retry_after_send = true;
+        let p = OpenAiProvider::new(&c).unwrap();
         let reply = p
             .chat_stream(&[Message::user("x")], &[], &|_| {})
             .await
-            .expect("a cut before any text is worth one more request");
+            .expect("a cut before any text is worth one more request when the config allows it");
         assert_eq!(reply.content.as_deref(), Some("whole"));
         assert_eq!(server.await.unwrap(), 2);
+    }
+
+    /// `#2187`: a stream the server accepted and then cut is a failure *after* the send, so it
+    /// follows the same rule as a dropped request — not repeated unless `retry_after_send` says so.
+    /// Re-sending it paid for the same generation twice.
+    #[tokio::test]
+    async fn a_stream_cut_before_any_text_is_not_repeated_by_default() {
+        let (base, server) =
+            serve_sse_cut_then_ok("data: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n")
+                .await;
+        let err = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .expect_err("a billed stream is not repeated unless the config says so");
+        assert_eq!(
+            err.provider_failure().map(|f| f.kind()),
+            Some(crate::error::ProviderFailureKind::Truncated)
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            1,
+            "exactly one request reached the server"
+        );
     }
 
     #[tokio::test]
