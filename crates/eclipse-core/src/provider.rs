@@ -74,6 +74,21 @@ pub trait ChatProvider: Send + Sync {
     fn can_see(&self) -> bool {
         false
     }
+
+    /// What this provider would send apart from the conversation: the model, the temperature, the
+    /// reply cap, the profile's body (`#2334`).
+    ///
+    /// A cassette compares every recorded request with the live one, and `(messages, tools)` do not
+    /// spell a request: the same conversation against another model or a different temperature is
+    /// a different question, and a replay used to answer it with the old turn's reply and call it
+    /// a match. Whatever this returns is stored with each recorded turn and compared at replay.
+    ///
+    /// `None` is honest for a provider with no settings of its own — a test double, an embedder —
+    /// and a cassette written before the field existed stores none, so it keeps replaying on
+    /// `(messages, tools)` alone.
+    fn request_settings(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// The optional knobs `[provider]` exposes: *what we want* sent. The wire profile is the
@@ -1252,6 +1267,20 @@ impl ChatProvider for OpenAiProvider {
         self.can_see
     }
 
+    /// `#2334`: the body this provider would send with an empty conversation — `model`,
+    /// `temperature`, the cap, the profile's body, the request policy — with `messages` dropped,
+    /// because a cassette compares the conversation, stubbed, on its own.
+    ///
+    /// Built through `request_body` rather than copied out of the fields, so a knob added there is
+    /// covered here without anyone remembering to.
+    fn request_settings(&self) -> Option<Value> {
+        let mut body = self.request_body(&[], &[]);
+        if let Some(object) = body.as_object_mut() {
+            object.remove("messages");
+        }
+        Some(body)
+    }
+
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;
@@ -1939,6 +1968,34 @@ mod tests {
         let p = OpenAiProvider::new(&c).unwrap();
         let b = p.request_body(&[Message::user("hi")], &[]);
         assert_eq!(b["temperature"].to_string(), "0.7");
+    }
+
+    /// `#2334`: a cassette stores what a request asks with, apart from the conversation, so a replay
+    /// can tell another model or temperature from the one recorded. `messages` is left out because
+    /// the cassette compares it on its own.
+    #[test]
+    fn the_settings_a_cassette_stores_are_the_body_without_its_messages() {
+        let mut c = cfg("http://h/v1");
+        c.temperature = Some(0.2);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let settings = p
+            .request_settings()
+            .expect("an OpenAI-compatible provider knows what it would send");
+        assert_eq!(settings["model"], "m");
+        assert_eq!(settings["temperature"].to_string(), "0.2");
+        assert!(
+            settings.get("messages").is_none(),
+            "the conversation is compared on its own: {settings}"
+        );
+
+        let mut other = cfg("http://h/v1");
+        other.model = "other".into();
+        let other = OpenAiProvider::new(&other).unwrap();
+        assert_ne!(
+            other.request_settings().unwrap(),
+            settings,
+            "another model is another request"
+        );
     }
 
     #[test]

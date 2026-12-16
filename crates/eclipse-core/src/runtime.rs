@@ -2435,8 +2435,13 @@ impl Agent {
                     router: run_provider.router.clone(),
                 })
             }
+            // `#2334`: the replay is checked against the live request, settings included — so the
+            // provider the run would have asked says what it would have asked with.
             crate::cassette::CassetteTarget::Replay(cassette) => Ok(RunProvider {
-                provider: Arc::new(crate::cassette::ReplayProvider::new(cassette.clone())),
+                provider: Arc::new(crate::cassette::ReplayProvider::new(
+                    cassette.clone(),
+                    run_provider.provider.request_settings(),
+                )),
                 router: None,
             }),
         }
