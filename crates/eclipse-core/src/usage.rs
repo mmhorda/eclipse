@@ -57,7 +57,7 @@ impl TurnUsage {
         let llm_cached = num(body, "/timings/cache_n");
         let prompt_tokens = match (prompt, llm_prompt, llm_cached) {
             (Some(p), _, _) => Some(p),
-            (None, Some(n), Some(c)) => Some(n + c),
+            (None, Some(n), Some(c)) => Some(n.saturating_add(c)),
             (None, Some(n), None) => Some(n),
             _ => None,
         };
@@ -66,7 +66,7 @@ impl TurnUsage {
                 prompt_tokens,
                 num(body, "/timings/predicted_n").or(completion),
             ) {
-                (Some(p), Some(c)) => Some(p + c),
+                (Some(p), Some(c)) => Some(p.saturating_add(c)),
                 _ => None,
             }
         });
@@ -121,10 +121,18 @@ pub struct UsageTotals {
 
 impl UsageTotals {
     pub fn add(&mut self, u: &TurnUsage) {
-        self.turns += 1;
-        self.prompt_tokens += u.prompt_tokens.unwrap_or(0);
-        self.completion_tokens += u.completion_tokens.unwrap_or(0);
-        self.cached_tokens += u.cached_tokens.unwrap_or(0);
+        // Saturating, not `+=`: a garbled body can report `u64::MAX` (`num` rounds a huge float
+        // there), and a counter that overflows is worse than one that stops at the ceiling.
+        self.turns = self.turns.saturating_add(1);
+        self.prompt_tokens = self
+            .prompt_tokens
+            .saturating_add(u.prompt_tokens.unwrap_or(0));
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(u.completion_tokens.unwrap_or(0));
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(u.cached_tokens.unwrap_or(0));
     }
 
     /// Share of prompt tokens that the server did not have to prefill, 0.0–1.0.
@@ -222,5 +230,20 @@ mod tests {
         let u = TurnUsage::from_body(&body, 0);
         assert_eq!(u.prompt_tokens, None);
         assert_eq!(u.completion_tokens, None);
+    }
+
+    #[test]
+    fn absurd_token_counts_saturate_instead_of_overflowing() {
+        // `num` rounds a huge float to `u64::MAX`, so a garbled body must not wrap the sums.
+        let body = json!({"timings": {"prompt_n": 1e20, "cache_n": 1e20, "predicted_n": 1e20}});
+        let u = TurnUsage::from_body(&body, 1);
+        assert_eq!(u.prompt_tokens, Some(u64::MAX));
+        assert_eq!(u.total_tokens, Some(u64::MAX));
+        let mut t = UsageTotals::default();
+        t.add(&u);
+        t.add(&u);
+        assert_eq!(t.prompt_tokens, u64::MAX);
+        assert_eq!(t.completion_tokens, u64::MAX);
+        assert_eq!(t.cached_tokens, u64::MAX);
     }
 }

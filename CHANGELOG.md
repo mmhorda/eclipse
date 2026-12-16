@@ -6,6 +6,68 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.2] — 2026-12-16
+
+The whole-tree audit that followed 0.37.1 filed 78 findings (`#2165`–`#2242`), and the shipped
+default compaction rail moves to 70% of the window (`#2164`). Every finding is repaired here. It is
+a bug-fix release: the config shape goes to **33** because the shipped default of
+`context.compact_at` moved from 0.85 to 0.70 (the key set itself is unchanged).
+
+### Context rail and the runtime loop (`#2164`–`#2172`)
+
+`context.compact_at` now defaults to 0.70 and `doctor` suggests the default share (`#2164`);
+`context_window()` states the `[context] window_tokens` precedence its comments describe
+(`#2171`) and the roles table and `gen_ai.request.model` go through the chosen route
+(`#2172`). A turn's hook verdicts and malformed-call guard are read for the whole batch before
+the first `tool` row is written (`#2165`), a deferred call waits for approval before a loop stop
+can fire (`#2166`), overflow retrimming is charged the request's non-history cost and
+re-measured (`#2167`), guard warnings are marked told only when stored (`#2168`), a single-call
+streak is not a two-call cycle (`#2169`), and `*turns` is kept fresh on `?` exits (`#2170`).
+
+### Tools, config and redaction (`#2173`–`#2189`)
+
+The wrapper walk treats `xargs -e`/`--eof`/`--replace` and `env --block-signal`/`--default-signal`/
+`--ignore-signal` as booleans (`#2173`, `#2174`); named session search lists every row read
+(`#2175`); plan rendering budgets its header and revision line (`#2176`); `web_search` redacts
+its configured URL (`#2177`); the browser endpoint keeps a query string (`#2178`);
+`mcp_set_disabled` stays out of `[mcp.policies]` (`#2179`), config edits parse interpolated
+entries (`#2180`), line walkers skip multiline strings (`#2181`), literal strings keep a trailing
+backslash (`#2182`) and `extra_body` renders inline (`#2183`). Token counts saturate (`#2184`),
+an unreadable `setup.json` is not overwritten (`#2185`), a secret readback mismatch never prints
+the value (`#2186`), a streamed truncated reply retries only with `retry_after_send` (`#2187`),
+and redaction catches escapes before `Authorization` and JSON-escaped slashes (`#2188`, `#2189`).
+
+### Sessions, compaction, skills and the CLI (`#2190`–`#2215`)
+
+Reasoning defaults normalize before comparison (`#2190`), recordings refuse a patch they cannot
+store (`#2191`), store errors are not "no such session" (`#2192`), compaction keeps tool-result
+pictures (`#2193`) and drops log rows whole with a count (`#2194`), installs keep their nested
+subdirectory (`#2195`), plugin verify checks the directory name (`#2196`) and skill placement
+refuses a shadowing name (`#2197`). Telegram acknowledges a provider press before awaiting its
+list (`#2198`) and both Routes arms keep the slot guard (`#2199`); the dashboard leaks no cancel
+row (`#2200`), reports an overlay key (`#2201`), refreshes the checkpoint store (`#2202`), moves
+store work off the async worker (`#2203`) and binds before starting pollers (`#2204`). CLI
+names are sanitized in approvals and event output (`#2206`, `#2207`), echo-off failure warns
+(`#2208`), the post-fetch lock honours `--wait-for-idle` (`#2209`), and `--json` prints `[]` when
+nothing updates (`#2210`, `#2211`). The TUI fold key includes the whole face (`#2212`), cards
+clear the stale menu (`#2213`), `app.rs` links a real item (`#2214`) and the tool diff doc names
+both sources (`#2215`).
+
+### Verification, checkpoints, LSP and the rest (`#2216`–`#2242`)
+
+The verify gate holds identical recipes at another path (`#2216`), judges a recipe under a held
+ancestor by `holds_recipe_at` (`#2217`) and names the held recipe in retries (`#2218`). LSP
+baselines carry a digest (`#2219`) and budget header/fence/trailer (`#2220`); ComfyUI joins
+endpoint paths without corrupting a query (`#2221`), validates optional inputs and empty COMBOs
+(`#2222`); `speak` accepts an Ogg Opus reply (`#2223`). Checkpoints match trailing-star excludes
+(`#2224`) and defer prune/sweep until a rollback checked out (`#2225`); route/gateway tests stop
+using a released port (`#2226`, `#2227`); `docs_claims` fails malformed headings (`#2237`,
+`#2238`) and the goal-judge test asserts the prompt is absent (`#2239`); the dashboard fixes
+panel stop feedback, card folding, placeholder collapse, steer paste restore, cross-session
+submit, late retain and failed-listing removal (`#2230`–`#2236`); and `USER.md`/`TECHNICAL.md`
+match the tree on history, probes, tool counts, shipped policies and the default rail (`#2228`,
+`#2229`, `#2240`–`#2242`).
+
 ## [0.37.1] — 2026-12-15
 
 The whole-tree audit that followed 0.37.0 filed 112 findings, and every one of them is repaired

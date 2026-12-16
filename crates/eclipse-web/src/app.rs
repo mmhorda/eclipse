@@ -394,6 +394,55 @@ impl Drop for TickedRun {
     }
 }
 
+/// `#2200`: the `cancels` row a chat takes before its turn is composed.
+///
+/// The row goes in first because composing is not free — a `file` item writes and an `audio` item
+/// spends a transcription — and a delete has to see the run while that is happening (`#2144`).
+/// The row used to be an insertion and nothing else, so a request dropped at one of the awaits
+/// between it and the spawn left a `LiveRun` no task would ever remove, and `delete_session`
+/// answered `409` for that session until the process restarted. Held as a guard, the row leaves
+/// with the request unless the run's own task has taken it over.
+struct PendingRun {
+    state: Shared,
+    token: String,
+    held: bool,
+}
+
+impl PendingRun {
+    /// Register `live` for `run`, exactly where `POST /api/chat` needs it: before the turn is
+    /// composed, so a delete or a `/stop` can already see it.
+    fn arm(state: &Shared, run: &str, live: LiveRun) -> Self {
+        state
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run.to_string(), live);
+        Self {
+            state: state.clone(),
+            token: run.to_string(),
+            held: true,
+        }
+    }
+
+    /// The run's own task takes the row over — `RunScope` removes it when the run ends — so this
+    /// guard must not.
+    fn disarm(mut self) {
+        self.held = false;
+    }
+}
+
+impl Drop for PendingRun {
+    fn drop(&mut self) {
+        if self.held {
+            self.state
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.token);
+        }
+    }
+}
+
 /// `#868`: a run started outside this crate — a Telegram turn — registered under the same
 /// `LiveRun` row a chat and a tick use, so `/stop` and `POST /api/runs/:id/cancel` can reach it
 /// instead of answering "nothing is running" while it spends tokens.
@@ -820,7 +869,7 @@ impl TerminalSlot {
 
 /// The live runtime served by this dashboard, held behind one [`RwLock`] so a config write
 /// (`POST /api/settings` for a `NextRun` key, or any `/api/routes*` write) can rebuild the agent,
-/// the bots, the displayed model name and the config error atomically.
+/// the bots, the displayed model name, the checkpoint store and the config error atomically.
 ///
 /// A write to a `NextRun` key rebuilds this runtime, so the words "the next run uses it" mean the
 /// next message, not the next process. Accessors clone the `Arc` (or `String`) out and drop the
@@ -833,6 +882,13 @@ pub struct Runtime {
     pub error: Option<String>,
     /// `#825`: how long an approval or question card waits for a person, from the live agent.
     approval_timeout: Option<Duration>,
+    /// `#1611`, `#2202`: the checkpoint store the run's own snapshots land in, read off the same
+    /// agent as everything else here. `None` when the config has the net off, in which case a
+    /// write draws its preview and claims no diff — the store is the only thing that can say
+    /// whether a file existed before the call. It lives in the runtime so a rebuild swaps it with
+    /// the agent: a dashboard that started unconfigured used to keep the startup snapshot and draw
+    /// no diff for the rest of the process.
+    checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
 }
 
 pub struct AppState {
@@ -932,11 +988,6 @@ pub struct AppState {
     /// `#1324`: the lanes this process started, each recording its own health where it runs. Empty
     /// on a dashboard with no adapter, which the page draws as "no lanes" rather than as silence.
     pub lanes: Arc<crate::status::Lanes>,
-    /// `#1611`: the checkpoint store the run's own snapshots land in, so a `write_file` row can be
-    /// drawn as the diff it really was. `None` when the config has the net off, in which case a
-    /// write draws its preview and claims no diff — the store is the only thing that can say
-    /// whether a file existed before the call.
-    pub checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
 }
 
 impl AppState {
@@ -962,6 +1013,7 @@ impl AppState {
             model: model.clone(),
             error: config_error.clone(),
             approval_timeout,
+            checkpoints,
         });
         Self {
             runtime,
@@ -1000,7 +1052,6 @@ impl AppState {
             // reports uptime and nothing else — which is true of a test.
             life: Arc::new(crate::status::Life::now()),
             lanes: Arc::new(crate::status::Lanes::default()),
-            checkpoints,
         }
     }
 
@@ -1065,6 +1116,16 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .agent
+            .clone()
+    }
+
+    /// `#1611`, `#2202`: the checkpoint store the live runtime's agent writes its snapshots to.
+    /// Clones the `Arc` out and drops the read guard immediately, like [`Self::agent`].
+    pub fn checkpoints(&self) -> Option<Arc<eclipse_core::checkpoints::Checkpoints>> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoints
             .clone()
     }
 
@@ -2117,6 +2178,9 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
             model = first.model;
         }
         let approval_timeout = agent.approval_timeout();
+        // `#2202`: read off the agent being swapped in, not the one this process started with —
+        // a provider configured after start builds its first checkpoint store here.
+        let checkpoints = agent.tools().checkpoints().cloned();
         // `#1325`: the rebuild hands the bots the registry it just built, so a settings write
         // restarts one fleet rather than one per declared bot.
         let bots = Arc::new(crate::bots::Bots::build(&cfg, env, Some(agent.plugins())));
@@ -2126,6 +2190,7 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
             model,
             error: None,
             approval_timeout,
+            checkpoints,
         })
     })
     .await;
@@ -4380,7 +4445,7 @@ async fn get_session(
                                     &c.function.name,
                                     &c.function.arguments,
                                     text,
-                                    st.checkpoints.as_deref(),
+                                    st.checkpoints().as_deref(),
                                 ) {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
@@ -4680,14 +4745,23 @@ async fn get_children(State(st): State<Shared>, Path(id): Path<String>) -> Respo
 /// Nothing here touches the transcript except `delete`, which is the whole session —
 /// transcript, title and memory — because a soft delete is a query that every later reader has
 /// to remember to exclude.
-fn session_id_ok(id: &str, st: &AppState) -> Option<ApiError> {
+async fn session_id_ok(id: &str, st: &AppState) -> Option<ApiError> {
     if eclipse_core::session::validate_id(id).is_err() {
         return Some(error(StatusCode::BAD_REQUEST, "invalid session id"));
     }
-    if !st.store.exists(id) {
-        return Some(error(StatusCode::NOT_FOUND, "no such session"));
+    // `#2203`: `exists` opens — and may migrate — the session database, so it runs on the blocking
+    // pool like every other store call in this file, not on a request worker every other request
+    // shares.
+    let store = st.store.clone();
+    let asked = id.to_string();
+    match blocking(move || store.exists(&asked)).await {
+        Some(true) => None,
+        Some(false) => Some(error(StatusCode::NOT_FOUND, "no such session")),
+        None => Some(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not answer; try again",
+        )),
     }
-    None
 }
 
 #[derive(Deserialize)]
@@ -4700,7 +4774,7 @@ async fn rename_session(
     Path(id): Path<String>,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    if let Some(refusal) = session_id_ok(&id, &st) {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
         return refusal.into_response();
     }
     // `#775`: the store is rusqlite behind a mutex, and a rename is a transaction on it. On a
@@ -4734,7 +4808,7 @@ async fn pin_session(
     Path(id): Path<String>,
     Json(body): Json<PinBody>,
 ) -> Response {
-    if let Some(refusal) = session_id_ok(&id, &st) {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
         return refusal.into_response();
     }
     // A store write, so it goes to the blocking pool (`#775`) for the reason `rename_session` says.
@@ -4764,7 +4838,7 @@ async fn archive_session(
     Path(id): Path<String>,
     Json(body): Json<ArchiveBody>,
 ) -> Response {
-    if let Some(refusal) = session_id_ok(&id, &st) {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
         return refusal.into_response();
     }
     // A store write: the blocking pool (`#775`), as `rename_session` says.
@@ -4785,7 +4859,7 @@ async fn archive_session(
 }
 
 async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    if let Some(refusal) = session_id_ok(&id, &st) {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
         return refusal.into_response();
     }
     // A session with a live run is not deletable (#751). `store.delete` refuses too, by holding the
@@ -6039,6 +6113,9 @@ fn provider_declares_connection(p: &eclipse_core::config::ProviderConfig) -> boo
 #[derive(Default)]
 struct RawRouteFacts {
     has_default: bool,
+    /// `#2201`: whether this layer writes `[provider] api_key` at all — a literal, a `${VAR}` or
+    /// `""`. A layer that says nothing about the key leaves the other layer's answer standing.
+    default_key_declared: bool,
     default_literal_key: bool,
     routes: HashMap<String, bool>,
 }
@@ -6054,6 +6131,7 @@ fn raw_route_facts(text: &str) -> RawRouteFacts {
     }
     RawRouteFacts {
         has_default: provider_declares_connection(&cfg.provider),
+        default_key_declared: cfg.provider.api_key.is_some(),
         default_literal_key: is_literal(cfg.provider.api_key.as_deref()),
         routes,
     }
@@ -6114,10 +6192,13 @@ fn route_has_literal_key(
     overlay: Option<&RawRouteFacts>,
 ) -> bool {
     if name == eclipse_core::config::DEFAULT_ROUTE {
-        if overlay.is_some_and(|o| o.default_literal_key) {
-            true
-        } else {
-            base.default_literal_key && cfg.provider.api_key.is_some()
+        // `#2201`: the layer that writes `[provider] api_key` decides what the merged key is. An
+        // overlay that replaced the base literal with `${VAR}` or `""` leaves nothing literal on
+        // disk, and reporting the base's flag then named a key the next run will not send. Only an
+        // overlay that says nothing about `api_key` leaves the base's answer standing.
+        match overlay {
+            Some(o) if o.default_key_declared => o.default_literal_key,
+            _ => base.default_literal_key && cfg.provider.api_key.is_some(),
         }
     } else if let Some(lit) = overlay.and_then(|o| o.routes.get(name).copied()) {
         lit
@@ -7893,11 +7974,28 @@ async fn compose_turn(
     // Every item has passed, so the bytes land now — the turn is known to be composable, and a
     // `file` that is refused never leaves a copy in the store (`#2034`). A failure here is a disk
     // answer, and the sentence names the file it was for.
-    if let Some(store) = store.as_ref() {
-        for (name, mime, bytes) in pending {
-            store
-                .keep_file(session, &name, &mime, &bytes)
-                .map_err(|e| format!("{name}: {e}"))?;
+    // `#2203`: the bytes land on the blocking pool, like every other call that touches a disk.
+    // Written here they head-of-line-blocked the async worker — up to 16 MiB per turn — and a
+    // stalled worker is `/healthz` answering late for every other request in the process.
+    if let Some(store) = store {
+        let session = session.to_string();
+        let written = blocking(move || {
+            for (name, mime, bytes) in pending {
+                store
+                    .keep_file(&session, &name, &mime, &bytes)
+                    .map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        match written {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(
+                    "the attachments could not be written: the blocking pool is gone".to_string(),
+                )
+            }
         }
     }
     let blocks = blocks.join("\n\n");
@@ -8499,8 +8597,11 @@ async fn chat(
     // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
     // page is streaming can reach it. A turn with no keyboard never fills it.
     let steer = eclipse_core::steer::Steer::new();
-    st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        run_id.clone(),
+    // `#2200`: a guard, not an insert — a turn refused here, or a request dropped at any await
+    // below, takes the row with it. The run's own task takes it over at the spawn.
+    let pending = PendingRun::arm(
+        &st,
+        &run_id,
         LiveRun {
             session: session_id.clone(),
             cancel: cancel.clone(),
@@ -8508,18 +8609,13 @@ async fn chat(
         },
     );
     let run_token = run_id.clone();
-    // A refusal here composed nothing a run could finish, so its registration goes with it: an
-    // entry left behind would outlive the request and make the session look busy for ever.
+    // A refusal here composed nothing a run could finish, so its registration goes with the guard
+    // above: an entry left behind would outlive the request and make the session look busy for
+    // ever.
     let (message, pictures) =
         match compose_turn(&st, &req.message, &req.attachments, &session_id).await {
             Ok(turn) => turn,
-            Err(e) => {
-                st.cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&run_id);
-                return Err(error(StatusCode::BAD_REQUEST, e));
-            }
+            Err(e) => return Err(error(StatusCode::BAD_REQUEST, e)),
         };
     // `#1601`: the run outlives this response.
     //
@@ -8609,7 +8705,7 @@ async fn chat(
         turn: MdTurn::default(),
         files: HashMap::new(),
         writes: HashMap::new(),
-        checkpoints: st.checkpoints.clone(),
+        checkpoints: st.checkpoints(),
         rail: agent.context_reading(None),
         report: agent.reasoning_report(),
         plan_store: st.store.clone(),
@@ -8617,6 +8713,8 @@ async fn chat(
     };
     let writer_state = st.clone();
     let task_token = run_token.clone();
+    // `#2200`: the row belongs to the run from here — `RunScope` removes it when the task ends.
+    pending.disarm();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -12401,6 +12499,135 @@ mod tests {
             page.contains("case 'done':"),
             "the composer is freed by `done`, not by the response closing — the write can keep it \
              open for half a minute"
+        );
+    }
+
+    /// `#2230`: the stop on a panel row answers on the status line. `#notice` is the *hidden*
+    /// update badge: a sentence written there is written where nobody can read it, and
+    /// `textContent` takes the badge's own children with it, so the next refresh unhid a stop
+    /// message in its place.
+    #[test]
+    fn the_stop_on_a_panel_row_answers_on_the_status_line() {
+        let page = include_str!("index.html");
+        for said in [
+            "status.textContent = 'the stop did not go through: ' + String(e);",
+            "status.textContent = data.error || ('the stop was refused (' + r.status + ')');",
+            "status.textContent = kind === 'flares'",
+        ] {
+            assert!(page.contains(said), "the stop does not say: {said}");
+        }
+        assert!(
+            !page.contains("notice.textContent = 'the stop did not go through: '"),
+            "a stop answered into the hidden update badge is a stop with no feedback"
+        );
+    }
+
+    /// `#2231`: `full` draws every call card open (`#1626`), so a diff landing on the newest one
+    /// must not fold all the ones before it — `openNewest` is the `folded` rule, not `full`'s.
+    #[test]
+    fn a_diff_keeps_every_card_open_when_the_page_draws_full_cards() {
+        let page = include_str!("index.html");
+        let apply = page
+            .split("function applyChange(el, change, id) {")
+            .nth(1)
+            .and_then(|rest| rest.split("// `#812`").next())
+            .expect("applyChange is on the page");
+        assert!(
+            apply.contains("if (toolMode === 'full') { el.open = true; syncCaret(el); }")
+                && apply.contains("else if (toolMode !== 'hidden') openNewest(el);"),
+            "a diff in `full` mode must open its own card and leave the others alone"
+        );
+    }
+
+    /// `#2232`: a call still streaming in is announced by the `composing` placeholder at the end of
+    /// the pane, so the row an identical running call collapses into is the one *before* it — and a
+    /// call that collapsed has no row to put in the placeholder's place.
+    #[test]
+    fn an_identical_call_still_collapses_behind_the_composing_line() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("? composing.previousElementSibling : log.lastElementChild;"),
+            "the dedup read the placeholder instead of the call before it"
+        );
+        assert!(
+            page.contains("if (row.parentElement === log) composing.remove();"),
+            "a collapsed call replaced the placeholder with a row that was already on the page"
+        );
+    }
+
+    /// `#2233`: a refused steer puts the words back *and* the chips they were expanded from.
+    /// Without the array, `[Pasted #N: …]` goes to the model as literal text — `expandPastes` has
+    /// nothing to substitute it with.
+    #[test]
+    fn a_refused_steer_puts_the_pastes_back_too() {
+        let page = include_str!("index.html");
+        let steer = page
+            .split("async function steer(typed, said) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function queueRemove(row) {").next())
+            .expect("steer is on the page");
+        assert!(
+            steer.contains("const pastesBefore = pastes.slice();"),
+            "the chips are cleared with no snapshot to restore them"
+        );
+        assert_eq!(
+            steer.matches("pastes.push(...pastesBefore);").count(),
+            2,
+            "both the refused and the failed steer have to restore the chips"
+        );
+    }
+
+    /// `#2234`: the transcript read that precedes a reattached run's queued words is a round trip,
+    /// and a click on another session during it moves the pane. The words stay in the composer, but
+    /// the automatic turn only starts when the pane is still the one the run was in.
+    #[test]
+    fn the_end_of_a_reattached_run_does_not_start_a_turn_in_another_session() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const targetSession = sessionId;")
+                && page.contains("const drawn = targetSession ?")
+                && page.contains("await loadSession(targetSession) : null;"),
+            "the session the queue belongs to is not remembered across the read"
+        );
+        assert!(
+            page.contains("if (!drawn || drawn !== sessionSeq || sessionId !== targetSession")
+                && page.contains("|| busy) return;"),
+            "the queued words would start a turn in whatever session the reader clicked"
+        );
+    }
+
+    /// `#2235`: `done` frees the composer while the response stays open (a retain rides its own
+    /// task), so a session opened in that window is the new owner of the pane — the old stream is
+    /// not, and its late `retain`/`recall` must not repaint the status line or let its `finally`
+    /// act on the pane.
+    #[test]
+    fn a_late_retain_cannot_repaint_the_session_that_replaced_it() {
+        let page = include_str!("index.html");
+        let clear = page
+            .split("function clearLog() {")
+            .nth(1)
+            .and_then(|rest| rest.split("function thinkingHeader(body) {").next())
+            .expect("clearLog is on the page");
+        assert!(
+            clear.contains("streaming = null;"),
+            "the pane was emptied but the stream that painted it still owned it"
+        );
+    }
+
+    /// `#2236`: a `<ul>` is not a listing. A directory whose `/api/fs/list` failed keeps an empty
+    /// one without `dataset.loaded`, and a removal that read it as "no entries" asked the server to
+    /// delete a directory it had never counted — and was refused for holding them.
+    #[test]
+    fn a_directory_whose_listing_failed_is_counted_before_it_is_removed() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const childUl = li ? li.querySelector(':scope > ul') : null;")
+                && page.contains("if (li && (!childUl || !childUl.dataset.loaded)) {"),
+            "the count came from a level that never landed"
+        );
+        assert!(
+            page.contains("say(name + ' could not be read — nothing was moved');"),
+            "a probe that failed sent a count nobody saw"
         );
     }
 
@@ -24425,5 +24652,112 @@ model = \"small\"
             .expect_err("eight maximal transcripts are over the turn's attachment budget");
         assert!(why.contains("the attachments add"), "{why}");
         assert!(why.contains("limit is"), "{why}");
+    }
+
+    /// `#2200`: the `cancels` row a chat takes before composing is a guard. A request dropped at
+    /// any await between the insert and the spawn — the transcription, the blocking store read —
+    /// used to leave a `LiveRun` that no task would ever remove, and `delete_session` answered 409
+    /// for that session until the process restarted.
+    #[test]
+    fn a_pending_run_leaves_no_row_when_the_request_dropped_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let live = || LiveRun {
+            session: "s1".into(),
+            cancel: Cancel::new(),
+            steer: eclipse_core::steer::Steer::new(),
+        };
+        let dropped = PendingRun::arm(&st, "run-dropped", live());
+        assert!(
+            st.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("run-dropped"),
+            "the row goes in before the turn is composed"
+        );
+        drop(dropped);
+        assert!(
+            st.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a request that never spawned left a live run registered"
+        );
+
+        // The row the spawn took over is the run's own: arming and disarming leaves it for
+        // `RunScope` to remove when the turn ends.
+        let kept = PendingRun::arm(&st, "run-spawned", live());
+        kept.disarm();
+        assert!(
+            st.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("run-spawned"),
+            "a disarmed guard must not take the spawned run's row with it"
+        );
+    }
+
+    /// `#2201`: a profile overlay that writes `[provider] api_key = "${VAR}"` replaces the base
+    /// literal, so the listing must not keep saying a literal key sits on disk for `default`.
+    #[test]
+    fn an_overlay_that_replaces_the_default_key_is_not_a_base_literal() {
+        let base_text = "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+                         api_key = \"sk-base\"\n";
+        let overlay_text = "[provider]\napi_key = \"${MY_KEY}\"\n";
+        // What the loader hands the listing after the overlay expanded: a key, but not a literal
+        // one on disk — the shape the old code could not tell from the base's own literal.
+        let cfg = eclipse_core::config::Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             api_key = \"sk-live\"\n",
+        )
+        .unwrap();
+        let base = raw_route_facts(base_text);
+        let overlay = raw_route_facts(overlay_text);
+        assert!(
+            base.default_literal_key,
+            "the base fixture declares a literal"
+        );
+        assert!(
+            overlay.default_key_declared && !overlay.default_literal_key,
+            "the overlay writes the key, and not as a literal"
+        );
+        assert!(
+            !route_has_literal_key(
+                &cfg,
+                eclipse_core::config::DEFAULT_ROUTE,
+                &base,
+                Some(&overlay)
+            ),
+            "the overlay replaced the base literal, so nothing literal is on disk"
+        );
+    }
+
+    /// `#2202`: the checkpoint store is read through the live runtime, like the agent. A dashboard
+    /// that started unconfigured has none, and the runtime a `NextRun` write swaps in is what the
+    /// replayed transcript and the run's renderer read — not the startup snapshot.
+    #[test]
+    fn the_checkpoint_store_follows_the_runtime_a_write_swaps_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        assert!(
+            st.checkpoints().is_none(),
+            "a dashboard that started unconfigured has no store"
+        );
+
+        let mut cfg = eclipse_core::config::Config::default();
+        cfg.checkpoints.enabled = true;
+        let store = Arc::new(eclipse_core::checkpoints::Checkpoints::new(
+            &cfg.checkpoints,
+            dir.path().join("state/checkpoints"),
+            dir.path().to_path_buf(),
+        ));
+        st.runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoints = Some(store.clone());
+        assert!(
+            st.checkpoints().is_some_and(|c| Arc::ptr_eq(&c, &store)),
+            "the store the rebuilt runtime carries is the one the handlers read"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! What the TUI holds: the transcript, the composer, the readout, and the pending approval.
 //!
 //! No terminal I/O lives here, so all of it is testable without a terminal: keys go in
-//! through [`App::on_key`] and events through [`App::on_event`], and the view renders the
+//! through [`super::act`] and events through [`App::on_event`], and the view renders the
 //! result. That split is what keeps the drawing code honest.
 
 use crate::approve::Choice;
@@ -42,8 +42,11 @@ pub enum Block {
         args: String,
         state: ToolState,
         output: String,
-        /// A `patch` result, parsed once in core (`#656`). Empty for every other tool, and for a
-        /// patch that changed nothing — a diff drawn as rows is a claim that something changed.
+        /// A `patch` result, parsed once in core (`#656`, [`eclipse_core::diff::of_tool`]), or a
+        /// `write_file` one built from the call's own arguments and the copy the checkpoint store
+        /// kept of the file it replaced (`#1611`, [`eclipse_core::diff::of_write`]). Empty for
+        /// every other tool, for a patch that changed nothing, and for a write with no snapshot —
+        /// a diff drawn as rows is a claim that something changed.
         diff: Vec<eclipse_core::diff::Row>,
     },
     Note {
@@ -2022,6 +2025,11 @@ impl App {
     /// the keyboard. A card queued here keeps its reply sender alive, so the gate it belongs to
     /// keeps waiting for a person instead of being resolved by a dropped channel.
     pub fn offer_approval(&mut self, card: Approval) {
+        // `#2213`: the card owns the keyboard, so the `/` menu cannot survive it. Left open under
+        // the card, it came back the moment the card closed — still listing commands for the word
+        // the card arrived over, while type-ahead had already changed the line, and Enter ran the
+        // stale command instead of the line that was on screen.
+        self.menu = None;
         if self.approval.is_none() && self.asking.is_none() {
             self.approval = Some(card);
         } else {
@@ -2031,6 +2039,8 @@ impl App {
 
     /// The same for a model's question (`#1067`).
     pub fn offer_question(&mut self, asking: Asking) {
+        // `#2213`: a question is a card too, and closes the menu the same way.
+        self.menu = None;
         if self.approval.is_none() && self.asking.is_none() {
             self.asking = Some(asking);
         } else {
@@ -2751,6 +2761,42 @@ mod tests {
         assert!(a.approval.is_none());
         assert!(a.asking.is_some(), "the queued question takes the frame");
         assert!(a.pending_questions.is_empty());
+    }
+
+    /// `#2213`: the card owns the keyboard, and a `/` menu left open under it came back the moment
+    /// the card closed — still filtered for the word it was opened on while type-ahead had changed
+    /// the line, so Enter ran the stale command. Nothing else closed it: `refilter_menu` ignores
+    /// the line while a card is up, and the overlay prefers the card only until it is answered.
+    #[test]
+    fn a_card_arriving_closes_the_command_menu_under_it() {
+        let mut a = app();
+        a.input = "/he".into();
+        a.cursor = 3;
+        a.refilter_menu();
+        assert!(a.menu.is_some(), "the menu is up on the word");
+
+        let (tx, _held) = tokio::sync::oneshot::channel();
+        a.offer_approval(Approval::new("shell".into(), "ls".into(), tx));
+        assert_eq!(a.overlay(), Overlay::Approval);
+        assert!(a.menu.is_none(), "the card takes the menu with it");
+
+        // Type-ahead on the card is the composer's, and must not put the old list back.
+        a.insert(' ');
+        assert!(a.menu.is_none(), "a card is not a menu");
+
+        // Answering leaves the line, not a list opened on a word that has since changed.
+        a.answer_approval(Choice::Once);
+        assert_eq!(a.overlay(), Overlay::Line, "the line, not the old menu");
+
+        // A question is a card too, and closes it the same way.
+        a.input = "/he".into();
+        a.cursor = 3;
+        a.refilter_menu();
+        assert!(a.menu.is_some());
+        let (tx, _held) = tokio::sync::oneshot::channel();
+        a.offer_question(Asking::new(asked(), tx));
+        assert_eq!(a.overlay(), Overlay::Question);
+        assert!(a.menu.is_none(), "the question closes it as well");
     }
 
     /// `#1921`: a card whose gate timed out comes off the frame instead of sitting there taking

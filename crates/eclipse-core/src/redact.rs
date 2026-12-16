@@ -415,6 +415,13 @@ fn bearer(b: &[u8], i: usize) -> Option<Hit> {
             end += 1;
             continue;
         }
+        // `#2189`: a JSON body escapes its slashes, and the run stopped on the backslash — so
+        // `{"Authorization": "Bearer 1\/0abcdef0123"}` ended the token after `1`, missed the floor
+        // and left the credential in the clear. `\/` is the `/` this run already reaches through.
+        if c == b'\\' && b.get(end + 1) == Some(&b'/') {
+            end += 2;
+            continue;
+        }
         match pct_byte(b, end) {
             Some(byte) if closes_value(byte) => break,
             Some(_) => end += 3,
@@ -462,8 +469,12 @@ fn after_authorization(b: &[u8], i: usize) -> bool {
         return false;
     }
     let start = k - NAME.len();
-    // A whole word, so `x-authorization` counts and `mauthorization` does not.
-    let boundary = start == 0 || !b[start - 1].is_ascii_alphanumeric();
+    // A whole word, so `x-authorization` counts and `mauthorization` does not. An escape ending
+    // exactly here is a delimiter too (`#2188`): in `%20Authorization%3A%20Bearer tok` the byte
+    // before the name is the `0` of `%20`, which read as a letter hid the header and dropped the
+    // token back onto the headerless floor.
+    let boundary =
+        start == 0 || !b[start - 1].is_ascii_alphanumeric() || escape_ending_at(b, start).is_some();
     boundary && b[start..k].eq_ignore_ascii_case(NAME)
 }
 
@@ -605,27 +616,40 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // base64url run (the `$` and `!` ended it after five characters) and then held to a twelve
     // character floor (`#415`). So for those three names the value is any run without a separator.
     let password = matches!(label, "password" | "passwd" | "pwd");
+    // What a password run stops at: everything a value cannot carry, and a backslash, which starts
+    // an escape a JSON body writes (`#2056`, `#2189`).
+    let not_a_separator = |c: u8| {
+        !matches!(
+            c,
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b'"'
+                | b'\''
+                | b'`'
+                | b','
+                | b';'
+                | b')'
+                | b']'
+                | b'}'
+                | b'>'
+                | b'<'
+                | b'&'
+                | b'\\'
+        )
+    };
     let mut end = if password {
-        run(b, j, |c| {
-            !matches!(
-                c,
-                b' ' | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b','
-                    | b';'
-                    | b')'
-                    | b']'
-                    | b'}'
-                    | b'>'
-                    | b'<'
-                    | b'&'
-                    | b'\\'
-            )
-        })
+        let mut end = j;
+        loop {
+            end = run(b, end, not_a_separator);
+            // `#2189`: `{"password": "a\/bcdef"}` is one value with a slash in it, and the run used
+            // to stop on the backslash — the value was cut short and only its prefix redacted.
+            match (b.get(end), b.get(end + 1)) {
+                (Some(b'\\'), Some(b'/')) => end += 2,
+                _ => break,
+            }
+        }
+        end
     } else {
         // `#1533`: a `%XX` inside a value is the byte it stands for. `%26` is the `&` that ends
         // the query parameter, so the value stops there; `%2F` is a `/` that belongs to it, so
@@ -1533,5 +1557,33 @@ mod tests {
         );
         // A query value that spells the space after `=` as `%20`.
         fires("?token=%20abcdef0123456789", "?token=%20[redacted:token]");
+    }
+
+    /// `#2188`: a `%XX` escape in front of `Authorization` is a delimiter, not the last digit of a
+    /// word. `%20Authorization%3A%20Bearer tok` is the same header, and the `0` above the name hid
+    /// it — the token fell back onto the headerless floor, so a short or all-lowercase one went out
+    /// in the clear.
+    #[test]
+    fn a_percent_escape_before_authorization_is_a_word_boundary() {
+        fires(
+            "%20Authorization%3A%20Bearer abcdefgh",
+            "%20Authorization%3A%20Bearer [redacted:bearer-token]",
+        );
+    }
+
+    /// `#2189`: a JSON body escapes its slashes. `bearer` stopped the token on the backslash, so
+    /// `1\/0abcdef…` ended after `1`, missed the floor and left the credential in the clear, while
+    /// a longer one was redacted only up to the escape. `assignment`'s password run had the same
+    /// gap, so `a\/bcdef` was read as `a` and redacted nothing.
+    #[test]
+    fn a_slash_escaped_token_or_password_is_redacted_whole() {
+        fires(
+            "{\"Authorization\": \"Bearer 1\\/0abcdef01234567\"}",
+            "{\"Authorization\": \"Bearer [redacted:bearer-token]\"}",
+        );
+        fires(
+            "{\"password\": \"a\\/bcdef\"}",
+            "{\"password\": \"[redacted:password]\"}",
+        );
     }
 }

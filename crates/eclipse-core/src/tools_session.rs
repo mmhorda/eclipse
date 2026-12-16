@@ -168,8 +168,13 @@ impl SessionSearchTool {
         // workers are one job, so a parent and the three children it started cannot each spend
         // three rows describing one conversation. Applied after the rank, so the budget cannot be
         // spent on an automation source's rows first.
+        //
+        // `#2175`: not for a named search. There the caller has already chosen the one
+        // conversation, and the budget only hid matches the answer had read — a session with six
+        // matching rows came back as "session X: 3 match(es)" with a footer telling the reader to
+        // name a session they had named.
         let mut mine: Vec<&crate::session::SearchHit> = Vec::new();
-        {
+        if named.is_empty() {
             let mut per_lineage: std::collections::HashMap<String, usize> = Default::default();
             for hit in ordered {
                 let root = lineage_root(&by_id, &hit.session_id);
@@ -179,6 +184,8 @@ impl SessionSearchTool {
                     mine.push(hit);
                 }
             }
+        } else {
+            mine = ordered;
         }
         mine.truncate(asked);
 
@@ -239,6 +246,13 @@ impl SessionSearchTool {
                     sessions.len()
                 )
             }
+        } else if mine.len() < read {
+            // `#2175`: the named count says how many were read, the same way the archive shape
+            // does, so a later page can never read as the whole answer.
+            format!(
+                "session {named}: {} of {read} read match(es) for \"{clean}\"",
+                mine.len()
+            )
         } else {
             format!("session {named}: {} match(es) for \"{clean}\"", mine.len())
         };
@@ -258,10 +272,19 @@ impl SessionSearchTool {
             ));
         }
         if mine.len() < read {
-            out.push_str(
-                "\n… the rest is ranked below this page: your own conversations first, three rows \
-                 per conversation. Name a session to read one in full.",
-            );
+            // `#2175`: "name a session" is advice for the archive listing; a named search already
+            // named one, so what is left to say is how to page further.
+            if named.is_empty() {
+                out.push_str(
+                    "\n… the rest is ranked below this page: your own conversations first, three \
+                     rows per conversation. Name a session to read one in full.",
+                );
+            } else {
+                out.push_str(&format!(
+                    "\n… {} more read match(es) are on a later page: ask for a higher `limit`.",
+                    read - mine.len()
+                ));
+            }
         }
         out.push_str(
             "\nRead around any row with session_search(session=\"<id>\", around_message_id=<n>).",
@@ -1206,6 +1229,35 @@ mod tests {
         assert!(
             text.contains("read match(es)"),
             "and the count says how many were read, not how many were kept: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_search_lists_every_row_it_read_of_that_session() {
+        let store = fixture();
+        for i in 0..6 {
+            store
+                .append("s1", &Message::user(format!("wombat note {i}")))
+                .unwrap();
+        }
+        let text = call(
+            store,
+            json!({"query": "wombat", "session": "s1", "limit": 10}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text.matches(" · #").count(),
+            6,
+            "every matching row of the named session is listed: {text}"
+        );
+        assert!(
+            text.starts_with("session s1: 6 match(es)"),
+            "the count is what was read, not what a lineage budget kept: {text}"
+        );
+        assert!(
+            !text.contains("Name a session"),
+            "the session is already named, so there is nothing to name: {text}"
         );
     }
 

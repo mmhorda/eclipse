@@ -35,13 +35,25 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with fifteen built-in tools, thirteen of them with a policy you set (`deny`,
-  `ask` or `allow`): `read_file`, `view_image`, `write_file`, `patch`, `shell`, `fetch`, `script`,
-  `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
-  `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
-  when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
-  hand, kept per session with which one is being done. `plan` writes one row in the session store
-  and nothing else, so there is nothing for a policy to refuse: it is always on;
+- an agent loop with a built-in tool set you do not install: the file tools (`read_file`,
+  `search_files`, `write_file`, `patch`), `view_image`, the shell and what it runs (`shell`,
+  `script`, `execute_code`, `diagnostics`), the network (`fetch`, `web_search`, the five
+  `browser_*` tools), `delegate` and `flares`, durable state (`memory`, `skill_manage`,
+  `cronjob_manage`), the readers (`skill_view`, `skill_search`, `session_search`, `docs`, `plan`,
+  `question`, `transcribe`), the writers `speak` and `generate_image`, and the deferral trio
+  `tool_search` / `tool_describe` / `tool_call`. Most carry a policy you set (`deny`, `ask` or
+  `allow`) as a `[tools]` key: `read_file` (with `view_image` and `transcribe` under it),
+  `search_files`, `write_file` (with `speak` and `generate_image` under it), `patch`,
+  `diagnostics`, `memory`, `shell`, `fetch`, `search` (`web_search`), `browser` (all five),
+  `script`, `execute_code`, `delegate`, and the three deferral tools. The rest have a fixed
+  policy and no key at all: `skill_view`, `skill_search`, `session_search`, `docs`, `plan` and
+  `question` are always `allow` — each only reads, or writes one row in the session's own store,
+  so a gate would have nothing to refuse — and `skill_manage` and `cronjob_manage` are always
+  `ask`. `plan` is the steps of the job in hand, kept per session with which one is being done.
+  What a machine cannot do is not offered: `web_search` without `[search] url`, the browser
+  without `[browser] url`, `transcribe`/`speak`/`generate_image` without their endpoints,
+  `delegate`/`flares` without a route for a child, and the deferral trio only when
+  `[tools] deferred` matches something (`plugin:mcp:*` is the shipped default);
 - a conversation store: one SQLite database under your state directory
   (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
   written by older builds as `<id>.jsonl` are imported once and left on disk.
@@ -366,7 +378,9 @@ back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug
 whether it answered and — when nothing did — why: `state/setup.json`, one entry per connection. That
 record is what lets `eclipse config check` say later that the file and the machines have drifted
 apart, in its own words and with the day it is from, so a SearXNG that was down the afternoon you
-set up is a line you can read rather than a failure you rediscover mid-task.
+set up is a line you can read rather than a failure you rediscover mid-task. A `setup.json` Eclipse
+cannot read or parse is left exactly as it was, and the run says so (`#2185`), rather than writing a
+record that holds only its own probes.
 
 If you answer nothing at all (Ctrl-D, or a script that runs out of input), it writes nothing —
 a half-written config would be worse than none.
@@ -609,9 +623,13 @@ and permission changes. The prompt names **why**, not just that something looked
 the command segment by segment, so `cat x | xargs /bin/rm` is caught while
 `grep -rn 'rm -rf' docs/` — which only mentions it — is not.
 
-`write_file` and `patch` do not ask at all: they refuse every path outside the workspace, so a
-refusal is what a mistake meets. `[tools] shell_ask = "always"` restores a prompt for every
-command, and `shell = "allow"` removes them entirely, for a machine you do not mind losing.
+`write_file` and `patch` are the two the shipped file pins to `ask`: `config init`, `install.sh`
+and `setup`'s `standard` preset all write `write_file = "ask"` and `patch = "ask"` through
+`SHIPPED_SPELLING`, because a fresh install that wrote files without a prompt would be a
+regression. A config that names neither falls back to the struct default, which is `allow` for
+both. Either way they refuse every path outside the workspace, so a refusal is what a mistake
+meets. `[tools] shell_ask = "always"` restores a prompt for every command, and `shell = "allow"`
+removes them entirely, for a machine you do not mind losing.
 
 ### When something is wrong: `eclipse doctor`
 
@@ -747,6 +765,13 @@ writes the exam does not sit it. And the gate takes the permission a typed comma
 `[tools] shell = "allow"` runs it unattended, `ask` puts every phase's command on one approval card,
 and `deny` leaves it alone and reports `unverified`. A subagent's writes count too — a delegated child
 inherits its parent's gate, so a run that only delegates is still judged.
+
+A recipe written under a project that is already being judged by an ancestor's recipe replaces that
+check rather than making a new promise (`#2216`, `#2217`): it is not run, and under `block` it costs a
+retry, not the end of the run. The promise is the bytes of the recipe the run was held to, so a file
+that is put back the way it was is the same recipe, not a new one — and a held recipe deleted during
+the run is asked for by the file it was actually read from, an ancestor's or the store's, never by a
+path in this directory that may never have existed (`#2218`).
 
 #### What your edit broke: `diagnostics`
 
@@ -2317,12 +2342,16 @@ reconstruct. A plugin installs the same way and is **not** trusted by it: its to
 A few rules the copy follows. An origin is `https://`, `ssh://` or `git@host:path` and nothing else:
 `http://`, `git://` and a `::` transport are refused, a ref beginning with `-` is refused because git
 would read it as an option rather than a branch, and a checkout that ships a symlink is refused by
-name rather than followed. A tree over 10 000 files, 32 directories deep, 8 MiB in one file or 64 MiB
-altogether is refused before it is copied. The ledger is keyed on kind and name, so installing a
-plugin called `desktop` does not evict the skill of that name, and each `--all` is its own kind —
-`update --all` for skills leaves the plugins alone. An update that fails puts the installed copy back
-and says so, and `update --json` answers a `failed` row with the sentence it failed with, never
-`{"changed": false}`, which would say the skill was compared and found unchanged.
+name rather than followed. An install also refuses a plugin whose `name` disagrees with its directory,
+and a skill whose `SKILL.md` declares the name of a skill already installed there, because it would
+silently shadow it (`#2196`, `#2197`). A tree over 10 000 files, 32 directories deep, 8 MiB in one
+file or 64 MiB altogether is refused before it is copied. The ledger is keyed on kind and name, so
+installing a plugin called `desktop` does not evict the skill of that name, and each `--all` is its
+own kind — `update --all` for skills leaves the plugins alone. An update that fails puts the installed
+copy back and says so, and `update --json` answers a `failed` row with the sentence it failed with,
+never `{"changed": false}`, which would say the skill was compared and found unchanged. `--json` is a
+contract even when there is nothing to update: a run with nothing installed by that command left to
+update prints `[]`, never a sentence (`#2210`, `#2211`) — the same for `skills` and for `plugins`.
 
 **A plugin's tool can show the agent a picture.** An MCP server may answer with an `image` content
 item, and the agent looks at it: the picture rides in the transcript exactly as a built-in tool's
@@ -2515,15 +2544,17 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   is skipped from the request body unless the wire profile says the backend wants it.
 - **The context figure is the model's own window.** The readout shows what the endpoint
   advertises for the model that will answer next — and re-asks after `/model` switches to a
-  different model or route, because the window belongs to the model, not to the process. A
-  `[context] window_tokens` is the fallback when the endpoint states none, and it is the one case
-  where nothing is asked. A rail pinned in `provider.context_budget_tokens` never becomes the
-  denominator: it is a mark on the window, and when it is as large as the window it is named at the
-  bar's end instead of drawn — `87%` with no `│` then says why (`compacts at 100% of the window`),
-  so it cannot read as a tripwire that was missed.
+  different model or route, because the window belongs to the model, not to the process.
+  `[context] window_tokens` states the window when a person wrote one — the one number no probe can
+  improve on — and the endpoint is asked only when it is unset; a `/model` switch still re-runs the
+  probe, because a window the endpoint states belongs to whichever model answers next. A rail pinned
+  in `provider.context_budget_tokens` never becomes the denominator: it is a mark on the window, and
+  when it is as large as the window it is named at the bar's end instead of drawn — `87%` with no
+  `│` then says why (`compacts at 100% of the window`), so it cannot read as a tripwire that was
+  missed.
 - **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
-  ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 85% drawn in red.
-  The denominator is never the threshold (a bar that filled at 85% would claim the model was
+  ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 70% drawn in red.
+  The denominator is never the threshold (a bar that filled at 70% would claim the model was
   279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
   before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
   `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
@@ -3844,16 +3875,16 @@ The model can call:
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). Anything that is not a regular file — a directory, a socket, a FIFO — is refused before it is opened, because reading a FIFO with no writer blocks for ever; and a file that is not UTF-8 is an error at any size, not lossy text. A file cut at the cap keeps the text up to the character the cut landed in. |
 | `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
-| `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
-| `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
+| `write_file` | `ask` shipped / `allow` unset | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
+| `patch` | `ask` shipped / `allow` unset | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.aac`, `.flac`, `.webm`; a headerless file only when it is named `.pcm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). The bytes must sniff as an audio container before anything leaves the machine. Absent when `[audio] transcribe` is empty; sits under `[tools] read_file` because it reads. |
-| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
-| `generate_image` | `allow` | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
+| `speak` | `ask` shipped / `allow` unset | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration on an answer that ends with a `MEDIA:<absolute path>` line. The written extension names the bytes, so a name `speak` cannot fill (or none at all) is refused rather than guessed. Absent when `[audio] speak` is empty; sits under `[tools] write_file` because it writes. |
+| `generate_image` | `ask` shipped / `allow` unset | Render a picture from a text prompt on the ComfyUI route `[generation] comfyui` names, or edit an existing picture when `image` names one (the edit keeps the source's own canvas and composition), writing a PNG inside the workspace and reporting its path, size and `MEDIA:` line. The graph is a template file, so a new model is a new file. Absent when `[generation] comfyui` is empty; sits under `[tools] write_file` because it writes. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -3861,10 +3892,14 @@ The model can call:
 | `docs` | always | Answer "how does X work here" from Eclipse's own documentation and source, with a `path:line` citation, and check a citation before the answer is stated (see [The program's own docs](#the-programs-own-docs-docs)). Same two facts as `plan` — it reads, it writes nothing — so no key, no approval. |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking. `plan` and `docs` are the
-built-ins with no key at all: `plan` writes a row in the store the session already owns and `docs`
-reads the manual that ships beside the config, so a gate would have nothing to refuse — and a
-preset that forgot to allow either would silently break a list or a citation the model relies on.
+only if the front-end approver says yes; `allow` runs it without asking. A row that names two
+values gives what a fresh install's `config.toml` writes first and, after the slash, the
+built-in default for a file that sets nothing: `write_file` and `patch` are pinned to `ask` by
+`SHIPPED_SPELLING` (and `setup`'s `standard` preset), while `speak` and `generate_image` inherit
+`write_file` because they write. `plan` and `docs` are the built-ins with no key at all: `plan`
+writes a row in the store the session already owns and `docs` reads the manual that ships beside
+the config, so a gate would have nothing to refuse — and a preset that forgot to allow either
+would silently break a list or a citation the model relies on.
 
 ### A plan the session keeps
 
@@ -4272,6 +4307,9 @@ clip = "qwen3vl_8b_int8_convrot_heretic.safetensors"
 vae = "qwen_image_2.1_vae_bf16.safetensors"
 ```
 
+- **`base_url` is joined, not replaced.** It may carry a path prefix and a query string (a tunnel
+  that wants `?access_token=…`), and Eclipse appends `/system_stats`, `/object_info`, `/prompt`,
+  `/history/<id>` and `/view` to that path, so the query survives every call (`#2221`).
 - **The graph is a file, not code.** Each model's workflow is a JSON template under
   `<template_dir>/<lane>/<model>.json` in ComfyUI's **API format** (the object `POST /prompt`
   takes), with `{{name}}` placeholders for everything the tool fills — the prompt, the seed, the
@@ -5363,7 +5401,9 @@ session's: the child a `delegate` call ran is the parent's work and the workers 
 one job, so a parent and the children it started cannot each spend three rows describing the same
 exchange. The parent's own rows are the ones the budget is spent on, and a child is still readable in
 full by naming it. Nothing is merged or hidden on disk — only the archive listing ranks this way, and
-`sessions search` on the command line still answers per row.
+`sessions search` on the command line still answers per row. A search that names a session lists
+every row it read of that session (`#2175`): the three-row budget is the archive listing's, so
+asking about one conversation gets that conversation, not three rows of it.
 
 **Every session has a name.** Two stages, and the order is the point.
 
@@ -5732,7 +5772,7 @@ on its own run.
 ## Context compaction and per-session memory
 
 Models have finite context windows. Compaction is **on** unless you turn it off, and the rail is
-`[context] compact_at` — 85% of the model's window by default. Writing
+`[context] compact_at` — **70%** of the model's window by default. Writing
 `provider.context_budget_tokens` replaces that with a number you chose, in estimated tokens (using
 a rough *characters ÷ 4* heuristic plus a few tokens per message, so it is only approximate).
 Then a request that would not fit is sent in three
@@ -5777,9 +5817,10 @@ and there is **no long-term, cross-session memory here** — the handoff belongs
 is compiled by this program. The cross-session store is the memory files, `AGENT.md`, `USER.md` and
 `MEMORY.md`, which you write or the `memory` tool writes.
 
-`[context] compact_at` (0.85) is the share of the *window* at which compaction starts; the status
-bar marks that point and keeps the window as its denominator, so `--/328K` means the model's own
-limit, not the tripwire. `0` turns compaction off.
+`[context] compact_at` (**0.70**) is the share of the *window* at which compaction starts — the
+default leaves 30% for the estimator's error, because the prompt is the server's count and the
+estimate is not; the status bar marks that point and keeps the window as its denominator, so
+`--/328K` means the model's own limit, not the tripwire. `0` turns compaction off.
 
 Compaction is **automatic** — it happens the moment a request would not fit — and **manual**:
 `/compress` (also `/compact`, the same command) drops the middle of the session now and keeps it
@@ -6689,6 +6730,11 @@ that is refused in the transcript with the number in it, and a message that arri
 settled is sent as the next turn — the page says `the run had finished — that message starts the
 next turn` rather than dropping it. Stop and `/stop` drop what was queued, and the transcript names
 the count.
+
+**Words are never sent into a session they were not typed in (`#2234`).** If you open another session
+— or `+ New session` — while the page is still reading the finished turn back, the words are left in
+the composer rather than sent: a message is never started as the first turn of a session it was not
+typed in.
 
 **A queued message can be taken back on its own.** Each bubble waiting for the run carries a small
 ✖ at the end of it: press it and that one message is dropped — the run keeps working, reads

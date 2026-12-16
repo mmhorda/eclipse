@@ -570,6 +570,11 @@ struct RunCtx<'a> {
 /// carrying the sentence the model is about to be told.
 pub type Validator = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
+/// A pending loop-guard note and the key it is marked told under once stored (`#2168`).
+type PollWarning = Option<(Message, ((String, String), u64))>;
+/// A pending cycle-guard note and the key it is marked told under once stored (`#2168`).
+type CycleWarning = Option<(Message, (Vec<(String, String)>, u64))>;
+
 #[async_trait::async_trait]
 impl Approver for SerialApprover<'_> {
     async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
@@ -1423,9 +1428,9 @@ impl Agent {
     }
 
     /// The context budget the loop will use for the next request: `provider.context_budget_tokens`
-    /// when a person wrote a number, else `[context] compact_at` of the model's window — advertised
-    /// by the endpoint, else `window_tokens`, else nothing. A window nobody stated is never
-    /// guessed at: a request is not shortened on a fiction.
+    /// when a person wrote a number, else `[context] compact_at` of the model's window —
+    /// `[context] window_tokens` when stated, else what the endpoint advertised, else nothing. A
+    /// window nobody stated is never guessed at: a request is not shortened on a fiction.
     pub fn context_budget(&self) -> usize {
         if self.context_budget_tokens > 0 {
             return self.context_budget_tokens;
@@ -1465,8 +1470,9 @@ impl Agent {
         self.window_tokens > 0
     }
 
-    /// The model's window as this process understands it: what the endpoint advertised, else
-    /// what `[context] window_tokens` says, else 0 = unknown.
+    /// The model's window as this process understands it: what `[context] window_tokens` states,
+    /// else what the endpoint advertised, else 0 = unknown — a stated number is the one no probe
+    /// can improve on (`#1304`).
     pub fn context_window(&self) -> usize {
         if self.window_tokens > 0 {
             return self.window_tokens;
@@ -1896,11 +1902,16 @@ impl Agent {
 
     /// Which route each role uses: [`crate::router::role_table`] over what this agent holds.
     pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
-        let selected = self
-            .routes
-            .first()
-            .map(|r| r.name.as_str())
-            .unwrap_or(crate::config::DEFAULT_ROUTE);
+        // `#942`: the active route is the one `/route` pinned — chain hop or off-chain — never
+        // blindly the chain's first hop.
+        let selected = match self.chosen() {
+            Chosen::Chain(index) => self
+                .routes
+                .get(index)
+                .map(|r| r.name.as_str())
+                .unwrap_or(crate::config::DEFAULT_ROUTE),
+            Chosen::OffChain(route) => route.name.as_str(),
+        };
         crate::router::role_table(
             self.aux_name.as_deref(),
             self.delegate_name.as_deref(),
@@ -3216,11 +3227,25 @@ impl Agent {
         if rail == 0 || sent <= rail {
             return None;
         }
+        // `#2167`: the planner charges its fourth argument against the rail *instead of* the
+        // history, so what it has to be told is the request's non-history cost: everything `sent`
+        // measured that is not one of the rows about to be re-planned, minus the system message the
+        // planner adds itself. `sent - rail` was only the overrun a late addition caused — it
+        // omitted the tool specs — so the re-plan kept a spec block's worth of history more than
+        // the rail allows, and an overrun smaller than one spec block read as "nothing to give".
+        let kept: usize = history[..windows.head_end]
+            .iter()
+            .chain(history[windows.tail_start.min(history.len())..].iter())
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        let overhead = sent
+            .saturating_sub(kept)
+            .saturating_sub(crate::context::estimate_message_tokens(system));
         let tighter = crate::context::plan_windows(
             system,
             history,
             rail,
-            sent.saturating_sub(rail),
+            overhead,
             self.protect_last_n,
             self.tail_budget(),
         );
@@ -4648,7 +4673,11 @@ impl Agent {
         // same question. `identical_stop` is set when the warning was ignored in the same streak.
         let mut last_call: Option<(String, String)> = None;
         let mut repeats_in_a_row = 0usize;
-        let mut identical_stop: Option<(String, usize)> = None;
+        // `#2168`: whether this streak's own sentence has been *stored*. The note is written at the
+        // end of the turn that crosses the threshold, so a turn that never reaches that point — or
+        // one whose note is dropped — leaves this false where it used to be marked before the
+        // sentence existed at all.
+        let mut repeat_warned = false;
         // `#1745`: a streak is one shape of loop and it is not the common one. Two probes
         // alternated for 154 iterations — check a download, re-list a directory — and every
         // alternation reset the counter above to 0, so the guard read "no repeats" the whole way.
@@ -4671,10 +4700,8 @@ impl Agent {
         // flag let the first frozen cycle suppress the warning for a *different* one, or for the
         // same one after a write moved the world — and `cycle_stop` then ended that run
         // "after a warning" that had never been sent for it.
-        let mut cycle_warning: Option<Message> = None;
         let mut cycle_warned: std::collections::HashSet<(Vec<(String, String)>, u64)> =
             std::collections::HashSet::new();
-        let mut cycle_stop: Option<(usize, usize, String)> = None;
         // How many times each call has been asked since the last write, and the ones already told
         // `#1745`: the count is reset by a successful write — a model editing and re-running
         // the same test command is doing work, and the edit is what says so. Without that, twelve
@@ -4688,7 +4715,6 @@ impl Agent {
         let mut write_epoch: u64 = 0;
         let mut poll_warned: std::collections::HashSet<((String, String), u64)> =
             std::collections::HashSet::new();
-        let mut poll_stop: Option<(String, usize)> = None;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
         // The reply the schema refused and why, kept for the case where the budget runs out before
@@ -4717,8 +4743,11 @@ impl Agent {
         // that actually applied.
         let budget = opts.budget(self.max_iterations);
         for turn in 0..budget {
+            // `#2170`: the counter is how many model turns this run attempted, so it is written
+            // here — before any `?` in the iteration can return with a multi-turn run still
+            // reporting 0 to `hooks.run_settled`.
+            *turns = turn + 1;
             if cancel.is_cancelled() {
-                *turns = turn + 1;
                 return Err(Error::Cancelled);
             }
             // `#646`: the iteration boundary — the one point where a message can join the
@@ -4845,8 +4874,19 @@ impl Agent {
             // `#2107`: the measurement includes the tool specs, because they ride in this request
             // too. Charged to `plan_windows` and left out here, an overrun smaller than one spec
             // block read as fitting and nothing was re-trimmed.
-            let sent = request_tokens(&messages, spec_tokens);
-            if let Some(tighter) = self.retrim_for_overflow(&system, &history, windows, sent) {
+            let mut sent = request_tokens(&messages, spec_tokens);
+            // `#2167`: the rebuilt request is measured again, and the plan is remade while it is
+            // still over the rail — the note the second plan compiles covers more turns than the
+            // first, so the note itself can be what took the request over. Bounded, because a
+            // note that keeps growing cannot be made to fit by dropping more turns. A hook's own
+            // `history` is not re-planned at all: `apply_patch` puts it back a line later, so a
+            // re-trim of the store's history would be discarded in the same breath.
+            let mut refits = 0;
+            while patch.history.is_none() && refits < 2 {
+                let Some(tighter) = self.retrim_for_overflow(&system, &history, windows, sent)
+                else {
+                    break;
+                };
                 let (n, j, m) = self
                     .compiled_note(
                         Some(session_id),
@@ -4876,6 +4916,8 @@ impl Agent {
                 )
                 .await?;
                 messages = rebuilt;
+                refits += 1;
+                sent = request_tokens(&messages, spec_tokens);
             }
             if trimmed != last_trimmed && trimmed.turns > 0 {
                 on_event(AgentEvent::ContextTrimmed {
@@ -4924,11 +4966,9 @@ impl Agent {
             };
             // `biased`: a run that is already cancelled does not start a new request, and
             // it never finishes one after the flag is set.
-            let model = self
-                .provider_cfg
-                .as_ref()
-                .map(|c| c.model.clone())
-                .unwrap_or_else(|| "unknown".into());
+            // `#942`: the name a `/model` switch or a pinned route put in force, not route 0's
+            // configured one — the span must describe the request that was actually sent.
+            let model = self.model().unwrap_or_else(|| "unknown".into());
             let chat = tracing::info_span!(
                 "chat",
                 "gen_ai.system" = "openai",
@@ -5431,21 +5471,26 @@ impl Agent {
                 }
                 outcomes = pending => outcomes,
             };
+            // `#2165`: every guard this batch can end on is read for the whole batch *before* the
+            // first `tool` row is written. A `Stop` from a hook or the malformed-call guard on call
+            // 1 used to land with call 0 already committed, while call 1's own result — executed,
+            // its writes already in the run's ledger — was dropped: a turn half in the store, under
+            // a `#2110` sentence promising a stop commits nothing. Now no result is written here;
+            // the approvals rows are the one thing this pass stores, because a call nobody answered
+            // is the intent a later turn has to pick up (`#547`).
             let mut deferred: Vec<crate::approvals::Pending> = Vec::new();
-            // `#1685`: the repeated-call warning is held here and appended once the turn's
-            // results are all committed. Appended inside the loop it landed *between* two
-            // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
-            // OpenAI-compatible provider accepts, so the next request could 400 the turn.
-            let mut repeat_warning: Option<Message> = None;
-            // `#1777`: declared beside `repeat_warning`, inside the turn. It used to live outside
-            // the loop, so a turn where the cycle or streak note won left it `Some` and it was
-            // appended beside an unrelated turn's calls.
-            let mut poll_warning: Option<Message> = None;
-            for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
+            let mut verdicts: Vec<Option<crate::hooks::OutcomeAction>> =
+                Vec::with_capacity(calls.len());
+            let mut malformed_seen = malformed_in_a_row;
+            for (ord, (call, outcome)) in calls.iter().zip(&outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
-                // show. What the other calls of the turn did is still committed — they really ran —
-                // but the model never sees a half turn, and this call stays waiting for an answer.
+                // show, so it stays waiting for an answer. The row is written here rather than
+                // after the batch — a later call in this turn can end the run through a hook's
+                // `Stop` or the malformed-call guard, and a vector recorded only at the end loses
+                // the one intent this table exists to keep. Each call carries its own position in
+                // the message — written at 0, a second deferred call of the same turn collides with
+                // the first and `ON CONFLICT DO NOTHING` swallows it (`#547`).
                 if outcome.deferred {
                     let pending = crate::approvals::Pending::new(
                         call.id.clone(),
@@ -5453,12 +5498,6 @@ impl Agent {
                         self.tools.summary_of(name, &call.function.arguments, scope),
                         call.function.arguments.clone(),
                     );
-                    // Written now, not after the batch: a later call in this turn can end the run
-                    // through a hook's `Stop`, the malformed-call guard or a store error, and a
-                    // vector that is only recorded at the end loses the one intent this table
-                    // exists to keep. Each call carries its own position in the message — written
-                    // at 0, a second deferred call of the same turn collides with the first and
-                    // `ON CONFLICT DO NOTHING` swallows it (#547).
                     crate::approvals::record_at(
                         &self.store,
                         session_id,
@@ -5467,6 +5506,76 @@ impl Agent {
                         std::slice::from_ref(&pending),
                     )?;
                     deferred.push(pending);
+                    verdicts.push(None);
+                    continue;
+                }
+                // A hook may rewrite what the model will read. Redaction and repair are the same
+                // mechanism, and the original is gone: a hook that wants both has to include what
+                // it wants to keep. Raced against the flag like every other hold in this loop — and
+                // a `Stop` here now ends the run with nothing of this turn committed but its
+                // approvals, so the next resume answers the dangling calls instead of replaying
+                // half a turn.
+                let action = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        *turns = turn + 1;
+                        return Err(Error::Cancelled);
+                    }
+                    action = self.hooks.outcome(
+                        session_id,
+                        name,
+                        &outcome.output,
+                        outcome.is_error,
+                        outcome.malformed,
+                    ) => action,
+                };
+                if let crate::hooks::OutcomeAction::Stop(reason) = &action {
+                    *turns = turn + 1;
+                    return Err(Error::Stopped(reason.clone()));
+                }
+                // A model that cannot produce a parseable call will keep not producing one
+                // until the iteration cap. Fail at the actual problem instead, once it has
+                // happened enough times in a row to be a pattern rather than a slip.
+                if outcome.malformed {
+                    malformed_seen += 1;
+                    if self.max_malformed_calls > 0 && malformed_seen >= self.max_malformed_calls {
+                        *turns = turn + 1;
+                        return Err(Error::Stopped(format!(
+                            "{malformed_seen} tool calls in a row could not be used \
+                             (unknown tool or arguments that are not JSON); the model is \
+                             looping rather than working"
+                        )));
+                    }
+                } else {
+                    malformed_seen = 0;
+                }
+                verdicts.push(Some(action));
+            }
+            malformed_in_a_row = malformed_seen;
+            // `#1685`: the repeated-call warning is held here and appended once the turn's
+            // results are all committed. Appended inside the loop it landed *between* two
+            // `tool` messages — `assistant → tool(1) → user → tool(2)` — which is an order no
+            // OpenAI-compatible provider accepts, so the next request could 400 the turn.
+            let mut repeat_warning: Option<Message> = None;
+            // `#1777`: declared beside `repeat_warning`, inside the turn. It used to live outside
+            // the loop, so a turn where the cycle or streak note won left it `Some` and it was
+            // appended beside an unrelated turn's calls.
+            //
+            // `#2168`: each candidate carries the key it will be marked "already told" under, and
+            // the mark is set where the sentence is stored, never where it is made — a note the
+            // one-note rule dropped must not leave a stop claiming a warning nobody saw.
+            let mut poll_warning: PollWarning = None;
+            let mut cycle_warning: CycleWarning = None;
+            // The stops belong to the turn that computed them: one that never returned would
+            // otherwise be read again at the end of the next turn's batch.
+            let mut identical_stop: Option<(String, usize)> = None;
+            let mut cycle_stop: Option<(usize, usize, String)> = None;
+            let mut poll_stop: Option<(String, usize)> = None;
+            for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
+                let name = &call.function.name;
+                // Nobody answered the gate: on record in the guard pass above, and the turn ends
+                // `AwaitingApproval` below with no `tool` row for it.
+                if outcome.deferred {
                     continue;
                 }
                 // `#1272`: a write counts only once it has happened, at the path the tool
@@ -5482,34 +5591,14 @@ impl Agent {
                         write_epoch = write_epoch.wrapping_add(1);
                     }
                 }
-                // A hook may rewrite what the model will read. Redaction and repair are the
-                // same mechanism, and the original is gone: a hook that wants both has to
-                // include what it wants to keep.
-                //
-                // `#2110`: raced against the flag like every other hold in this loop. The batch
-                // has already run, so a stop here commits nothing and the next resume answers the
-                // dangling calls instead of replaying half a turn.
-                let action = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        *turns = turn + 1;
-                        return Err(Error::Cancelled);
-                    }
-                    action = self.hooks.outcome(
-                        session_id,
-                        name,
-                        &outcome.output,
-                        outcome.is_error,
-                        outcome.malformed,
-                    ) => action,
-                };
-                let output = match action {
-                    crate::hooks::OutcomeAction::Proceed => outcome.output,
-                    crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
-                    crate::hooks::OutcomeAction::Stop(reason) => {
-                        *turns = turn + 1;
-                        return Err(Error::Stopped(reason));
-                    }
+                // `#2165`: the verdict was decided for the whole batch before the first row was
+                // written, so this loop only applies it. Nothing here can end the run half way
+                // through the turn's results.
+                let output = match verdicts.get_mut(ord).and_then(|verdict| verdict.take()) {
+                    Some(crate::hooks::OutcomeAction::ReplaceOutput(text)) => text,
+                    // `Proceed`, and `None` — a call a deferral covered, which never reaches this
+                    // loop — both read the tool's own words. A `Stop` ended the run above.
+                    _ => outcome.output,
                 };
                 // `#414`: the cap is applied after the hooks, never before — a key that ends at
                 // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
@@ -5527,24 +5616,6 @@ impl Agent {
                 // `#1745`: what the model is about to read, as one number. A lap is only a lap if
                 // the call *and* its answer repeated — a poll whose result moves is doing work.
                 let result_fingerprint = result_digest(&output);
-                // A model that cannot produce a parseable call will keep not producing one
-                // until the iteration cap. Fail at the actual problem instead, once it has
-                // happened enough times in a row to be a pattern rather than a slip.
-                if outcome.malformed {
-                    malformed_in_a_row += 1;
-                    if self.max_malformed_calls > 0
-                        && malformed_in_a_row >= self.max_malformed_calls
-                    {
-                        *turns = turn + 1;
-                        return Err(Error::Stopped(format!(
-                            "{malformed_in_a_row} tool calls in a row could not be used \
-                             (unknown tool or arguments that are not JSON); the model is \
-                             looping rather than working"
-                        )));
-                    }
-                } else {
-                    malformed_in_a_row = 0;
-                }
                 on_event(AgentEvent::ToolResult {
                     call_id: call.id.clone(),
                     name: name.clone(),
@@ -5573,12 +5644,21 @@ impl Agent {
                     // `max_identical_tool_calls = 1` warn on a call that was not a repeat.
                     repeats_in_a_row = 0;
                     last_call = Some(key.clone());
+                    // A new streak: the last one's sentence was about the last one.
+                    repeat_warned = false;
                 }
                 let in_a_row = repeats_in_a_row + 1;
                 if self.max_identical_calls > 0 {
                     // The config counts *repeats* (`Warn after this many repeats`), so the warning
                     // fires on the `max + 1`-th identical call and the stop at twice as many.
-                    if repeats_in_a_row == self.max_identical_calls {
+                    //
+                    // `#2168`: `>=` rather than `==`, gated on the sentence not having been
+                    // stored yet, and the stop gated on it having been. A warning dropped by the
+                    // one-note rule is offered again on the next call instead of being lost
+                    // between the two thresholds, and a streak that reaches twice the threshold
+                    // inside one turn is warned about — not stopped "after a warning" the model
+                    // never read.
+                    if repeats_in_a_row >= self.max_identical_calls && !repeat_warned {
                         repeat_warning = Some(Message::user(format!(
                             "You have made {in_a_row} identical `{name}` calls in a row with the \
                              same arguments, and each one will return what the last one returned. \
@@ -5586,7 +5666,9 @@ impl Agent {
                              different tool — or, if this is the answer you needed, use it and \
                              answer."
                         )));
-                    } else if repeats_in_a_row >= self.max_identical_calls.saturating_mul(2) {
+                    } else if repeat_warned
+                        && repeats_in_a_row >= self.max_identical_calls.saturating_mul(2)
+                    {
                         identical_stop = Some((name.clone(), in_a_row));
                     }
                 }
@@ -5608,19 +5690,12 @@ impl Agent {
                         // reached on the first lap reported — the run ended "after a warning" that
                         // had never been appended. One repeat warns at lap two; the stop waits for
                         // the lap after that.
-                        // `#1776`: `trailing_cycle` cannot see a cycle before its second lap, so
-                        // at `max_identical_tool_calls = 1` the stop threshold (`2 * max`) was
-                        // reached on the first lap reported — the run ended "after a warning" that
-                        // had never been appended. One repeat warns at lap two; the stop waits for
-                        // the lap after that.
                         let warn_at = self.max_identical_calls.max(2);
                         let stop_at = self
                             .max_identical_calls
                             .saturating_mul(2)
                             .max(warn_at.saturating_add(1));
-                        if laps >= stop_at {
-                            cycle_stop = Some((period, laps, name.clone()));
-                        } else if laps >= warn_at {
+                        if laps >= warn_at {
                             // The cycle as the detector sees it: its last `period` calls. Two
                             // different cycles of the same period are two different loops, and
                             // each earns its own sentence once per epoch.
@@ -5632,15 +5707,25 @@ impl Agent {
                             // Sorted, so the same lap seen from either end is one key: a rotation
                             // would otherwise warn again on every other call of a period-2 loop.
                             lap.sort();
-                            if cycle_warned.insert((lap, write_epoch)) {
-                                cycle_warning = Some(Message::user(format!(
-                                    "You have now run the same {period} calls {laps} times over, and \
-                                     every lap returned exactly what the lap before it returned. That \
-                                     is a loop, not work: another lap cannot tell you anything the \
-                                     last one did not. Change the approach — a different argument, a \
-                                     different tool — or, if this is the answer you have, use it and \
-                                     answer."
-                                )));
+                            let lap_key = (lap, write_epoch);
+                            // `#2168`: the stop may only name a warning the model was sent, and
+                            // the sentence is marked told where it is stored — so a cycle first
+                            // seen at the stop threshold warns now and stops on the lap after it,
+                            // instead of ending "after a warning" that never left the process.
+                            if laps >= stop_at && cycle_warned.contains(&lap_key) {
+                                cycle_stop = Some((period, laps, name.clone()));
+                            } else if !cycle_warned.contains(&lap_key) {
+                                cycle_warning = Some((
+                                    Message::user(format!(
+                                        "You have now run the same {period} calls {laps} times over, and \
+                                         every lap returned exactly what the lap before it returned. That \
+                                         is a loop, not work: another lap cannot tell you anything the \
+                                         last one did not. Change the approach — a different argument, a \
+                                         different tool — or, if this is the answer you have, use it and \
+                                         answer."
+                                    )),
+                                    lap_key,
+                                ));
                             }
                         }
                     }
@@ -5654,31 +5739,44 @@ impl Agent {
                     }
                     entry.0 += 1;
                     let times = entry.0;
-                    if times >= self.max_identical_calls.saturating_mul(POLL_STOP_MULTIPLE) {
-                        poll_stop = Some((name.clone(), times));
-                    } else if times == self.max_identical_calls.saturating_mul(POLL_WARN_MULTIPLE)
-                        && poll_warned.insert((key.clone(), write_epoch))
+                    // `#2168`: "already told" is read here and written where the sentence is
+                    // actually stored, so a warning the one-note rule dropped is offered again on
+                    // the next call instead of leaving the stop to claim it. `>=`, for the same
+                    // reason: a count that passed the threshold while the note could not be
+                    // stored still earns its sentence later.
+                    let poll_key = (key.clone(), write_epoch);
+                    let told = poll_warned.contains(&poll_key);
+                    if told && times >= self.max_identical_calls.saturating_mul(POLL_STOP_MULTIPLE)
                     {
-                        poll_warning = Some(Message::user(format!(
-                            "You have spent {times} `{name}` calls with the same arguments in \
-                             this turn. If you are waiting for something to finish, wait inside \
-                             one call — `sleep` and check again there, within the tool's own \
-                             timeout — instead of spending a turn per check. Otherwise use what \
-                             you have and answer."
-                        )));
+                        poll_stop = Some((name.clone(), times));
+                    } else if !told
+                        && times >= self.max_identical_calls.saturating_mul(POLL_WARN_MULTIPLE)
+                    {
+                        poll_warning = Some((
+                            Message::user(format!(
+                                "You have spent {times} `{name}` calls with the same arguments in \
+                                 this turn. If you are waiting for something to finish, wait inside \
+                                 one call — `sleep` and check again there, within the tool's own \
+                                 timeout — instead of spending a turn per check. Otherwise use what \
+                                 you have and answer."
+                            )),
+                            poll_key,
+                        ));
                     }
                 }
             }
-            // `#1685`: after the turn's results, never among them. `#1745`: one note, the most
-            // specific one — a transcript carrying three sentences about the same lap is noise,
-            // and the cycle is the sharpest description of what the model just did.
-            if let Some(note) = cycle_warning
-                .take()
-                .or(repeat_warning)
-                .or_else(|| poll_warning.take())
-            {
-                self.store.append(session_id, &note)?;
-                history.push(note);
+            // `#2166`: a turn that owes an answer is not also a turn that ends. A note appended
+            // here would sit between this batch's `tool` rows and the ones `resume_tool_calls`
+            // adds for the deferred call — `assistant → tool → user → tool`, the order `#1685`
+            // exists to prevent — and a stop here would orphan the row that call just recorded.
+            // The approvals row is this turn's answer; the guards are read again on the turn that
+            // answers it, from counters that outlive both.
+            if !deferred.is_empty() {
+                *turns = turn + 1;
+                return Err(Error::AwaitingApproval(crate::approvals::Waiting {
+                    session: session_id.to_string(),
+                    calls: deferred.len(),
+                }));
             }
             // `#1745`: laps of the same calls, each answering what the last lap answered. Stopped
             // before the streak guard's turn only because it fires on the earlier shape.
@@ -5709,15 +5807,26 @@ impl Agent {
                      warning; the model is polling rather than working"
                 )));
             }
-            // The turn stops here: the calls that ran are in the transcript, the ones nobody
-            // answered are already on record — written as each one was collected — and a later
-            // process can pick them up. Nothing pretends the turn finished.
-            if !deferred.is_empty() {
-                *turns = turn + 1;
-                return Err(Error::AwaitingApproval(crate::approvals::Waiting {
-                    session: session_id.to_string(),
-                    calls: deferred.len(),
-                }));
+            // `#1685`: after the turn's results, never among them. `#1745`: one note, the most
+            // specific one — a transcript carrying three sentences about the same lap is noise,
+            // and the cycle is the sharpest description of what the model just did.
+            //
+            // `#2168`: the sentence is marked told here, where it is stored, and only the one that
+            // won is marked — a note the one-note rule drops (or that a turn ending on an approval
+            // never reaches) leaves its guard free to say it on the next call, instead of a stop
+            // later claiming a warning the model never read.
+            if let Some((note, lap)) = cycle_warning.take() {
+                cycle_warned.insert(lap);
+                self.store.append(session_id, &note)?;
+                history.push(note);
+            } else if let Some(note) = repeat_warning.take() {
+                repeat_warned = true;
+                self.store.append(session_id, &note)?;
+                history.push(note);
+            } else if let Some((note, poll_key)) = poll_warning.take() {
+                poll_warned.insert(poll_key);
+                self.store.append(session_id, &note)?;
+                history.push(note);
             }
         }
         *turns = budget;
@@ -5895,6 +6004,13 @@ fn trailing_cycle(history: &[(String, String, u64)]) -> Option<(usize, usize)> {
     let len = history.len();
     for period in 2..=CYCLE_MAX_PERIOD.min(len / 2) {
         let final_lap = &history[len - period..];
+        // `#2169`: a lap in which every call is the same call is a *streak*, not a cycle — that is
+        // `repeats_in_a_row`'s shape and it has the truer sentence for it. Read as a period-2
+        // cycle, `[A, A, A, A]` earned "the same 2 calls … times over", and that vaguer note won
+        // the one-note rule over the accurate "identical calls in a row" one.
+        if final_lap.windows(2).all(|pair| pair[0] == pair[1]) {
+            continue;
+        }
         let mut laps = 1;
         while let Some(end) = len.checked_sub(laps * period) {
             if end < period {
@@ -8741,7 +8857,12 @@ mod tests {
         assert_eq!(a.context_budget(), 0, "no window known, no rail invented");
         a.set_advertised_window(327_680);
         assert_eq!(a.context_window(), 327_680);
-        assert_eq!(a.context_budget(), 278_528, "0.85 of 327680, rounded down");
+        assert_eq!(
+            a.context_budget(),
+            229_376,
+            "`#2164`: the shipped rail is 0.70 of 327680, rounded down — 0.85 left a tool-heavy \
+             session past the provider's real window"
+        );
 
         // A window in the config is used when the endpoint says nothing — and it beats what
         // the endpoint said, because it is what the person running this chose.
@@ -10255,11 +10376,13 @@ mod tests {
         std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
         let a = agent_with(p, dir, 5);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
-        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        // `#2167`: the budget leaves room for the handoff note the first plan compiles, because
+        // the request is measured again with that note in its system message.
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 1009 + 20 + 45;
         let a = a.with_context_budget(budget);
         for i in 0..3 {
             a.store()
-                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(4000))))
                 .unwrap();
             a.store().append("s", &Message::assistant("ok")).unwrap();
         }
@@ -10492,11 +10615,12 @@ mod tests {
             .with_judgement(true, JUDGE_TEST_TIMEOUT)
             .with_aux_provider(aux);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
-        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        // `#2167`: room for the handoff note, as in `run_growing`.
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 1009 + 20 + 486;
         let a = a.with_context_budget(budget);
         for i in 0..3 {
             a.store()
-                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(4000))))
                 .unwrap();
             a.store().append("s", &Message::assistant("ok")).unwrap();
         }
@@ -13659,6 +13783,307 @@ memory = {memory:?}
         assert!(
             warned,
             "the sentence the stop names was never sent to the model"
+        );
+    }
+
+    /// `#2165`: a guard that ends the run must not leave half of the turn's results in the store.
+    /// The hook's `Stop` on the second call used to land with the first call's `tool` row already
+    /// committed — under a `#2110` sentence promising a stop commits nothing — and the second
+    /// call's result, already executed, was dropped.
+    #[tokio::test]
+    async fn a_stop_on_a_later_call_of_the_turn_stores_none_of_its_results() {
+        struct StopOnMarker;
+        #[async_trait]
+        impl crate::hooks::LoopHook for StopOnMarker {
+            async fn on_outcome(
+                &self,
+                ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                if ev.output.contains("MARKER") {
+                    crate::hooks::OutcomeAction::Stop("the marker says stop".into())
+                } else {
+                    crate::hooks::OutcomeAction::Proceed
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("quiet.txt"), "QUIET").unwrap();
+        std::fs::write(ws.join("stopping.txt"), "MARKER").unwrap();
+        let mut reply = Message::assistant("reading both");
+        let read = |id: &str, file: &str| crate::message::ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: format!(r#"{{"path":"{file}"}}"#),
+            },
+        };
+        reply.tool_calls = vec![read("c1", "quiet.txt"), read("c2", "stopping.txt")];
+        let p = Scripted::new(vec![reply]);
+        let a = agent(p, dir.path(), 4)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(StopOnMarker)]));
+
+        let err = a
+            .run(None, "read them", &DenyAll, &|_| {})
+            .await
+            .expect_err("the second call's hook ends the run");
+        assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        assert!(
+            !saved
+                .iter()
+                .any(|m| matches!(m.role, crate::message::Role::Tool)),
+            "a stop commits nothing, so no result of the turn is in the transcript: {saved:#?}"
+        );
+    }
+
+    /// `#2166`: a note appended behind a batch that still owes a `tool` row would sit between the
+    /// batch and the row `resume_tool_calls` adds — `assistant → tool → user → tool`, the order
+    /// `#1685` exists to prevent. The turn ends `AwaitingApproval` with no note at all, and the
+    /// sentence is offered again on the turn that answers the call.
+    #[tokio::test]
+    async fn a_warning_is_not_stored_behind_a_deferred_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        let read = |n: usize| crate::message::ToolCall {
+            id: format!("c{n}"),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"note.txt"}"#.into(),
+            },
+        };
+        let mut reply = Message::assistant("reading it twice, then writing");
+        reply.tool_calls = vec![read(1), read(2)];
+        reply.tool_calls.push(crate::message::ToolCall {
+            id: "c3".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: r#"{"path":"out.txt","content":"x"}"#.into(),
+            },
+        });
+        let p = Scripted::new(vec![reply]);
+        let a = agent(p, dir.path(), 4).with_max_identical_calls(1);
+
+        let err = a
+            .run(Some("s1"), "read then write", &Defer, &|_| {})
+            .await
+            .expect_err("nobody answered the gate");
+        assert!(matches!(err, Error::AwaitingApproval(_)), "{err:?}");
+
+        let saved = a.store().load("s1").unwrap();
+        assert!(
+            !saved.iter().any(|m| m.role == crate::message::Role::User
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("identical `read_file`"))),
+            "the warning waits for the turn that can carry it: {saved:#?}"
+        );
+        let rows = a.store().pending_calls("s1").unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "and the deferred call is still on record: {rows:?}"
+        );
+    }
+
+    /// `#2170`: the counter a settled hook reads is the number of model turns the run attempted.
+    /// A `?` exit — here the second request failing — used to leave it at 0, so a run that plainly
+    /// took two turns settled as one that took none.
+    #[tokio::test]
+    async fn a_run_that_fails_mid_way_settles_with_the_turns_it_took() {
+        struct Tally(Arc<Mutex<Option<usize>>>);
+        #[async_trait]
+        impl crate::hooks::LoopHook for Tally {
+            async fn on_run_settled(&self, ev: crate::hooks::Settled<'_>) {
+                *self.0.lock().unwrap() = Some(ev.turns);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        // One tool turn; the script then runs out, so the second request is the one that fails.
+        let p = Scripted::new(vec![tool_call("c1", "read_file", r#"{"path":"note.txt"}"#)]);
+        let seen = Arc::new(Mutex::new(None));
+        let a = agent(p, dir.path(), 4).with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(
+            Tally(Arc::clone(&seen)),
+        )]));
+
+        a.run(None, "read it", &DenyAll, &|_| {})
+            .await
+            .expect_err("the script has no second reply");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(2),
+            "the failed request was the run's second turn"
+        );
+    }
+
+    /// `#2172`: the role table names the route a run will start from — the hop `/route` pinned —
+    /// not always the chain's first route, which is what `roles()` reported after a switch.
+    #[test]
+    fn the_role_table_names_the_route_a_run_starts_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let route = |name: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                model: format!("{name}-model"),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let a = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![route("main"), route("second")],
+            crate::config::ChainSource::Fallback,
+        );
+        assert!(
+            a.roles().iter().all(|r| r.route == "main"),
+            "the first hop is where a run with no pin starts: {:?}",
+            a.roles()
+        );
+        a.set_route(Some("second")).expect("the route exists");
+        assert!(
+            a.roles().iter().all(|r| r.route == "second"),
+            "the table follows the pin: {:?}",
+            a.roles()
+        );
+    }
+
+    /// `#2169`: `[A, A, A, A]` is one call repeated — `repeats_in_a_row`'s shape, and it has the
+    /// truer sentence. Read as a period-2 cycle it earned "the same 2 calls … times over".
+    #[test]
+    fn a_single_call_streak_is_not_a_two_call_cycle() {
+        let streak: Vec<(String, String, u64)> = (0..4)
+            .map(|_| {
+                (
+                    "read_file".to_string(),
+                    r#"{"path":"a.txt"}"#.to_string(),
+                    9,
+                )
+            })
+            .collect();
+        assert_eq!(
+            trailing_cycle(&streak),
+            None,
+            "a streak is the repeat guard's to name"
+        );
+        let alternation: Vec<(String, String, u64)> = (0..4)
+            .map(|n| (format!("tool{}", n % 2), format!(r#"{{"n":{}}}"#, n % 2), 4))
+            .collect();
+        assert_eq!(
+            trailing_cycle(&alternation),
+            Some((2, 2)),
+            "two different calls alternating are still a cycle"
+        );
+    }
+
+    /// `#2168`: a streak that reaches twice the threshold inside one turn is warned about, not
+    /// stopped. The sentence is appended after the batch, so a stop here would say "after a
+    /// warning" about a note the model was never sent.
+    #[tokio::test]
+    async fn a_streak_that_reaches_the_stop_inside_one_turn_is_warned_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "NOTE").unwrap();
+        let mut reply = Message::assistant("reading it four times");
+        reply.tool_calls = (1..=4)
+            .map(|n| crate::message::ToolCall {
+                id: format!("c{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"note.txt"}"#.into(),
+                },
+            })
+            .collect();
+        let p = Scripted::new(vec![reply, Message::assistant("done")]);
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(1);
+
+        let r = a
+            .run(None, "read it", &DenyAll, &|_| {})
+            .await
+            .expect("four identical calls in one turn are warned about, not stopped");
+        let saved = a.store().load(&r.session_id).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|m| m
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("identical `read_file` calls in a row")))
+                .count(),
+            1,
+            "one sentence about the streak: {saved:#?}"
+        );
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("run the same"))),
+            "and not the cycle's sentence about it: {saved:#?}"
+        );
+    }
+
+    /// `#2167`: the re-plan is charged what the request carries that is not history — the tool
+    /// specs, the note, a hook's documents — not merely the overrun those additions caused.
+    /// Charged the overrun alone, the planner was told a request far over the rail fitted, and
+    /// gave nothing back.
+    #[test]
+    fn a_replan_is_charged_what_the_request_carries_beside_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(Vec::new()), dir.path(), 4).with_context_budget(600);
+        let system = Message::system("sys");
+        let history: Vec<Message> = (0..10).map(|n| Message::user(format!("q{n}"))).collect();
+        let cost: usize = history
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        let windows = crate::context::plan_windows(
+            &system,
+            &history,
+            a.context_budget(),
+            0,
+            a.protect_last_n,
+            a.tail_budget(),
+        );
+        assert!(
+            !windows.drops_anything(),
+            "the history fits the rail on its own: {cost}"
+        );
+        // A hook's documents took the request to 700 tokens against a 600 rail: a hundred over,
+        // and ~590 of those tokens are things the planner has never been charged for.
+        let sent = a.context_budget() + 100;
+        assert!(
+            cost + 10 < a.context_budget(),
+            "the overrun alone is the smaller number, which is the bug: {cost}"
+        );
+        let tighter = a
+            .retrim_for_overflow(&system, &history, windows, sent)
+            .expect("a request over the rail is planned again");
+        assert!(
+            tighter.dropped.messages > 0,
+            "and the overrun is paid for out of the history: {:?}",
+            tighter.dropped
         );
     }
 }

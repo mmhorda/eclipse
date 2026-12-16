@@ -17,7 +17,9 @@
 pub struct EchoOff {
     /// `None` when there is no terminal to quiet — stdin is a pipe (`printf 'key\n' | eclipse
     /// setup`) or the call never got as far as `tcgetattr`. Both mean the guard is inert, not that
-    /// the secret is being echoed. Held, not read: dropping it is what restores the terminal.
+    /// the secret is being echoed. A terminal that *was* found and would not go quiet is the third
+    /// case (`#2208`): the guard is inert there too, so `new()` says so on stderr rather than
+    /// leaving the prompt silent. Held, not read: dropping it is what restores the terminal.
     #[cfg(unix)]
     _quiet: Option<Quiet>,
 }
@@ -121,10 +123,16 @@ impl Quiet {
             if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &term) != 0 {
                 // Nothing was quieted, so there is nothing to restore: put the handlers back and
                 // stay inert rather than leaving a handler armed for a guard that never existed.
+                //
+                // `#2208`: `tcgetattr` said there is a terminal here, so a mute that did not take
+                // means the secret is about to be typed in the clear. Inert and silent is the one
+                // answer this must not give — the caller reads on believing echo is off.
+                let refused = std::io::Error::last_os_error();
                 for (sig, previous) in handlers.drain(..) {
                     libc::signal(sig, previous);
                 }
                 ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = warn_echo_left_on(&mut std::io::stderr(), &refused);
                 return None;
             }
             // The terminal is quiet from here, so every way out of the read has to put it back:
@@ -156,5 +164,35 @@ impl Drop for Quiet {
                 libc::signal(sig, previous);
             }
         }
+    }
+}
+
+/// `#2208`: the line a terminal that was found and would not go quiet is told.
+///
+/// Written to a handed-in stream so the sentence is a fact a test can hold: the state itself —
+/// `tcgetattr` succeeding and `tcsetattr` then failing — is a TTY whose process group is in the
+/// background (`SIGTTOU`), which nothing in this crate can stage. What matters is that the answer
+/// is not silence, because the caller reads the secret believing echo is off.
+#[cfg(unix)]
+fn warn_echo_left_on(
+    out: &mut dyn std::io::Write,
+    refused: &std::io::Error,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "warning: could not turn terminal echo off ({refused}), so the secret typed here is \
+         visible: continue only if nobody can see this screen"
+    )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn a_terminal_that_will_not_go_quiet_says_the_secret_is_visible() {
+        let mut said = Vec::new();
+        super::warn_echo_left_on(&mut said, &std::io::Error::from_raw_os_error(libc::EIO)).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("could not turn terminal echo off"), "{said}");
+        assert!(said.contains("visible"), "{said}");
     }
 }

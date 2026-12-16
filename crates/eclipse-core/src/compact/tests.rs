@@ -981,6 +981,91 @@ fn a_picture_and_its_description_reach_the_handoff() {
     assert!(verbatim.contains("[shot.png (image/png)]"), "{verbatim}");
 }
 
+/// `#2193`: a tool result can be a picture too — a screenshot tool answers with one. `Walker::tool`
+/// read `content` alone, so a picture-only result rendered as an empty `←` line and the description
+/// the session had already paid for never reached the log. `Walker::assistant` had the same hole.
+#[test]
+fn a_picture_on_a_tool_result_reaches_the_log() {
+    let mut shot = crate::message::ImagePart::new(
+        "shot.png",
+        "image/png",
+        "data:image/png;base64,iVBORw0KGgo=",
+    );
+    shot.seen = Some("a red square reading STOP".into());
+
+    let messages = vec![
+        Message::user("screenshot the sign"),
+        Message::assistant_tool_calls(
+            None,
+            vec![call("c1", "screenshot", r#"{"path":"shot.png"}"#)],
+        ),
+        Message::tool_result_with("c1", "", vec![shot.clone()]),
+        Message::assistant("").with_image(shot),
+    ];
+    let out = compile(&messages, &Options::new("s1", 8000));
+    let result_line = out
+        .lines()
+        .find(|line| line.contains("← screenshot"))
+        .expect("the tool result is in the log");
+    assert!(
+        result_line.contains("[shot.png (image/png)]"),
+        "the result's label is in its own line: {out}"
+    );
+    assert!(
+        result_line.contains("a red square reading STOP"),
+        "and so is what the picture showed: {out}"
+    );
+    let assistant_line = out
+        .lines()
+        .find(|line| line.contains("assistant:"))
+        .expect("the picture-only assistant turn is in the log");
+    assert!(
+        assistant_line.contains("[shot.png (image/png)]"),
+        "an assistant turn that is only a picture is not an empty line: {out}"
+    );
+}
+
+/// `#2194`: the handoff's last resort used to slice the whole rendered document, so a `→` call in
+/// the middle of the log could be cut while its `←` result at the end survived — a row answering a
+/// call that is no longer there — and the cut said nothing. Under a budget too small for the log,
+/// the log now goes whole with its count; what is cut after that is prose, which pairs with nothing.
+#[test]
+fn a_handoff_too_tight_for_the_log_drops_it_whole_and_counts_it() {
+    let mut messages = vec![Message::user(
+        "please read the whole configuration and explain why the port is wrong ".repeat(40),
+    )];
+    for index in 0..20u32 {
+        messages.push(Message::assistant_tool_calls(
+            None,
+            vec![call(
+                &format!("c{index}"),
+                "read_file",
+                r#"{"path":"/etc/eclipse/config.toml"}"#,
+            )],
+        ));
+        messages.push(Message::tool_result(
+            format!("c{index}"),
+            "a line of tool output that says something about the file ".repeat(4),
+        ));
+    }
+
+    let out = compile(&messages, &Options::new("s1", 600));
+    assert!(
+        out.chars().count() <= 600,
+        "the budget is still hard: {} chars",
+        out.chars().count()
+    );
+    assert!(
+        out.contains("older log line(s) omitted"),
+        "the rows that went are counted: {out}"
+    );
+    assert_eq!(
+        out.matches('→').count(),
+        out.matches('←').count(),
+        "no call survives without its result (or the other way round): {out}"
+    );
+}
+
 /// `#657`: eight steps, two of them finished. What the handoff carries is the six that are left,
 /// in the order the model wrote them, with the ids a merge patches by — and the one being done is
 /// visibly the one being done.

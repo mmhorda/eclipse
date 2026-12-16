@@ -1862,6 +1862,11 @@
     composing = null;
     live = null;
     thinking = null;
+    // `#2235`: the pane is the next session's from here, so no stream owns it any more. After
+    // `done` the response can still be open (a retain rides its own task), and a session opened in
+    // that window used to be repainted by the old run's late `retain`/`recall` and acted on by its
+    // `finally` — the ownership rule at `handle()` only works if the owner is dropped with the pane.
+    streaming = null;
     // `#1688`: the rows behind `hidden` name calls of the session that just left.
     hiddenRows.clear();
     noteThinking();
@@ -2007,7 +2012,11 @@
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
     // identical calls are two facts, and each keeps its own verdict.
-    const prev = log.lastElementChild;
+    // `#2232`: a call still streaming in is announced by the `composing` placeholder at the end of
+    // the pane, so the row a repeat has to be compared with is the one *before* the placeholder —
+    // the placeholder itself is not a call and carries no name or arguments.
+    const prev = composing && composing.parentElement === log
+      ? composing.previousElementSibling : log.lastElementChild;
     if (!hidden && prev && prev.classList.contains('call') && prev.classList.contains('running')
         && prev.dataset.name === el.dataset.name && prev.dataset.args === el.dataset.args) {
       const n = Number(prev.dataset.count || 1) + 1;
@@ -2184,7 +2193,10 @@
       more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
       box.appendChild(more);
     }
-    openNewest(el);
+    // `#2231`: `full` opens every card and keeps it open (`#1626`), so a diff must not fold the
+    // ones before it. `hidden` draws no card at all, so there is nothing here to open either.
+    if (toolMode === 'full') { el.open = true; syncCaret(el); }
+    else if (toolMode !== 'hidden') openNewest(el);
   }
 
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
@@ -2852,16 +2864,19 @@
     try { r = await post(path); data = await r.json().catch(() => ({})); }
     catch (e) {
       button.disabled = false;
-      notice.textContent = 'the stop did not go through: ' + String(e);
+      status.textContent = 'the stop did not go through: ' + String(e);
       return;
     }
     if (r.status === 401) return location.reload();
     if (!r.ok) {
       button.disabled = false;
-      notice.textContent = data.error || ('the stop was refused (' + r.status + ')');
+      // `#2230`: the answer belongs on the status line. `#notice` is the hidden update badge — a
+      // sentence written there is written to a box nobody can see, and `textContent` removes the
+      // badge's own children, so the next refresh would unhide a stop message in its place.
+      status.textContent = data.error || ('the stop was refused (' + r.status + ')');
       return;
     }
-    notice.textContent = kind === 'flares'
+    status.textContent = kind === 'flares'
       ? (data.note || 'cancel requested')
       : (data.signalled ? 'stopped ' + id : id + ' had already finished');
     await loadPanel(sessionId, true);
@@ -6157,8 +6172,14 @@
           preview: data.preview, state: 'running', callId: data.call_id, icon: data.icon,
         });
         // The call takes the placeholder's place, which is the point of the placeholder: the row
-        // appears where the clock stood, not under it.
-        if (composing) { composing.replaceWith(row); composing = null; }
+        // appears where the clock stood, not under it. `#2232`: a call that collapsed into the row
+        // before the placeholder (`×2`) has no row of its own to put there — it is already on the
+        // page — so the placeholder is simply dropped.
+        if (composing) {
+          if (row.parentElement === log) composing.remove();
+          else composing.replaceWith(row);
+          composing = null;
+        }
         // `#1028`: the words streamed before a call are that call's own commentary, and core
         // sends `message` only for a reply with no tool calls, so this text never gets an event of
         // its own. With the bubble still live the next segment appended to it and the final
@@ -6792,6 +6813,10 @@
     const row = { said, el: bubble, run: runId };
     row.btn = queueRemove(row);
     steerQueue.push(row);
+    // `#2233`: the chips are cleared optimistically like the words, so a refusal has to put them
+    // back with the words — `input.value` alone restores `[Pasted #N: …]` placeholders that
+    // `expandPastes` can only resolve while the chip is in `pastes`.
+    const pastesBefore = pastes.slice();
     input.value = '';
     pastes.length = 0;
     renderPastes();
@@ -6816,6 +6841,8 @@
       bubble.remove();
       steerQueue = steerQueue.filter(q => q.el !== bubble);
       input.value = typed;
+      pastes.length = 0;
+      pastes.push(...pastesBefore);
       renderPastes();
       status.textContent = err.error || ('HTTP ' + resp.status);
       return true;
@@ -6823,6 +6850,8 @@
       bubble.remove();
       steerQueue = steerQueue.filter(q => q.el !== bubble);
       input.value = typed;
+      pastes.length = 0;
+      pastes.push(...pastesBefore);
       renderPastes();
       status.textContent = String(e);
       return true;
@@ -8643,10 +8672,20 @@
         const words = steerQueue.map(q => q.said).join('\n\n');
         for (const q of steerQueue) q.el.remove();
         steerQueue = [];
-        input.value = words;
         // The transcript is read back before the words become a turn: a turn started over a pane
         // the frames only half filled would leave the one before it unread.
-        if (sessionId) await loadSession(sessionId);
+        //
+        // `#2234`: that read is a round trip, and the queue belongs to the session this run was in.
+        // A click on another session or `+ New session` during it moves the pane (and spends
+        // `sessionSeq`) while `busy` is already false, so `submit()` here would send this session's
+        // words as the first turn of a session they were never typed in. The words go back into the
+        // composer either way; the automatic turn only starts if the pane is still this run's —
+        // `loadSession` hands back the number its paint claimed, and `#2148` reads it the same way.
+        const targetSession = sessionId;
+        const drawn = targetSession ? await loadSession(targetSession) : null;
+        input.value = words;
+        sizeComposer();
+        if (!drawn || drawn !== sessionSeq || sessionId !== targetSession || busy) return;
         add('notice', 'the run had finished — that message starts the next turn');
         submit();
         return;
@@ -9287,9 +9326,19 @@
       // directory's. Only drawn rows count: the `… N more not shown` line is not an entry the
       // server knows about (`#1433`).
       let rows = li ? li.querySelectorAll(':scope > ul > li > .entry').length : 0;
-      if (li && !li.querySelector(':scope > ul')) {
+      // `#2236`: a `<ul>` is not a listing. A directory opened while its `/api/fs/list` was failing
+      // keeps an empty one without `dataset.loaded`, and probing only when there was no `<ul>` read
+      // that failure as "no entries" — the removal then asked the server for a directory of zero
+      // entries and was refused with its real count. A level that never landed is asked again here,
+      // and a probe that fails aborts the removal instead of sending a count nobody saw.
+      const childUl = li ? li.querySelector(':scope > ul') : null;
+      if (li && (!childUl || !childUl.dataset.loaded)) {
         const probe = document.createElement('div');
-        if (await load(path, probe, false)) rows = probe.querySelectorAll('.entry').length;
+        if (!(await load(path, probe, false))) {
+          say(name + ' could not be read — nothing was moved');
+          return;
+        }
+        rows = probe.querySelectorAll('.entry').length;
       }
       if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
       // `#1526`/`#1690`: the count above is the count this pane *drew*. A `.env`, its variants and

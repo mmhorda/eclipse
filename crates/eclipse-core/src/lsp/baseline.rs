@@ -105,6 +105,18 @@ pub fn is_noise(path: &Path, item: &Diagnostic) -> bool {
     }
 }
 
+/// A digest of the text a verdict was computed for.
+///
+/// Only ever compared with another digest from this run: it is not a content hash for anything
+/// outside the process, just the cheapest way to tell "the file this verdict describes" from "a
+/// file that has been edited or recreated since" (`#2219`).
+fn digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The compact block, built out of `diagnostics`' own sanitizer, caps and fence.
 ///
 /// `held` is how many errors the file has in total, which is the difference between "your edit broke
@@ -114,8 +126,26 @@ pub fn render(path: &Path, added: &[Diagnostic], held: usize) -> String {
     let mut ordered: Vec<&Diagnostic> = added.iter().collect();
     ordered.sort_by_key(|item| (item.line, item.column));
     let shown = path.display().to_string();
+    let count = ordered.len();
+    let mut header = format!(
+        "lsp: {count} new error{} in {shown}",
+        if count == 1 { "" } else { "s" }
+    );
+    if held > count {
+        header.push_str(&format!(" ({held} errors in the file)"));
+    }
+    // `#2220`: the ceiling is on the *block*, and the header, the fence and the `…and N more` line
+    // are part of what it costs — the same arithmetic `diagnostics::render` budgets (`#1663`).
+    // Counting only the finding lines put the block over `MAX_BLOCK_CHARS` by exactly those bytes.
+    let trailer = format!("…and {count} more");
+    let mut used = "<diagnostics>\n".chars().count()
+        + header.chars().count()
+        + 1
+        + "</diagnostics>".chars().count()
+        // The trailer and the newline under it.
+        + trailer.chars().count()
+        + 1;
     let mut lines: Vec<String> = Vec::new();
-    let mut used = 0usize;
     let mut over_cap = false;
     let mut dropped = 0usize;
     for item in &ordered {
@@ -147,14 +177,6 @@ pub fn render(path: &Path, added: &[Diagnostic], held: usize) -> String {
         used += line.chars().count() + 1;
         lines.push(line);
     }
-    let count = ordered.len();
-    let mut header = format!(
-        "lsp: {count} new error{} in {shown}",
-        if count == 1 { "" } else { "s" }
-    );
-    if held > count {
-        header.push_str(&format!(" ({held} errors in the file)"));
-    }
     crate::diagnostics::fenced_block(&header, &lines, dropped)
 }
 
@@ -170,6 +192,9 @@ pub struct Held {
     pub verdict: Vec<Diagnostic>,
     /// The baseline of the note queued for this path, while that note is undelivered.
     pub pending_baseline: Option<Vec<Diagnostic>>,
+    /// [`digest`] of the text `verdict` describes, so a verdict about bytes the file no longer
+    /// holds is not used as a baseline (`#2219`).
+    pub digest: u64,
     pub at: Instant,
 }
 
@@ -202,26 +227,47 @@ impl Store {
         }
     }
 
-    /// What a check of `path` must diff against: the baseline of its undelivered note if there is
-    /// one, else the verdict last recorded for the path, else nothing (a first edit, or a file that
-    /// did not exist).
-    pub fn baseline(&self, path: &Path) -> Option<Vec<Diagnostic>> {
+    /// What a check of `path` must diff against, when `before` is the text the write replaces: the
+    /// baseline of its undelivered note if there is one, else the verdict last recorded for the
+    /// path, else nothing (a first edit, or a file that did not exist).
+    ///
+    /// `#2219`: a verdict is a baseline for the bytes it was computed for. `before` is digested
+    /// and compared with the digest recorded beside the verdict, so a file edited, deleted or
+    /// recreated outside this run drops the entry — the caller then asks the server about the text
+    /// on disk, instead of blaming this edit for the external change or hiding the errors a
+    /// recreated file already has.
+    pub fn baseline(&self, path: &Path, before: Option<&str>) -> Option<Vec<Diagnostic>> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let index = entries.iter().position(|(held, _)| held == path)?;
-        // Most recently used first: retention drops the tail.
         let entry = entries.remove(index);
+        if Some(entry.1.digest) != before.map(digest) {
+            return None;
+        }
+        // Most recently used first: retention drops the tail.
         let baseline = entry.1.baseline();
         entries.insert(0, entry);
         Some(baseline)
     }
 
-    /// Record the verdict for `path`, and — when a note about it is being queued — the baseline that
-    /// note was computed against, so a check that supersedes this one inherits it.
+    /// Whether a verdict is recorded for `path` at all, whatever text it describes — for callers
+    /// that only have to know a check has landed.
+    pub fn holds(&self, path: &Path) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(held, _)| held == path)
+    }
+
+    /// Record the verdict for `path` — the file as the edit left it, `text` — and, when a note
+    /// about it is being queued, the baseline that note was computed against, so a check that
+    /// supersedes this one inherits it.
     pub fn record(
         &self,
         path: &Path,
         verdict: Vec<Diagnostic>,
         pending_baseline: Option<Vec<Diagnostic>>,
+        text: &str,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(held, _)| held != path);
@@ -232,6 +278,7 @@ impl Store {
                 Held {
                     verdict,
                     pending_baseline,
+                    digest: digest(text),
                     at: Instant::now(),
                 },
             ),
@@ -426,6 +473,47 @@ mod tests {
     }
 
     #[test]
+    fn the_header_fence_and_trailer_are_counted_against_the_block_ceiling() {
+        // A path at `PATH_CAP` and every message at `MESSAGE_CAP`: twenty such lines come within a
+        // header's width of `MAX_BLOCK_CHARS` on their own, so charging only them left the fenced
+        // block over the ceiling by the header, the fence tags and the `…and N more` line (`#2220`).
+        let long = format!("/w/{}", "d".repeat(crate::diagnostics::PATH_CAP - 3));
+        let path = Path::new(&long);
+        let many: Vec<Diagnostic> = (0..MAX_PER_FILE)
+            .map(|_| error(1, &"m".repeat(crate::diagnostics::MESSAGE_CAP)))
+            .collect();
+        let rendered = render(path, &many, many.len());
+        assert!(
+            rendered.chars().count() <= MAX_BLOCK_CHARS,
+            "{} chars over a {MAX_BLOCK_CHARS} ceiling",
+            rendered.chars().count()
+        );
+        // The ceiling has to have bitten for the assertion above to mean anything.
+        assert!(rendered.contains("…and 1 more"), "{rendered}");
+    }
+
+    #[test]
+    fn a_verdict_about_bytes_the_file_no_longer_holds_is_not_a_baseline() {
+        let path = Path::new("/w/src/lib.rs");
+        let store = Store::new(4);
+        store.record(
+            path,
+            vec![error(1, "mismatched types")],
+            None,
+            "fn a() {}\n",
+        );
+        // The text the next edit replaces is the text the verdict was computed for: use it.
+        assert!(store.baseline(path, Some("fn a() {}\n")).is_some());
+        // Edited, or deleted and recreated, outside this run: the verdict describes bytes the file
+        // no longer holds, and diffing against it would blame the new edit for the external change.
+        assert!(store
+            .baseline(path, Some("fn a() { let x = 1; }\n"))
+            .is_none());
+        assert!(store.baseline(path, None).is_none());
+        assert!(!store.holds(path), "a stale verdict is dropped, not kept");
+    }
+
+    #[test]
     fn the_baseline_list_is_bounded_and_most_recent_first() {
         let store = Store::new(2);
         for name in ["a", "b", "c"] {
@@ -433,13 +521,14 @@ mod tests {
                 Path::new(&format!("/w/{name}.rs")),
                 vec![error(1, name)],
                 None,
+                name,
             );
         }
         assert_eq!(store.len(), 2);
         assert!(
-            store.baseline(Path::new("/w/a.rs")).is_none(),
+            store.baseline(Path::new("/w/a.rs"), Some("a")).is_none(),
             "the oldest fell out"
         );
-        assert!(store.baseline(Path::new("/w/c.rs")).is_some());
+        assert!(store.baseline(Path::new("/w/c.rs"), Some("c")).is_some());
     }
 }

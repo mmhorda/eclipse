@@ -176,25 +176,53 @@ impl SetupRecord {
     /// shape all read as `None`: silence is the right answer to "what did setup say", because the
     /// alternative is a report built on a shape nobody can check.
     pub fn read(state_dir: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path(state_dir)).ok()?;
-        let value: Value = serde_json::from_str(&text).ok()?;
+        Self::read_checked(state_dir).ok().flatten()
+    }
+
+    /// [`read`](Self::read), with a file it could not open or parse reported instead of hidden.
+    ///
+    /// A report can say nothing rather than something unknown, but a read-modify-write cannot: it
+    /// takes `None` for "no record" and writes one holding only this run's probes (`#2185`). So an
+    /// `EACCES`, a truncated file or a `version: 1` file missing its list is an error here, while a
+    /// missing file stays `Ok(None)` — that is an install that never ran setup. A version this
+    /// build does not know is still `Ok(None)`: [`merge_and_write`](Self::merge_and_write) refuses
+    /// that one itself, by version, before it merges.
+    fn read_checked(state_dir: &Path) -> std::io::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(Self::path(state_dir)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let unreadable = |why: String| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} {why}", Self::path(state_dir).display()),
+            )
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| unreadable(format!("is not JSON this build can read: {e}")))?;
         // `#1768`: a file from a shape this build does not know — a future `version`, or one that
         // lost the field altogether — is not a record it can read. Without this the fields an
         // unknown schema happens to share were read as an answer, and `config check` reported
         // drift from a shape nobody can interpret.
         if value.get("version").and_then(Value::as_u64) != Some(VERSION) {
-            return None;
+            return Ok(None);
         }
         let probes: Vec<Probe> = value
-            .get("probes")?
-            .as_array()?
+            .get("probes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                unreadable(format!(
+                    "declares version {VERSION} but holds no `probes` list"
+                ))
+            })?
             .iter()
             .filter_map(Probe::from_json)
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             at_ms: value.get("at_ms").and_then(Value::as_u64).unwrap_or(0),
             probes,
-        })
+        }))
     }
 
     /// Fold one run's probes in: one entry per connection, so a second `setup` replaces the answer
@@ -258,7 +286,10 @@ impl SetupRecord {
                 ));
             }
         }
-        let mut record = Self::read(state_dir).unwrap_or_default();
+        // `#2185`: a file that exists but cannot be read or parsed is not an empty record. Merging
+        // into `default()` replaced every probe it still held with this run's; the error costs the
+        // caller a bookkeeping line and leaves the old file alone.
+        let mut record = Self::read_checked(state_dir)?.unwrap_or_default();
         record.merge(probes);
         record.write_locked(state_dir)?;
         Ok(record)
@@ -571,6 +602,28 @@ mod tests {
             std::fs::read_to_string(SetupRecord::path(dir.path())).unwrap(),
             before,
             "the newer file survives the refused merge byte for byte"
+        );
+    }
+
+    /// `#2185`: a `setup.json` that exists but cannot be parsed is not an empty record. Taking
+    /// `read`'s `None` for "no record" wrote this run's probes over every entry the file held; the
+    /// unreadable file is now an error and stays exactly as it was.
+    #[test]
+    fn an_unreadable_record_is_not_overwritten_by_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let truncated = format!("{{\"version\": {VERSION}, \"at_ms\": 1, \"probes\": [");
+        std::fs::write(SetupRecord::path(dir.path()), &truncated).unwrap();
+
+        let err = SetupRecord::merge_and_write(
+            dir.path(),
+            vec![Probe::search("http://searx.lan", true, None, 1)],
+        )
+        .expect_err("an unreadable record is not this build's to rewrite");
+        assert!(err.to_string().contains("not JSON"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(SetupRecord::path(dir.path())).unwrap(),
+            truncated,
+            "the unreadable file survives the refused merge byte for byte"
         );
     }
 

@@ -324,6 +324,15 @@ impl Policy {
         self.default.as_deref()
     }
 
+    /// The declared default as the resolver will compare it: a manifest may spell `default =
+    /// "Medium"`, and the ladder and the `map` are lowercased, so a default taken verbatim would
+    /// silently be `NotOnThisWire`. An empty or blank default is no default at all.
+    fn normalized_default(&self) -> Option<String> {
+        self.default_effort()
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty())
+    }
+
     /// Resolve a requested level into what this request carries.
     pub fn resolve(&self, requested: Option<&str>) -> Wire {
         self.resolve_at(requested, None)
@@ -339,7 +348,7 @@ impl Policy {
         let asked = requested
             .map(|r| r.trim().to_lowercase())
             .filter(|r| !r.is_empty());
-        let Some(asked) = asked.or_else(|| self.default_effort().map(str::to_string)) else {
+        let Some(asked) = asked.or_else(|| self.normalized_default()) else {
             return Wire::Omit(Omitted::NothingAsked);
         };
         // Before the ladder, and before the off switch: the sentinel is not a level any wire is
@@ -389,7 +398,7 @@ impl Policy {
         let asked = requested
             .map(|r| r.trim().to_lowercase())
             .filter(|r| !r.is_empty())
-            .or_else(|| self.default_effort().map(str::to_string));
+            .or_else(|| self.normalized_default());
         let Some(asked) = asked else {
             return "not sent: nothing asked and this backend declares no default".to_string();
         };
@@ -1363,6 +1372,28 @@ mod tests {
         p.default = Some("medium".into());
         assert_eq!(p.resolve(None), set("medium"));
         assert_eq!(p.describe(None), "sends medium");
+    }
+
+    /// A manifest may spell its default the way a person would (`Medium`, or ` none `). The
+    /// resolver compares against the lowercased ladder and `map`, so the default must be
+    /// normalized too — otherwise a declared default silently reads as not-on-this-wire.
+    #[test]
+    fn a_declared_default_is_normalized_before_it_is_compared() {
+        let mut p = level_policy(&["low", "medium", "high"]);
+        p.default = Some("  Medium ".into());
+        assert_eq!(p.resolve(None), set("medium"));
+        assert_eq!(p.describe(None), "sends medium");
+
+        // Uppercase `None` is the off switch, not a level nobody lists.
+        let mut off = level_policy(&["low", "high"]);
+        off.default = Some("None".into());
+        assert_eq!(off.resolve(None), set("none"));
+        assert_eq!(off.describe(None), "sends none");
+
+        // A blank default is no default, so nothing is sent and the sentence says why.
+        let mut blank = level_policy(&["low", "medium", "high"]);
+        blank.default = Some("   ".into());
+        assert_eq!(blank.resolve(None), Wire::Omit(Omitted::NothingAsked));
     }
 
     /// The field is a dotted path, so a backend that wants a nested object gets one.

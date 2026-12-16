@@ -760,10 +760,27 @@ fn repeated_calls(app: &App) -> Vec<usize> {
     let mut counts = vec![1usize; app.blocks.len()];
     let mut i = 0;
     while i < app.blocks.len() {
-        let (name, args, state) = match &app.blocks[i] {
+        // `#2212`: the row's whole face is the key, not just `(name, args, state)`. A refusal and a
+        // real failure are both `Failed` and differ only in the word `declined`, so folding on the
+        // state alone drew a broken call as `⊘ … ×2` — a failure hidden behind a user's no. The
+        // verdict and the rows below the call are the rest of what a row says, so a difference in
+        // either makes it a different row too.
+        let (name, args, state, refused, verdict, diff) = match &app.blocks[i] {
             Block::Tool {
-                name, args, state, ..
-            } => (name, args, *state),
+                name,
+                args,
+                state,
+                output,
+                diff,
+                ..
+            } => (
+                name,
+                args,
+                *state,
+                output.contains("declined"),
+                eclipse_core::present::verdict(name, output, *state == ToolState::Failed),
+                diff,
+            ),
             _ => {
                 i += 1;
                 continue;
@@ -784,8 +801,20 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                     name: next_name,
                     args: next_args,
                     state: next_state,
+                    output: next_output,
+                    diff: next_diff,
                     ..
-                }) if next_name == name && next_args == args && *next_state == state => {
+                }) if next_name == name
+                    && next_args == args
+                    && *next_state == state
+                    && next_output.contains("declined") == refused
+                    && eclipse_core::present::verdict(
+                        next_name,
+                        next_output,
+                        *next_state == ToolState::Failed,
+                    ) == verdict
+                    && next_diff == diff =>
+                {
                     end += 1;
                 }
                 _ => break,
@@ -4385,6 +4414,48 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("×2")),
             "and it is not a count: {lines:#?}"
+        );
+    }
+
+    /// `#2212`: a refusal and a real failure are both `Failed`, and only the output tells them
+    /// apart. Collapsing on the state alone drew the pair as `⊘ … ×2`, so the error never reached
+    /// the screen — the same call, the same outcome, and the same `declined` word are a repeat.
+    #[test]
+    fn a_declined_call_and_a_failed_call_are_two_rows() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        for (id, output) in [
+            ("c1", "declined: not mine to write"),
+            ("c2", "exit code: 1\nstdout:\n"),
+        ] {
+            app.blocks.push(Block::Tool {
+                call_id: id.into(),
+                name: "shell".into(),
+                args: r#"{"command":"date"}"#.into(),
+                state: ToolState::Failed,
+                output: output.into(),
+                diff: Vec::new(),
+            });
+        }
+        let lines = rendered(&app);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains('⊘') && l.contains("declined")),
+            "the refusal keeps its own mark: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains('✗')),
+            "and the failure is not hidden behind it: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("×2")),
+            "two outcomes are not one call: {lines:#?}"
         );
     }
 

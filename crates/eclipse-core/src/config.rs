@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 32;
+pub const CONFIG_VERSION: u32 = 33;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2264,7 +2264,7 @@ pub const BOT_ADAPTERS: &[&str] = &["telegram"];
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextPolicyConfig {
-    /// Share of the model's window at which a request is compacted, e.g. `0.85`. `0` turns the
+    /// Share of the model's window at which a request is compacted, e.g. `0.70`. `0` turns the
     /// threshold off, which leaves only an explicit `provider.context_budget_tokens` as a rail.
     pub compact_at: f64,
     /// Turns kept verbatim at the tail. `0` is read as `1`: the newest turn is never dropped.
@@ -2293,7 +2293,7 @@ pub struct ContextPolicyConfig {
 impl Default for ContextPolicyConfig {
     fn default() -> Self {
         Self {
-            compact_at: 0.85,
+            compact_at: 0.70,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             protect_last_tokens: None,
             judge: true,
@@ -2329,7 +2329,7 @@ impl ContextPolicyConfig {
     pub fn validate(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.compact_at) {
             return Err(Error::Config(format!(
-                "context.compact_at: {} is not a share of the window; use 0.85 for 85%, or 0 to \
+                "context.compact_at: {} is not a share of the window; use 0.70 for 70%, or 0 to \
                  turn the threshold off",
                 self.compact_at
             )));
@@ -5226,8 +5226,14 @@ pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<Init
 /// The value `[section] key = ...` holds in this TOML text, unquoted, if the key is set.
 /// Commented-out template lines do not count: they are documentation, not config.
 pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let inside = multiline_lines(&lines);
     let mut in_section = false;
-    for line in text.lines() {
+    for (i, line) in lines.iter().enumerate() {
+        if inside[i] {
+            // Inside a `"""`/`'''` block: its lines are the value, never a `[header]` or a key.
+            continue;
+        }
         let trimmed = line.trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
@@ -5357,6 +5363,38 @@ fn body_without_array_path(body: &str, array: &str) -> String {
         .join("\n")
 }
 
+/// A block fragment as the entry it describes, with `${VAR}` substituted the way the read-back
+/// will substitute it (`#2180`).
+///
+/// The text spliced back into the file is never interpolated — a `${VAR}` line stays a `${VAR}`
+/// line — but the comparison both editors make is against [`readback_route`] / [`readback_mcp`],
+/// which go through [`parse_text`] and its lookup. Parsing the "before" entry raw made every edit
+/// to an entry whose key or url is a `${VAR}` fail the equality check and be refused, and made a
+/// non-string field spelled `timeout_secs = "${TIMEOUT}"` unparseable.
+fn entry_from_fragment<T>(body: &str) -> std::result::Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())
+        .map_err(|e| settings::one_line(&e.to_string()))?;
+    let lookup = |key: &str| {
+        process_env(key).or_else(|| {
+            dotenv
+                .values
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .cloned()
+        })
+    };
+    let mut parsed: toml::Value =
+        toml::from_str(body).map_err(|e| settings::one_line(&e.to_string()))?;
+    crate::interpolate::in_value(&mut parsed, Path::new("<entry>"), &lookup)
+        .map_err(|e| settings::one_line(&e.to_string()))?;
+    parsed
+        .try_into()
+        .map_err(|e: toml::de::Error| settings::one_line(&e.to_string()))
+}
+
 fn array_spans(
     lines: &[String],
     header: &str,
@@ -5367,7 +5405,13 @@ fn array_spans(
     let mut open: Option<usize> = None;
     let mut closed_by_header = true;
     let mut depth = 0;
+    let inside = multiline_lines(lines);
     for (i, line) in lines.iter().enumerate() {
+        if inside[i] {
+            // A `[Chorus]` or a `key = value` line inside a `"""`/`'''` block is text: it neither
+            // ends this entry nor starts the next one (`#2181`).
+            continue;
+        }
         let trimmed = line.trim();
         // A sub-table that extends the block's own path — `[provider.route.extra_body]`,
         // `[mcp.policies]` — belongs to this entry rather than starting the next one (`#1930`).
@@ -5522,10 +5566,18 @@ fn splice_block_diff(
     // Walk the block one key (plus its continuation lines) at a time and keep everything the new
     // entry still says in the same place.
     let block: Vec<String> = lines[start..end].to_vec();
+    let inside = multiline_lines(&block);
     let mut rebuilt: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut i = 0;
     while i < block.len() {
+        if inside[i] {
+            // Only reachable when a block starts inside a string that opened above it: the line is
+            // the string's, not a key, and it is never dropped (`#2181`).
+            rebuilt.push(block[i].clone());
+            i += 1;
+            continue;
+        }
         let line = &block[i];
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -5542,11 +5594,7 @@ fn splice_block_diff(
                 i += 1;
             }
         } else {
-            let mut depth = bracket_depth(line);
-            while depth > 0 && i < block.len() {
-                depth += bracket_depth(&block[i]);
-                i += 1;
-            }
+            i = value_end(&block, &inside, first);
         }
         match key_of(&block[first]) {
             Some(key) => {
@@ -5750,13 +5798,26 @@ pub fn mcp_set_disabled(
         "disabled = false".to_string()
     };
     let body = span.start + 1..span.end;
-    match lines[body.clone()].iter().position(|l| {
+    // A sub-table inside the block (`[mcp.policies]`) owns every line after its header: a
+    // `disabled` written there is a policy called `disabled`, and one read from there would be
+    // the same mistake in reverse. Both the search and the place a new line goes stop at the
+    // first header (`#2179`, the sibling of `#2052` in `splice_block_diff`).
+    let own_end = (body.start..body.end)
+        .find(|&i| is_table_header(lines[i].trim()))
+        .unwrap_or(span.end);
+    // Above the blank line that separates the sub-table from the entry's own keys, so the new
+    // line lands with the keys it belongs to.
+    let mut at = own_end;
+    while at > body.start + 1 && lines[at - 1].trim().is_empty() {
+        at -= 1;
+    }
+    match lines[body.start..own_end].iter().position(|l| {
         l.trim_start()
             .strip_prefix("disabled")
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     }) {
-        Some(offset) => lines[span.start + 1 + offset] = line,
-        None => lines.insert(span.end, line),
+        Some(offset) => lines[body.start + offset] = line,
+        None => lines.insert(at, line),
     }
     readback_mcp(&join_lines(lines), name, |spec| spec.disabled == disabled)
 }
@@ -5789,11 +5850,10 @@ pub fn mcp_update(
     };
     let fragment = lines[span.start + 1..span.end].join("\n");
     let body = body_without_array_path(&fragment, "mcp");
-    let before: crate::mcp::Spec = toml::from_str(&body).map_err(|e| {
+    let before: crate::mcp::Spec = entry_from_fragment(&body).map_err(|e| {
         format!(
-            "the entry for `{name}` at line {} does not read as it stands, so nothing was saved: {}",
+            "the entry for `{name}` at line {} does not read as it stands, so nothing was saved: {e}",
             span.start + 1,
-            crate::config::settings::one_line(&e.to_string())
         )
     })?;
     let mut after = before.clone();
@@ -5847,6 +5907,9 @@ fn key_of(line: &str) -> Option<String> {
 
 /// How many brackets a line opens: a value that ends above zero continues on the next line.
 /// Quotes are honoured, so an `args = ["a=b"]` is still one line.
+///
+/// Only a double-quoted string has escapes: TOML's literal strings (`'…'`) do not, so a
+/// `shell_allowlist = ['C:\']` closes at its own quote instead of swallowing the `]` (`#2182`).
 fn bracket_depth(line: &str) -> i32 {
     let mut depth = 0;
     let mut quote: Option<char> = None;
@@ -5855,7 +5918,7 @@ fn bracket_depth(line: &str) -> i32 {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == '\\' && q == '"' {
                 escaped = true;
             } else if c == q {
                 quote = None;
@@ -5871,6 +5934,103 @@ fn bracket_depth(line: &str) -> i32 {
         }
     }
     depth
+}
+
+/// The `"""`/`'''` block a line leaves open, given the one the lines before it left open.
+///
+/// A multiline string is the one value that spans lines without a bracket: `bracket_depth` reads
+/// `key = """` as depth 0, so every walker here would treat the string's own lines as keys,
+/// headers or comments. Tracking the delimiter is what keeps a `[Chorus]` inside a lyrics block
+/// from ending a section, and the block itself editable as one value (`#2181`).
+fn scan_multiline(line: &str, open: Option<&'static str>) -> Option<&'static str> {
+    const TRIPLE_DOUBLE: &[u8] = b"\"\"\"";
+    const TRIPLE_SINGLE: &[u8] = b"'''";
+    let bytes = line.as_bytes();
+    let mut open = open;
+    // A one-line string still looking for its closing quote. TOML keeps them on one line, so this
+    // never survives the end of `line`; it only stops a `#` inside `"…"` from being a comment.
+    let mut single: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(delim) = open {
+            let closer = if delim == "\"\"\"" {
+                TRIPLE_DOUBLE
+            } else {
+                TRIPLE_SINGLE
+            };
+            if bytes[i..].starts_with(closer) {
+                open = None;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = single {
+            if q == b'"' && bytes[i] == b'\\' {
+                i += 2; // the escape and the character it escapes
+                continue;
+            }
+            if bytes[i] == q {
+                single = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'#' => break, // a trailing comment is prose, not value
+            b'"' | b'\'' => {
+                let (triple, delim): (&[u8], &'static str) = if bytes[i] == b'"' {
+                    (TRIPLE_DOUBLE, "\"\"\"")
+                } else {
+                    (TRIPLE_SINGLE, "'''")
+                };
+                if bytes[i..].starts_with(triple) {
+                    open = Some(delim);
+                    i += 3;
+                } else {
+                    single = Some(bytes[i]);
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    open
+}
+
+/// For each line, whether it *begins* inside a `"""`/`'''` block.
+///
+/// The line that opens one is `false` — it is still the key's own first line — and every line
+/// through the closing delimiter is `true`, so its contents are never read as keys or headers.
+fn multiline_lines(lines: &[String]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut open: Option<&'static str> = None;
+    for line in lines {
+        out.push(open.is_some());
+        open = scan_multiline(line, open);
+    }
+    out
+}
+
+/// Where the value that starts on line `i` ends (`end` exclusive): brackets still open, and a
+/// `"""`/`'''` block taken whole with all of its lines (`#2181`).
+fn value_end(lines: &[String], inside: &[bool], i: usize) -> usize {
+    let mut end = i + 1;
+    while end < lines.len() && inside[end] {
+        end += 1;
+    }
+    let mut depth = bracket_depth(&lines[i]);
+    while depth > 0 && end < lines.len() {
+        if inside[end] {
+            // Inside a block string nothing is value syntax, so no line there moves the depth.
+            end += 1;
+            continue;
+        }
+        depth += bracket_depth(&lines[end]);
+        end += 1;
+    }
+    end
 }
 
 /// The guard every writer here shares, in `set_in_text`'s voice: the text must load, and the entry
@@ -6112,7 +6272,11 @@ fn render_route_entry(route: &RouteConfig) -> String {
         .as_ref()
         .and_then(|extra| toml::Value::try_from(extra).ok())
     {
-        out.push_str(&format!("extra_body = {value}\n"));
+        // `Value`'s own `Display` writes a string holding a newline as a `"""` block, which
+        // `rendered_key_lines` truncates at the first newline — the diff then spliced in an
+        // unterminated `"""` and `readback_route` refused the save (`#2183`). `inline_value` is
+        // the one line-parseable spelling.
+        out.push_str(&format!("extra_body = {}\n", inline_value(&value)));
     }
     out
 }
@@ -6177,11 +6341,10 @@ pub fn route_update(
     };
     let fragment = lines[span.start + 1..span.end].join("\n");
     let body = body_without_array_path(&fragment, "provider.route");
-    let before: RouteConfig = toml::from_str(&body).map_err(|e| {
+    let before: RouteConfig = entry_from_fragment(&body).map_err(|e| {
         format!(
-            "the route `{name}` at line {} does not read as it stands, so nothing was saved: {}",
+            "the route `{name}` at line {} does not read as it stands, so nothing was saved: {e}",
             span.start + 1,
-            settings::one_line(&e.to_string())
         )
     })?;
     let mut after = before.clone();
@@ -6395,10 +6558,16 @@ fn readback_route_absent(text: &str, name: &str) -> std::result::Result<String, 
 fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String {
     let quoted = replacement.to_string();
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let inside = multiline_lines(&lines);
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
     let mut commented_at: Option<usize> = None;
     for i in 0..lines.len() {
+        if inside[i] {
+            // Inside a `"""`/`'''` block: its lines are the value, so a `[header]` or a `key =`
+            // there neither ends the section nor is one to replace (`#2181`).
+            continue;
+        }
         let trimmed = lines[i].trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
@@ -6411,12 +6580,7 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
             continue;
         }
         if key_value(trimmed).is_some_and(|(k, _)| k == key) {
-            let mut depth = bracket_depth(&lines[i]);
-            let mut end = i + 1;
-            while depth > 0 && end < lines.len() {
-                depth += bracket_depth(&lines[end]);
-                end += 1;
-            }
+            let end = value_end(&lines, &inside, i);
             lines.splice(i..end, [quoted]);
             return join_lines(lines);
         } else if let Some(rest) = trimmed.strip_prefix('#') {
@@ -6496,9 +6660,16 @@ pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, St
 /// left alone — unsetting what is already unset is not an error.
 pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let inside = multiline_lines(&lines);
     let mut in_section = false;
     let mut i = 0;
     while i < lines.len() {
+        if inside[i] {
+            // Inside a `"""`/`'''` block: the line is the string, not a key, a header or a
+            // comment, and commenting it would break the block (`#2181`).
+            i += 1;
+            continue;
+        }
         let trimmed = lines[i].trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
@@ -6510,22 +6681,13 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
             continue;
         }
         if key_value(trimmed).is_some_and(|(k, _)| k == key) {
-            let mut depth = bracket_depth(&lines[i]);
-            let commented = {
-                let indent: String = lines[i].chars().take_while(|c| c.is_whitespace()).collect();
-                format!("{indent}# {}", lines[i].trim())
-            };
-            lines[i] = commented;
-            i += 1;
-            while depth > 0 && i < lines.len() {
-                depth += bracket_depth(&lines[i]);
-                let sub_commented = {
-                    let sub_indent: String =
-                        lines[i].chars().take_while(|c| c.is_whitespace()).collect();
-                    format!("{sub_indent}# {}", lines[i].trim())
-                };
-                lines[i] = sub_commented;
-                i += 1;
+            // The key's whole value is commented out — a `"""`/`'''` block included, which
+            // `bracket_depth` alone could not see (`#2181`).
+            let end = value_end(&lines, &inside, i);
+            for line in &mut lines[i..end] {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                let commented = format!("{indent}# {}", line.trim());
+                *line = commented;
             }
             return join_lines(lines);
         }
@@ -10800,7 +10962,7 @@ model = \"cm\"
             "the model half is the judgement pass, and it ships on: compile plus one bounded call"
         );
         assert_eq!(c.judge_timeout_secs, 20, "and it cannot hang the turn");
-        assert_eq!(c.compact_at, 0.85);
+        assert_eq!(c.compact_at, 0.70);
         assert_eq!(
             c.protect_last_n, 6,
             "the tail keeps six turns: twenty left a tool-heavy session at 87% after a manual \
@@ -10808,7 +10970,12 @@ model = \"cm\"
         );
         assert_eq!(c.window_tokens, 0, "no window is invented");
         assert_eq!(c.budget_for(0), 0, "no window, no rail");
-        assert_eq!(c.budget_for(327_680), 278_528);
+        assert_eq!(
+            c.budget_for(327_680),
+            229_376,
+            "`#2164`: 0.70 of a 327,680 window — the rail a live tool-heavy session needed, not \
+             the 85% that landed past the provider's real window"
+        );
         let off = ContextPolicyConfig {
             compact_at: 0.0,
             ..c.clone()
@@ -11051,6 +11218,69 @@ model = "big"
         assert!(
             cfg.provider.route[0].config.extra_body.is_some(),
             "and the entry still carries what the sub-table said"
+        );
+    }
+
+    /// `#2180`: the "before" entry is parsed the way the read-back parses it — with `${VAR}`
+    /// substituted — so an entry that keeps its key or url in the environment can still be edited.
+    /// Raw, `before` held the literal `${VAR}` while the read-back held the value, the two never
+    /// compared equal, and every edit was refused with "nothing was saved".
+    #[test]
+    fn an_edit_parses_an_interpolated_entry_like_the_read_back_does() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"main\"\n\n\
+                    [[provider.route]]\nname = \"cloud\"\n\
+                    base_url = \"https://api.example.com/v1\"\nmodel = \"big\"\n\
+                    api_key = \"${ECLIPSE_AUDIT_UNSET:-placeholder-key}\"\n\n\
+                    [[mcp]]\nname = \"box\"\ntransport = \"http\"\n\
+                    url = \"${ECLIPSE_AUDIT_UNSET:-http://127.0.0.1:9/mcp}\"\n";
+        let out = route_update(text, "cloud", |r| r.config.model = "bigger".into())
+            .expect("a route whose key is a `${VAR}` is editable");
+        assert!(
+            out.contains("api_key = \"${ECLIPSE_AUDIT_UNSET:-placeholder-key}\""),
+            "the variable stays in the file, unexpanded:\n{out}"
+        );
+        assert_eq!(
+            parse_text(&out).expect("the result loads").provider.route[0]
+                .config
+                .model,
+            "bigger"
+        );
+
+        let out = mcp_update(&out, "box", |entry| entry.prefix = "b_".into())
+            .expect("an entry whose url is a `${VAR}` is editable");
+        assert!(
+            out.contains("url = \"${ECLIPSE_AUDIT_UNSET:-http://127.0.0.1:9/mcp}\""),
+            "the url keeps its variable:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].prefix, "b_");
+        assert_eq!(cfg.mcp[0].url.as_deref(), Some("http://127.0.0.1:9/mcp"));
+    }
+
+    /// `#2183`: an `extra_body` holding a newline is written as one escaped line. `Value`'s own
+    /// `Display` wrote a `"""` block, which `rendered_key_lines` truncated — the diff then
+    /// spliced in an unterminated string and the read-back refused the save.
+    #[test]
+    fn a_route_whose_extra_body_holds_a_newline_still_round_trips() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"main\"\n\n\
+                    [[provider.route]]\nname = \"local\"\n\
+                    base_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\n\
+                    extra_body = { chat_template = \"a\\nb\" }\n";
+        let out = route_update(text, "local", |r| r.config.model = "m2".into())
+            .expect("a route whose extra_body holds a newline is editable");
+        assert!(
+            !out.contains("\"\"\""),
+            "no block string is written:\n{out}"
+        );
+        assert!(
+            out.contains("chat_template = \"a\\nb\""),
+            "the newline stays escaped, on the one line:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.provider.route[0].config.model, "m2");
+        assert!(
+            cfg.provider.route[0].config.extra_body.is_some(),
+            "and the entry still carries its extra body"
         );
     }
 
@@ -11453,6 +11683,36 @@ policy = "allow"
         assert!(parse_text(&off).unwrap().mcp[0].disabled);
     }
 
+    /// `#2179`: `disabled` is a key of the `[[mcp]]` entry, so it is written above a
+    /// `[mcp.policies]` sub-table — and read from above it. Appended after that header it was a
+    /// policy called `disabled`, and `readback_mcp` refused every toggle on such an entry.
+    #[test]
+    fn disable_puts_the_key_above_the_blocks_policy_table() {
+        let text = "[[mcp]]\nname = \"box\"\ncommand = \"x\"\n\n\
+                    [mcp.policies]\n\"read text\" = \"deny\"\n";
+        let off = mcp_set_disabled(text, "box", true).expect("the toggle is written");
+        let at = |needle: &str| {
+            off.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is missing:\n{off}"))
+        };
+        assert!(
+            at("disabled = true") < at("[mcp.policies]"),
+            "the key is written above the sub-table header:\n{off}"
+        );
+        let cfg = parse_text(&off).expect("the result still loads");
+        assert!(cfg.mcp[0].disabled, "the toggle landed on the entry");
+        assert_eq!(
+            cfg.mcp[0].policies.get("read text"),
+            Some(&Policy::Deny),
+            "and the sub-table still reads as one policy:\n{off}"
+        );
+
+        let on = mcp_set_disabled(&off, "box", false).expect("the toggle back is written");
+        let cfg = parse_text(&on).expect("the result still loads");
+        assert!(!cfg.mcp[0].disabled);
+        assert_eq!(cfg.mcp[0].policies.get("read text"), Some(&Policy::Deny));
+    }
+
     /// `#517`: an edit is a line-level splice inside one block. The neighbours — and this entry's
     /// own comments and ordering — round trip byte for byte; only the lines whose value changed
     /// move, which is the whole reason this is not a remove followed by an add.
@@ -11572,6 +11832,74 @@ policy = "allow"
             "the edit stayed in `[agent]`:\n{out}"
         );
         assert!(parse_text(&out).unwrap().agent.trace_content);
+    }
+
+    /// `#2181`: a `"""` block is one value however many lines it spans. Its lines are the string —
+    /// a `[Chorus]` there is not a header, a `key = value` there is not a key — and the whole
+    /// block is replaced or commented out as a unit instead of its opening line alone.
+    #[test]
+    fn a_multiline_string_is_one_value_and_its_lines_are_not_headers() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"\"\"\n\
+                    [Chorus]\nmodel = not a key here\n\"\"\"\ntimeout_secs = 120\n";
+        // The section still ends where it says and reads only its own keys.
+        assert_eq!(
+            toml_value(text, "provider", "base_url").as_deref(),
+            Some("http://127.0.0.1:8080/v1")
+        );
+        assert_eq!(
+            toml_value(text, "provider", "timeout_secs").as_deref(),
+            Some("120")
+        );
+        assert_eq!(
+            toml_value(text, "Chorus", "model"),
+            None,
+            "a line inside the string opened no section"
+        );
+
+        // An edit below the block touches that line and nothing inside the string.
+        let edited = place_line(text, "provider", "timeout_secs", "timeout_secs = 240");
+        assert_eq!(
+            edited,
+            text.replace("timeout_secs = 120", "timeout_secs = 240"),
+            "only the one line moved:\n{edited}"
+        );
+
+        // Unsetting the string's key comments out the whole block, so the file still parses.
+        let gone = toml_comment_out(text, "provider", "model");
+        assert!(gone.contains("# model = \"\"\""), "{gone}");
+        assert!(gone.contains("# [Chorus]"), "{gone}");
+        assert!(gone.contains("\ntimeout_secs = 120"), "{gone}");
+        gone.parse::<toml::Value>()
+            .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2182`: a TOML literal string has no escapes, so `['C:\']` closes at its own quote. Read
+    /// as an escape, the `]` was swallowed and every line after it was a continuation.
+    #[test]
+    fn a_literal_string_ending_in_a_backslash_does_not_swallow_the_rest() {
+        let line = "shell_allowlist = ['C:\\']";
+        assert_eq!(bracket_depth(line), 0, "the list closes on its own line");
+
+        let text = "[tools]\nshell_allowlist = ['C:\\']\nmax_iterations = 5\n";
+        assert_eq!(
+            toml_value(text, "tools", "max_iterations").as_deref(),
+            Some("5")
+        );
+        let edited = place_line(text, "tools", "max_iterations", "max_iterations = 9");
+        assert_eq!(
+            edited,
+            text.replace("max_iterations = 5", "max_iterations = 9"),
+            "the next key was its own line:\n{edited}"
+        );
+        let commented = toml_comment_out(text, "tools", "shell_allowlist");
+        assert!(
+            commented.contains("# shell_allowlist = ['C:\\']"),
+            "{commented}"
+        );
+        assert!(
+            commented.contains("\nmax_iterations = 5"),
+            "and the key after it is not commented out with it:\n{commented}"
+        );
     }
 
     /// A rename is a remove and an add, and the writer says so rather than doing half of one.
