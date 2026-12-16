@@ -2161,8 +2161,24 @@ async fn config_now(st: &Shared) -> Result<eclipse_core::config::Config, String>
 /// If rebuilding the agent fails, the previous runtime stays in place untouched so a bad or
 /// half-configured file never takes the live dashboard down; the error string is returned so the
 /// write response can report it.
+///
+/// `#2312`: a route or model picked in the dashboard lives on the agent being replaced, so it is
+/// read before the rebuild and re-applied to the new one — [`Agent::adopt_picks_from`] — rather
+/// than dropped by a write that never mentioned it. A pick the new tree no longer offers is said on
+/// stderr instead of being lost in silence.
 async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Result<(), String> {
-    let built = blocking(move || -> Result<Runtime, String> {
+    // `#2312`: the route and model a person picked (`/route`, `/model`, the dashboard's own menus)
+    // live on the agent this call is about to replace, so rebuilding it from the file dropped them
+    // silently — a write to an unrelated `NextRun` key moved the next run back to `[provider]
+    // model`, which is exactly what the doc above promises it does not do. The picks are read
+    // before the swap and re-applied to the agent that takes its place.
+    let previous = st
+        .runtime
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .agent
+        .clone();
+    let built = blocking(move || -> Result<(Runtime, Option<String>), String> {
         let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
         let agent = Agent::from_config_reporting(
             &cfg,
@@ -2173,6 +2189,9 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
         for problem in &agent.plugins().problems {
             eprintln!("plugin: {problem}");
         }
+        let dropped = previous
+            .as_deref()
+            .and_then(|old| agent.adopt_picks_from(old));
         let mut model = cfg.provider.model.clone();
         if let Some(first) = agent.route_infos().into_iter().next() {
             model = first.model;
@@ -2184,18 +2203,26 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
         // `#1325`: the rebuild hands the bots the registry it just built, so a settings write
         // restarts one fleet rather than one per declared bot.
         let bots = Arc::new(crate::bots::Bots::build(&cfg, env, Some(agent.plugins())));
-        Ok(Runtime {
-            agent: Some(Arc::new(agent)),
-            bots,
-            model,
-            error: None,
-            approval_timeout,
-            checkpoints,
-        })
+        Ok((
+            Runtime {
+                agent: Some(Arc::new(agent)),
+                bots,
+                model,
+                error: None,
+                approval_timeout,
+                checkpoints,
+            },
+            dropped,
+        ))
     })
     .await;
     match built {
-        Some(Ok(next)) => {
+        Some(Ok((next, dropped))) => {
+            if let Some(note) = dropped {
+                // `#2312`: a pick the new tree no longer offers is said out loud, on the server's
+                // own channel — the next run is not going to fail with a name nobody chose.
+                eprintln!("runtime reload: {note}");
+            }
             *st.runtime.write().unwrap_or_else(|e| e.into_inner()) = next;
             Ok(())
         }
@@ -12632,6 +12659,18 @@ mod tests {
         }
     }
 
+    /// `#2367`: `clearLog()` emptied the pane, the card maps and the `held` words, but not the steer
+    /// queue or the stop flag. `submit()`'s `finally` starts the next turn from a non-empty queue, so
+    /// a message queued for the session that just left was submitted into whichever session ran next
+    /// — and a `runStopped` left true outlived the run that was stopped by hand.
+    #[test]
+    fn a_queued_steer_does_not_follow_the_pane_into_the_next_session() {
+        let clear = function_body(INDEX_HTML, "clearLog").expect("clearLog");
+        for bit in ["steerQueue = [];", "runStopped = false;"] {
+            assert!(clear.contains(bit), "`clearLog` does `{bit}`: {clear}");
+        }
+    }
+
     /// `#2236`: a `<ul>` is not a listing. A directory whose `/api/fs/list` failed keeps an empty
     /// one without `dataset.loaded`, and a removal that read it as "no entries" asked the server to
     /// delete a directory it had never counted — and was refused for holding them.
@@ -12692,9 +12731,30 @@ mod tests {
             !page.contains("[...tree.querySelectorAll('li')].find"),
             "the row is the one the ✕ was drawn on, not the first `li` with that basename"
         );
+    }
+
+    /// `#2366`: an opened row's `<ul>` is the wrapper `load` was handed, and `load` appends the
+    /// listing's own `<ul>` into it — so the rows are two levels below the row, not one. The count
+    /// asked at the wrapper's own level read `0` for every opened directory, which skipped the
+    /// entry confirmation and sent `{ entries: 0 }` to a server that answers a real count.
+    #[test]
+    fn an_opened_directory_is_counted_below_the_wrapper_its_listing_sits_in() {
+        let page = include_str!("index.html");
         assert!(
-            page.contains("li.querySelectorAll(':scope > ul > li > .entry').length"),
-            "the count is the rows the listing drew, and the `… N more` line is not a row"
+            page.contains("li.querySelectorAll(':scope > ul > ul > li > .entry').length"),
+            "the count is the rows the listing drew, one level under the wrapper `<ul>`"
+        );
+        assert!(
+            !page.contains("li.querySelectorAll(':scope > ul > li > .entry')"),
+            "asked at the wrapper's level the count is zero, and zero is what a directory the pane \
+             never counted sends"
+        );
+        // The wrapper is made, then filled: `child` is the row's own `<ul>`, and `load` appends the
+        // listing `<ul>` into the container it is handed. If either changed, the selector counts 0.
+        assert!(
+            page.contains("li.appendChild(child);")
+                && page.contains("container.appendChild(ul);"),
+            "`load` fills the container rather than being handed the row's `<ul>`"
         );
     }
 
@@ -12762,6 +12822,27 @@ mod tests {
             page.contains(claimed),
             "the press claims the turn before it waits for the display mode, and frees the claim \
              once the run — not the press — owns the pane"
+        );
+    }
+
+    /// `#2368`: a press inside the `starting` window held the words *and left them in the box*, so a
+    /// second press replaced what was held — the first follow-up message gone — and the `session`
+    /// event's steer then cleared the box over whatever had been typed since. The hold now empties
+    /// the box as a real steer does, joins a second press, and the replay leaves the composer alone.
+    #[test]
+    fn a_press_while_the_run_is_starting_empties_the_box_and_keeps_what_it_held() {
+        let steer = function_body(INDEX_HTML, "steer").expect("steer");
+        assert!(
+            steer.contains("? { typed: held.typed + '\\n\\n' + typed"),
+            "a second press replaced the message the first one held: {steer}"
+        );
+        assert!(
+            steer.contains("input.value = '';\n        pastes.length = 0;"),
+            "the words were held and left in the box: {steer}"
+        );
+        assert!(
+            INDEX_HTML.contains("steer(words.typed, words.said, false);"),
+            "the replay from `held` clears the box a newer draft may be in"
         );
     }
 
@@ -14556,6 +14637,29 @@ mod tests {
             "every way out of a card stops its clock: resolved, resolved, both kinds when the \
              gateway that asked is being replaced (`#1613`), and both again when the pane is \
              emptied under them (`#2294`)"
+        );
+    }
+
+    /// `#2369`: a decision whose `POST` failed had its sentence overwritten within a second by the
+    /// fuse — `expires in Ns`, then `expired — declined without an answer` — with every button left
+    /// disabled. The clock is stopped on the failure, before the sentence is written, so the card's
+    /// last word is the delivery's.
+    #[test]
+    fn a_failed_approval_delivery_stops_the_clock_before_it_says_so() {
+        let card = function_body(INDEX_HTML, "showApproval").expect("showApproval");
+        assert!(
+            card.contains("} catch (e) { stop(); note.textContent = String(e); }"),
+            "a network failure left the fuse ticking over the error: {card}"
+        );
+        assert!(
+            card.contains("stop();\n          note.textContent = 'The decision could not"),
+            "a refused delivery is overwritten by the next tick: {card}"
+        );
+        let clock = card.find("const stop = countdown(").expect("the fuse");
+        let decide = card.find("const decide =").expect("the decision");
+        assert!(
+            clock < decide,
+            "`decide` stops the clock, so the clock has to exist before it"
         );
     }
 
