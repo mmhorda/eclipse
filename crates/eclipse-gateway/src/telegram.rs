@@ -4403,9 +4403,7 @@ async fn serve_press(
             .unwrap_or_else(|e| e.into_inner())
             .get(token)
             .map(|card| match &card.kind {
-                CardKind::Routes { rows } => {
-                    choice.parse::<usize>().is_ok_and(|i| i < rows.len())
-                }
+                CardKind::Routes { rows } => choice.parse::<usize>().is_ok_and(|i| i < rows.len()),
                 _ => false,
             })
     });
