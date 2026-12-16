@@ -211,7 +211,17 @@ fn every_release_names_each_issue_and_each_shape_once() {
     }
 
     // The shape this build ships is a claim only the newest release can make: the older sections
-    // describe builds that are no longer this one.
+    // describe builds that are no longer this one. That is only true if the newest section *is*
+    // this build's — `releases[0]` is the previous release whenever `CHANGELOG.md` has no section
+    // for the shipped version yet (or still has the notes under `[Unreleased]`), and a previous
+    // release that already names the same `CONFIG_VERSION` satisfied every check below in silence
+    // (`#2298`).
+    let ships_version = env!("CARGO_PKG_VERSION");
+    assert!(
+        releases[0].starts_with(&format!("## [{ships_version}]")),
+        "the newest `## [x.y.z]` section is not this build's {ships_version}: {:?}",
+        releases[0].lines().next().unwrap_or_default()
+    );
     let newest = &releases[0];
     let shapes = shape_steps(newest);
     let ships = eclipse_core::config::CONFIG_VERSION;
