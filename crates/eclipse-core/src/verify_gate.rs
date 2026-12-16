@@ -1583,6 +1583,7 @@ mod tests {
             &other,
             &verify::Recipe {
                 name: "committed".into(),
+                build: vec!["true".into()],
                 test: vec![format!("touch {}", marker.display())],
                 ..verify::Recipe::default()
             },

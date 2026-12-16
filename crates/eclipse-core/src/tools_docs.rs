@@ -1000,23 +1000,6 @@ fn cap_lines(text: &str, max_bytes: usize, notice: &str) -> String {
     out
 }
 
-fn clip(text: &str, max: usize) -> String {
-    let flat = squeeze(text);
-    if flat.chars().count() <= max {
-        return flat;
-    }
-    let mut out: String = flat.chars().take(max).collect();
-    // A cut mid-word reads as a typo; back up to the last space unless that would lose most of the
-    // row (a minified line has none).
-    if let Some(at) = out.rfind(' ') {
-        if at > max / 2 {
-            out.truncate(at);
-        }
-    }
-    out.push('…');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

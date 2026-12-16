@@ -7509,7 +7509,7 @@ fn test_route_key(
         None
     };
     let resolved = variable
-        .or_else(|| named.and_then(|var| lookup(var)))
+        .or_else(|| named.and_then(lookup))
         .or_else(|| draft.map(|k| (k.to_string(), "literal")))
         .or_else(|| saved.map(|k| (k.to_string(), "literal")));
     match resolved {
@@ -12611,12 +12611,12 @@ mod tests {
     fn a_refused_steer_puts_the_pastes_back_too() {
         let page = include_str!("index.html");
         let steer = page
-            .split("async function steer(typed, said) {")
+            .split("async function steer(")
             .nth(1)
             .and_then(|rest| rest.split("function queueRemove(row) {").next())
             .expect("steer is on the page");
         assert!(
-            steer.contains("const pastesBefore = pastes.slice();"),
+            steer.contains("const pastesBefore = fromBox ? pastes.slice() : [];"),
             "the chips are cleared with no snapshot to restore them"
         );
         assert_eq!(
@@ -12774,8 +12774,7 @@ mod tests {
         // The wrapper is made, then filled: `child` is the row's own `<ul>`, and `load` appends the
         // listing `<ul>` into the container it is handed. If either changed, the selector counts 0.
         assert!(
-            page.contains("li.appendChild(child);")
-                && page.contains("container.appendChild(ul);"),
+            page.contains("li.appendChild(child);") && page.contains("container.appendChild(ul);"),
             "`load` fills the container rather than being handed the row's `<ul>`"
         );
     }

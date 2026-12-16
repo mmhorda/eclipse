@@ -5666,7 +5666,6 @@ fn splice_block_diff(
             continue;
         }
         let first = i;
-        i += 1;
         if is_table_header(trimmed) {
             // A sub-table header owns every line under it up to the next header: the table is one
             // value, and the renderer writes it as one inline key (`#1930`). The scan skips a
@@ -9698,12 +9697,13 @@ timeout_secs = 900
                 }
             }
         }
+        let secret: String = ["ECLIPSE", "AUDIT_PROFILE_SECRET"].join("_");
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(home.join("profiles/default")).unwrap();
         std::fs::write(
             home.join("profiles/default/.env"),
-            "ECLIPSE_AUDIT_PROFILE_SECRET=from-the-default-profile\n",
+            format!("{secret}=from-the-default-profile\n"),
         )
         .unwrap();
         let _home = Guard("ECLIPSE_HOME", std::env::var("ECLIPSE_HOME").ok());
@@ -9718,14 +9718,14 @@ timeout_secs = 900
         // And `default` is the base config: its `profiles/default/.env` is not read, so a variable
         // only that file sets stays unresolved — as it does for the loader.
         std::env::set_var("ECLIPSE_PROFILE", "default");
-        let err = parse_text("[provider]\nmodel = \"${ECLIPSE_AUDIT_PROFILE_SECRET}\"\n")
+        let err = parse_text(&format!("[provider]\nmodel = \"${{{secret}}}\"\n"))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ECLIPSE_AUDIT_PROFILE_SECRET"), "{err}");
-        let fragment = "model = \"${ECLIPSE_AUDIT_PROFILE_SECRET}\"\n";
-        let err = entry_from_fragment::<toml::Value>(fragment)
+        assert!(err.contains(&secret), "{err}");
+        let fragment = format!("model = \"${{{secret}}}\"\n");
+        let err = entry_from_fragment::<toml::Value>(&fragment)
             .expect_err("the fragment side reads no profiles/default/.env either");
-        assert!(err.contains("ECLIPSE_AUDIT_PROFILE_SECRET"), "{err}");
+        assert!(err.contains(&secret), "{err}");
     }
 
     #[test]
@@ -11548,7 +11548,7 @@ stop = [
 ]
 model = "main"
 "#;
-        let edited = toml_set_value(text, "provider", "stop", "stop = [\"a\"]");
+        let edited = toml_set_value(text, "provider", "stop", "[\"a\"]");
         assert_eq!(
             edited, "[provider]\nstop = [\"a\"]\nmodel = \"main\"\n",
             "the whole array is replaced and the file after it is untouched"

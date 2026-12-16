@@ -2301,7 +2301,9 @@ impl Agent {
         match model {
             Some(name) => match self.set_model(Some(name.clone())) {
                 Ok(()) => None,
-                Err(e) => Some(format!("the model `{name}` was dropped with the reload: {e}")),
+                Err(e) => Some(format!(
+                    "the model `{name}` was dropped with the reload: {e}"
+                )),
             },
             None => None,
         }
@@ -7870,10 +7872,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("ws")).unwrap();
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let p = Scripted::new(vec![Message::assistant("done")]);
-        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default())
-            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(SlowSettled(
-                Arc::clone(&entered),
-            ))]));
+        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default()).with_hooks(
+            crate::hooks::LoopHooks::new(vec![Arc::new(SlowSettled(Arc::clone(&entered)))]),
+        );
 
         let cancel = crate::cancel::Cancel::new();
         let stopper = cancel.clone();
@@ -13860,9 +13861,7 @@ memory = {memory:?}
         // is said rather than a model name left on an endpoint nobody chose (`#2060`).
         let pruned = agent(Arc::clone(&provider), dir.path(), 10)
             .with_routes(vec![route("main")], crate::config::ChainSource::Fallback);
-        let note = pruned
-            .adopt_picks_from(&old)
-            .expect("the drop is reported");
+        let note = pruned.adopt_picks_from(&old).expect("the drop is reported");
         assert!(note.contains("second"), "{note}");
         assert_eq!(
             pruned.model().as_deref(),

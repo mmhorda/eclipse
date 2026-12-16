@@ -1593,7 +1593,7 @@ fn quiet(text: &str) -> String {
         let end = tail.find(ends).unwrap_or(tail.len());
         // The sentence's own punctuation — `reqwest`'s `for url (…)`, a trailing comma — belongs to
         // the prose, so it is trimmed off the address and handed back to the remainder (`#2323`).
-        let url = tail[..end].trim_end_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '.'));
+        let url = tail[..end].trim_end_matches(['(', ')', ',', ';', '.']);
         out.push_str(&shown(url));
         rest = &tail[url.len()..];
     }

@@ -7645,7 +7645,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
         let tg = FakeTelegram::start(vec![]).await;
-        let gate = gate_on(&tg);
+        // A chat of its own — see `a_gate_press_allows_the_call_and_is_recorded_as_the_persons_answer`.
+        let gate = gate_in_chat(&tg, "s-test", 45);
         let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
 
         let asked = tokio::spawn({
@@ -7657,13 +7658,13 @@ mod tests {
         let query: CallbackQuery = serde_json::from_value(serde_json::json!({
             "id": "press-1770",
             "data": data,
-            "message": { "message_id": 5, "chat": { "id": 42, "type": "private" } },
+            "message": { "message_id": 5, "chat": { "id": 45, "type": "private" } },
         }))
         .expect("a callback query");
 
         // The card is gone, or too old, or this bot may not edit it: the answer never lands.
         tg.refuse_method("editMessageText");
-        let pressed = press(st, None, 42, &tg.base_url, &data).await;
+        let pressed = press(st, None, 45, &tg.base_url, &data).await;
         deliver_press(
             &PressTarget {
                 client: &reqwest::Client::new(),
@@ -10522,7 +10523,10 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
         let tg = FakeTelegram::start(vec![]).await;
-        let gate = gate_on(&tg);
+        // A chat of its own: a standing grant is process-global (`nox`, chat, `shell`) and two
+        // other tests grant `(nox, 42, shell)` while they run, which answered this card without
+        // sending one.
+        let gate = gate_in_chat(&tg, "s-test", 45);
         let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
 
         let asked = tokio::spawn({
@@ -10531,7 +10535,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 0).expect("an Allow button");
-        let pressed = delivered(press(st.clone(), None, 42, &tg.base_url, &data).await).await;
+        let pressed = delivered(press(st.clone(), None, 45, &tg.base_url, &data).await).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
             "✅ allowed — running it"
