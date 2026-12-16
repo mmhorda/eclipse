@@ -9565,6 +9565,15 @@ fn a_flare_dry_run_prunes_nothing() {
         .unwrap();
     server.join().unwrap();
 
+    // `#2362`: without these the test passed for a binary that died at startup — nothing was
+    // pruned because nothing ran. The status says it was a run and not a usage error, and the
+    // stub's own words on stdout say the dry run actually reached the model.
+    assert!(out.status.success(), "the dry run failed: {out:?}");
+    let plan = stdout(&out);
+    assert!(
+        plan.contains("1. one") && plan.contains("2. two"),
+        "the dry run never asked the model for the split: {plan:?}"
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !err.contains("auto-prune"),
