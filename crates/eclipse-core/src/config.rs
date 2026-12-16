@@ -35,6 +35,21 @@ pub fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+/// The profile `ECLIPSE_PROFILE` names, held to the two rules the loader applies: a
+/// whitespace-only value is no profile at all, and `default` is the base config rather than
+/// `profiles/default` (`#544`).
+///
+/// [`parse_text`] and [`entry_from_fragment`] load the `.env` chain themselves, before any of the
+/// loader's normalising has run. A blank profile passed `process_env`'s non-empty check and was
+/// then refused by [`validate_profile_name`], so every edit and every proof failed while
+/// `Config::load` was fine; and `default` read `profiles/default/.env`, a file the loader never
+/// reads (`#2328`).
+fn env_profile(env: EnvFn<'_>) -> Option<String> {
+    env("ECLIPSE_PROFILE")
+        .filter(|p| !p.trim().is_empty())
+        .filter(|p| p != "default")
+}
+
 pub(crate) fn home_dir(env: EnvFn) -> Option<PathBuf> {
     env("HOME").map(PathBuf::from)
 }
@@ -5382,8 +5397,18 @@ fn header_path(trimmed: &str) -> Option<String> {
 /// difference between a fragment and a file.
 fn body_without_array_path(body: &str, array: &str) -> String {
     let prefix = format!("{array}.");
-    body.lines()
-        .map(|line| {
+    let lines: Vec<String> = body.lines().map(str::to_string).collect();
+    let inside = multiline_lines(&lines);
+    lines
+        .iter()
+        .zip(inside)
+        .map(|(line, inside)| {
+            if inside {
+                // A `[provider.route.x]`/`[mcp.x]` line inside a `"""`/`'''` block is the string's
+                // text, not a header: rewriting it here but not in the file made the read-back
+                // compare two different strings and refuse the edit (`#2330`).
+                return line.to_string();
+            }
             let Some(path) = header_path(line.trim()) else {
                 return line.to_string();
             };
@@ -5408,7 +5433,7 @@ fn entry_from_fragment<T>(body: &str) -> std::result::Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())
+    let dotenv = Dotenv::load(&process_env, env_profile(&process_env).as_deref())
         .map_err(|e| settings::one_line(&e.to_string()))?;
     let lookup = |key: &str| {
         process_env(key).or_else(|| {
@@ -6045,6 +6070,13 @@ fn scan_multiline(line: &str, open: Option<&'static str>) -> Option<&'static str
             if bytes[i..].starts_with(closer) {
                 open = None;
                 i += 3;
+            } else if delim == "\"\"\"" && bytes[i] == b'\\' {
+                // In a basic string a backslash escapes the character after it, so `\"""` is one
+                // escaped quote and two raw ones — valid content, not a closing delimiter. The
+                // single-quote arm below already does this; without it the `multiline_lines`,
+                // `toml_value`, `place_line`, `toml_comment_out` and `array_spans` walkers read the
+                // rest of the string as keys and headers (`#2331`).
+                i += 2;
             } else {
                 i += 1;
             }
@@ -6747,21 +6779,26 @@ pub fn comment_in_text(text: &str, section: &str, key: &str) -> String {
 pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, String> {
     let line = format!("config_version = {version}");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if let Some(at) = lines.iter().position(|l| {
-        l.trim_start()
-            .strip_prefix("config_version")
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
-    }) {
+    let inside = multiline_lines(&lines);
+    // The stamp is top-level metadata, so only a top-level line may be replaced: a line that
+    // merely starts with `config_version` inside a `"""`/`'''` block or under the first table is
+    // somebody else's text, and rewriting it corrupted the string and left the file unstamped
+    // (`#2329`).
+    let first_table = next_table_line(&lines, &inside, 0).unwrap_or(lines.len());
+    let existing = (0..first_table).find(|&i| {
+        !inside[i]
+            && lines[i]
+                .trim_start()
+                .strip_prefix("config_version")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+    });
+    if let Some(at) = existing {
         lines[at] = line;
     } else {
         // Under the header comments and above the first table: TOML wants top-level scalars before
         // the first `[section]`, and the header comment is the file's own front page. The spacing
         // is normalised to what `config init` writes — no blank line above the stamp, one below —
         // so a migrated file and a fresh one cannot be told apart by looking at them.
-        let first_table = lines
-            .iter()
-            .position(|l| !matches!(classify(l.trim()), Header::Other))
-            .unwrap_or(lines.len());
         let mut insert_at = 0;
         while insert_at < first_table
             && (lines[insert_at].trim_start().starts_with('#')
@@ -6952,7 +6989,7 @@ pub fn set_and_prove(
 pub fn parse_text(text: &str) -> Result<Config> {
     // The loader takes the profile name from `ECLIPSE_PROFILE` when no argument names one, and the
     // `.env` chain follows that name — so a profile's own secret resolves here too.
-    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())?;
+    let dotenv = Dotenv::load(&process_env, env_profile(&process_env).as_deref())?;
     let lookup = |key: &str| {
         process_env(key).or_else(|| {
             dotenv
@@ -9644,6 +9681,53 @@ timeout_secs = 900
         assert!(err.contains(&["ECLIPSE", "AUDIT_UNSET"].join("_")), "{err}");
     }
 
+    /// `#2328`: `parse_text` and `entry_from_fragment` load the `.env` chain themselves, so they
+    /// must normalise `ECLIPSE_PROFILE` the way `Config::load_layers` does. A whitespace-only value
+    /// passed `process_env`'s non-empty check and was then refused by `validate_profile_name`, so
+    /// every edit and every proof failed while the loader was fine; `default` read
+    /// `profiles/default/.env`, a file the loader never reads. The one test that has to touch the
+    /// process environment, because `parse_text` takes no `EnvFn`.
+    #[test]
+    fn parse_text_normalises_the_profile_the_loader_normalises() {
+        struct Guard(&'static str, Option<String>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("profiles/default")).unwrap();
+        std::fs::write(
+            home.join("profiles/default/.env"),
+            "ECLIPSE_AUDIT_PROFILE_SECRET=from-the-default-profile\n",
+        )
+        .unwrap();
+        let _home = Guard("ECLIPSE_HOME", std::env::var("ECLIPSE_HOME").ok());
+        std::env::set_var("ECLIPSE_HOME", &home);
+        let _profile = Guard("ECLIPSE_PROFILE", std::env::var("ECLIPSE_PROFILE").ok());
+
+        // A value that is only whitespace is no profile at all, not an invalid one.
+        std::env::set_var("ECLIPSE_PROFILE", " ");
+        parse_text("[provider]\nmodel = \"m\"\n")
+            .expect("a blank profile must not refuse the proof");
+
+        // And `default` is the base config: its `profiles/default/.env` is not read, so a variable
+        // only that file sets stays unresolved — as it does for the loader.
+        std::env::set_var("ECLIPSE_PROFILE", "default");
+        let err = parse_text("[provider]\nmodel = \"${ECLIPSE_AUDIT_PROFILE_SECRET}\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ECLIPSE_AUDIT_PROFILE_SECRET"), "{err}");
+        let fragment = "model = \"${ECLIPSE_AUDIT_PROFILE_SECRET}\"\n";
+        let err = entry_from_fragment::<toml::Value>(fragment)
+            .expect_err("the fragment side reads no profiles/default/.env either");
+        assert!(err.contains("ECLIPSE_AUDIT_PROFILE_SECRET"), "{err}");
+    }
+
     #[test]
     fn the_profile_comes_from_the_environment_and_the_argument_wins() {
         let tmp = tempfile::tempdir().unwrap();
@@ -11538,6 +11622,64 @@ chat_template = """
         assert!(cfg.provider.route[0].config.extra_body.is_none());
     }
 
+    /// `#2329`: the stamp is top-level metadata. `stamp_version` searched every line, so a
+    /// `config_version = …` line inside a `"""` block was overwritten — the string corrupted and the
+    /// file left unstamped.
+    #[test]
+    fn stamping_the_version_leaves_a_config_version_inside_a_string_alone() {
+        let text = r#"[agent]
+system_prompt = """
+config_version = 999
+"""
+"#;
+        let stamped = stamp_version(text, 7).expect("the stamped file loads");
+        assert!(
+            stamped.starts_with("config_version = 7\n"),
+            "the stamp went in at the top:\n{stamped}"
+        );
+        assert!(
+            stamped.contains("config_version = 999"),
+            "the string's own line is untouched:\n{stamped}"
+        );
+        let cfg = parse_text(&stamped).expect("the result parses");
+        assert_eq!(cfg.config_version, 7);
+        assert_eq!(cfg.agent.system_prompt.trim(), "config_version = 999");
+
+        // An existing top-level stamp is still replaced, not duplicated.
+        let stamped = stamp_version(&stamped, 8).expect("restamping is still a load");
+        assert_eq!(
+            stamped.matches("config_version = 8").count(),
+            1,
+            "{stamped}"
+        );
+        assert!(stamped.contains("config_version = 999"), "{stamped}");
+    }
+
+    /// `#2330`: a `[mcp.x]`/`[provider.route.x]` line inside a `"""` block is the string's text, not
+    /// a sub-table. `body_without_array_path` stripped the prefix there too, so the "before" entry
+    /// and the read-back disagreed on the string and the edit was refused.
+    #[test]
+    fn a_sub_table_prefix_inside_a_block_string_keeps_its_path_in_the_fragment() {
+        let text = r#"[[mcp]]
+name = "box"
+command = "run"
+args = [
+"""
+[mcp.policies]
+""",
+]
+"#;
+        let out = mcp_update(text, "box", |entry| entry.disabled = true)
+            .expect("a bracket line inside a block string is not a sub-table");
+        assert!(
+            out.contains("[mcp.policies]"),
+            "the string is byte for byte:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].args[0], "[mcp.policies]\n");
+        assert!(cfg.mcp[0].disabled);
+    }
+
     /// `#2327`: a value holding a newline, a tab or a control character stays one escaped line.
     /// `escape_toml` escaped only `\` and `"`, so `toml_set_string` wrote a raw newline inside a
     /// basic string and the file stopped parsing.
@@ -11549,8 +11691,8 @@ chat_template = """
             "the newline and the tab are escapes, not raw bytes"
         );
         assert_eq!(
-            parse_text(&out).unwrap().agent.system_prompt.as_deref(),
-            Some("one\ntwo\t\"three\"")
+            parse_text(&out).unwrap().agent.system_prompt,
+            "one\ntwo\t\"three\""
         );
 
         // A control character is spelled `\u00XX`, which TOML reads back as the same character.
@@ -12285,6 +12427,31 @@ policy = "allow"
         assert!(gone.contains("\ntimeout_secs = 120"), "{gone}");
         gone.parse::<toml::Value>()
             .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2331`: in a `"""` basic string a backslash escapes the next character, so `\"""` is one
+    /// escaped quote followed by two raw ones — content, not a closing delimiter. Closing there made
+    /// the walkers read the rest of the string as keys and table headers.
+    #[test]
+    fn an_escaped_quote_does_not_close_a_basic_multiline_string() {
+        let text = r#"[agent]
+system_prompt = """
+a \""" b
+[tools]
+port = 8787
+"""
+"#;
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let inside = multiline_lines(&lines);
+        assert!(
+            inside[2] && inside[3] && inside[4],
+            "the escaped quotes closed nothing: {inside:?}"
+        );
+        assert_eq!(
+            toml_value(text, "tools", "port"),
+            None,
+            "the `[tools]` line is the string's text, not a section"
+        );
     }
 
     /// `#2259`: `stop = ["""` opens a list that closes on the block's own last line. Read as
