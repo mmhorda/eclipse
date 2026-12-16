@@ -762,16 +762,25 @@ fn declared_name(dir: &Path) -> Result<Option<String>, Error> {
 /// Discovery resolves equal names last-wins whatever the directories are called, so this is the
 /// question `place` has to ask; a directory whose frontmatter no longer parses cannot shadow
 /// anything — discovery skips it — and is not a collision.
+///
+/// `#2271`: discovery descends into category folders (`<dest>/<category>/<skill>/SKILL.md`,
+/// `skills::MAX_DEPTH` deep), so a name already installed there shadowed an install that checked
+/// only the direct children of `dest`. The walk here is discovery's: dot-prefixed entries are not
+/// skills, a directory holding a `SKILL.md` is not descended into, and the depth is the same one.
 fn shadowed_by(dest: &Path, name: &str) -> Result<Option<PathBuf>, Error> {
-    let entries = match std::fs::read_dir(dest) {
+    shadowed_in(dest, name, 0)
+}
+
+fn shadowed_in(dir: &Path, name: &str, depth: usize) -> Result<Option<PathBuf>, Error> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::io(dest, e)),
+        Err(e) => return Err(Error::io(dir, e)),
     };
     for entry in entries {
-        let entry = entry.map_err(|e| Error::io(dest, e))?;
-        let dir = entry.path();
-        if !dir.is_dir() {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let child = entry.path();
+        if !child.is_dir() {
             continue;
         }
         // A staging or backup directory is not installed yet, and its `SKILL.md` is a copy of a
@@ -779,9 +788,17 @@ fn shadowed_by(dest: &Path, name: &str) -> Result<Option<PathBuf>, Error> {
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        if let Ok(Some(declared)) = declared_name(&dir) {
-            if declared == name {
-                return Ok(Some(dir));
+        // `symlink_metadata` for discovery's reason: a `SKILL.md` that is a directory or a
+        // dangling link is a skill that is broken, not a category folder to walk past.
+        if std::fs::symlink_metadata(child.join(crate::skills::SKILL_FILE)).is_ok() {
+            if let Ok(Some(declared)) = declared_name(&child) {
+                if declared == name {
+                    return Ok(Some(child));
+                }
+            }
+        } else if depth + 1 < crate::skills::MAX_DEPTH {
+            if let Some(found) = shadowed_in(&child, name, depth + 1)? {
+                return Ok(Some(found));
             }
         }
     }
@@ -1648,6 +1665,41 @@ mod tests {
         assert!(!dest.join("new-dir").exists(), "nothing was installed");
         assert!(
             dest.join("existing-skill/SKILL.md").is_file(),
+            "the skill that was already there is untouched"
+        );
+    }
+
+    /// `#2271`: discovery loads skills inside category folders (`<dest>/<category>/<skill>/`), and
+    /// `shadowed_by` looked only at the direct children of `dest` — so an install that declared a
+    /// name already present under a category folder was let through and shadowed it.
+    #[test]
+    fn a_skill_inside_a_category_folder_is_found_when_a_name_would_shadow_it() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        std::fs::create_dir_all(dest.join("ops")).unwrap();
+        skill(&dest.join("ops/deploy"), "deploy");
+
+        let source = root.0.join("src/my-deploy");
+        skill(&source, "deploy");
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("`deploy`"), "{text}");
+        assert!(text.contains("shadow"), "{text}");
+        assert!(
+            text.contains("ops/deploy"),
+            "it names the copy it found: {text}"
+        );
+        assert!(!dest.join("my-deploy").exists(), "nothing was installed");
+        assert!(
+            dest.join("ops/deploy/SKILL.md").is_file(),
             "the skill that was already there is untouched"
         );
     }

@@ -274,10 +274,16 @@ impl Tool for ToolDescribe {
         }
 
         let registry = scope.registry;
+        // `#2254`: the answer is the tool's own to bound. Every schema was formatted into one
+        // string and the registry then cut it on a word boundary, which is an answer that ends
+        // mid-JSON — a model reads half a schema and calls the tool with the wrong arguments.
+        // Each block is measured whole against `tools.max_output_bytes`, and the first that does
+        // not fit ends the page on a tool boundary with a sentence saying so.
+        let budget = registry.max_output_bytes();
         let all = registry.descriptors();
         let mut out = String::new();
-        for name in &names {
-            match all.iter().find(|d| &d.name == name) {
+        for (position, name) in names.iter().enumerate() {
+            let block = match all.iter().find(|d| &d.name == name) {
                 None => {
                     let near = ranked(all.iter(), name)
                         .into_iter()
@@ -285,7 +291,7 @@ impl Tool for ToolDescribe {
                         .map(|d| d.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    out.push_str(&format!(
+                    format!(
                         "{}: no such tool.{}\n",
                         name,
                         if near.is_empty() {
@@ -293,25 +299,41 @@ impl Tool for ToolDescribe {
                         } else {
                             format!(" Closest registered: {near}.")
                         }
-                    ));
+                    )
                 }
                 Some(d) if d.disabled => {
-                    out.push_str(&format!(
+                    format!(
                         "{}: named in `[tools] disabled`. It will not run, so there is nothing to \
                          describe.\n",
                         name
-                    ));
+                    )
                 }
                 Some(d) => {
-                    out.push_str(&format!(
+                    format!(
                         "{} — {}\n{}\n\n",
                         d.name,
                         d.description,
                         serde_json::to_string_pretty(&d.parameters)
                             .unwrap_or_else(|_| d.parameters.to_string())
-                    ));
+                    )
                 }
+            };
+            // The first tool is shown even when its schema alone is over the budget (`#1532`'s
+            // rule for the first row): an answer that describes nothing is worse than one the
+            // caller's cut lands inside, and there is no boundary to stop on before the first
+            // schema.
+            if out.len() + block.len() > budget && position > 0 {
+                let left = names.len() - position;
+                let notice =
+                    format!("\n… {left} tool(s) did not fit in {budget} bytes; ask for fewer.\n");
+                // An empty answer would say nothing about why; the sentence is what the model can
+                // act on, so it is written even when the budget is too small to count it.
+                if out.is_empty() || out.len() + notice.len() <= budget {
+                    out.push_str(&notice);
+                }
+                break;
             }
+            out.push_str(&block);
         }
         Ok(out.trim_end().to_string())
     }
@@ -793,6 +815,76 @@ mod tests {
             two.output.contains("notes_add") && two.output.contains("web_thing"),
             "{}",
             two.output
+        );
+    }
+
+    /// `#2254`: `tool_describe` built every named schema into one string and left the registry to
+    /// cut it wherever `tools.max_output_bytes` fell — in the middle of a JSON schema, which a
+    /// model reads as a malformed argument list. It now stops on a tool boundary and says how many
+    /// it did not reach.
+    #[tokio::test]
+    async fn describe_stops_on_a_tool_boundary_rather_than_cutting_a_schema_in_half() {
+        struct Wide;
+        #[async_trait]
+        impl Tool for Wide {
+            fn name(&self) -> &str {
+                "wide"
+            }
+            fn description(&self) -> &str {
+                "A tool whose schema is wider than the whole budget."
+            }
+            fn parameters(&self) -> Value {
+                let mut properties = serde_json::Map::new();
+                for i in 0..100 {
+                    properties.insert(format!("field_{i}"), json!({"type": "string"}));
+                }
+                json!({"type": "object", "properties": properties})
+            }
+            async fn call(&self, _args: Value) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+        }
+
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Echo {
+                name: "small",
+                text: "A small tool.",
+            }),
+            Policy::Allow,
+        );
+        r.register(Arc::new(Wide), Policy::Allow);
+        assert!(r
+            .defer(&["small".to_string(), "wide".to_string()])
+            .is_empty());
+
+        let page = run(&r, DESCRIBE, json!({"names": ["small", "wide"]}), &AllowAll)
+            .await
+            .output;
+        assert!(page.len() <= 4096, "{} bytes: {page}", page.len());
+        assert!(
+            page.contains("small"),
+            "the one that fits is described: {page}"
+        );
+        assert!(
+            !page.contains("field_0"),
+            "the schema that does not fit is not started: {page}"
+        );
+        assert!(
+            page.contains("1 tool(s) did not fit"),
+            "and the page says what was left out: {page}"
+        );
+
+        // A single schema over the budget is still described: there is no boundary to stop on
+        // before the first one, and the caller's own cut is the only one left.
+        let only = run(&r, DESCRIBE, json!({"names": "wide"}), &AllowAll)
+            .await
+            .output;
+        assert!(only.contains("field_0"), "{only}");
+        assert!(
+            only.len() > 4096,
+            "the first schema is shown whole: {}",
+            only.len()
         );
     }
 
