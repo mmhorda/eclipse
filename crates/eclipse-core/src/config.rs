@@ -6053,15 +6053,14 @@ fn value_end(lines: &[String], i: usize) -> usize {
     let mut end = i + 1;
     while end < lines.len() && (open.is_some() || depth > 0) {
         match open {
-            Some(delim) => match lines[end].find(delim) {
-                Some(at) => {
+            Some(delim) => {
+                // The whole line is the string, so nothing on it is value syntax.
+                if let Some(at) = lines[end].find(delim) {
                     let tail = &lines[end][at + delim.len()..];
                     depth = (depth + bracket_depth(tail)).max(0);
                     open = scan_multiline(tail, None);
                 }
-                // The whole line is the string, so nothing on it is value syntax.
-                None => {}
-            },
+            }
             None => depth += bracket_depth(&lines[end]),
         }
         end += 1;

@@ -1769,9 +1769,7 @@ fn log_line_tool(line: &str) -> Option<(bool, &str)> {
     let name = if is_call {
         rest.split(':').next().unwrap_or(rest)
     } else {
-        rest.split(|c: char| c == ' ' || c == ':')
-            .next()
-            .unwrap_or(rest)
+        rest.split([' ', ':']).next().unwrap_or(rest)
     };
     let name = name.trim();
     if name.is_empty() {
