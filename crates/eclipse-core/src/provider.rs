@@ -830,12 +830,18 @@ impl OpenAiProvider {
             body[field] = json!(max);
         }
         if let Some(choice) = &patch.tool_choice {
-            // A choice needs tools to choose from; sending one without them is a 400 from most
-            // servers, so say what happened instead of shipping an invalid request.
-            if body.get("tools").is_none() {
-                body["tools"] = json!([]);
+            // `#2338`: a profile that declares `supports_tools = false` must not be handed tools by
+            // a patch either. The standing path keeps the array off the wire (see above) because
+            // such a backend 400s on it; re-adding `tools: []` here gave the patch a way around
+            // that.
+            if self.profile.supports_tools {
+                // A choice needs tools to choose from; sending one without them is a 400 from most
+                // servers, so say what happened instead of shipping an invalid request.
+                if body.get("tools").is_none() {
+                    body["tools"] = json!([]);
+                }
+                body["tool_choice"] = choice.to_json();
             }
-            body["tool_choice"] = choice.to_json();
         }
         for (key, value) in &patch.extra_params {
             body[key.as_str()] = value.clone();
@@ -3726,6 +3732,36 @@ mod tests {
         let body = p.request_body(&[Message::user("hi")], &tools);
         assert!(body.get("tools").is_none());
         assert!(body.get("tool_choice").is_none());
+    }
+
+    /// `#2338`: the standing path keeps `tools` off the wire for a profile that breaks on it, but
+    /// the patch arm re-added `tools: []` and a `tool_choice` behind that guard. A hook setting
+    /// `tool_choice` must not be able to hand such a backend the array it 400s on.
+    #[test]
+    fn a_patched_tool_choice_cannot_re_add_tools_a_profile_refuses() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("notools".into());
+        let plugin = ProviderProfile {
+            name: "notools".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: None,
+            supports_tools: false,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+        };
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let patch = crate::hooks::RequestPatch {
+            tool_choice: Some(crate::hooks::ToolChoice::Required),
+            ..Default::default()
+        };
+        let body = p.request_body_with(&[Message::user("hi")], &[], &patch);
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(body.get("tool_choice").is_none(), "{body}");
     }
 
     #[test]

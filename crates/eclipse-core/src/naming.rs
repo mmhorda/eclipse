@@ -59,7 +59,10 @@ fn cap(text: &str) -> String {
         .map(|(i, _)| i)
         .unwrap_or(text.len());
     let head = &text[..cut];
-    let halfway = text.chars().count() / 2;
+    // `#2332`: halfway *of the capped name*. `head` holds at most `MAX_NAME_CHARS`, so measuring
+    // the halfway point on the uncapped input put it past the end of `head` for any line over
+    // twice the cap, and the branch below could never be taken — a long name was cut mid-word.
+    let halfway = MAX_NAME_CHARS / 2;
     if let Some(space) = head.rfind(' ') {
         if head[..space].chars().count() >= halfway {
             cut = space;
@@ -223,6 +226,21 @@ mod tests {
         // a character.
         let huge = "é".repeat(200);
         assert_eq!(derive(&huge).unwrap().chars().count(), MAX_NAME_CHARS);
+    }
+
+    /// The halfway point is measured on the capped name, not on the whole input. Read against a
+    /// 176-character line, `halfway` was 88 while `head` could hold 60 characters, so the
+    /// word-boundary branch was never taken and every long name was cut mid-word.
+    #[test]
+    fn a_long_name_is_cut_at_a_word_even_when_the_input_is_twice_the_cap() {
+        let text = format!("{} {}", "x".repeat(55), "y".repeat(120));
+        assert_eq!(text.chars().count(), 176);
+        let name = derive(&text).unwrap();
+        assert_eq!(
+            name,
+            "x".repeat(55),
+            "cut at the only space, not inside the run of `y`s"
+        );
     }
 
     /// The reply is JSON, and what comes out of it is one short line. A model that answered with a

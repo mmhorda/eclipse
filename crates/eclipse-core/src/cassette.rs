@@ -299,6 +299,13 @@ impl ChatProvider for RecordingProvider {
     fn can_see(&self) -> bool {
         self.inner.can_see()
     }
+
+    /// `#2333`: recording is invisible, usage included. This inherited the trait's default `None`,
+    /// so a usage-reporting provider behind a cassette lost every turn's numbers for a caller that
+    /// reads them with `chat` / `chat_stream` and then `take_usage`.
+    fn take_usage(&self) -> Option<TurnUsage> {
+        self.inner.take_usage()
+    }
 }
 
 /// A provider that answers from a cassette instead of the network.
@@ -492,6 +499,32 @@ mod tests {
         let reply = replay.chat(&messages, &[]).await.unwrap();
         assert_eq!(reply.content.as_deref(), Some("hi there"));
         assert_eq!(replay.remaining(), 0);
+    }
+
+    /// `#2333`: a recorder is invisible, usage included. `take_usage` inherited the trait's `None`,
+    /// so wrapping a metering provider in a cassette dropped every number a caller read afterwards.
+    #[tokio::test]
+    async fn a_recorder_reports_the_usage_the_provider_it_wrapped_reported() {
+        struct Metered;
+        #[async_trait]
+        impl ChatProvider for Metered {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(msg("hi"))
+            }
+
+            fn take_usage(&self) -> Option<TurnUsage> {
+                Some(TurnUsage {
+                    total_tokens: Some(7),
+                    ..Default::default()
+                })
+            }
+        }
+        let recorder = RecordingProvider::new(Arc::new(Metered));
+        recorder.chat(&[Message::user("hello")], &[]).await.unwrap();
+        let usage = recorder
+            .take_usage()
+            .expect("the numbers the wrapped provider measured must survive the recording");
+        assert_eq!(usage.total_tokens, Some(7));
     }
 
     /// `#456`: a cassette holds every message of every request it recorded, so it must not be
