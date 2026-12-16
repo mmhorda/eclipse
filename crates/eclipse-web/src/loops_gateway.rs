@@ -557,7 +557,9 @@ async fn run_turn(
     };
     // `#775`: the row `/stop` walks. Without it a tick was invisible to every cancel path, and
     // the dashboard answered "nothing is running" while this turn was running.
-    let (_registered, cancel) = crate::app::TickedRun::register(st, session);
+    // A tick has no keyboard and never fills its queue (docs/TECHNICAL.md, `Steer`).
+    let (_registered, cancel) =
+        crate::app::TickedRun::register(st, session, eclipse_core::steer::Steer::new());
     let sink = |_: AgentEvent| {};
     let opts = RunOptions {
         resume: false,

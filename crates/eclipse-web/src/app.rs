@@ -353,10 +353,19 @@ pub(crate) struct TickedRun {
 }
 
 impl TickedRun {
-    /// Register the tick's cancel and steer queue for `session`, for as long as the guard lives.
-    pub(crate) fn register(state: &Shared, session: &str) -> (Self, Cancel) {
+    /// Register `session`'s run with the `steer` queue the run drains, for as long as the guard
+    /// lives.
+    ///
+    /// The queue comes from the caller, not from here: `#2374` — a run registered with a fresh
+    /// queue stored in `LiveRun` would take `POST /api/runs/:id/steer` into a queue it never
+    /// reads, so the steer sat pending until the run ended. The handle the run is passed and the
+    /// row the dashboard reaches have to be the same one.
+    pub(crate) fn register(
+        state: &Shared,
+        session: &str,
+        steer: eclipse_core::steer::Steer,
+    ) -> (Self, Cancel) {
         let cancel = Cancel::new();
-        let steer = eclipse_core::steer::Steer::new();
         // One id per tick, from the same counter the chat routes take theirs from: two ticks of
         // one session overlap only when they are on different sessions, but the row is keyed by id
         // and a repeated key would replace a live handle.
@@ -451,9 +460,14 @@ impl Drop for PendingRun {
 pub struct ForeignRun(TickedRun);
 
 impl ForeignRun {
-    /// Register `session`'s run and hand back its `Cancel`.
-    pub fn register(state: &Shared, session: &str) -> (Self, Cancel) {
-        let (inner, cancel) = TickedRun::register(state, session);
+    /// Register `session`'s run with the `steer` queue the run drains, and hand back its
+    /// `Cancel`.
+    pub fn register(
+        state: &Shared,
+        session: &str,
+        steer: eclipse_core::steer::Steer,
+    ) -> (Self, Cancel) {
+        let (inner, cancel) = TickedRun::register(state, session, steer);
         (Self(inner), cancel)
     }
 }

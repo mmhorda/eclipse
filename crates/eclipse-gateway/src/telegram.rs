@@ -21,6 +21,7 @@ use eclipse_core::approvals::{Decider, Decision, Pending};
 use eclipse_core::commands::{self, Front, Parsed};
 use eclipse_core::config::{Config, EnvFn};
 use eclipse_core::runtime::{AgentEvent, RunOptions};
+use eclipse_core::steer::{Steer, SteerPush};
 use eclipse_core::tools::Approver;
 use eclipse_web::app::Shared;
 use serde::{Deserialize, Serialize};
@@ -601,6 +602,8 @@ fn run_lane_thread(
         let mut refused: std::collections::HashSet<i64> = std::collections::HashSet::new();
         // `#1960`: one FIFO per `(bot, chat)`, for the life of the lane.
         let chats: ChatQueues = ChatQueues::default();
+        // `#2374`: the steer queue of each conversation's running turn, live only while it runs.
+        let steers: ChatSteers = ChatSteers::default();
 
         loop {
             if *shutdown_rx.borrow() {
@@ -844,6 +847,17 @@ fn run_lane_thread(
                 } else {
                     None
                 };
+                // `#2374`: while this chat's turn is working, plain words sent now join that turn
+                // at its next iteration boundary — the same queue the interface's Enter and the
+                // dashboard's composer fill — instead of waiting behind it as a second turn. A
+                // command, a photo, a file or a steer the queue refused still takes its turn in
+                // the FIFO below.
+                if stop_answer.is_none()
+                    && steerable(&message, &line)
+                    && push_steer(&steers, &bot_name, message.chat.id, &prompt)
+                {
+                    continue;
+                }
                 let job = TurnJob {
                     state: state.clone(),
                     bot: bot_name.clone(),
@@ -854,6 +868,7 @@ fn run_lane_thread(
                     status: Arc::clone(&status),
                     timeout: timings.send_timeout,
                     shutdown: shutdown_rx.clone(),
+                    steers: Arc::clone(&steers),
                     chat_id: message.chat.id,
                     message,
                     line,
@@ -881,6 +896,10 @@ fn names_stop(line: &str) -> bool {
 ///
 /// Everything the poll loop used to capture for a spawned task is a field here, because the queue
 /// holds the turn after the loop has moved on to the next update — which is the whole point.
+///
+/// `Clone` is for the one thing that needs a copy: a steer the run never reached is re-run as the
+/// next turn from this same template (`#2374`).
+#[derive(Clone)]
 struct TurnJob {
     state: Shared,
     bot: String,
@@ -891,6 +910,8 @@ struct TurnJob {
     status: Arc<Mutex<LaneStatus>>,
     timeout: Duration,
     shutdown: watch::Receiver<bool>,
+    /// This lane's map of live steer queues (`#2374`); the worker arms it around a model turn.
+    steers: ChatSteers,
     chat_id: i64,
     /// The update as Telegram sent it: `ingest` downloads whatever it carried.
     message: TelegramMessage,
@@ -905,6 +926,19 @@ struct TurnJob {
     reacts: bool,
 }
 
+impl TurnJob {
+    /// The same conversation carrying `text` as its prompt instead of the update's words —
+    /// the shape a steer that arrived after the run's last request takes (`#2374`).
+    fn follow_up(&self, text: String) -> TurnJob {
+        TurnJob {
+            line: text.clone(),
+            prompt: text,
+            answered: None,
+            ..self.clone()
+        }
+    }
+}
+
 /// Every conversation's queue on one lane, by `(bot, chat)`.
 ///
 /// Two bots can share one token and one person can hold two conversations, so the key is both:
@@ -913,6 +947,67 @@ type ChatQueues = Arc<
     Mutex<std::collections::HashMap<(String, i64), tokio::sync::mpsc::UnboundedSender<TurnJob>>>,
 >;
 
+/// The `Steer` queue of each conversation's running model turn, by `(bot, chat)` (`#2374`).
+///
+/// The conversation's worker puts the queue in just before the run starts and takes it out when
+/// the run returns — the queue a run drains, the queue the poll loop pushes a mid-run message
+/// into, and the queue the dashboard's `LiveRun` reaches through `POST /api/runs/:id/steer` are
+/// all one handle.
+type ChatSteers = Arc<Mutex<HashMap<(String, i64), Steer>>>;
+
+/// Takes the conversation's live queue back out when the turn ends, however it ends.
+struct LiveSteer<'a> {
+    steers: &'a ChatSteers,
+    key: (String, i64),
+}
+
+impl<'a> LiveSteer<'a> {
+    fn arm(steers: &'a ChatSteers, bot: &str, chat: i64, steer: Steer) -> Self {
+        let key = (bot.to_string(), chat);
+        steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), steer);
+        Self { steers, key }
+    }
+}
+
+impl Drop for LiveSteer<'_> {
+    fn drop(&mut self) {
+        self.steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Whether a message that arrived while its chat is working can join the turn in flight: plain
+/// words, not a command, and carrying no photo or file (`#2374`).
+///
+/// A command is answered by the table and a photo or a file has to be fetched and possibly
+/// transcribed — work the turn already running cannot do at an iteration boundary — so both keep
+/// their place in the FIFO as a turn of their own.
+fn steerable(message: &TelegramMessage, line: &str) -> bool {
+    !line.trim_start().starts_with('/')
+        && message.photo.as_ref().is_none_or(|p| p.is_empty())
+        && message.attached().is_none()
+}
+
+/// Push `text` into the chat's live steer queue, answering whether it was taken.
+///
+/// `false` covers both "no turn is working in this chat" and a refusal (the cap or the length):
+/// in either case the message is still owed a turn, and the caller queues it as one.
+fn push_steer(steers: &ChatSteers, bot: &str, chat: i64, text: &str) -> bool {
+    let steer = steers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(bot.to_string(), chat))
+        .cloned();
+    matches!(
+        steer.map(|s| s.push(text.to_string())),
+        Some(SteerPush::Queued { .. })
+    )
+}
 /// Hand one turn to its conversation's worker, starting the worker on first use.
 ///
 /// One sender and one task per conversation, kept for the life of the lane: the set of keys is
@@ -933,7 +1028,16 @@ fn enqueue_turn(
             while let Some(job) = rx.recv().await {
                 // Counted from here, so a shutdown waits for what is actually running (`#2028`).
                 let live = turns.enter();
-                run_turn(job).await;
+                // `#2374`: words that arrived after the run's last model request are still in the
+                // queue when it returns; they become the next turn, as they do in the interface.
+                let mut next = job;
+                loop {
+                    let leftover = run_turn(next.clone()).await;
+                    if leftover.is_empty() {
+                        break;
+                    }
+                    next = next.follow_up(leftover.join("\n\n"));
+                }
                 drop(live);
             }
         });
@@ -950,7 +1054,10 @@ fn enqueue_turn(
 }
 
 /// Run one queued turn: everything the poll loop used to do inside its `spawn`.
-async fn run_turn(job: TurnJob) {
+///
+/// Answers the words a steer left in the queue when the run returned (`#2374`) — they arrived
+/// after the run's last model request, so the worker runs them as the next turn.
+async fn run_turn(job: TurnJob) -> Vec<String> {
     let TurnJob {
         state: turn_state,
         bot: turn_bot,
@@ -961,6 +1068,7 @@ async fn run_turn(job: TurnJob) {
         status: turn_status,
         timeout: send_timeout,
         shutdown: turn_rx,
+        steers: turn_steers,
         chat_id,
         message,
         line,
@@ -973,7 +1081,7 @@ async fn run_turn(job: TurnJob) {
     // waited for — and starting it would mark the message, download an attachment of up to 50 MB
     // and run a command during the drain, for a process that is leaving.
     if *turn_rx.borrow() {
-        return;
+        return Vec::new();
     }
     let reply_to = message.message_id;
     let thread = message.message_thread_id;
@@ -1041,6 +1149,7 @@ async fn run_turn(job: TurnJob) {
     // below, once the delivery has said whether the words reached the chat.
     let mut turn: Option<Reactor> = None;
     let mut stopped = false;
+    let mut leftover: Vec<String> = Vec::new();
     let (outcome, command) = match turn_answered {
         // The answer `/stop` already gave in the poll loop (`#1960`).
         Some(answer) => (Ok(answer), Some(reactor)),
@@ -1050,6 +1159,10 @@ async fn run_turn(job: TurnJob) {
             // A model turn: the reactor goes back to the caller of `run_bot_turn`,
             // because only the delivery below knows whether the answer landed.
             None => {
+                // `#2374`: the queue this run drains, reachable by the poll loop while it works
+                // and by the dashboard's `steer` row while it is live.
+                let steer = Steer::new();
+                let live = LiveSteer::arm(&turn_steers, &turn_bot, chat_id, steer.clone());
                 let (outcome, was_stopped) = run_bot_turn(
                     turn_state,
                     turn_bot.clone(),
@@ -1057,9 +1170,14 @@ async fn run_turn(job: TurnJob) {
                     got.images,
                     turn_lane,
                     reactor.clone(),
+                    steer.clone(),
                     turn_rx,
                 )
                 .await;
+                // The row leaves with the run before the queue is read: a push that arrives
+                // after this point sees no live turn and is queued as the next turn instead.
+                drop(live);
+                leftover = steer.drain();
                 turn = Some(reactor);
                 stopped = was_stopped;
                 (outcome.map(LaneAnswer::Text), None)
@@ -1131,7 +1249,7 @@ async fn run_turn(job: TurnJob) {
                 Stage::Failed
             });
         }
-        return;
+        return leftover;
     }
     // `#1095`: a picker takes the place of the picker before it. `/model` run
     // twice used to leave two cards in the chat and two live tokens behind them;
@@ -1267,6 +1385,7 @@ async fn run_turn(job: TurnJob) {
             .remove(&slot.token);
         forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
     }
+    leftover
 }
 
 /// The turns in flight on one adapter set, so a shutdown can wait for them (`#2028`).
@@ -1445,7 +1564,7 @@ struct SentFile {
     file_size: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct TelegramMessage {
     message_id: i64,
     chat: TelegramChat,
@@ -1523,7 +1642,7 @@ fn clip_quote(quoted: &str) -> String {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct TelegramChat {
     id: i64,
     /// A group or channel's name, when Telegram sends one: a log line that names the chat is one a
@@ -1595,7 +1714,7 @@ fn membership_note(chat: i64, title: Option<&str>, was: &str, now: &str, allowed
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct TelegramUser {
     #[serde(default)]
     is_bot: bool,
@@ -3227,6 +3346,7 @@ fn clip_card(text: &str, max_units: usize) -> String {
 }
 
 /// The lane's answer to one line: words, or words with buttons attached (`#1095`).
+#[derive(Clone)]
 enum LaneAnswer {
     Text(String),
     Card {
@@ -5139,6 +5259,7 @@ fn lane_options(
     images: Vec<eclipse_core::message::ImagePart>,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     retain_started: &Arc<AtomicBool>,
+    steer: Steer,
 ) -> RunOptions {
     RunOptions {
         resume: false,
@@ -5161,6 +5282,9 @@ fn lane_options(
                 let _ = tx.send(event);
             }
         })),
+        // `#2374`: the queue this turn's own mid-run messages (and the dashboard's `steer` row)
+        // join, drained by the run at its next iteration boundary.
+        steer,
         ..RunOptions::default()
     }
 }
@@ -5175,6 +5299,7 @@ fn lane_options(
 /// `#2030`: what it returns is `(outcome, stopped)` — the mark is not painted here. The progress
 /// message is not the answer: a reply Telegram refused to deliver still ended on `🔥`, and the
 /// caller is the only frame that knows whether the words reached the chat.
+#[allow(clippy::too_many_arguments)]
 async fn run_bot_turn(
     state: Shared,
     bot_name: String,
@@ -5182,13 +5307,25 @@ async fn run_bot_turn(
     images: Vec<eclipse_core::message::ImagePart>,
     lane: Lane,
     reactor: Reactor,
+    steer: Steer,
     shutdown_rx: watch::Receiver<bool>,
 ) -> (Result<String, String>, bool) {
-    bot_turn(state, bot_name, prompt, images, lane, reactor, shutdown_rx).await
+    bot_turn(
+        state,
+        bot_name,
+        prompt,
+        images,
+        lane,
+        reactor,
+        steer,
+        shutdown_rx,
+    )
+    .await
 }
 
 /// One turn, and whether it was stopped rather than finished (`#1487`) — the caller paints the
 /// outcome, and the two endings are not the same glyph.
+#[allow(clippy::too_many_arguments)]
 async fn bot_turn(
     state: Shared,
     bot_name: String,
@@ -5196,6 +5333,7 @@ async fn bot_turn(
     images: Vec<eclipse_core::message::ImagePart>,
     lane: Lane,
     reactor: Reactor,
+    steer: Steer,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> (Result<String, String>, bool) {
     let bots = state.bots();
@@ -5219,7 +5357,10 @@ async fn bot_turn(
     // `#868`: a Telegram turn used to allocate a private `Cancel` watched only by the lane's
     // shutdown, so `/stop` in a dashboard showing that bot's session answered "nothing is running"
     // while the turn kept spending. It is registered where every other run is.
-    let (registration, cancel) = eclipse_web::app::ForeignRun::register(&state, &session_id);
+    // `#2374`: registered with the queue this turn drains, so the dashboard's `steer` row reaches
+    // the run instead of a queue nothing reads.
+    let (registration, cancel) =
+        eclipse_web::app::ForeignRun::register(&state, &session_id, steer.clone());
     let cancel_watch = cancel.clone();
     let watcher = tokio::spawn(async move {
         if *shutdown_rx.borrow() {
@@ -5289,7 +5430,7 @@ async fn bot_turn(
         // `#2272`: the card reads the same key the block does.
         display,
     };
-    let opts = lane_options(images, &progress_tx, &retain_started);
+    let opts = lane_options(images, &progress_tx, &retain_started, steer);
     let result = agent
         .run_cancellable_with(
             Some(&session_id),
@@ -7885,6 +8026,191 @@ mod tests {
             sent[1].text.contains("/help"),
             "the second message is answered after the first: {sent:?}"
         );
+    }
+
+    /// `#2374`: a message sent to a chat whose turn is already working joins that run at its next
+    /// iteration boundary — the steer queue the interface's Enter and the dashboard's composer
+    /// fill — instead of waiting behind it as a second turn.
+    #[tokio::test]
+    async fn a_message_sent_mid_run_steers_the_turn_in_flight() {
+        struct Steered {
+            entered: Arc<tokio::sync::Semaphore>,
+            release: Arc<tokio::sync::Semaphore>,
+            requests: Arc<Mutex<Vec<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for Steered {
+            async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+                self.requests.lock().unwrap().push(messages.to_vec());
+                if messages
+                    .iter()
+                    .any(|m| m.role == eclipse_core::message::Role::Tool)
+                {
+                    return Ok(Message::assistant("done, tests checked"));
+                }
+                // Held inside the run until the test has sent the second message.
+                self.entered.add_permits(1);
+                let _ = self.release.acquire().await;
+                Ok(Message::assistant_tool_calls(
+                    Some("probing".into()),
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "probe".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let agent = Arc::new(Agent::new(
+            Arc::new(Steered {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                requests: Arc::clone(&requests),
+            }),
+            {
+                let mut registry = ToolRegistry::default();
+                registry.register(Arc::new(Probe { fail: false }), Policy::Allow);
+                Arc::new(registry)
+            },
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let st = Arc::new(AppState::new(
+            Some(Arc::clone(&agent)),
+            store,
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot("nox", bot_cfg, Ok(Arc::clone(&agent)));
+
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(600, "first", None)])]).await;
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+
+        // The first turn is inside the model: the chat is busy.
+        let held = tokio::time::timeout(Duration::from_secs(10), entered.acquire()).await;
+        assert!(held.is_ok(), "the first turn never reached the model");
+        drop(held);
+
+        tg.push(serde_json::json!([update_text(
+            601,
+            "check the tests first",
+            None
+        )]));
+        // Once the lane has asked for updates past 601, the message has been read and pushed
+        // into the live steer queue.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = tg
+                .offsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|o| o.is_some_and(|o| o > 601));
+            if seen {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the second message was never read by the lane"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        release.add_permits(1);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown().await;
+
+        let answers: Vec<&RecordedSend> = sent
+            .iter()
+            .filter(|s| s.text == "done, tests checked")
+            .collect();
+        assert_eq!(
+            answers.len(),
+            1,
+            "the steer became a second turn instead of joining the run: {sent:?}"
+        );
+        assert_eq!(sent.len(), 2, "one progress block and one answer: {sent:?}");
+        let seen = requests.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "the run did not reach a second request after the steer"
+        );
+        let last_user = seen[1]
+            .iter()
+            .rev()
+            .find(|m| m.role == eclipse_core::message::Role::User)
+            .and_then(|m| m.content.as_deref());
+        assert_eq!(
+            last_user,
+            Some("check the tests first"),
+            "the steered words never reached the run's next request: {:?}",
+            seen[1]
+        );
+        assert!(
+            !seen[1]
+                .iter()
+                .any(|m| m.role == eclipse_core::message::Role::Assistant
+                    && m.content.as_deref() == Some("done, tests checked")),
+            "the second request was a new turn after an answer, not the same run"
+        );
+    }
+
+    /// `#2374`: the words a steer left in the queue when its run returned become the next turn
+    /// from the same template — the answer is not appended to the run that already ended.
+    #[test]
+    fn a_leftover_steer_becomes_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg_base = "http://127.0.0.1:9".to_string();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 12,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "text": "first"
+        }))
+        .expect("a text message");
+        let job = TurnJob {
+            state: st,
+            bot: "nox".into(),
+            client: reqwest::Client::new(),
+            api_base: tg_base,
+            token: "111:test-secret".into(),
+            label: "nox".into(),
+            status: Arc::new(Mutex::new(LaneStatus::default())),
+            timeout: Duration::from_secs(2),
+            shutdown: rx,
+            steers: ChatSteers::default(),
+            chat_id: 42,
+            message,
+            line: "first".into(),
+            prompt: "first".into(),
+            answered: None,
+            reacts: true,
+        };
+        let next = job.follow_up("check the tests first".into());
+        assert_eq!(next.prompt, "check the tests first");
+        assert_eq!(next.line, "check the tests first");
+        assert!(next.answered.is_none());
+        assert_eq!(next.chat_id, 42, "the follow-up lands in the same chat");
     }
 
     /// `#2028`: a shutdown joins the poller threads, and the turns are not the poller threads.
@@ -12157,6 +12483,7 @@ mod tests {
             status: Arc::new(Mutex::new(LaneStatus::default())),
             timeout: Duration::from_secs(2),
             shutdown: leaving,
+            steers: ChatSteers::default(),
             chat_id: 42,
             message,
             line: "look at this".into(),
@@ -12465,30 +12792,17 @@ allowed_chats = [42]
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
 
-        let tg = FakeTelegram::start(vec![
-            serde_json::json!([
-                {
-                    "update_id": 100,
-                    "message": {
-                        "message_id": 1,
-                        "chat": { "id": 42, "type": "private" },
-                        "from": { "id": 7, "is_bot": false },
-                        "text": "first question"
-                    }
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            {
+                "update_id": 100,
+                "message": {
+                    "message_id": 1,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "first question"
                 }
-            ]),
-            serde_json::json!([
-                {
-                    "update_id": 101,
-                    "message": {
-                        "message_id": 2,
-                        "chat": { "id": 42, "type": "private" },
-                        "from": { "id": 7, "is_bot": false },
-                        "text": "second question"
-                    }
-                }
-            ]),
-        ])
+            }
+        ])])
         .await;
 
         let adapters = spawn_lanes(
@@ -12503,8 +12817,26 @@ allowed_chats = [42]
             fast_timings(),
         );
 
-        // `#1176`: two replies, waited for as events. Polling the count inside a window is what
+        // `#1176`: one reply, waited for as an event. Polling the count inside a window is what
         // made this one fail one run in three under the full suite.
+        let first = wait_for_sends(&tg, 1).await;
+        assert_eq!(
+            first.len(),
+            1,
+            "the first message went unanswered: {first:?}"
+        );
+        // `#2374`: the second message is sent *after* the first answer is out. Sent while the
+        // turn was still in flight it would be a steer — the run would answer both in one reply —
+        // and this test is about routing and the session, not about which front steers.
+        tg.push(serde_json::json!([{
+            "update_id": 101,
+            "message": {
+                "message_id": 2,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "second question"
+            }
+        }]));
         let sent = wait_for_sends(&tg, 2).await;
         adapters.shutdown().await;
 
@@ -12513,12 +12845,7 @@ allowed_chats = [42]
             sent.iter().all(|m| m.chat_id == 42),
             "both answers went to the chat that asked: {sent:?}"
         );
-        // `#1193`: the answers, in whatever order the turns finished. Each addressed message gets
-        // its own spawned turn (`#868`, `#1138`) so the poll loop keeps reading, which makes the
-        // order two concurrent turns reach their send in the scheduler's business — the lane
-        // promises an answer per message, not the sequence of two tasks.
-        let mut said: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
-        said.sort_unstable();
+        let said: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(said, ["nox: first question", "nox: second question"]);
 
         // Offset advanced to update_id + 1 between polls.
@@ -13442,7 +13769,7 @@ allowed_chats = [42]
     fn the_lanes_run_options_hand_the_retain_to_the_background() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let started = Arc::new(AtomicBool::new(false));
-        let opts = lane_options(Vec::new(), &tx, &started);
+        let opts = lane_options(Vec::new(), &tx, &started, Steer::new());
         assert!(
             opts.retain_in_background,
             "the answer is the turn, and the bank does not hold it"
