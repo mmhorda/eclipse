@@ -149,6 +149,35 @@ fn a_log_line_pointing_at_the_wrong_row_is_a_violation() {
     );
 }
 
+/// `#2340`: a `[#N]` ref names a stored row, so one with no row is a violation, not an
+/// `unreferenced` count — that field is for `[tN]` refs, which name a position no row can answer.
+#[test]
+fn a_ref_to_a_row_the_transcript_does_not_have_is_a_violation() {
+    let rows = transcript();
+    let handoff = compile(&rows, &Options::new("s1", 6000));
+    let log = log_of(&handoff);
+    let line = log
+        .lines()
+        .find(|line| line.contains("then write the corrected port"))
+        .expect("the second ask is in the log");
+    let moved = line.replacen("[#4]", "[#99]", 1);
+    let tampered = handoff.replace(line, &moved);
+
+    let f = faithfulness(&tampered, &rows);
+    assert!(
+        !f.ok(),
+        "a ref to a row nobody stored passed as merely unreferenced: {f:?}"
+    );
+    assert!(
+        f.violations
+            .iter()
+            .any(|v| v.at == 99 && v.fragment == "#99"),
+        "{:?}",
+        f.violations
+    );
+    assert_eq!(f.unreferenced, 0);
+}
+
 #[test]
 fn a_call_line_names_the_call_that_is_really_on_its_row() {
     let rows = transcript();
@@ -191,6 +220,47 @@ fn a_result_line_whose_tool_does_not_match_the_call_it_answers_is_a_violation() 
         f.violations
             .iter()
             .any(|v| v.fragment == "write_file" && v.why.contains("answers a call to")),
+        "{:?}",
+        f.violations
+    );
+}
+
+/// `#2341`: only a tool row carries a result. A `←` line moved onto a user row whose text happens
+/// to contain the excerpt used to pass, because the name check was skipped when `tool_call_id`
+/// was `None` — `check_role` and `check_call` both compare the row's kind.
+#[test]
+fn a_result_line_citing_a_row_that_is_not_a_tool_result_is_a_violation() {
+    let rows = numbered(vec![
+        Message::user("deploy the release and report back"),
+        Message::assistant_tool_calls(
+            None,
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"path":"/etc/eclipse/version"}"#,
+            )],
+        ),
+        Message::tool_result("c1", r#"{"content":"deployed"}"#),
+    ]);
+    let handoff = compile(&rows, &Options::new("s1", 6000));
+    let log = log_of(&handoff);
+    let line = log
+        .lines()
+        .find(|line| line.contains("deploy the release"))
+        .expect("the ask is in the log");
+    // The user row does contain `deploy`, so only the role check can refuse this line.
+    let moved = "[#0] ← read_file ok: deploy the release";
+    let tampered = handoff.replace(line, moved);
+
+    let f = faithfulness(&tampered, &rows);
+    assert!(
+        !f.ok(),
+        "a result line citing a user row was accepted: {f:?}"
+    );
+    assert!(
+        f.violations
+            .iter()
+            .any(|v| v.at == 0 && v.why.contains("not a tool result")),
         "{:?}",
         f.violations
     );

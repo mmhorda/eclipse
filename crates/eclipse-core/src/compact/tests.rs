@@ -1629,6 +1629,41 @@ fn two_identical_calls_in_one_message_keep_both_lines() {
     );
 }
 
+/// `#2339`: a merged round's two identical `→` calls are two calls, not a repeat — the pair id is
+/// part of the dedup key, as it is in `Projection::add_line`. Keyed by text alone the second call
+/// was dropped, so its answer was stored unpaired and `trim_oldest` could take the first pair and
+/// leave an answer to a call the session never made.
+#[test]
+fn a_merged_round_keeps_two_identical_calls_and_both_answers() {
+    let limits = Limits::default();
+    let mut proj = Projection::default();
+    let previous = format!(
+        "# Handoff\n\n{LOG_HEADING}\n\
+         [#2] → terminal: `make check`\n\
+         [#2] → terminal: `make check`\n\
+         [#3] ← terminal ok: done\n\
+         [#3] ← terminal ok: done\n"
+    );
+
+    merge_previous(&previous, &mut proj, &limits, 4000);
+
+    let texts: Vec<&str> = proj.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts.len(),
+        4,
+        "the second identical call or its answer was collapsed: {texts:?}"
+    );
+    let pairs: Vec<Option<u32>> = proj.lines.iter().map(|line| line.pair).collect();
+    assert!(
+        pairs[0].is_some()
+            && pairs[0] == pairs[2]
+            && pairs[1].is_some()
+            && pairs[1] == pairs[3]
+            && pairs[0] != pairs[1],
+        "the two merged calls share no one-for-one pairing with their answers: {pairs:?}"
+    );
+}
+
 /// `#2270`: `select_commands` drops the oldest commands past `max_commands` without touching
 /// `commands_omitted`, so the section lost entries with no count at all — the module's "each
 /// removal says how much it removed" broken by the plain cap.
