@@ -10376,11 +10376,13 @@ mod tests {
         std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
         let a = agent_with(p, dir, 5);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
-        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        // `#2167`: the budget leaves room for the handoff note the first plan compiles, because
+        // the request is measured again with that note in its system message.
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 1009 + 20 + 45;
         let a = a.with_context_budget(budget);
         for i in 0..3 {
             a.store()
-                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(4000))))
                 .unwrap();
             a.store().append("s", &Message::assistant("ok")).unwrap();
         }
@@ -10613,11 +10615,12 @@ mod tests {
             .with_judgement(true, JUDGE_TEST_TIMEOUT)
             .with_aux_provider(aux);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
-        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        // `#2167`: room for the handoff note, as in `run_growing`.
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 1009 + 20 + 486;
         let a = a.with_context_budget(budget);
         for i in 0..3 {
             a.store()
-                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(4000))))
                 .unwrap();
             a.store().append("s", &Message::assistant("ok")).unwrap();
         }

@@ -125,16 +125,34 @@ impl Endpoint {
     /// camoufox probing and every command failed for that config. The base is parsed here, so the
     /// path is a path and the query stays a query.
     fn http(&self, path: &str) -> String {
-        match reqwest::Url::parse(&self.base) {
-            Ok(mut url) => {
-                let joined = format!("{}{path}", url.path().trim_end_matches('/'));
-                url.set_path(&joined);
-                url.to_string()
-            }
+        let Ok(mut url) = reqwest::Url::parse(&self.base) else {
             // `from_config` refuses an address that does not parse, so this is a value built by
             // hand; plain concatenation is all a string can do with it.
-            Err(_) => format!("{}{path}", self.base),
+            return format!("{}{path}", self.base);
+        };
+        let (path, asked) = match path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path, None),
+        };
+        let joined = format!("{}{path}", url.path().trim_end_matches('/'));
+        url.set_path(&joined);
+        let configured = url
+            .query()
+            .filter(|query| !query.is_empty())
+            .map(str::to_string);
+        let query = match (configured, asked) {
+            (Some(configured), Some(asked)) if !asked.is_empty() => {
+                Some(format!("{configured}&{asked}"))
+            }
+            (Some(configured), _) => Some(configured),
+            (_, Some(asked)) if !asked.is_empty() => Some(asked.to_string()),
+            _ => None,
+        };
+        match query {
+            Some(query) => url.set_query(Some(&query)),
+            None => url.set_query(None),
         }
+        url.to_string()
     }
 
     /// The debugging socket for a URL the browser printed, re-hosted against the configured

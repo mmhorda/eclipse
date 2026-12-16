@@ -1005,7 +1005,7 @@ fn a_picture_on_a_tool_result_reaches_the_log() {
     let out = compile(&messages, &Options::new("s1", 8000));
     let result_line = out
         .lines()
-        .find(|line| line.contains('←'))
+        .find(|line| line.contains("← screenshot"))
         .expect("the tool result is in the log");
     assert!(
         result_line.contains("[shot.png (image/png)]"),
