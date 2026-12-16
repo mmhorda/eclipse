@@ -35,6 +35,21 @@ pub fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+/// The profile `ECLIPSE_PROFILE` names, held to the two rules the loader applies: a
+/// whitespace-only value is no profile at all, and `default` is the base config rather than
+/// `profiles/default` (`#544`).
+///
+/// [`parse_text`] and [`entry_from_fragment`] load the `.env` chain themselves, before any of the
+/// loader's normalising has run. A blank profile passed `process_env`'s non-empty check and was
+/// then refused by [`validate_profile_name`], so every edit and every proof failed while
+/// `Config::load` was fine; and `default` read `profiles/default/.env`, a file the loader never
+/// reads (`#2328`).
+fn env_profile(env: EnvFn<'_>) -> Option<String> {
+    env("ECLIPSE_PROFILE")
+        .filter(|p| !p.trim().is_empty())
+        .filter(|p| p != "default")
+}
+
 pub(crate) fn home_dir(env: EnvFn) -> Option<PathBuf> {
     env("HOME").map(PathBuf::from)
 }
@@ -2198,6 +2213,14 @@ pub struct BotConfig {
     /// the same token share one Telegram lane under the single-lead rule.
     #[serde(deserialize_with = "empty_is_none")]
     pub token_env: Option<String>,
+    /// The Bot API root this bot polls and downloads from (`#2311`). Absent or empty means
+    /// `https://api.telegram.org`; a self-hosted `telegram-bot-api --local` server is
+    /// `http://127.0.0.1:8090`. One base covers both paths — `{base}/bot{token}/…` for calls and
+    /// `{base}/file/bot{token}/…` for files — so a local server's larger download ceiling applies
+    /// to the lane as a whole. Two bots that resolve to the same token must name the same base:
+    /// one token is one `getUpdates` offset, and two pollers on it would steal each other's
+    /// updates.
+    pub api_base: Option<String>,
     /// The Telegram chats this bot answers, by numeric chat id (`#754`).
     ///
     /// Required for `adapter = "telegram"`: a bot with no list refuses to poll. The token is a
@@ -2229,6 +2252,7 @@ impl Default for BotConfig {
             memory: None,
             adapter: None,
             token_env: None,
+            api_base: None,
             allowed_chats: Vec::new(),
             reactions: true,
             token: None,
@@ -2247,6 +2271,7 @@ impl fmt::Debug for BotConfig {
             .field("memory", &self.memory)
             .field("adapter", &self.adapter)
             .field("token_env", &self.token_env)
+            .field("api_base", &self.api_base)
             .field("allowed_chats", &self.allowed_chats)
             .field("reactions", &self.reactions)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -4254,6 +4279,27 @@ impl Config {
                     )));
                 }
             }
+            // `#2311`: the lane polls whatever root this names, so a typo must not become a poller
+            // that retries a host that can never answer. Empty is the cloud default, not an error.
+            if let Some(base) = bot
+                .api_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ok = (base.starts_with("http://") || base.starts_with("https://"))
+                    && reqwest::Url::parse(base)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_string))
+                        .is_some_and(|host| !host.is_empty());
+                if !ok {
+                    return Err(Error::Config(format!(
+                        "bots.{name}.api_base: must be the Bot API root as an `http://` or \
+                         `https://` URL (e.g. `http://127.0.0.1:8090` for a local server); leave \
+                         it out to poll `https://api.telegram.org`"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -5291,7 +5337,9 @@ pub fn append_route(text: &str, route: &NewRoute<'_>) -> String {
 /// the real one; otherwise the key is added under the section header, and the section itself
 /// is appended if it was missing.
 pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> String {
-    toml_set_value(text, section, key, &format!("\"{}\"", escape_toml(value)))
+    // `toml_string`, not a bare pair of quotes: a value holding a newline, a tab or a control
+    // character has to stay one escaped line, or the file stops parsing (`#2327`).
+    toml_set_value(text, section, key, &toml_string(value))
 }
 
 /// Set `[section] key = <value>` where `value` is already TOML — `9000`, `true`, `["a", "b"]`,
@@ -5349,8 +5397,18 @@ fn header_path(trimmed: &str) -> Option<String> {
 /// difference between a fragment and a file.
 fn body_without_array_path(body: &str, array: &str) -> String {
     let prefix = format!("{array}.");
-    body.lines()
-        .map(|line| {
+    let lines: Vec<String> = body.lines().map(str::to_string).collect();
+    let inside = multiline_lines(&lines);
+    lines
+        .iter()
+        .zip(inside)
+        .map(|(line, inside)| {
+            if inside {
+                // A `[provider.route.x]`/`[mcp.x]` line inside a `"""`/`'''` block is the string's
+                // text, not a header: rewriting it here but not in the file made the read-back
+                // compare two different strings and refuse the edit (`#2330`).
+                return line.to_string();
+            }
             let Some(path) = header_path(line.trim()) else {
                 return line.to_string();
             };
@@ -5375,7 +5433,7 @@ fn entry_from_fragment<T>(body: &str) -> std::result::Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())
+    let dotenv = Dotenv::load(&process_env, env_profile(&process_env).as_deref())
         .map_err(|e| settings::one_line(&e.to_string()))?;
     let lookup = |key: &str| {
         process_env(key).or_else(|| {
@@ -5565,7 +5623,7 @@ fn rendered_key_lines(rendered: &str) -> Vec<(String, String)> {
     rendered
         .lines()
         .skip(1) // the `[[...]]` header, which stays where it is
-        .filter_map(|line| key_of(line).map(|key| (key, line.to_string())))
+        .filter_map(|line| key_of(line, None).map(|key| (key, line.to_string())))
         .collect()
 }
 
@@ -5586,6 +5644,9 @@ fn splice_block_diff(
     // entry still says in the same place.
     let block: Vec<String> = lines[start..end].to_vec();
     let inside = multiline_lines(&block);
+    // The array prefix the block's own header spells (`provider.route`, `mcp`): a sub-table header
+    // below it names a field of this entry, not a key of its own (`#2324`).
+    let array = header_path(lines[span.start].trim());
     let mut rebuilt: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut i = 0;
@@ -5605,17 +5666,29 @@ fn splice_block_diff(
             continue;
         }
         let first = i;
-        i += 1;
         if is_table_header(trimmed) {
             // A sub-table header owns every line under it up to the next header: the table is one
-            // value, and the renderer writes it as one inline key (`#1930`).
-            while i < block.len() && !is_table_header(block[i].trim()) {
-                i += 1;
+            // value, and the renderer writes it as one inline key (`#1930`). The scan skips a
+            // `[...]` that is text inside a `"""`/`'''` block or a continuation of a value still
+            // open above it, so such a line neither ends this table nor gets a new key spliced
+            // into it (`#2326`).
+            i = next_table_line(&block, &inside, first + 1).unwrap_or(block.len());
+            // A nested sub-table naming the same field — `[provider.route.extra_body.chat_template_kwargs]`
+            // beside `[provider.route.extra_body]` — is part of that one value, not a second key
+            // (`#2324`).
+            if let Some(field) = key_of(trimmed, array.as_deref()) {
+                while i < block.len()
+                    && !inside[i]
+                    && is_table_header(block[i].trim())
+                    && key_of(&block[i], array.as_deref()).as_deref() == Some(field.as_str())
+                {
+                    i = next_table_line(&block, &inside, i + 1).unwrap_or(block.len());
+                }
             }
         } else {
             i = value_end(&block, first);
         }
-        match key_of(&block[first]) {
+        match key_of(&block[first], array.as_deref()) {
             Some(key) => {
                 seen.push(key.clone());
                 match (old.get(&key), new.get(&key)) {
@@ -5645,10 +5718,8 @@ fn splice_block_diff(
         }
     }
     if !added.is_empty() {
-        let at = rebuilt
-            .iter()
-            .position(|line| is_table_header(line.trim()))
-            .unwrap_or(rebuilt.len());
+        let rebuilt_inside = multiline_lines(&rebuilt);
+        let at = next_table_line(&rebuilt, &rebuilt_inside, 0).unwrap_or(rebuilt.len());
         rebuilt.splice(at..at, added);
     }
     lines.splice(start..end, rebuilt);
@@ -5906,21 +5977,31 @@ pub fn mcp_update(
 
 /// The `key` of a `key = value` line, or `None` for a comment, a blank line or a continuation.
 ///
-/// A sub-table header inside a block counts as the key it defines, named by its last segment
-/// (`[provider.route.extra_body]` → `extra_body`, `[mcp.policies]` → `policies`): that is the key
-/// the renderers write inline, and without it the diff saw the table as "not in the file" and
-/// appended a second definition of it (`#1930`).
-fn key_of(line: &str) -> Option<String> {
+/// A sub-table header inside a block counts as the field it sets on the entry: the first segment
+/// after the array's own path (`array`), because that is the key the renderers write inline.
+/// `[mcp.policies]` is `policies`, `[provider.route.extra_body]` is `extra_body` — and so is
+/// `[provider.route.extra_body.chat_template_kwargs]`, which is that same `extra_body` value
+/// spelled one level deeper. Reading the last segment instead made the nested table a key the
+/// renderer never writes: it was never marked seen, a duplicate inline `extra_body` was spliced in
+/// above it, and the read-back refused the save (`#1930`, `#2324`).
+fn key_of(line: &str, array: Option<&str>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.starts_with('#') {
         return None;
     }
     if let Some(path) = header_path(trimmed) {
-        return path
-            .rsplit('.')
+        let field = match array {
+            Some(array) => path
+                .strip_prefix(array)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(path.as_str()),
+            None => path.as_str(),
+        };
+        return field
+            .split('.')
             .next()
-            .map(str::to_string)
-            .filter(|key| !key.is_empty());
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
     }
     let (key, _) = trimmed.split_once('=')?;
     let key = key.trim();
@@ -5988,6 +6069,13 @@ fn scan_multiline(line: &str, open: Option<&'static str>) -> Option<&'static str
             if bytes[i..].starts_with(closer) {
                 open = None;
                 i += 3;
+            } else if delim == "\"\"\"" && bytes[i] == b'\\' {
+                // In a basic string a backslash escapes the character after it, so `\"""` is one
+                // escaped quote and two raw ones — valid content, not a closing delimiter. The
+                // single-quote arm below already does this; without it the `multiline_lines`,
+                // `toml_value`, `place_line`, `toml_comment_out` and `array_spans` walkers read the
+                // rest of the string as keys and headers (`#2331`).
+                i += 2;
             } else {
                 i += 1;
             }
@@ -6061,11 +6149,46 @@ fn value_end(lines: &[String], i: usize) -> usize {
                     open = scan_multiline(tail, None);
                 }
             }
-            None => depth += bracket_depth(&lines[end]),
+            // A line that opens nothing on the key's own line can still open a `"""`/`'''`
+            // block: `stop = [` followed by an element written as a block string. Without
+            // carrying that opener out of this arm, a `]` inside the block was read as value
+            // syntax, `depth` fell to zero and the rest of the string was left dangling
+            // (`#2325`).
+            None => {
+                depth += bracket_depth(&lines[end]);
+                open = scan_multiline(&lines[end], None);
+            }
         }
         end += 1;
     }
     end
+}
+
+/// The first line at or after `from` that opens a table, ignoring a `[...]` that is text inside a
+/// `"""`/`'''` block (`inside`) or a continuation of a value still open above it (`#2326`).
+///
+/// A bare `is_table_header` walks by eye, not by TOML: a `[Chorus]` line in a lyric block, or an
+/// array element written `["a"],` on its own line, both start with `[`. Reading one as a header
+/// ended a sub-table early or spliced a new key into somebody's string, and the read-back then
+/// refused the save.
+fn next_table_line(lines: &[String], inside: &[bool], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < lines.len() {
+        if inside[i] {
+            i += 1;
+            continue;
+        }
+        let trimmed = lines[i].trim();
+        if is_table_header(trimmed) {
+            return Some(i);
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        i = value_end(lines, i);
+    }
+    None
 }
 
 /// The guard every writer here shares, in `set_in_text`'s voice: the text must load, and the entry
@@ -6655,21 +6778,26 @@ pub fn comment_in_text(text: &str, section: &str, key: &str) -> String {
 pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, String> {
     let line = format!("config_version = {version}");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if let Some(at) = lines.iter().position(|l| {
-        l.trim_start()
-            .strip_prefix("config_version")
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
-    }) {
+    let inside = multiline_lines(&lines);
+    // The stamp is top-level metadata, so only a top-level line may be replaced: a line that
+    // merely starts with `config_version` inside a `"""`/`'''` block or under the first table is
+    // somebody else's text, and rewriting it corrupted the string and left the file unstamped
+    // (`#2329`).
+    let first_table = next_table_line(&lines, &inside, 0).unwrap_or(lines.len());
+    let existing = (0..first_table).find(|&i| {
+        !inside[i]
+            && lines[i]
+                .trim_start()
+                .strip_prefix("config_version")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+    });
+    if let Some(at) = existing {
         lines[at] = line;
     } else {
         // Under the header comments and above the first table: TOML wants top-level scalars before
         // the first `[section]`, and the header comment is the file's own front page. The spacing
         // is normalised to what `config init` writes — no blank line above the stamp, one below —
         // so a migrated file and a fresh one cannot be told apart by looking at them.
-        let first_table = lines
-            .iter()
-            .position(|l| !matches!(classify(l.trim()), Header::Other))
-            .unwrap_or(lines.len());
         let mut insert_at = 0;
         while insert_at < first_table
             && (lines[insert_at].trim_start().starts_with('#')
@@ -6806,10 +6934,6 @@ pub(crate) fn key_value(trimmed: &str) -> Option<(&str, String)> {
     Some((k, unquoted))
 }
 
-fn escape_toml(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn join_lines(lines: Vec<String>) -> String {
     let mut out = lines.join("\n");
     if !out.ends_with('\n') {
@@ -6864,7 +6988,7 @@ pub fn set_and_prove(
 pub fn parse_text(text: &str) -> Result<Config> {
     // The loader takes the profile name from `ECLIPSE_PROFILE` when no argument names one, and the
     // `.env` chain follows that name — so a profile's own secret resolves here too.
-    let dotenv = Dotenv::load(&process_env, process_env("ECLIPSE_PROFILE").as_deref())?;
+    let dotenv = Dotenv::load(&process_env, env_profile(&process_env).as_deref())?;
     let lookup = |key: &str| {
         process_env(key).or_else(|| {
             dotenv
@@ -7906,6 +8030,55 @@ total_iterations = 2
             BOT_ADAPTERS.contains(&"telegram"),
             "slice 3 wires telegram into BOT_ADAPTERS"
         );
+    }
+
+    /// `#2311`: `api_base` is the lane's Bot API root, so a value that is not an `http(s)` URL is
+    /// refused at load — naming the key — instead of becoming a poller that retries a host that
+    /// can never answer. Empty is the cloud default, not an error, and a local server needs no
+    /// flag of its own.
+    #[test]
+    fn a_bot_api_base_must_be_an_http_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+             api_base = \"127.0.0.1:8090\"\n",
+        )
+        .unwrap();
+        let err = Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect_err("an api_base that is not a URL must be refused")
+            .to_string();
+        assert!(
+            err.contains("bots.nox.api_base") && err.contains("http://"),
+            "the refusal names the key and the spelling it wants: {err}"
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+             api_base = \"http://127.0.0.1:8090\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+        assert_eq!(
+            cfg.bots["nox"].api_base.as_deref(),
+            Some("http://127.0.0.1:8090"),
+            "a local Bot API server is a plain url, with no opt-in flag to set"
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\napi_base = \"\"\n",
+        )
+        .unwrap();
+        Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect("an empty api_base is the cloud default, not an error");
     }
 
     #[test]
@@ -9505,6 +9678,54 @@ timeout_secs = 900
             .unwrap_err()
             .to_string();
         assert!(err.contains(&["ECLIPSE", "AUDIT_UNSET"].join("_")), "{err}");
+    }
+
+    /// `#2328`: `parse_text` and `entry_from_fragment` load the `.env` chain themselves, so they
+    /// must normalise `ECLIPSE_PROFILE` the way `Config::load_layers` does. A whitespace-only value
+    /// passed `process_env`'s non-empty check and was then refused by `validate_profile_name`, so
+    /// every edit and every proof failed while the loader was fine; `default` read
+    /// `profiles/default/.env`, a file the loader never reads. The one test that has to touch the
+    /// process environment, because `parse_text` takes no `EnvFn`.
+    #[test]
+    fn parse_text_normalises_the_profile_the_loader_normalises() {
+        struct Guard(&'static str, Option<String>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let secret: String = ["ECLIPSE", "AUDIT_PROFILE_SECRET"].join("_");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("profiles/default")).unwrap();
+        std::fs::write(
+            home.join("profiles/default/.env"),
+            format!("{secret}=from-the-default-profile\n"),
+        )
+        .unwrap();
+        let _home = Guard("ECLIPSE_HOME", std::env::var("ECLIPSE_HOME").ok());
+        std::env::set_var("ECLIPSE_HOME", &home);
+        let _profile = Guard("ECLIPSE_PROFILE", std::env::var("ECLIPSE_PROFILE").ok());
+
+        // A value that is only whitespace is no profile at all, not an invalid one.
+        std::env::set_var("ECLIPSE_PROFILE", " ");
+        parse_text("[provider]\nmodel = \"m\"\n")
+            .expect("a blank profile must not refuse the proof");
+
+        // And `default` is the base config: its `profiles/default/.env` is not read, so a variable
+        // only that file sets stays unresolved — as it does for the loader.
+        std::env::set_var("ECLIPSE_PROFILE", "default");
+        let err = parse_text(&format!("[provider]\nmodel = \"${{{secret}}}\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&secret), "{err}");
+        let fragment = format!("model = \"${{{secret}}}\"\n");
+        let err = entry_from_fragment::<toml::Value>(&fragment)
+            .expect_err("the fragment side reads no profiles/default/.env either");
+        assert!(err.contains(&secret), "{err}");
     }
 
     #[test]
@@ -11258,6 +11479,231 @@ model = "big"
         );
     }
 
+    /// `#2324`: `[provider.route.extra_body.chat_template_kwargs]` is the entry's `extra_body`
+    /// table spelled one level deeper, not a key called `chat_template_kwargs`. `key_of` read the
+    /// last path segment, so `extra_body` was never marked seen and the diff spliced a second
+    /// `extra_body = { … }` above the sub-table; TOML then read the table twice and the read-back
+    /// refused the save.
+    #[test]
+    fn a_nested_sub_table_is_the_field_it_belongs_to() {
+        let before = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m1"
+
+[provider.route.extra_body.chat_template_kwargs]
+enable_thinking = false
+"#;
+        let updated = route_update(before, "local", |r| r.config.model = "m2".into())
+            .expect("a route whose extra_body is a nested sub-table is editable");
+        assert_eq!(
+            updated.matches("extra_body").count(),
+            1,
+            "one definition of the field, no inline duplicate spliced above the header:\n{updated}"
+        );
+        assert!(
+            updated.contains("[provider.route.extra_body.chat_template_kwargs]"),
+            "the nested header is untouched:\n{updated}"
+        );
+        let cfg = parse_text(&updated).expect("the result loads");
+        assert_eq!(cfg.provider.route[0].config.model, "m2");
+        assert_eq!(
+            cfg.provider.route[0]
+                .config
+                .extra_body
+                .as_ref()
+                .and_then(|body| body.get("chat_template_kwargs"))
+                .and_then(|kwargs| kwargs.get("enable_thinking"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "and the entry still carries the nested table"
+        );
+
+        // Clearing `extra_body` takes both headers and their bodies, not the field alone.
+        let cleared = route_update(before, "local", |r| r.config.extra_body = None)
+            .expect("clearing a nested extra_body is editable");
+        assert!(
+            !cleared.contains("chat_template_kwargs"),
+            "the nested sub-table went with the field it belonged to:\n{cleared}"
+        );
+        let cfg = parse_text(&cleared).expect("the result loads");
+        assert!(cfg.provider.route[0].config.extra_body.is_none());
+    }
+
+    /// `#2325`: an array element written as a `"""` block may hold a `]`. `value_end` counted that
+    /// `]` as the array's close because the block's opener sat on a continuation line, so the edit
+    /// replaced only part of the array and left the rest of the string dangling.
+    #[test]
+    fn a_bracket_inside_a_block_string_on_a_continuation_line_does_not_end_the_value() {
+        let text = r#"[provider]
+stop = [
+"""
+] not the end
+""",
+"x",
+]
+model = "main"
+"#;
+        let edited = toml_set_value(text, "provider", "stop", "[\"a\"]");
+        assert_eq!(
+            edited, "[provider]\nstop = [\"a\"]\nmodel = \"main\"\n",
+            "the whole array is replaced and the file after it is untouched"
+        );
+        let cfg = parse_text(&edited).expect("the result loads");
+        assert_eq!(cfg.provider.stop.as_deref(), Some(&["a".to_string()][..]));
+        assert_eq!(cfg.provider.model, "main");
+    }
+
+    /// `#2326`: a `[Chorus]` line inside a `"""` block is text, whoever asks. The sub-table span
+    /// and the "first header in rebuilt" lookup both used `is_table_header` alone, so a span ended
+    /// at that line and a new key was spliced into the string — each edit produced a file the
+    /// read-back refused.
+    #[test]
+    fn a_bracketed_line_inside_a_multiline_string_is_never_a_sub_table() {
+        // A new key goes above `[mcp.policies]`, not inside the lyric block held in `args`.
+        let text = r#"[[mcp]]
+name = "box"
+command = "run"
+args = [
+"""
+[Chorus]
+""",
+]
+
+[mcp.policies]
+"read" = "deny"
+"#;
+        let out = mcp_update(text, "box", |entry| entry.disabled = true)
+            .expect("an entry whose args hold a lyric block is editable");
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is missing:\n{out}"))
+        };
+        assert!(
+            at("disabled = true") < at("[mcp.policies]"),
+            "the new key is above the sub-table, not spliced into the string:\n{out}"
+        );
+        assert!(
+            out.contains("args = [\n\"\"\"\n[Chorus]\n\"\"\",\n]"),
+            "the lyric block is byte for byte:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].args.len(), 1);
+        assert_eq!(cfg.mcp[0].args[0], "[Chorus]\n");
+        assert!(cfg.mcp[0].disabled);
+
+        // A sub-table whose value is a block string is one value: clearing `extra_body` takes the
+        // header and every line under it, `[Chorus]` and the closing quotes included.
+        let route = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m"
+
+[provider.route.extra_body]
+chat_template = """
+[Chorus]
+"""
+"#;
+        let cleared = route_update(route, "local", |r| r.config.extra_body = None)
+            .expect("a sub-table holding a block string is editable");
+        assert!(
+            !cleared.contains("Chorus"),
+            "the block string went with the sub-table it belonged to:\n{cleared}"
+        );
+        let cfg = parse_text(&cleared).expect("the result loads");
+        assert!(cfg.provider.route[0].config.extra_body.is_none());
+    }
+
+    /// `#2329`: the stamp is top-level metadata. `stamp_version` searched every line, so a
+    /// `config_version = …` line inside a `"""` block was overwritten — the string corrupted and the
+    /// file left unstamped.
+    #[test]
+    fn stamping_the_version_leaves_a_config_version_inside_a_string_alone() {
+        let text = r#"[agent]
+system_prompt = """
+config_version = 999
+"""
+"#;
+        let stamped = stamp_version(text, 7).expect("the stamped file loads");
+        assert!(
+            stamped.starts_with("config_version = 7\n"),
+            "the stamp went in at the top:\n{stamped}"
+        );
+        assert!(
+            stamped.contains("config_version = 999"),
+            "the string's own line is untouched:\n{stamped}"
+        );
+        let cfg = parse_text(&stamped).expect("the result parses");
+        assert_eq!(cfg.config_version, 7);
+        assert_eq!(cfg.agent.system_prompt.trim(), "config_version = 999");
+
+        // An existing top-level stamp is still replaced, not duplicated.
+        let stamped = stamp_version(&stamped, 8).expect("restamping is still a load");
+        assert_eq!(
+            stamped.matches("config_version = 8").count(),
+            1,
+            "{stamped}"
+        );
+        assert!(stamped.contains("config_version = 999"), "{stamped}");
+    }
+
+    /// `#2330`: a `[mcp.x]`/`[provider.route.x]` line inside a `"""` block is the string's text, not
+    /// a sub-table. `body_without_array_path` stripped the prefix there too, so the "before" entry
+    /// and the read-back disagreed on the string and the edit was refused.
+    #[test]
+    fn a_sub_table_prefix_inside_a_block_string_keeps_its_path_in_the_fragment() {
+        let text = r#"[[mcp]]
+name = "box"
+command = "run"
+args = [
+"""
+[mcp.policies]
+""",
+]
+"#;
+        let out = mcp_update(text, "box", |entry| entry.disabled = true)
+            .expect("a bracket line inside a block string is not a sub-table");
+        assert!(
+            out.contains("[mcp.policies]"),
+            "the string is byte for byte:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].args[0], "[mcp.policies]\n");
+        assert!(cfg.mcp[0].disabled);
+    }
+
+    /// `#2327`: a value holding a newline, a tab or a control character stays one escaped line.
+    /// `escape_toml` escaped only `\` and `"`, so `toml_set_string` wrote a raw newline inside a
+    /// basic string and the file stopped parsing.
+    #[test]
+    fn a_value_holding_a_newline_is_written_as_one_escaped_string() {
+        let out = toml_set_string("[agent]\n", "agent", "system_prompt", "one\ntwo\t\"three\"");
+        assert_eq!(
+            out, "[agent]\nsystem_prompt = \"one\\ntwo\\t\\\"three\\\"\"\n",
+            "the newline and the tab are escapes, not raw bytes"
+        );
+        assert_eq!(
+            parse_text(&out).unwrap().agent.system_prompt,
+            "one\ntwo\t\"three\""
+        );
+
+        // A control character is spelled `\u00XX`, which TOML reads back as the same character.
+        let out = toml_set_string("[agent]\n", "agent", "system_prompt", "bell\u{7}");
+        assert!(
+            out.contains("system_prompt = \"bell\\u0007\""),
+            "a control character is escaped too:\n{out}"
+        );
+        parse_text(&out).expect("the result loads");
+    }
+
     /// `#2180`: the "before" entry is parsed the way the read-back parses it — with `${VAR}`
     /// substituted — so an entry that keeps its key or url in the environment can still be edited.
     /// Raw, `before` held the literal `${VAR}` while the read-back held the value, the two never
@@ -11981,6 +12427,31 @@ policy = "allow"
         assert!(gone.contains("\ntimeout_secs = 120"), "{gone}");
         gone.parse::<toml::Value>()
             .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2331`: in a `"""` basic string a backslash escapes the next character, so `\"""` is one
+    /// escaped quote followed by two raw ones — content, not a closing delimiter. Closing there made
+    /// the walkers read the rest of the string as keys and table headers.
+    #[test]
+    fn an_escaped_quote_does_not_close_a_basic_multiline_string() {
+        let text = r#"[agent]
+system_prompt = """
+a \""" b
+[tools]
+port = 8787
+"""
+"#;
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let inside = multiline_lines(&lines);
+        assert!(
+            inside[2] && inside[3] && inside[4],
+            "the escaped quotes closed nothing: {inside:?}"
+        );
+        assert_eq!(
+            toml_value(text, "tools", "port"),
+            None,
+            "the `[tools]` line is the string's text, not a section"
+        );
     }
 
     /// `#2259`: `stop = ["""` opens a list that closes on the block's own last line. Read as

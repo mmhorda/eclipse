@@ -1571,6 +1571,24 @@ fn ask_sessions(l: &Loop, app: &mut App) {
     });
 }
 
+/// `#2354`: point the read-out at the route now in force.
+///
+/// `/reasoning` and the effort line both build their sentences from these two facts — the address
+/// decides which off switch a level becomes (`#2103`), and the control decides what the level
+/// resolves to — so a `/route` or a `/model` that moves the session to another endpoint has to move
+/// them too. Both were written once at startup and never again, so the screen kept describing the
+/// lane the interface had opened on.
+fn adopt_route(
+    app: &mut App,
+    routes: &[eclipse_core::router::RouteInfo],
+    control: Option<eclipse_core::provider::Reasoning>,
+) {
+    if let Some(first) = routes.first() {
+        app.status.endpoint = crate::endpoint_short(&first.endpoint);
+    }
+    app.reasoning_control = control;
+}
+
 /// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
 /// two cannot disagree about what a switch does or what it says.
 fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model: &mut String) {
@@ -1581,6 +1599,7 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
             app.note(NoteKind::Warn, format!("{e:#}"));
             return;
         }
+        adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
     }
     if name == *model {
         // The route may still have changed, which is a real change even when the model name is
@@ -1648,6 +1667,9 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
             app.note(NoteKind::Warn, format!("{e:#}"));
             return;
         }
+        // `#2354`: `/reasoning` answers with the off switch and the default of the lane in force,
+        // and this is the second way of moving lanes.
+        adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
         // The model chosen for the old endpoint went with the route: say which one answers now.
         if let Some(now) = l.agent.model() {
             *model = now.clone();
@@ -2530,8 +2552,9 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
                 Some((text, true)) if app.tail_header => {
                     // The remainder, then the rule and the blank line the block renderer would have
                     // drawn after it — the head that carried the name is already in the scrollback.
-                    let mut lines =
-                        view::reply_fragment(&view::reply_rest(text, app.tail_chars), width);
+                    // `#2353`: parsed from the top of the reply, not from the slice, so a cut inside
+                    // a fence still draws code.
+                    let mut lines = view::reply_fragment(text, app.tail_chars, width);
                     lines.extend(view::reply_close(width));
                     (true, lines)
                 }
@@ -3379,6 +3402,38 @@ mod tests {
             messages: 2,
             preview: preview.into(),
         }
+    }
+
+    /// `#2354`: `/route` and `/model` move the session to another endpoint, and the read-out has to
+    /// move with them — `/reasoning` and the effort line build their sentences from
+    /// `status.endpoint` and `reasoning_control`, which used to be written once at startup, so the
+    /// screen kept describing the lane the interface had opened on.
+    #[test]
+    fn switching_route_points_the_readout_at_the_new_endpoint() {
+        use eclipse_core::provider::Reasoning;
+        use eclipse_core::router::RouteInfo;
+        let mut a = app();
+        // What startup left: the first route's address, and no declared control.
+        a.status.endpoint = "first.lan:8080".into();
+        a.reasoning_control = None;
+
+        let moved = vec![RouteInfo {
+            name: "second".into(),
+            label: "second".into(),
+            model: "m2".into(),
+            endpoint: "https://second.lan:9090/v1".into(),
+        }];
+        adopt_route(&mut a, &moved, Some(Reasoning::Off));
+
+        assert_eq!(
+            a.status.endpoint, "second.lan:9090",
+            "the read-out names the endpoint the next turn goes to"
+        );
+        assert_eq!(
+            a.reasoning_control,
+            Some(Reasoning::Off),
+            "and that route's off switch, not the one the interface opened on"
+        );
     }
 
     /// The path a terminal actually takes: a key event, through `act`, to the rows on screen.

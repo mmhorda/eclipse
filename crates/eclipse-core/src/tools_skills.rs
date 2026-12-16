@@ -155,10 +155,31 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
     }
 }
 
+/// Append `text` to `out` a line at a time while it fits `budget`, ending with the truncation
+/// notice when it does not; `true` when every line went in.
+///
+/// `#2321`: `skill_view` formatted a whole body — or a whole linked file — into one string and
+/// handed it to [`crate::tools::cap_lines`] to cut. A skill file may be `skills::MAX_SKILL_FILE_BYTES`
+/// long, so walking the lines stops the copy at the cap instead of making a second one of the lot.
+fn push_capped(out: &mut String, text: &str, budget: usize) -> bool {
+    let room = budget.saturating_sub(crate::tools::TRUNCATION_MARKER.len());
+    for line in text.split_inclusive('\n') {
+        if out.len() + line.len() > room {
+            // The notice starts with its own newline; a trailing one here would leave a blank line.
+            let keep = out.trim_end_matches('\n').len();
+            out.truncate(keep);
+            out.push_str(crate::tools::TRUNCATION_MARKER);
+            return false;
+        }
+        out.push_str(line);
+    }
+    true
+}
+
 fn render_skill(found: &Found, max_bytes: usize) -> String {
     let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
     let mut out = format!(
-        "# skill: {} ({}, {})\n\n{body}\n",
+        "# skill: {} ({}, {})\n\n",
         found.name,
         found.source.label(),
         found.dir.display()
@@ -168,14 +189,18 @@ fn render_skill(found: &Found, max_bytes: usize) -> String {
     // which tool had been cut — the room `LINKED_RESERVE` keeps back is for that list, and never more
     // than a quarter of the cap, so a small cap still shows the body rather than only the notice.
     let reserved = LINKED_RESERVE.min(max_bytes / 4);
-    crate::tools::cap_lines(&mut out, max_bytes.saturating_sub(reserved));
+    // `#2321`: the body and the list below go in a line at a time, up to the room each has.
+    if push_capped(&mut out, body, max_bytes.saturating_sub(reserved)) {
+        out.push('\n');
+    }
     let linked = skills::linked_files(&found.dir);
     if !linked.is_empty() {
         out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
         for file in &linked {
-            out.push_str(&format!("- {file}\n"));
+            if !push_capped(&mut out, &format!("- {file}\n"), max_bytes) {
+                return out;
+            }
         }
-        crate::tools::cap_lines(&mut out, max_bytes);
     }
     out
 }
@@ -204,11 +229,12 @@ fn read_linked(found: &Found, path: &str, max_bytes: usize) -> Result<String, To
     }
     let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
-    let mut out = format!("# skill: {} — {path}\n\n{text}", found.name);
+    let mut out = format!("# skill: {} — {path}\n\n", found.name);
     // `#2127`: this answer had no ceiling of its own, so a `references/` file past
     // `tools.max_output_bytes` was built in full and then cut by the caller's cap wherever it
     // fell — mid-line, with nothing saying which tool had been cut (`#2014`'s shape, one verb on).
-    crate::tools::cap_lines(&mut out, max_bytes);
+    // `#2321`: the file's lines go in one at a time, so the copy stops at that same ceiling.
+    push_capped(&mut out, &text, max_bytes);
     Ok(out)
 }
 
@@ -228,15 +254,28 @@ pub struct SkillSearchTool {
     roots: Vec<Root>,
     /// See [`SkillViewTool::only`].
     only: Option<Vec<String>>,
+    /// How many bytes of matches this tool will hand back (`#2320`), from
+    /// `tools.max_output_bytes` — the cap `skill_view` already had (`#2014`).
+    max_bytes: usize,
 }
 
 impl SkillSearchTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots, only: None }
+        Self {
+            roots,
+            only: None,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
     }
 
     pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
         self.only = only;
+        self
+    }
+
+    /// The answer's own byte cap, handed in by whoever knows the configured one (`#2320`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
         self
     }
 
@@ -360,12 +399,31 @@ name, description and tags. Use it when the index says skills were left out, the
             out.push_str(&format!(" ({limit} shown)"));
         }
         out.push(':');
+        // `#2320`: the footer and the truncation notice are weighed before the first entry is
+        // appended, so a page of long descriptions stops at the cap on a line boundary, naming the
+        // cut, instead of being cut mid-line by the registry with nothing said.
+        let footer = "\n\n`skill_view` loads one by name.";
+        let room = self
+            .max_bytes
+            .saturating_sub(footer.len() + crate::tools::TRUNCATION_MARKER.len());
+        let mut cut = false;
         for found in found.iter().take(limit) {
             let skill = found.skill().expect("active() yields loaded skills only");
-            out.push('\n');
-            out.push_str(&skills::entry_line(&skill.meta));
+            let entry = format!("\n{}", skills::entry_line(&skill.meta));
+            if out.len() + entry.len() > room {
+                cut = true;
+                break;
+            }
+            out.push_str(&entry);
         }
-        out.push_str("\n\n`skill_view` loads one by name.");
+        out.push_str(footer);
+        if cut {
+            // The notice begins with its own newline: a trailing one here would leave a blank line
+            // between the footer and the sentence naming the cut.
+            let keep = out.trim_end_matches('\n').len();
+            out.truncate(keep);
+            out.push_str(crate::tools::TRUNCATION_MARKER);
+        }
         Ok(out)
     }
 }
@@ -1085,6 +1143,59 @@ mod tests {
         assert!(
             out.contains("Linked files"),
             "the list of files it links survives the body's cap: {out}"
+        );
+    }
+
+    /// `#2321`: the body and the linked file are appended a line at a time, so the line that would
+    /// cross the cap is never taken — the copy stops there, on a line boundary, and the notice says
+    /// the answer was cut.
+    #[test]
+    fn a_skill_body_is_appended_a_line_at_a_time_up_to_the_cap() {
+        let mut out = String::from("# skill: x\n\n");
+        let long = "line of the procedure\n".repeat(100);
+        assert!(!push_capped(&mut out, &long, 200));
+        assert!(out.len() <= 200, "{} bytes: {out}", out.len());
+        assert!(
+            out.ends_with("procedure\n[output truncated]"),
+            "cut on a line boundary and named: {out:?}"
+        );
+        // A body that fits goes in byte for byte, and the caller keeps its own newline.
+        let mut short = String::new();
+        assert!(push_capped(&mut short, "one\ntwo", 100));
+        assert_eq!(short, "one\ntwo");
+    }
+
+    /// `#2320`: `skill_search` caps its own answer, like `skill_view` — the entries stop at the
+    /// budget with the cut named, instead of the registry cutting the string mid-line.
+    #[tokio::test]
+    async fn a_skill_search_answers_inside_its_own_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let name = format!("pipeline-step-{i:02}");
+            write(
+                &tmp.path().join(format!("skills/{name}/SKILL.md")),
+                &format!(
+                    "---\nname: {name}\ndescription: {}\ntags: [media]\n---\nBody.\n",
+                    "the same long description of the media pipeline "
+                        .repeat(4)
+                        .trim_end()
+                ),
+            );
+        }
+        let out = SkillSearchTool::new(root(tmp.path()))
+            .with_max_bytes(600)
+            .call(json!({"query": "media pipeline", "limit": 20}))
+            .await
+            .unwrap();
+        assert!(out.len() <= 600, "{} bytes: {out}", out.len());
+        assert!(
+            out.ends_with("[output truncated]"),
+            "the cut is named: {out}"
+        );
+        assert!(out.contains("pipeline-step-00"), "the head survives: {out}");
+        assert!(
+            !out.contains("pipeline-step-19"),
+            "the tail is never appended: {out}"
         );
     }
 

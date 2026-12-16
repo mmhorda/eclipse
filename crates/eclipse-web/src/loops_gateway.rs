@@ -29,7 +29,6 @@ use std::sync::Arc;
 
 /// How often the record is looked at. A loop's shortest interval is a minute, so a few seconds of
 /// lag is invisible and a tighter poll would read the disk for nothing.
-#[cfg(test)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a shutdown waits for a turn the sweeper fired before letting the process go (`#2275`).
@@ -60,10 +59,21 @@ pub fn spawn(st: Shared) -> Sweeper {
                     break;
                 }
                 sweep(&st, &turns).await;
-                // `Ok` is `drain` flipping the switch; `Err` is every sender gone, and a `watch`
-                // nobody can signal answers `changed()` at once — waiting again would spin.
-                if asked.changed().await.is_err() {
-                    break;
+                // `#2348`: the pass is on a clock. Sleeping *and* watching the switch in one
+                // `select!` is both halves of it — a loop or goal that becomes due while the
+                // process is up fires on the next `POLL`, and a shutdown still wakes the clock
+                // instead of serving out the rest of the wait.
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL) => {}
+                    // `Ok` is a send: `drain` flipping the switch, or the value it already had sent
+                    // again — the loop's own check at the top tells those apart. `Err` is every
+                    // sender gone, and a `watch` nobody can signal answers `changed()` at once, so
+                    // waiting again would spin.
+                    changed = asked.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -947,6 +957,56 @@ mod tests {
             stored.next_due_ms > now,
             "the tick was never recorded: {stored:?}"
         );
+    }
+
+    /// `#2348`: the pass is on a clock. The sweeper used to sweep once and then park on the stop
+    /// switch for the life of the process, so a `/loop` or `/goal` that became due afterwards —
+    /// one started from a browser tab, which is what the dashboard is for — never fired.
+    #[tokio::test]
+    async fn a_loop_that_becomes_due_after_the_first_pass_fires_on_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let st = dashboard(&root, std::time::Duration::ZERO);
+        let now = eclipse_core::session::now_ms() as i64;
+        // Present before `spawn`, so the startup pass has something to fire and the test can tell
+        // that pass has run at all.
+        loops::save(&root, &due("first-pass", now)).unwrap();
+
+        let sweeper = spawn(Arc::clone(&st));
+        assert_eq!(
+            wait_for_fired(&root, "first-pass").await,
+            1,
+            "the first pass did not fire a due tick"
+        );
+
+        // Saved after that pass read the disk: only a later pass can see it.
+        loops::save(&root, &due("later", eclipse_core::session::now_ms() as i64)).unwrap();
+        let fired_later = wait_for_fired(&root, "later").await;
+        sweeper.drain().await;
+        assert_eq!(
+            fired_later, 1,
+            "the sweeper never looked at the record again, so the tick stayed due for ever"
+        );
+    }
+
+    /// How many turns the record for `session` has run, `0` if there is no record.
+    fn fired_count(root: &std::path::Path, session: &str) -> u32 {
+        loops::load(root, session)
+            .expect("the record")
+            .map_or(0, |stored| stored.fired)
+    }
+
+    /// Wait up to two `POLL`s for the record to show a fired turn — `loop_tick_end` writes it, so
+    /// the count moves only once the pass that fired it has finished.
+    async fn wait_for_fired(root: &std::path::Path, session: &str) -> u32 {
+        let deadline = std::time::Instant::now() + POLL * 2;
+        loop {
+            let fired = fired_count(root, session);
+            if fired > 0 || std::time::Instant::now() >= deadline {
+                return fired;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     /// `#2275`: the clock wakes on the stop rather than serving out the rest of `POLL`, so a

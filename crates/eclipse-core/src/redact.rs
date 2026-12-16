@@ -248,6 +248,16 @@ fn escape_ending_at(b: &[u8], k: usize) -> Option<(usize, u8)> {
     Some((k - 3, hex(b[k - 2])? * 16 + hex(b[k - 1])?))
 }
 
+/// Whether the bytes at `k` are a JSON body's escaped fold: `\r` or `\n` standing for the CR/LF a
+/// client folded a header with (`#2336`).
+///
+/// The raw bytes are in [`between_forward`]'s `PLAIN` set, but a header copied out of a JSON
+/// string spells them with a backslash, and the walk stepped over the backslash and stopped on
+/// the `r`/`n` — so an escaped fold ended a token at its first byte and hid the credential.
+fn fold_escape(b: &[u8], k: usize) -> bool {
+    b.get(k) == Some(&b'\\') && matches!(b.get(k + 1), Some(b'n' | b'r'))
+}
+
 /// The gap between a scheme word and the token behind it, walked forwards (`#1941`).
 ///
 /// The mirror of [`between_back`]: whitespace, one quote or backslash, the `\r\n` a client folds
@@ -260,6 +270,8 @@ fn between_forward(b: &[u8], mut k: usize) -> usize {
             pct_byte(b, k).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
         if escaped {
             k += 3;
+        } else if fold_escape(b, k) {
+            k += 2;
         } else if k < b.len() && PLAIN.contains(&b[k]) {
             k += 1;
         } else {
@@ -281,6 +293,8 @@ fn between_back(b: &[u8], mut k: usize) -> usize {
             .is_some_and(|(_, byte)| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
         if escaped {
             k -= 3;
+        } else if k >= 2 && fold_escape(b, k - 2) {
+            k -= 2;
         } else if k > 0 && PLAIN.contains(&b[k - 1]) {
             k -= 1;
         } else {
@@ -800,20 +814,18 @@ fn private_key(b: &[u8], i: usize) -> Option<Hit> {
     let mut cursor = body;
     let mut lines = 0;
     while cursor < b.len() {
-        let line_end = b[cursor..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map_or(b.len(), |n| cursor + n);
+        // `#2337`: a key copied out of a JSON body spells its newlines `\n`, so there is no raw
+        // newline to split on — the whole remainder read as one "line" whose backslashes failed
+        // the base64 test, `lines` stayed zero, and a truncated key went out in the clear.
+        let (line_end, next) = line_break(b, cursor);
         let line = &b[cursor..line_end];
         let lead = line
             .iter()
             .take_while(|&&c| c == b' ' || c == b'\t')
             .count();
         let text = trim_end(&line[lead..]);
-        let base64 = !text.is_empty()
-            && text
-                .iter()
-                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='));
+        // A `\/` is the `/` base64 spells, and a JSON body escapes it (`#2337`).
+        let base64 = !text.is_empty() && base64_body(text);
         let pem_header = text.starts_with(b"Proc-Type:") || text.starts_with(b"DEK-Info:");
         if base64 && (text.len() >= 16 || lines > 0) {
             lines += 1;
@@ -821,9 +833,52 @@ fn private_key(b: &[u8], i: usize) -> Option<Hit> {
         } else if !(pem_header || text.is_empty() && lines == 0) {
             break;
         }
-        cursor = line_end + 1;
+        cursor = next;
     }
     (lines > 0).then(|| hit(i, end, "private-key"))
+}
+
+/// Where the line at `cursor` ends, and where the next one begins (`#2337`).
+///
+/// A raw newline is one byte; the `\n` and `\r\n` a JSON body writes in its place are two and
+/// four, and `\r\n` is one fold rather than two newlines.
+fn line_break(b: &[u8], cursor: usize) -> (usize, usize) {
+    let mut k = cursor;
+    while k < b.len() {
+        if b[k] == b'\n' {
+            return (k, k + 1);
+        }
+        if b[k] == b'\\' && matches!(b.get(k + 1), Some(b'n' | b'r')) {
+            let after = if b[k + 1] == b'r'
+                && b.get(k + 2) == Some(&b'\\')
+                && b.get(k + 3) == Some(&b'n')
+            {
+                k + 4
+            } else {
+                k + 2
+            };
+            return (k, after);
+        }
+        k += 1;
+    }
+    (b.len(), b.len())
+}
+
+/// Whether `text` is one line of base64, reading a JSON body's escaped `/` as the `/` it stands
+/// for (`#2337`).
+fn base64_body(text: &[u8]) -> bool {
+    let mut k = 0;
+    while k < text.len() {
+        if text[k] == b'\\' && text.get(k + 1) == Some(&b'/') {
+            k += 2;
+            continue;
+        }
+        if !(text[k].is_ascii_alphanumeric() || matches!(text[k], b'+' | b'/' | b'=')) {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 fn trim_end(mut text: &[u8]) -> &[u8] {
@@ -1006,6 +1061,17 @@ mod tests {
         );
     }
 
+    /// `#2337`: a key copied out of a JSON body spells its newlines `\n` and its slashes `\/`. With
+    /// no raw newline the fallback read the whole remainder as one line, the backslashes failed the
+    /// base64 test, `lines` stayed zero and the truncated key went out in the clear.
+    #[test]
+    fn an_escaped_and_truncated_private_key_is_still_redacted() {
+        fires(
+            "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\nKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\/x\\n[output truncated]",
+            "[redacted:private-key]\\n[output truncated]",
+        );
+    }
+
     #[test]
     fn public_keys_certificates_and_a_bare_header_are_left_alone() {
         passes("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----");
@@ -1028,6 +1094,24 @@ mod tests {
         fires(
             "Send Bearer abc123DEF456ghi789jkl.",
             "Send Bearer [redacted:bearer-token].",
+        );
+    }
+
+    /// `#2336`: a header folded with the two bytes a JSON body spells a CRLF with (`\r\n`) used to
+    /// end the walk on the `r`, so the token started at the `n` after it — one byte, under every
+    /// floor — and a lowercase key of eight characters went out in the clear.
+    #[test]
+    fn a_header_folded_with_json_escapes_still_carries_its_credential() {
+        // The fold belongs to the gap after the scheme.
+        fires(
+            "{\"Authorization\":\"Bearer\\r\\n abcdefgh\"}",
+            "{\"Authorization\":\"Bearer\\r\\n [redacted:bearer-token]\"}",
+        );
+        // The fold sits between the name and the scheme, where the walk goes backwards: losing it
+        // hid the header and dropped the token back onto the headerless sixteen-character floor.
+        fires(
+            "{\"Authorization\":\\r\\n \"Bearer abcdefgh\"}",
+            "{\"Authorization\":\\r\\n \"Bearer [redacted:bearer-token]\"}",
         );
     }
 

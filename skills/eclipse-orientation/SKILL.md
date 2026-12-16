@@ -11,7 +11,7 @@ metadata:
 
 ## Where things live
 
-The prefix (`~/.eclipse` unless `--prefix` said otherwise):
+The prefix (`~/.eclipse` unless `ECLIPSE_HOME` or `--config` / `ECLIPSE_CONFIG` said otherwise):
 
 - `config.toml` — settings only, no prose
 - `.env` — secrets: `ECLIPSE_WEB_AUTH_TOKEN`, `ECLIPSE_WEB_PASSWORD_HASH`. The config refers to

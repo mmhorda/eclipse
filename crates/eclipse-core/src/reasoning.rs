@@ -365,10 +365,22 @@ impl Policy {
             };
         }
         match self.kind {
-            Kind::Bool => match self.on_value() {
-                Some(value) => Wire::Set(value),
-                None => Wire::Omit(Omitted::NotOnThisWire),
-            },
+            // `#2335`: a bool switch has nothing to grade, but it still only says "on" to a word it
+            // knows: a misspelled `reasoning_effort` ("warp") used to resolve to `true` and be
+            // reported as "sends thinking on", where a `Kind::Level` policy omits the same word.
+            // Enabling thinking on a typo is the one failure the off switch cannot undo.
+            Kind::Bool => {
+                let known = is_level(&asked)
+                    || self
+                        .levels
+                        .iter()
+                        .any(|level| level.to_lowercase() == asked)
+                    || self.map.contains_key(&asked);
+                match self.on_value() {
+                    Some(value) if known => Wire::Set(value),
+                    _ => Wire::Omit(Omitted::NotOnThisWire),
+                }
+            }
             Kind::Level => {
                 if !self.has_levels() {
                     // An off switch and nothing else: an enabled ask has nowhere to go. Sending
@@ -1336,6 +1348,38 @@ mod tests {
             p.describe(Some("high")),
             "sends thinking on",
             "the report says on, not `high`"
+        );
+    }
+
+    /// A word nobody recognises is not "on". A misspelled `reasoning_effort` on a bool switch used
+    /// to enable thinking and report "sends thinking on", where a graded policy omits the same ask
+    /// with the word named — turning thinking on by typo is the one failure a person cannot see.
+    #[test]
+    fn a_bool_backend_omits_a_word_that_is_not_a_level() {
+        let p = Policy {
+            field: "chat_template_kwargs.enable_thinking".into(),
+            kind: Kind::Bool,
+            off: Some(OffSwitch::Flag(false)),
+            ollama_off: None,
+            levels: Vec::new(),
+            map: BTreeMap::new(),
+            default: None,
+        };
+        assert_eq!(p.resolve(Some("warp")), Wire::Omit(Omitted::NotOnThisWire));
+        assert_eq!(
+            p.describe(Some("warp")),
+            "not sent: warp is not a level this backend takes"
+        );
+        // A level it does know still reaches the switch, and a declared mapping is a word it knows.
+        assert_eq!(
+            p.resolve(Some("high")),
+            Wire::Set(serde_json::Value::Bool(true))
+        );
+        let mut mapped = p;
+        mapped.map.insert("turbo".into(), "high".into());
+        assert_eq!(
+            mapped.resolve(Some("turbo")),
+            Wire::Set(serde_json::Value::Bool(true))
         );
     }
 

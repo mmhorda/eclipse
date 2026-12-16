@@ -84,6 +84,45 @@ async fn upload_picture(
         .map_err(ToolError::Failed)
 }
 
+/// The template `comfy::render_image` will load for this request (`#2358`), resolved here so the
+/// tool can validate it *before* it uploads a source picture. The rule is `render_image`'s: an
+/// explicit `model` wins, an edit adds the `-edit` suffix to it, and the configured model is the
+/// fallback — with the same suffix when the call is an edit.
+fn image_template_stem(renderer: &Renderer, model: Option<&str>, editing: bool) -> String {
+    let configured = renderer.image.model.trim();
+    let configured = if configured.is_empty() {
+        crate::config::DEFAULT_IMAGE_MODEL
+    } else {
+        configured
+    };
+    let edit = crate::comfy::EDIT_SUFFIX;
+    match model.map(str::trim) {
+        Some(name) if !name.is_empty() && editing && !name.ends_with(edit) => {
+            format!("{name}{edit}")
+        }
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ if editing && !configured.ends_with(edit) => format!("{configured}{edit}"),
+        _ => configured.to_string(),
+    }
+}
+
+/// The template `comfy::render_video` will load for this request (`#2358`), resolved here for the
+/// same reason as [`image_template_stem`]. `mode` is `VideoRequest::mode` (`plain`, `i2v`,
+/// `firstlast`, `ref2v`), which the tool knows from which frame arguments were given.
+fn video_template_stem(renderer: &Renderer, model: Option<&str>, mode: &str) -> String {
+    let configured = renderer.video.model.trim();
+    let configured = if configured.is_empty() {
+        crate::config::DEFAULT_VIDEO_MODEL
+    } else {
+        configured
+    };
+    match model.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ if mode == "plain" => configured.to_string(),
+        _ => format!("{configured}-{mode}"),
+    }
+}
+
 /// The `generate_image` tool: one picture per call, written inside the workspace.
 pub struct GenerateImageTool {
     renderer: Arc<Renderer>,
@@ -298,6 +337,17 @@ impl Tool for GenerateImageTool {
         }
         let mut request =
             crate::comfy::ImageRequest::new(prompt, &aspect, seed).with_model(model.as_deref());
+        // `#2358`: the template is read before the source picture is uploaded. `render_image` used
+        // to be the first thing to read it, so a `model` whose file is missing or does not parse
+        // was refused after the picture had been posted to `/upload/image` — and `comfy.rs` has no
+        // input-deletion endpoint to clear it with. `render_image` loads it again; this is the same
+        // file, checked while nothing has been spent.
+        crate::comfy::Template::load(
+            &self.renderer.template_dir,
+            "image",
+            &image_template_stem(&self.renderer, model.as_deref(), wants_image),
+        )
+        .map_err(ToolError::Failed)?;
         if let Some((path, bytes)) =
             read_picture(&self.renderer, &self.roots, &args, "image").await?
         {
@@ -734,6 +784,24 @@ impl Tool for GenerateVideoTool {
                 path.display()
             )));
         }
+        // `#2358`: the template is read before any frame is uploaded, for the reason `generate_image`
+        // gives — a missing or unparsable `model` used to be refused inside `render_video`, after the
+        // frames had been posted to `/upload/image` and orphaned there.
+        let mode = if ref_picture.is_some() {
+            "ref2v"
+        } else if last.is_some() {
+            "firstlast"
+        } else if first.is_some() {
+            "i2v"
+        } else {
+            "plain"
+        };
+        crate::comfy::Template::load(
+            &self.renderer.template_dir,
+            "video",
+            &video_template_stem(&self.renderer, model.as_deref(), mode),
+        )
+        .map_err(ToolError::Failed)?;
         let first_frame = self.upload(first, "image").await?;
         let last_frame = self.upload(last, "last_image").await?;
         let reference = self.upload(ref_picture, "ref_image").await?;
@@ -1613,6 +1681,69 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("canvas"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#2358`: the template is read before a source picture is uploaded, in both lanes, so a
+    /// `model` whose file is missing is refused while nothing has been posted. The route is a dead
+    /// port: had the upload run first, the answer would be that connection failure instead.
+    #[tokio::test]
+    async fn a_missing_template_is_refused_before_the_picture_is_uploaded() {
+        let mut cfg = config_with("comfy");
+        cfg.generation.video.enabled = true;
+        let dir = scratch("template-before-upload");
+        let source = dir.join("mug.png");
+        std::fs::write(&source, png_of(800, 600)).unwrap();
+        let renderer = std::sync::Arc::new(
+            Renderer::new(
+                crate::comfy::GenerationRoute {
+                    route_name: "comfy".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    api_key: None,
+                    timeout: std::time::Duration::from_secs(2),
+                },
+                cfg.generation.image.clone(),
+                cfg.generation.video.clone(),
+                cfg.generation.music.clone(),
+                dir.join("no-templates"),
+                None,
+                1 << 20,
+            )
+            .expect("the probe renderer builds"),
+        );
+        let args = json!({
+            "prompt": "make it blue",
+            "image": source.display().to_string(),
+            "model": "no-such-template"
+        });
+
+        let image = GenerateImageTool::new(
+            std::sync::Arc::clone(&renderer),
+            dir.clone(),
+            ReadRoots::new(&dir, Vec::new()),
+        );
+        let err = image.call(args).await.unwrap_err().to_string();
+        assert!(err.contains("no template"), "{err}");
+        assert!(
+            !err.contains("connect"),
+            "the picture was uploaded before the template was read: {err}"
+        );
+
+        let video = GenerateVideoTool::new(renderer, dir.clone(), ReadRoots::new(&dir, Vec::new()));
+        let err = video
+            .call(json!({
+                "prompt": "a gull",
+                "image": source.display().to_string(),
+                "model": "no-such-template"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no template"), "{err}");
+        assert!(
+            !err.contains("connect"),
+            "a frame was uploaded before the template was read: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

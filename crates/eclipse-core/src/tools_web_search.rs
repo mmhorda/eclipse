@@ -440,22 +440,34 @@ fn shown(url: &str) -> String {
 /// trusted, because `reqwest` writes the URL's own spelling and this module cannot assume it is
 /// byte-for-byte the string it passed in. The same rule as `tools_browser` (`#2049`).
 fn quiet(text: &str) -> String {
-    /// Where a URL ends in prose: whitespace, the punctuation a sentence wraps it in.
+    /// Where a URL ends in prose: whitespace, and the quotes or brackets a sentence wraps it in.
+    ///
+    /// `#2323`: `)` `(` `,` and `;` are *not* terminators — `Url` leaves them literal in a
+    /// password or a query and `reqwest` prints the address that way, so cutting there handed back
+    /// half an address, which no longer parsed and so went out unredacted, with the rest of the
+    /// credential appended verbatim.
     fn ends(c: char) -> bool {
-        c.is_whitespace() || matches!(c, ')' | '(' | '"' | '\'' | '<' | '>' | ',' | ';')
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {
         // The scheme is the run of URL characters before `://`; everything from there to the first
-        // character that cannot be part of a URL is one address.
-        let start = rest[..at].rfind(ends).map_or(0, |i| i + 1);
+        // character that cannot be part of a URL is one address. `#2323`: the step over the
+        // terminator is a whole character — a multi-byte space before the scheme used to be stepped
+        // over by one byte, and the slice that followed began inside it.
+        let start = match rest[..at].char_indices().rev().find(|(_, c)| ends(*c)) {
+            Some((i, c)) => i + c.len_utf8(),
+            None => 0,
+        };
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
         let end = tail.find(ends).unwrap_or(tail.len());
-        let (url, after) = tail.split_at(end);
+        // The sentence's own punctuation — `reqwest`'s `for url (…)`, a trailing comma — belongs to
+        // the prose, so it is trimmed off the address and handed back to the remainder (`#2323`).
+        let url = tail[..end].trim_end_matches(['(', ')', ',', ';', '.']);
         out.push_str(&shown(url));
-        rest = after;
+        rest = &tail[url.len()..];
     }
     out.push_str(rest);
     out
@@ -757,6 +769,36 @@ mod tests {
         register(&mut fresh, &cfg, &mut problems);
         assert!(!fresh.names().iter().any(|name| name == "web_search"));
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    /// `#2323`: `,` `;` `(` and `)` are legal in a URL's userinfo and query, so an address wrapped
+    /// in them was cut inside itself — the half that came back no longer parsed, so it went out
+    /// unredacted with the rest of the credential beside it. A multi-byte space before `://` was
+    /// stepped over by one byte, which panics. The same rule as `tools_browser`.
+    #[test]
+    fn a_url_wrapped_in_punctuation_is_redacted_whole_and_widespace_does_not_panic() {
+        let text =
+            "error sending request for url (http://user:p,a;ss(wd)@search.internal:8080/x?t=1)";
+        let out = quiet(text);
+        assert!(
+            !out.contains("p,a;ss(wd)"),
+            "the credential was printed: {out}"
+        );
+        assert!(
+            out.contains("http://<redacted>@search.internal:8080/x?t=1"),
+            "the whole address is redacted, not its first half: {out}"
+        );
+        assert!(
+            out.ends_with(')'),
+            "the sentence's own bracket stays in the prose: {out:?}"
+        );
+        // U+00A0 is whitespace in two bytes: stepping over it by one used to split the character.
+        let wide = "failed\u{a0}http://user:pw@host/x";
+        assert!(
+            quiet(wide).contains("http://<redacted>@host/x"),
+            "the address after a wide space is still redacted: {:?}",
+            quiet(wide)
+        );
     }
 
     /// The probe is what setup and doctor use; it must speak the same request the tool does.

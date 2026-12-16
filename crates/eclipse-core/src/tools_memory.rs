@@ -159,11 +159,24 @@ pub struct MemoryTool {
     /// The bank `[memory] backend = "hindsight"` names, when there is one (`#802`). `None` is the
     /// `file` backend: `MEMORY.md`, one budget, no network — every install before this had it.
     bank: Option<crate::memory_bank::Bank>,
+    /// How many bytes of an answer this tool will hand back (`#2322`), from `tools.max_output_bytes`
+    /// — the ceiling the other answering tools already hold themselves to (`#2014`).
+    max_bytes: usize,
 }
 
 impl MemoryTool {
     pub fn new(memory: Memory) -> Self {
-        Self { memory, bank: None }
+        Self {
+            memory,
+            bank: None,
+            max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+        }
+    }
+
+    /// The answer's own byte cap, handed in by whoever knows the configured one (`#2322`).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// The same tool, writing to and searching a bank. `MEMORY.md` stays where it is and stays
@@ -285,14 +298,25 @@ impl MemoryTool {
         if facts.is_empty() {
             return Ok(format!("nothing in {} answers {query:?}", bank.describe()));
         }
-        let mut out = format!(
+        // The bank already cut the answer to `budget_tokens`; the printed line is cut here so what
+        // the model reads is the same size on every backend, and the note says how much it lost.
+        // `#2322`: the header and the note are weighed out of that budget *before* the first fact,
+        // and the row is measured in bytes — counted in characters, a header and a row of multi-byte
+        // text rode past the cap. `reflect` closes its parenthesis; this note did not.
+        let cap = bank.budget_tokens.saturating_mul(4).min(self.max_bytes);
+        let header = format!(
             "{} fact(s) from {} for {query:?}:\n",
             facts.len(),
             bank.describe()
         );
-        // The bank already cut the answer to `budget_tokens`; the printed line is cut here so what
-        // the model reads is the same size on every backend, and the note says how much it lost.
-        let cap = bank.budget_tokens.saturating_mul(4);
+        let notice_room = format!(
+            "({} more fact(s) did not fit memory.bank_budget_tokens = {})\n",
+            facts.len(),
+            bank.budget_tokens
+        )
+        .len();
+        let room = cap.saturating_sub(header.len() + notice_room);
+        let mut out = header;
         let mut used = 0;
         let mut shown = 0;
         for (i, fact) in facts.iter().enumerate() {
@@ -308,16 +332,16 @@ impl MemoryTool {
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default();
             let line = format!("{}. {score}{}{kind}{when}\n", i + 1, fact.text);
-            if shown > 0 && used + line.chars().count() > cap {
+            if shown > 0 && used + line.len() > room {
                 break;
             }
-            used += line.chars().count();
+            used += line.len();
             shown += 1;
             out.push_str(&line);
         }
         if shown < facts.len() {
             out.push_str(&format!(
-                "({} more fact(s) did not fit memory.bank_budget_tokens = {}\n",
+                "({} more fact(s) did not fit memory.bank_budget_tokens = {})\n",
                 facts.len() - shown,
                 bank.budget_tokens
             ));
@@ -692,6 +716,39 @@ mod tests {
         assert!(out.contains("[0.91]"), "the score is shown: {out}");
         assert!(out.contains("2026-12-01"), "{out}");
         assert!(out.contains("0.85 of the window"), "{out}");
+    }
+
+    /// `#2322`: `recall` weighs its header and its truncation notice out of the budget before the
+    /// first fact and measures the row in bytes, so a page of multi-byte facts lands inside the cap
+    /// instead of riding past it — and the notice closes its parenthesis.
+    #[tokio::test]
+    async fn a_recall_lands_inside_its_cap_with_the_notice_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let facts: Vec<String> = (0..12)
+            .map(|i| {
+                format!(
+                    r#"{{"id":"{i}","text":"note {i}: the compaction budget is 0.85 of the window — the handoff cap is 6000 characters","type":"world","scores":{{"final":0.50}}}}"#
+                )
+            })
+            .collect();
+        let (url, server) = serve_once(&format!(r#"{{"results":[{}]}}"#, facts.join(","))).await;
+        let t = banked(tmp.path(), &url);
+        let out = t
+            .call(json!({"action": "recall", "query": "compaction budget"}))
+            .await
+            .unwrap();
+        let _ = server.await.unwrap();
+        // `banked` sets `budget_tokens = 100`, and the cap is four bytes a token.
+        assert!(
+            out.len() <= 400,
+            "{} bytes for a 400-byte cap: {out}",
+            out.len()
+        );
+        assert!(out.contains("did not fit"), "the cut is named: {out}");
+        assert!(
+            out.trim_end().ends_with("= 100)"),
+            "the notice closes its parenthesis: {out:?}"
+        );
     }
 
     /// `add` on a bank retains through the bank rather than appending to `MEMORY.md`, and says so.

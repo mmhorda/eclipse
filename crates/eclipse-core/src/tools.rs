@@ -2057,7 +2057,10 @@ impl Tool for ReadFile {
 const PAGE_TRAILER: usize = 96;
 
 /// The notice a truncated answer ends with — counted inside the ceiling, not after it (`#2009`).
-const TRUNCATION_MARKER: &str = "\n[output truncated]";
+///
+/// `#2318`: `pub(crate)`, so a tool that fills its answer row by row can reserve the notice's
+/// bytes before the first row instead of building every row for `cap_lines` to cut afterwards.
+pub(crate) const TRUNCATION_MARKER: &str = "\n[output truncated]";
 
 /// The cap a tool that builds its whole answer holds itself to when nobody handed it the configured
 /// one — `tools.max_output_bytes`'s own default, so a tool built outside the runtime (a test, a

@@ -936,11 +936,14 @@ fn base_registry(
         // `#802`: with a bank the same tool gains `recall` and `reflect` and writes there instead
         // of to the file. `MEMORY.md` is still built into the prompt — it is the identity layer,
         // and this backend changes where the *archive* lives, not what a session is told it knows.
-        let tool = match cfg.memory.backend {
+        // `#2322`: `recall` weighed neither the configured cap nor its own header and notice, so a
+        // page of multi-byte facts could ride past it.
+        let tool = (match cfg.memory.backend {
             crate::config::MemoryBackend::Hindsight => crate::tools_memory::MemoryTool::new(memory)
                 .with_bank(crate::memory_bank::Bank::new(&cfg.memory)),
             crate::config::MemoryBackend::File => crate::tools_memory::MemoryTool::new(memory),
-        };
+        })
+        .with_max_bytes(cfg.tools.max_output_bytes);
         registry.register(Arc::new(tool), cfg.tools.memory);
     }
 
@@ -1019,7 +1022,10 @@ fn base_registry(
     registry.register(
         Arc::new(
             crate::tools_skills::SkillSearchTool::new(roots.clone())
-                .with_only(parts.skills.clone()),
+                .with_only(parts.skills.clone())
+                // `#2320`: same cap as `skill_view`'s, so a page of matches is cut here on a line
+                // boundary with the cut named rather than by the registry mid-line.
+                .with_max_bytes(cfg.tools.max_output_bytes),
         ),
         crate::config::Policy::Allow,
     );
@@ -1747,52 +1753,67 @@ impl Agent {
         self.chain_source
     }
 
+    /// One row of [`route_infos`](Self::route_infos): the model this agent would send on the head
+    /// entry, the route's own on the hops behind it (`#942`).
+    fn route_info(
+        &self,
+        name: &str,
+        label: &str,
+        cfg: &crate::config::ProviderConfig,
+        first: bool,
+    ) -> crate::router::RouteInfo {
+        crate::router::RouteInfo {
+            name: name.to_string(),
+            label: label.to_string(),
+            model: match (self.model(), first) {
+                (Some(m), true) => m,
+                _ => cfg.model.clone(),
+            },
+            endpoint: cfg.base_url.clone(),
+        }
+    }
+
     /// The routes a run will try, in order, with the model each serves. A single entry named
     /// `default` when no chain is configured; empty for an agent built around a bare provider.
     pub fn route_infos(&self) -> Vec<crate::router::RouteInfo> {
-        let selected_model = self.model();
-        let info = |name: &str, label: &str, cfg: &crate::config::ProviderConfig, first: bool| {
-            crate::router::RouteInfo {
-                name: name.to_string(),
-                label: label.to_string(),
-                model: match (&selected_model, first) {
-                    (Some(m), true) => m.clone(),
-                    _ => cfg.model.clone(),
-                },
-                endpoint: cfg.base_url.clone(),
-            }
-        };
-        let mut out: Vec<crate::router::RouteInfo> = Vec::new();
-        let chosen = self.chosen();
         // `#942`: a pinned off-chain route leads, because every reader of this list takes `.first()`
         // to answer "which endpoint will serve the next run". It was invisible here, so the window
         // probe, the dashboard's model endpoint and the compaction budget all sized route 0 instead.
-        if let Chosen::OffChain(route) = &chosen {
-            out.push(info(&route.name, &route.label, &route.config, true));
+        //
+        // `#2316`: and it is the *only* entry. `provider_for_run` builds a one-entry router for a
+        // pin, so the chain behind it is a list of hops this run will never try — appending it
+        // contradicted this function's own "the routes a run will try, in order".
+        if let Chosen::OffChain(route) = self.chosen() {
+            return vec![self.route_info(&route.name, &route.label, &route.config, true)];
         }
+        self.chain_infos(true)
+    }
+
+    /// The configured chain as a run walks it: the chosen hop first, then the rest in configured
+    /// order, so the list cannot disagree with what the next run does. `lead` says whether that
+    /// first entry heads the list — false when a pinned off-chain route is already ahead of it, and
+    /// then no chain hop wears this agent's model override (`#942`).
+    fn chain_infos(&self, lead: bool) -> Vec<crate::router::RouteInfo> {
+        let chosen = self.chosen();
         if self.routes.is_empty() {
-            if out.is_empty() {
-                out.extend(
-                    self.provider_cfg
-                        .iter()
-                        .map(|c| info(crate::config::DEFAULT_ROUTE, c.label(), c, true)),
-                );
-            }
-            return out;
+            return self
+                .provider_cfg
+                .iter()
+                .map(|c| self.route_info(crate::config::DEFAULT_ROUTE, c.label(), c, lead))
+                .collect();
         }
-        // Chosen route first, then the rest in configured order: the same order a run tries
-        // them in, so the list cannot disagree with what the next run does.
         let selected = match chosen {
             Chosen::Chain(index) => index,
+            // A pin outside the chain is not a hop in it; a chain index is only needed here.
             Chosen::OffChain(_) => 0,
         };
-        let lead_taken = !out.is_empty();
-        out.extend((0..self.routes.len()).map(|k| {
-            let i = (selected + k) % self.routes.len();
-            let r = &self.routes[i];
-            info(&r.name, &r.label, &r.config, !lead_taken && i == selected)
-        }));
-        out
+        (0..self.routes.len())
+            .map(|k| {
+                let i = (selected + k) % self.routes.len();
+                let r = &self.routes[i];
+                self.route_info(&r.name, &r.label, &r.config, lead && i == selected)
+            })
+            .collect()
     }
 
     /// The endpoints this chain can reach, each with the lanes that answer on it (`#718`).
@@ -1807,8 +1828,21 @@ impl Agent {
 
     /// Every route the picker may offer: the chain first, then the declared routes outside it
     /// (`#920`). A row built from this still pins the run to the one chosen.
+    ///
+    /// `#2316`: the list is built here, not read off [`route_infos`](Self::route_infos). That one is
+    /// what a run will *try*, which with an off-chain pin is the pin alone; borrowing it would have
+    /// dropped the chain from the picker — and `/route` validates a name against this list, so a
+    /// pinned session would have had no way back to a chain hop. The chain follows the pin instead,
+    /// wearing no model of its own (`#942`).
     pub fn route_infos_all(&self) -> Vec<crate::router::RouteInfo> {
-        let mut infos = self.route_infos();
+        let (mut infos, chain_leads) = match self.chosen() {
+            Chosen::OffChain(route) => (
+                vec![self.route_info(&route.name, &route.label, &route.config, true)],
+                false,
+            ),
+            Chosen::Chain(_) => (Vec::new(), true),
+        };
+        infos.extend(self.chain_infos(chain_leads));
         for r in &self.off_chain {
             if infos.iter().any(|i| i.name == r.name) {
                 continue;
@@ -1819,16 +1853,6 @@ impl Agent {
                 model: r.config.model.clone(),
                 endpoint: r.config.base_url.clone(),
             });
-        }
-        // A pinned off-chain route is the one in force: lead with it, so the picker's "current"
-        // mark and the `/route` readout name the endpoint a run will actually use.
-        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
-            if !self.routes.iter().any(|r| r.name == name) {
-                if let Some(pos) = infos.iter().position(|i| i.name == name) {
-                    let only = infos.remove(pos);
-                    infos.insert(0, only);
-                }
-            }
         }
         infos
     }
@@ -2249,6 +2273,42 @@ impl Agent {
         Ok(())
     }
 
+    /// Carry the picks made on `old` onto this freshly built agent, where this one still offers
+    /// them (`#2312`).
+    ///
+    /// The route and model a person chose live on one agent and nowhere else, so a caller that
+    /// rebuilds the agent from the file — the dashboard's `reload_runtime` after a settings or
+    /// `/api/routes*` write — dropped them without a word, and the next run silently went back to
+    /// `[provider] model`. Called on the new agent with the one being replaced, the pick crosses
+    /// the swap. It is a fact about one endpoint, so a route the new tree no longer declares is not
+    /// carried, and the sentence says so instead of leaving a name behind that answers nothing.
+    ///
+    /// `#2060` still holds: re-applying the route clears the model first, then the model is put
+    /// back against the route it was actually chosen on.
+    pub fn adopt_picks_from(&self, old: &Agent) -> Option<String> {
+        let route = old.route_override.lock().ok().and_then(|r| r.clone());
+        let model = old.model_override.lock().ok().and_then(|m| m.clone());
+        if route.is_none() && model.is_none() {
+            return None;
+        }
+        if let Some(name) = &route {
+            if let Err(e) = self.set_route(Some(name)) {
+                return Some(format!(
+                    "the route `{name}` was dropped with the reload: {e}"
+                ));
+            }
+        }
+        match model {
+            Some(name) => match self.set_model(Some(name.clone())) {
+                Ok(()) => None,
+                Err(e) => Some(format!(
+                    "the model `{name}` was dropped with the reload: {e}"
+                )),
+            },
+            None => None,
+        }
+    }
+
     /// What the configured server says it serves. Empty when it answers with nothing usable;
     /// an error when it cannot be reached, because "no models" and "wrong address" are
     /// different problems and deserve different words.
@@ -2377,8 +2437,13 @@ impl Agent {
                     router: run_provider.router.clone(),
                 })
             }
+            // `#2334`: the replay is checked against the live request, settings included — so the
+            // provider the run would have asked says what it would have asked with.
             crate::cassette::CassetteTarget::Replay(cassette) => Ok(RunProvider {
-                provider: Arc::new(crate::cassette::ReplayProvider::new(cassette.clone())),
+                provider: Arc::new(crate::cassette::ReplayProvider::new(
+                    cassette.clone(),
+                    run_provider.provider.request_settings(),
+                )),
                 router: None,
             }),
         }
@@ -4234,13 +4299,26 @@ Rules, and an answer that breaks them is thrown away whole:
             Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
             Err(_) => crate::hooks::Ending::Failed(failure.as_deref().unwrap_or("unknown")),
         };
-        self.hooks
-            .run_settled(crate::hooks::Settled {
-                session: &session_id,
-                turns,
-                ending,
-            })
-            .await;
+        // `#2313`: a hook is outside code and a stop has to reach the run through it, the rule
+        // `#2247` set at `on_run_start` and `on_completion_call` — and this is the third site. It
+        // was awaited inline with the in-process session mutex and the cross-process lock file
+        // still held, so a `on_run_settled` that blocked held the session against Stop and against
+        // every turn queued behind it. A run that already ended cancelled has nothing left to
+        // stop, so its hook still hears the ending.
+        let settled = self.hooks.run_settled(crate::hooks::Settled {
+            session: &session_id,
+            turns,
+            ending,
+        });
+        if matches!(&result, Err(Error::Cancelled)) {
+            settled.await;
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = settled => {}
+            }
+        }
         // `#802`: a settled run hands its own prompt and answer to the bank, once, when
         // `[memory] bank_retain = "settled"` asks for it. Bounded by the bank's own timeout
         // and *recorded*, never returned: a memory server that is down is a row in `doctor` and a
@@ -5637,8 +5715,13 @@ impl Agent {
                         // write_epoch)` fresh on every lap of a cycle that held one, which is how
                         // an idempotent write dodged both `cycle_stop` and `poll_stop` for as long
                         // as the model cared to repeat itself.
-                        let unchanged = write_args.get(&path) == Some(&call.function.arguments);
-                        write_args.insert(path.clone(), call.function.arguments.clone());
+                        // `#2315`: compared on the call's normalised identity, not the raw text —
+                        // a model that only re-orders its keys writes the same bytes, and read as
+                        // a fresh epoch it dodged `cycle_stop` and `poll_stop` exactly as an
+                        // unchanged repeat did (`#2250`).
+                        let normalized = call_identity(name, &call.function.arguments).1;
+                        let unchanged = write_args.get(&path) == Some(&normalized);
+                        write_args.insert(path.clone(), normalized);
                         scope.writes.push(path);
                         wrote_here = !unchanged;
                     }
@@ -5989,6 +6072,11 @@ fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
 /// `diagnostics` was never asked about it. The rows are still in the transcript — the last
 /// `tool_calls` message and the results under it are the interrupted turn — so the ledger is read
 /// back from them rather than believed empty.
+///
+/// `#2314`: one *turn* can span several tool-call rounds — a run that writes in iteration 0 and
+/// defers on an approval in iteration 1 has already committed iteration 0's results. Reading only
+/// the last round came back empty and the earlier writes went unverified, so the walk continues
+/// across every round of the same unanswered turn, stopping where the turn before it answered.
 fn interrupted_writes(history: &[Message]) -> Vec<std::path::PathBuf> {
     let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
         return Vec::new();
@@ -6004,31 +6092,50 @@ fn interrupted_writes(history: &[Message]) -> Vec<std::path::PathBuf> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for result in &history[last_call + 1..] {
-        let Some(call_id) = result.tool_call_id.as_deref() else {
-            continue;
-        };
-        let Some(call) = history[last_call]
-            .tool_calls
-            .iter()
-            .find(|c| c.id == call_id)
-        else {
-            continue;
-        };
-        // An error, an unusable call, and the `interrupted before the tool finished` stand-in all
-        // name no file that changed — `written_path` only answers for the two write tools' own
-        // sentences, and it answers with the path the tool resolved. The first line, because the
-        // row may carry a language server's note after it (`#1621`) and that is not part of the
-        // path.
-        let said = result
-            .content
-            .as_deref()
-            .and_then(|text| text.lines().next());
-        if let Some(path) = said.and_then(|line| written_path(&call.function.name, line)) {
-            if !out.contains(&path) {
-                out.push(path);
+    let mut calls_at = last_call;
+    // Exclusive end of the round being read: the calls message that follows its results, or the
+    // end of the transcript for the round that deferred (`#2314`).
+    let mut end = history.len();
+    loop {
+        let calls = &history[calls_at].tool_calls;
+        for result in &history[calls_at + 1..end] {
+            let Some(call_id) = result.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some(call) = calls.iter().find(|c| c.id == call_id) else {
+                continue;
+            };
+            // An error, an unusable call, and the `interrupted before the tool finished` stand-in all
+            // name no file that changed — `written_path` only answers for the two write tools' own
+            // sentences, and it answers with the path the tool resolved. The first line, because the
+            // row may carry a language server's note after it (`#1621`) and that is not part of the
+            // path.
+            let said = result
+                .content
+                .as_deref()
+                .and_then(|text| text.lines().next());
+            if let Some(path) = said.and_then(|line| written_path(&call.function.name, line)) {
+                if !out.contains(&path) {
+                    out.push(path);
+                }
             }
         }
+        // The round before this one belongs to the same turn only when nothing but tool results
+        // sits between the two: an answer, a prompt or a note is where the previous turn ended.
+        let Some(prev) = history[..calls_at]
+            .iter()
+            .rposition(|m| !m.tool_calls.is_empty())
+        else {
+            break;
+        };
+        if !history[prev + 1..calls_at]
+            .iter()
+            .all(|m| m.role == crate::message::Role::Tool)
+        {
+            break;
+        }
+        end = calls_at;
+        calls_at = prev;
     }
     out
 }
@@ -7746,6 +7853,55 @@ mod tests {
         );
     }
 
+    /// `#2313`: the rule `#2247` set at `on_run_start` and `on_completion_call` reaches the third hook
+    /// site. `run_settled` was awaited inline with the in-process session mutex and the cross-process
+    /// lock file still held, so a settling hook that slept held the session — and every turn queued
+    /// behind it — until the hook returned, however early the person pressed Stop.
+    #[tokio::test]
+    async fn a_stop_reaches_the_run_while_on_run_settled_is_running() {
+        struct SlowSettled(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait]
+        impl crate::hooks::LoopHook for SlowSettled {
+            async fn on_run_settled(&self, _ev: crate::hooks::Settled<'_>) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_cfg(p, dir.path(), 4, ToolsConfig::default()).with_hooks(
+            crate::hooks::LoopHooks::new(vec![Arc::new(SlowSettled(Arc::clone(&entered)))]),
+        );
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = a
+            .run_cancellable(None, "hello", &DenyAll, &|_| {}, &cancel)
+            .await;
+        assert!(
+            outcome.is_ok(),
+            "the answer had already landed before the stop: {:?}",
+            outcome.err()
+        );
+        assert!(
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            "the hook was entered, so the stop is what ended the wait"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the stop waited out the settling hook: {:?}",
+            started.elapsed()
+        );
+    }
+
     // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------
 
     const FAKE_KEY: &str = "sk-ant-api03-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
@@ -8464,6 +8620,66 @@ mod tests {
             })
             .count();
         assert_eq!(warnings, 1, "one sentence per cycle, not one per lap");
+    }
+
+    /// `#2315`: the same write spelled with its JSON keys in the other order is the same write.
+    /// `write_args` compared the raw argument text, so every other lap read as a new epoch and
+    /// `(lap, write_epoch)` was fresh — `cycle_warned` never held the lap, and neither `cycle_stop`
+    /// nor `poll_stop` could fire for a loop that only re-ordered its keys.
+    #[tokio::test]
+    async fn a_reordered_write_inside_a_cycle_still_reaches_the_cycle_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "A").unwrap();
+        let step = |n: usize| {
+            let mut reply = Message::assistant("same again");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: if n.is_multiple_of(2) {
+                        "write_file"
+                    } else {
+                        "read_file"
+                    }
+                    .into(),
+                    // The same bytes to the same path, and the lap alternating the key order the
+                    // way a model that re-serialises its arguments does.
+                    arguments: if n.is_multiple_of(2) {
+                        if (n / 2).is_multiple_of(2) {
+                            r#"{"path":"out.txt","content":"x"}"#.into()
+                        } else {
+                            r#"{"content":"x","path":"out.txt"}"#.into()
+                        }
+                    } else {
+                        r#"{"path":"a.txt"}"#.into()
+                    },
+                },
+            }];
+            reply
+        };
+        let p = Scripted::new((0..20).map(step).collect());
+        let a = agent_cfg(
+            p,
+            dir.path(),
+            40,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_max_identical_calls(3);
+        let err = a
+            .run(None, "write it again", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        match err {
+            Error::Stopped(reason) => {
+                assert!(reason.contains("laps of the same 2 tool calls"), "{reason}");
+            }
+            other => panic!("expected the cycle guard, got {other:?}"),
+        }
     }
 
     /// `#1745`: the other half of the same failure — a poll whose result *moves*. The cycle guard
@@ -13554,6 +13770,106 @@ memory = {memory:?}
         );
     }
 
+    /// `#2316`: a pinned off-chain route is the whole list, because `provider_for_run` builds a
+    /// one-entry router for it. `route_infos` pushed the pin and then appended the fallback chain
+    /// behind it, so the list every reader takes `.first()` from claimed hops the next run would
+    /// never try — against its own "the routes a run will try, in order".
+    #[test]
+    fn a_pinned_off_chain_route_is_the_only_route_a_run_will_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let chain = |name: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                model: format!("{name}-model"),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let a = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(
+                vec![chain("main"), chain("second")],
+                crate::config::ChainSource::Fallback,
+            )
+            .with_off_chain(vec![crate::config::NamedRoute {
+                name: "ovms".into(),
+                label: "ovms".into(),
+                max_parallel: None,
+                group: None,
+                config: crate::config::ProviderConfig {
+                    model: "ovms-model".into(),
+                    ..Default::default()
+                },
+            }]);
+        a.set_route(Some("ovms")).expect("the route exists");
+        let names: Vec<String> = a.route_infos().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["ovms".to_string()], "the pin is the list");
+        // The picker is the other question: a person must still be able to switch back to a hop,
+        // so the chain is listed there behind the pin rather than borrowed from the run's list.
+        let all: Vec<String> = a.route_infos_all().into_iter().map(|r| r.name).collect();
+        assert_eq!(
+            all,
+            vec!["ovms".to_string(), "main".to_string(), "second".to_string()],
+            "the picker still offers the chain"
+        );
+    }
+
+    /// `#2312`: the route and model picked on one agent cross a rebuild. `reload_runtime` builds a
+    /// fresh agent from the file, and the pick lived only on the old one — so a settings or
+    /// `/api/routes*` write quietly sent the next run back to `[provider] model`.
+    #[test]
+    fn a_pick_crosses_a_rebuild_and_is_said_when_its_route_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        // A base URL, because a model is proved by building its provider (`set_model`).
+        let live = "http://127.0.0.1:1/v1";
+        let route = |name: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                base_url: live.into(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let file = vec![route("main"), route("second")];
+
+        let old = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(file.clone(), crate::config::ChainSource::Fallback);
+        old.set_route(Some("second")).expect("the route exists");
+        old.set_model(Some("picked".into()))
+            .expect("the model is accepted");
+
+        // The same file, rebuilt: both picks are still offered, so both survive.
+        let rebuilt = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(file.clone(), crate::config::ChainSource::Fallback);
+        assert_eq!(rebuilt.adopt_picks_from(&old), None, "nothing was dropped");
+        assert_eq!(
+            rebuilt.route_infos().first().map(|r| r.name.as_str()),
+            Some("second"),
+            "the route crossed the rebuild"
+        );
+        assert_eq!(
+            rebuilt.model().as_deref(),
+            Some("picked"),
+            "and the model chosen on it"
+        );
+
+        // A file that no longer declares the picked route: the pick is not carried, and the reason
+        // is said rather than a model name left on an endpoint nobody chose (`#2060`).
+        let pruned = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(vec![route("main")], crate::config::ChainSource::Fallback);
+        let note = pruned.adopt_picks_from(&old).expect("the drop is reported");
+        assert!(note.contains("second"), "{note}");
+        assert_eq!(
+            pruned.model().as_deref(),
+            Some("main-model"),
+            "no model outlives its route"
+        );
+    }
+
     /// `#1944`: the window belongs to the route that will answer. `advertised_context_window`
     /// read `selected_config` — `[provider]` — so after `set_route` it paired route 0's endpoint
     /// and credential with the switched route's model name: the `#1002` mismatch, on the path an
@@ -13934,6 +14250,45 @@ memory = {memory:?}
         assert!(
             interrupted_writes(&history).is_empty(),
             "an answered turn's writes are not this run's"
+        );
+    }
+
+    /// `#2314`: one turn can hold several tool-call rounds. Iteration 0 wrote and its result was
+    /// committed; iteration 1 deferred, so the transcript ends on a calls message with nothing under
+    /// it — and reading only that round reported no writes at all, even under `verify_gate =
+    /// "block"`. The earlier round of the same unanswered turn is still the run's, and the turn
+    /// before it — closed by an answer — is still not.
+    #[test]
+    fn the_resumed_ledger_keeps_the_writes_of_an_earlier_round_of_the_same_turn() {
+        let write = |id: &str, path: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: format!(r#"{{"path":"{path}","content":"x"}}"#),
+            },
+        };
+        let mut earlier = Message::assistant("first turn, finished");
+        earlier.tool_calls = vec![write("c0", "old.txt")];
+        let mut wrote = Message::assistant("writing, then asking");
+        wrote.tool_calls = vec![write("c1", "a.txt")];
+        let mut gated = Message::assistant("now the one that needs a person");
+        gated.tool_calls = vec![write("c2", "b.txt")];
+        let history = vec![
+            Message::user("an earlier turn"),
+            earlier,
+            Message::tool_result("c0", "wrote 1 bytes to /w/old.txt"),
+            Message::assistant("that one is done"),
+            Message::user("do both"),
+            wrote,
+            Message::tool_result("c1", "wrote 1 bytes to /w/a.txt"),
+            // The deferral: no `tool` row under the gated call.
+            gated,
+        ];
+        assert_eq!(
+            interrupted_writes(&history),
+            vec![std::path::PathBuf::from("/w/a.txt")],
+            "the round that ran before the deferral is this turn's; the answered turn's is not"
         );
     }
 

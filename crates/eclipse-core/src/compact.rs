@@ -149,7 +149,7 @@ impl Default for Limits {
 pub struct Options<'a> {
     /// Named in the log marker so `[#N]` is one search away.
     pub session_id: &'a str,
-    /// Hard cap on the rendered handoff.
+    /// Hard cap on the rendered handoff; `compile` raises anything smaller to 200.
     pub budget_chars: usize,
     /// A handoff compiled earlier: its bullets are merged in, not duplicated.
     pub previous: Option<&'a str>,
@@ -1906,9 +1906,6 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                     {
                         continue;
                     }
-                    if !proj.seen_lines.insert(format!("merged:{line}")) {
-                        continue;
-                    }
                     let (kind, pair) = match log_line_tool(line) {
                         Some((true, name)) => {
                             let id = next_pair;
@@ -1922,6 +1919,16 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                         }
                         None => (Kind::Note, None),
                     };
+                    // `#2339`: the pair id is part of the key, as it is in `Projection::add_line` —
+                    // two identical `→` lines are two calls, and keyed by text alone the second one
+                    // was dropped so its answer arrived with no call left to answer.
+                    let key = match pair {
+                        Some(id) => format!("merged:{kind:?}:{id}:{line}"),
+                        None => format!("merged:{line}"),
+                    };
+                    if !proj.seen_lines.insert(key) {
+                        continue;
+                    }
                     older.push(Line {
                         text: line.to_string(),
                         kind,
@@ -2770,7 +2777,9 @@ pub fn verbatim_users(messages: &[Message], max_chars: usize) -> String {
 // The two entry points
 // ---------------------------------------------------------------------------------------
 
-/// Compile `messages` into a handoff of at most `options.budget_chars` characters.
+/// Compile `messages` into a handoff of at most `options.budget_chars` characters, or 200 when the
+/// caller asks for less — the marker, the headings and the newest ask do not fit under the floor,
+/// so it wins over a smaller cap.
 ///
 /// Deterministic: the same messages and options produce the same bytes, so a handoff can be
 /// compared, cached and verified rather than taken on faith.

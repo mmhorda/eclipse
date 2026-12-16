@@ -3728,7 +3728,13 @@ impl Db {
         let fts = match conn.execute_batch(FTS_SCHEMA) {
             Ok(()) => true,
             // A build without FTS5 is not an error: search falls back to LIKE.
-            Err(_) => false,
+            //
+            // `#2342`: only *that* failure is not an error. A busy database past `busy_timeout`, a
+            // read-only file or an I/O fault also fails here, and swallowed as `fts = false` the
+            // handle would keep writing `messages` rows and skip every `messages_fts` one — a
+            // shared index silently short of rows, with nothing said. Those propagate.
+            Err(e) if fts5_missing(&e.to_string()) => false,
+            Err(e) => return Err(db_err(&path)(e)),
         };
 
         let mut db = Self { conn, fts };
@@ -4051,6 +4057,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   content
 );
 ";
+
+/// Whether a failed [`FTS_SCHEMA`] means this SQLite simply has no FTS5 module — the one case
+/// [`Db::open`] may answer with `fts = false` (`#2342`).
+///
+/// SQLite says exactly one thing when the module is absent, and it says it while *compiling* the
+/// statement: `no such module: fts5`. Everything else that can fail there — `database is locked`
+/// past the busy timeout, `attempt to write a readonly database`, a disk error — is a real fault
+/// with the store, not a build without an index.
+fn fts5_missing(message: &str) -> bool {
+    message.contains("no such module: fts5")
+}
 
 fn db_err(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
     move |e| Error::Session(format!("{}: {e}", path.display()))
@@ -6090,6 +6107,26 @@ mod tests {
 
         // And a second delete is not confused by the corpse: it still reports the session as live.
         assert!(store.delete(&id).is_err());
+    }
+
+    /// `#2342`: only a SQLite built without FTS5 may open the store with the index off. Every other
+    /// failure of `FTS_SCHEMA` — a database locked past the timeout, a read-only file, an I/O fault —
+    /// was read as "no FTS5 either", and that handle then wrote `messages` rows while skipping every
+    /// `messages_fts` one: a shared index silently short of rows, with nothing said to anyone.
+    #[test]
+    fn only_a_missing_fts5_module_opens_the_store_without_an_index() {
+        assert!(
+            fts5_missing("no such module: fts5"),
+            "the one message a build without FTS5 gives"
+        );
+        for real in [
+            "database is locked",
+            "attempt to write a readonly database",
+            "disk I/O error",
+            "database or disk is full",
+        ] {
+            assert!(!fts5_missing(real), "`{real}` is a fault, not a build");
+        }
     }
 
     /// A stale index row is not a search failure. Index entries can outlive the messages they name —

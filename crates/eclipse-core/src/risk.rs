@@ -499,7 +499,7 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
                 }
                 break;
             }
-            let head = match glued_payload(&bare, flags) {
+            let head = match glued_payload(&bare, flags, &name) {
                 Some(glued) => Some(glued),
                 None if flags.contains(&bare.as_str()) => Some(""),
                 None => None,
@@ -541,7 +541,12 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
 /// `-n -c '…'`, `env -iS'…'` is `-i -S'…'` — and the prefix test missed both, so the payload behind
 /// them was never classified. A letter that names one of `flags` ends the cluster; what follows it
 /// in the same token is glued to that flag.
-fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
+///
+/// `#2317`: a value-taking letter ends the cluster first — everything after `env -uFOO` or
+/// `flock -w5s` is that flag's *value*, so an `S` in `-uAWS_SECRET` or a `c` in `-w5sec` is data,
+/// not the command flag. Read as the command flag it carried a fragment of the value as the
+/// payload and the walk stopped before the real `-S`/`-c` behind it.
+fn glued_payload<'a>(token: &'a str, flags: &[&str], wrapper: &str) -> Option<&'a str> {
     for flag in flags {
         if let Some(suffix) = token.strip_prefix(flag) {
             return Some(suffix.strip_prefix('=').unwrap_or(suffix));
@@ -553,6 +558,9 @@ fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
     }
     for (at, letter) in cluster.char_indices() {
         let spelled = format!("-{letter}");
+        if value_flags(wrapper).contains(&spelled.as_str()) {
+            return None;
+        }
         if flags.contains(&spelled.as_str()) {
             let suffix = &cluster[at + letter.len_utf8()..];
             return Some(suffix.strip_prefix('=').unwrap_or(suffix));
@@ -1196,6 +1204,27 @@ mod tests {
             assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
         }
         for cmd in ["timeout -k5s 10 true", "env -uFOO_u true"] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2317`: a value-taking flag's attached value can spell the command flag — `env
+    /// -uAWS_SECRET` holds an `S`, `flock -w5sec` a `c`. Read as the command flag it carried a
+    /// fragment of the value as the payload and the walk stopped before the real `-S`/`-c`, so the
+    /// `rm` behind the wrapper ran with no approval card.
+    #[test]
+    fn a_value_flag_whose_value_spells_the_command_flag_does_not_hide_the_payload() {
+        for cmd in [
+            "env -uAWS_SECRET -S'rm -rf build'",
+            "flock -w5sec -c'rm -rf build' /tmp/l",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // The same spellings over ordinary work are still not a reason to stop.
+        for cmd in [
+            "env -uAWS_SECRET -S'echo hi'",
+            "flock -w5sec -c'cargo fmt --all' /tmp/l",
+        ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
     }

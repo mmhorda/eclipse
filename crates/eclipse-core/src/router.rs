@@ -468,6 +468,22 @@ impl ChatProvider for Router {
             .map(|entry| entry.provider.can_see())
             .unwrap_or(false)
     }
+
+    /// What the next route would ask with, apart from the conversation (`#2334`).
+    ///
+    /// The router is the provider a chained run holds, so like `can_see` the answer has to come
+    /// from the route the turn would start on: a cassette compares the settings of the provider
+    /// that would have been asked, and the default `None` here would leave every chained replay
+    /// unchecked.
+    fn request_settings(&self) -> Option<serde_json::Value> {
+        let next = {
+            let state = self.state();
+            state.next
+        };
+        self.entries
+            .get(next)
+            .and_then(|entry| entry.provider.request_settings())
+    }
 }
 
 #[cfg(test)]

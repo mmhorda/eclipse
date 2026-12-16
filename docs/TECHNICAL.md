@@ -77,7 +77,7 @@ never learns exists.
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
-| `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered or the turn count — fails the run with the effect named. A recording also refuses a request patch (`#2191`): a cassette has no slot for one, so a patched turn would replay as an unpatched request and answer with a reply only the patch produced. |
+| `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered, the request settings (model, temperature, cap) or the turn count — fails the run with the effect named. A cassette written before the settings field existed replays on messages and tools alone (`#2334`). A recording also refuses a request patch (`#2191`): a cassette has no slot for one, so a patched turn would replay as an unpatched request and answer with a reply only the patch produced. |
 | `mcp` | MCP: model tools from a server that speaks JSON-RPC, over a pipe or over Streamable HTTP. Three messages do the work — `initialize`, `tools/list`, `tools/call` — and the rest of the protocol (resources, prompts, sampling, roots) is deliberately absent. |
 | `mcp_oauth` | `#803`: OAuth for `[[mcp]]` HTTP entries — discovery, dynamic registration, the PKCE loopback flow `eclipse mcp auth <name>` runs, the `0600` token file it writes, and the refresh the request path performs on a `401`. |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
@@ -609,6 +609,11 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
 127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`, `web.terminal = false`; `cli.color = None`,
 `cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
+
+The three tool rows above are `ToolsConfig::default()`. The starter `config.toml` that every
+`config init`, `eclipse setup` and `install.sh` writes (`SHIPPED_SPELLING`) sets
+`write_file = "ask"` and `patch = "ask"` instead, so an install made by any of the three prompts
+for both.
 
 ## Context files: discovery, budgets and assembly
 
@@ -4761,7 +4766,9 @@ Each built-in tool has `deny`, `ask` or `allow` (`[tools]`). `deny`: not adverti
 dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is consulted
 with a one-line summary; a negative answer returns "the user declined to run" to the
 model. `allow`: runs directly. Defaults: `read_file`, `search_files`, `write_file` and `patch` are
-`allow` — the workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`,
+`allow` in `ToolsConfig::default()` — the workspace boundary, not a prompt, is what keeps them
+honest — though the starter `config.toml` every install is written from (`SHIPPED_SPELLING`) answers
+`ask` for `write_file` and `patch`, so a shipped install asks before it writes; `shell`, `fetch`,
 `script`, `execute_code`, `delegate` and `memory` are `ask` (`memory` only asks when its write
 is tainted; see below). The dashboard approver and the CLI approver both decline on anything but
 an explicit approval (see below).
@@ -6100,7 +6107,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `PUT /api/routes/:name` | login + CSRF | Edits a route in place (`default` edits `[provider]`, including its `name` label); refuses a rename (**400**), preserves untouched keys (`extra_body`, `stop`, `tool_choice`, `top_p`, `seed`, `parallel_tool_calls`, retry keys), applies secret semantics on `api_key` (absent/`null` keeps, `""` clears, value replaces), proves, writes `0600`, and rebuilds the live runtime |
 | `DELETE /api/routes/:name` | login + CSRF | Refuses `default` (**400**), refuses a base-only route under a profile overlay (**409**), and refuses a route named by any role key (**409** with `referenced_by`) unless `?detach=true`, which detaches and removes in one proved edit (`route_detach_and_remove`), writes `0600`, and rebuilds the live runtime |
 | `PUT /api/routes/roles` | login + CSRF | One atomic edit across `fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak` and `flares.routes`, proved once, written `0600`, rebuilding the live runtime and answering with both configured and `effective` role values. Under a profile overlay a cleared list is written as `[]`, not as a commented-out key: the loader merges the overlay over the base, so a missing key would let the base's chain back in (`#1962`) |
-| `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key |
+| `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key. The default route resolves its key the way `GET /api/routes` reports it — `ECLIPSE_API_KEY`, then `api_key_env`, then a literal — and an empty `api_key` draft does not mask a set variable; `effective` role values treat an empty `flares.routes` as every declared route and a `""` role as unset (`#2346`, `#2347`) |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider, and a 400 moves nothing: a body that also names a `route` puts the pin back where it was, so a refused pick cannot leave the next turn on an endpoint nobody chose (`#2142`); nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
 | `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Agent::describe_effort` for each word — `Policy::describe_at` with the route's address, so a row names the switch the request really carries (`think` on a local Ollama, `reasoning_effort` on the cloud — `#2103`) — so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
