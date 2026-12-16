@@ -610,6 +610,11 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`, `web.terminal = false`; `cli.color = None`,
 `cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
 
+The three tool rows above are `ToolsConfig::default()`. The starter `config.toml` that every
+`config init`, `eclipse setup` and `install.sh` writes (`SHIPPED_SPELLING`) sets
+`write_file = "ask"` and `patch = "ask"` instead, so an install made by any of the three prompts
+for both.
+
 ## Context files: discovery, budgets and assembly
 
 The system prompt is assembled per agent, not stored: `agent.system_prompt` is only the base.
@@ -4761,7 +4766,9 @@ Each built-in tool has `deny`, `ask` or `allow` (`[tools]`). `deny`: not adverti
 dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is consulted
 with a one-line summary; a negative answer returns "the user declined to run" to the
 model. `allow`: runs directly. Defaults: `read_file`, `search_files`, `write_file` and `patch` are
-`allow` — the workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`,
+`allow` in `ToolsConfig::default()` — the workspace boundary, not a prompt, is what keeps them
+honest — though the starter `config.toml` every install is written from (`SHIPPED_SPELLING`) answers
+`ask` for `write_file` and `patch`, so a shipped install asks before it writes; `shell`, `fetch`,
 `script`, `execute_code`, `delegate` and `memory` are `ask` (`memory` only asks when its write
 is tainted; see below). The dashboard approver and the CLI approver both decline on anything but
 an explicit approval (see below).
