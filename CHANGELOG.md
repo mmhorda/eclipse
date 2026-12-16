@@ -6,6 +6,68 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.5] — 2026-12-16
+
+A bug-fix release repairing all 57 findings of the audit-0373 whole-tree sweep (`#2311`–`#2369`),
+plus a per-bot Bot API root for Telegram lanes and a `/model` pick that survives an agent rebuild;
+the config shape does not move, and this build ships **33**.
+
+### Telegram Bot API root and model pick retention (`#2311`–`#2312`)
+
+A bot may name its own `api_base` (a self-hosted `telegram-bot-api --local` server); two bots
+sharing a token must share one base, and the second base is refused at lane build. A model or route
+picked in the dashboard survives a settings write or `/api/routes*` rebuild, reporting a dropped
+pick on stderr.
+
+### Runtime, risk and tool answers (`#2313`–`#2323`)
+
+`run_settled` is raced against cancellation; interrupted writes from earlier tool rounds of the
+same turn are kept; cycle guards compare parsed call identity; a pinned off-chain route is the only
+one a run tries while the picker still lists the chain; `glued_payload` stops reading a value flag's
+attached value as `-S`/`-c`; cron/doc/skill/memory answers reserve their header and cut notice
+inside `max_output_bytes`; and the browser/web-search URL redactor treats commas and parentheses as
+part of an address instead of truncating a credential.
+
+### Config and TOML scanner (`#2324`–`#2331`)
+
+`route_update` keeps a nested sub-table's field name and merges same-field headers; block strings
+opened on an array continuation line and escaped `\"""` closers no longer end a value or a block
+early; string-body lines are never read as headers; `toml_set_string` escapes newlines and control
+characters; and `parse_text`/`entry_from_fragment` normalise the profile the way the loader does.
+
+### Providers, redaction and compaction (`#2332`–`#2343`)
+
+Name capping reaches its word boundary; `RecordingProvider` forwards usage and `ReplayProvider`
+compares request settings (model, temperature, cap), tolerating older cassettes; a bool reasoning
+policy omits an unknown word; JSON-escaped CRLF/PEM folds are redacted whole; a tool-less profile
+drops `tool_choice` from a request patch; compaction merges log lines by pair id and the verifier
+treats a missing row and a non-tool result as violations; `Db::open` falls back to LIKE only when
+FTS5 is genuinely absent; the compile budget doc matches the 200-character floor.
+
+### Dashboard and loop sweeper (`#2344`–`#2348`)
+
+Server-rendered panel headers leave the fold caret to CSS; endpoint probes read ports after a
+bracketed host; an emptied flare route list reads as every declared route and empty role slots as
+unset; route-test key resolution matches the listing; and the gateway sweeper sleeps between passes
+so `/loop` and `/goal` turns fire on schedule.
+
+### CLI, TUI, core operations and docs (`#2349`–`#2365`)
+
+The update-check doc matches the release channel; a keyless `setup` clears a stale API key variable;
+a missing sessions directory reads as no sessions yet; the TUI reply flush parses from the reply top
+and route switches update the status endpoint; the verify gate scopes its promise to the held file;
+a judge that denied every call is not reported as an escalator; teardown kills a start shell's
+leftover group; the maintenance marker has a spawn grace window; the LSP reaper takes the gate;
+`generate_image` loads its template before uploading; a retimed calendar cron job is re-anchored at
+the edit; flare dry-run and TUI guard tests are strengthened; `TECHNICAL.md` notes the shipped write
+policy and the orientation skill names `ECLIPSE_HOME`/`--config` instead of a nonexistent flag.
+
+### Dashboard page script (`#2366`–`#2369`)
+
+Removing an opened directory counts its rows one level below the wrapper; `clearLog` drops a queued
+steer; a press during `starting` empties the box and joins a repeat press; and a failed approval
+delivery stops its countdown clock before writing the error.
+
 ## [0.37.4] — 2026-12-16
 
 A bug-fix release adding one CLI verb: the config shape does not move, and this build ships **33**.
