@@ -17,14 +17,15 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.1**, dated **2026-12-15** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release repairing all 112 findings
-  of the whole-tree audit that followed 0.37.0: the runtime guard and rail accounting, the
-  dashboard, the Telegram gateway, the config family, the tools and skills, the verification gate,
-  the CLI/TUI and the shipped docs. No config key moved.
+- **0.37.2**, dated **2026-12-16** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release repairing all 78 findings
+  of the whole-tree audit that followed 0.37.1 and moving the default compaction rail to 0.70: the
+  runtime loop and rail accounting, the config walkers and redaction, the tools, the dashboard,
+  Telegram, the CLI/TUI, the skill store, the verification gate and the shipped docs. The config
+  shape is v33 because the shipped default changed; the key set did not move.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v32** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -68,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.2** | All 78 findings of the 0.37.1 whole-tree audit, repaired, plus the default compaction rail at 70% of the window (`#2164`): runtime guard and retrim accounting, config walkers, tool redaction and wrappers, dashboard script, Telegram cards, CLI/TUI, skill installs, verification gate and docs |
 | **0.37.1** | All 112 findings of the 0.37.0 whole-tree audit, repaired: runtime cycle guard and rail accounting, dashboard run lifecycle and page script, Telegram card and turn paths, config redaction/interpolation, tool caps and confinement, the verification gate, the CLI/TUI and the docs that describe them |
 | **0.37.0** | The whole-tree audit's 133 findings, repaired: credentials no longer print in error sentences, the risk walk closes its wrapper gaps, tool images and memory edits go through the taint/sight checks, the config family, runtime resume path, Telegram gateway, dashboard, TUI, tools and verification gate all follow their own promises — and the docs that describe them are checked against the tree |
 | **0.36.0** | The two reference modes the generation epic was missing: `generate_image` edits a picture on the source's own canvas, `generate_video` keeps a subject's identity from a `ref_image`, and `eclipse generation templates` says which graph each lane runs and exports the shipped ones |
@@ -79,10 +81,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.1 is released**, a bug-fix release carrying all 112 findings of the whole-tree audit that
-followed 0.37.0 — the runtime guard and rail accounting, the dashboard, the Telegram gateway,
-the config family, the tools and skills, the verification gate, the CLI/TUI and the prose that
-describes them. No config key moved; the shape stays **32**.
+**0.37.2 is released**, a bug-fix release carrying all 78 findings of the whole-tree audit that
+followed 0.37.1 — the runtime loop and rail accounting, the config walkers and redaction, the tools,
+the dashboard, Telegram, the CLI/TUI, the skill store, the verification gate and the prose that
+describes them — and moving the default compaction rail (`context.compact_at`) to 0.70. The config
+shape is **33** because the shipped default changed; the key set did not move.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
