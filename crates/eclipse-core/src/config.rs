@@ -5405,13 +5405,30 @@ fn array_spans(
     let mut open: Option<usize> = None;
     let mut closed_by_header = true;
     let mut depth = 0;
+    let mut block_string: Option<&'static str> = None;
     let inside = multiline_lines(lines);
     for (i, line) in lines.iter().enumerate() {
         if inside[i] {
             // A `[Chorus]` or a `key = value` line inside a `"""`/`'''` block is text: it neither
-            // ends this entry nor starts the next one (`#2181`).
+            // ends this entry nor starts the next one (`#2181`). The line that *closes* the block is
+            // the exception: a `]` or `}` written after its delimiter still ends the value that
+            // opened on the block's first line, and losing it kept `depth` above zero, so every
+            // later header was read as part of this entry (`#2259`).
+            if let Some(delim) = block_string.take() {
+                match line.find(delim) {
+                    Some(at) => {
+                        let tail = &line[at + delim.len()..];
+                        if open.is_some() {
+                            depth = (depth + bracket_depth(tail)).max(0);
+                        }
+                        block_string = scan_multiline(tail, None);
+                    }
+                    None => block_string = Some(delim),
+                }
+            }
             continue;
         }
+        block_string = scan_multiline(line, None);
         let trimmed = line.trim();
         // A sub-table that extends the block's own path — `[provider.route.extra_body]`,
         // `[mcp.policies]` — belongs to this entry rather than starting the next one (`#1930`).
@@ -5471,11 +5488,13 @@ fn array_spans(
     for span in &mut spans {
         // The entry's **own** keys: a sub-table inside the block is a table, and handing it to a
         // flat parse either shadows `name` or makes the parse fail outright (`Spec` refuses unknown
-        // fields), which left the entry nameless and unreachable by every name-based verb.
-        let body = lines[span.start + 1..span.end]
-            .iter()
-            .map(|line| line.trim())
-            .take_while(|line| !is_table_header(line))
+        // fields), which left the entry nameless and unreachable by every name-based verb. A
+        // `[Chorus]` line inside a `"""`/`'''` block is the string's, not a header, so it does not
+        // cut the fragment either (`#2260`).
+        let body = (span.start + 1..span.end)
+            .map(|i| (inside[i], lines[i].trim()))
+            .take_while(|(in_string, line)| *in_string || !is_table_header(line))
+            .map(|(_, line)| line)
             .collect::<Vec<_>>()
             .join("\n");
         span.name = parse_name(&body);
@@ -5594,7 +5613,7 @@ fn splice_block_diff(
                 i += 1;
             }
         } else {
-            i = value_end(&block, &inside, first);
+            i = value_end(&block, first);
         }
         match key_of(&block[first]) {
             Some(key) => {
@@ -5662,7 +5681,10 @@ fn tidy_blanks(lines: Vec<String>) -> Vec<String> {
 /// them. Rendering the whole struct would emit `args = []`, `env = []`, `policies = {}` and every
 /// default beside the two lines a person meant to write.
 fn render_mcp_entry(entry: &crate::mcp::Spec) -> String {
-    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
+    // `toml_string`, not `Value::String(..).to_string()`: the latter writes a newline as a `"""`
+    // block, which `rendered_key_lines` truncates at the first line — the diff then spliced an
+    // unterminated string in and `readback_mcp` refused the save (`#2258`).
+    let quote = toml_string;
     let mut out = String::from("[[mcp]]\n");
     out.push_str(&format!("name = {}\n", quote(&entry.name)));
     if entry.transport == crate::mcp::Transport::Http {
@@ -5798,25 +5820,30 @@ pub fn mcp_set_disabled(
         "disabled = false".to_string()
     };
     let body = span.start + 1..span.end;
+    let inside = multiline_lines(&lines);
     // A sub-table inside the block (`[mcp.policies]`) owns every line after its header: a
     // `disabled` written there is a policy called `disabled`, and one read from there would be
     // the same mistake in reverse. Both the search and the place a new line goes stop at the
-    // first header (`#2179`, the sibling of `#2052` in `splice_block_diff`).
+    // first header (`#2179`, the sibling of `#2052` in `splice_block_diff`). A `[Chorus]` or
+    // `disabled = …` line inside a `"""`/`'''` block is the string's text, not a header and not a
+    // key of the entry (`#2260`).
     let own_end = (body.start..body.end)
-        .find(|&i| is_table_header(lines[i].trim()))
+        .find(|&i| !inside[i] && is_table_header(lines[i].trim()))
         .unwrap_or(span.end);
     // Above the blank line that separates the sub-table from the entry's own keys, so the new
     // line lands with the keys it belongs to.
     let mut at = own_end;
-    while at > body.start + 1 && lines[at - 1].trim().is_empty() {
+    while at > body.start + 1 && !inside[at - 1] && lines[at - 1].trim().is_empty() {
         at -= 1;
     }
-    match lines[body.start..own_end].iter().position(|l| {
-        l.trim_start()
-            .strip_prefix("disabled")
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    match (body.start..own_end).find(|&i| {
+        !inside[i]
+            && lines[i]
+                .trim_start()
+                .strip_prefix("disabled")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
     }) {
-        Some(offset) => lines[body.start + offset] = line,
+        Some(found) => lines[found] = line,
         None => lines.insert(at, line),
     }
     readback_mcp(&join_lines(lines), name, |spec| spec.disabled == disabled)
@@ -6015,19 +6042,28 @@ fn multiline_lines(lines: &[String]) -> Vec<bool> {
 
 /// Where the value that starts on line `i` ends (`end` exclusive): brackets still open, and a
 /// `"""`/`'''` block taken whole with all of its lines (`#2181`).
-fn value_end(lines: &[String], inside: &[bool], i: usize) -> usize {
-    let mut end = i + 1;
-    while end < lines.len() && inside[end] {
-        end += 1;
-    }
+///
+/// The line that closes a block still holds value syntax *after* its delimiter: `stop = ["""`
+/// opens the array on the key's line and closes it on the block's last one, so the closing line
+/// cannot be skipped whole. Skipping it left the depth above zero, the value ran to EOF, and
+/// [`place_line`] then replaced the rest of the file (`#2259`).
+fn value_end(lines: &[String], i: usize) -> usize {
     let mut depth = bracket_depth(&lines[i]);
-    while depth > 0 && end < lines.len() {
-        if inside[end] {
-            // Inside a block string nothing is value syntax, so no line there moves the depth.
-            end += 1;
-            continue;
+    let mut open = scan_multiline(&lines[i], None);
+    let mut end = i + 1;
+    while end < lines.len() && (open.is_some() || depth > 0) {
+        match open {
+            Some(delim) => match lines[end].find(delim) {
+                Some(at) => {
+                    let tail = &lines[end][at + delim.len()..];
+                    depth = (depth + bracket_depth(tail)).max(0);
+                    open = scan_multiline(tail, None);
+                }
+                // The whole line is the string, so nothing on it is value syntax.
+                None => {}
+            },
+            None => depth += bracket_depth(&lines[end]),
         }
-        depth += bracket_depth(&lines[end]);
         end += 1;
     }
     end
@@ -6176,7 +6212,9 @@ pub fn validate_route(route: &RouteConfig) -> std::result::Result<(), String> {
 /// Render one `[[provider.route]]` block, emitting `name` first and only the keys that differ from
 /// [`ProviderConfig::default`].
 fn render_route_entry(route: &RouteConfig) -> String {
-    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
+    // The same one-line rule as `render_mcp_entry` (`#2258`): a `stop` sequence holding a newline
+    // must not become a `"""` block the diff truncates.
+    let quote = toml_string;
     let defaults = ProviderConfig::default();
     let c = &route.config;
     let mut out = String::from("[[provider.route]]\n");
@@ -6580,7 +6618,7 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
             continue;
         }
         if key_value(trimmed).is_some_and(|(k, _)| k == key) {
-            let end = value_end(&lines, &inside, i);
+            let end = value_end(&lines, i);
             lines.splice(i..end, [quoted]);
             return join_lines(lines);
         } else if let Some(rest) = trimmed.strip_prefix('#') {
@@ -6683,7 +6721,7 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
         if key_value(trimmed).is_some_and(|(k, _)| k == key) {
             // The key's whole value is commented out — a `"""`/`'''` block included, which
             // `bracket_depth` alone could not see (`#2181`).
-            let end = value_end(&lines, &inside, i);
+            let end = value_end(&lines, i);
             for line in &mut lines[i..end] {
                 let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
                 let commented = format!("{indent}# {}", line.trim());
@@ -11284,6 +11322,51 @@ model = "big"
         );
     }
 
+    /// `#2258`: an `args` element holding a newline is written as one escaped line. `Value`'s own
+    /// `Display` wrote a `"""` block, which `rendered_key_lines` truncated at its first line — the
+    /// diff spliced in an unterminated string and `readback_mcp` refused the save.
+    #[test]
+    fn an_mcp_argument_holding_a_newline_is_written_as_one_escaped_line() {
+        let text = "[[mcp]]\nname = \"box\"\ncommand = \"run\"\n";
+        let out = mcp_update(text, "box", |entry| {
+            entry.args = vec!["a\n[Chorus]".into()];
+        })
+        .expect("an argument holding a newline is editable");
+        assert!(
+            !out.contains("\"\"\""),
+            "no block string is written:\n{out}"
+        );
+        assert!(
+            out.contains("args = [\"a\\n[Chorus]\"]"),
+            "the newline stays escaped, on the one line:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(cfg.mcp[0].args, ["a\n[Chorus]"]);
+    }
+
+    /// The other half of `#2258`: `render_route_entry` writes a `stop` sequence through the same
+    /// one escaped spelling, so a stop sequence holding a newline is editable too.
+    #[test]
+    fn a_route_stop_holding_a_newline_is_written_as_one_escaped_line() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"main\"\n\n\
+                    [[provider.route]]\nname = \"local\"\n\
+                    base_url = \"http://127.0.0.1:8081/v1\"\nmodel = \"m\"\n";
+        let out = route_update(text, "local", |route| {
+            route.config.stop = Some(vec!["\n".into()]);
+        })
+        .expect("a stop sequence holding a newline is editable");
+        assert!(
+            !out.contains("\"\"\""),
+            "no block string is written:\n{out}"
+        );
+        assert!(out.contains("stop = [\"\\n\"]\n"), "{out}");
+        let cfg = parse_text(&out).expect("the result loads");
+        assert_eq!(
+            cfg.provider.route[0].config.stop.as_deref(),
+            Some(&["\n".to_string()][..])
+        );
+    }
+
     /// `#1931`: `render_route_entry` never wrote `tool_images`, so `route_add` and `route_update`
     /// rejected their own output whenever the route asked for `native` — the read-back parsed the
     /// default back and refused the save.
@@ -11713,6 +11796,34 @@ policy = "allow"
         assert_eq!(cfg.mcp[0].policies.get("read text"), Some(&Policy::Deny));
     }
 
+    /// `#2260`: a `[Chorus]` line inside a `"""` block is the string's text, not a table header.
+    /// Read as one, it cut the entry's own fragment before `name`, so every name-based verb
+    /// answered "no `[[mcp]]` entry" for an entry that was right there.
+    #[test]
+    fn a_bracket_line_inside_a_block_string_does_not_hide_an_entry() {
+        let text =
+            "[[mcp]]\nname = \"lyrics\"\ncommand = \"run\"\nargs = [\"\"\"\n[Chorus]\n\"\"\"]\n";
+        let out = mcp_remove(text, "lyrics").expect("the entry is reachable by its name");
+        assert!(!out.contains("lyrics"), "the block went:\n{out}");
+        assert!(parse_text(&out).is_ok(), "and the rest still loads:\n{out}");
+    }
+
+    /// The other half of `#2260`: a `disabled = false` line inside a `"""` block is the string's
+    /// text, not the entry's key. Read as one it was rewritten, and the toggle refused itself.
+    #[test]
+    fn a_disabled_line_inside_a_block_string_is_not_the_entries_key() {
+        let text = "[[mcp]]\nname = \"lyrics\"\ncommand = \"run\"\nenv = [\"\"\"\ndisabled = false\n\"\"\"]\n";
+        let off = mcp_set_disabled(text, "lyrics", true).expect("the toggle is written");
+        assert!(
+            off.contains("disabled = false\n\"\"\"]"),
+            "the string keeps its own line:\n{off}"
+        );
+        let cfg = parse_text(&off).expect("the result still loads");
+        assert!(cfg.mcp[0].disabled, "the key was added beside it:\n{off}");
+        assert_eq!(cfg.mcp[0].env.len(), 1);
+        assert!(cfg.mcp[0].env[0].contains("disabled = false"));
+    }
+
     /// `#517`: an edit is a line-level splice inside one block. The neighbours — and this entry's
     /// own comments and ordering — round trip byte for byte; only the lines whose value changed
     /// move, which is the whole reason this is not a remove followed by an add.
@@ -11871,6 +11982,35 @@ policy = "allow"
         assert!(gone.contains("\ntimeout_secs = 120"), "{gone}");
         gone.parse::<toml::Value>()
             .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2259`: `stop = ["""` opens a list that closes on the block's own last line. Read as
+    /// string-only, that `]` was lost, the value ran to EOF, and the edit replaced every line
+    /// after the key.
+    #[test]
+    fn a_bracket_written_after_the_closing_quote_ends_the_value() {
+        let text = "[provider]\nstop = [\"\"\"\nhello\n\"\"\"]\nmodel = \"main\"\n";
+        let edited = place_line(text, "provider", "stop", "stop = [\"a\"]");
+        assert!(
+            edited.contains("model = \"main\""),
+            "the rest of the file is still there:\n{edited}"
+        );
+        let cfg = parse_text(&edited).expect("the result loads");
+        assert_eq!(cfg.provider.stop.as_deref(), Some(&["a".to_string()][..]));
+        assert_eq!(cfg.provider.model, "main");
+    }
+
+    /// The sibling of `#2259` in `array_spans`: the `]` after a block's closing delimiter ends the
+    /// entry, so the next `[[mcp]]` header starts a block of its own instead of being swallowed.
+    #[test]
+    fn a_bracket_after_the_closing_quote_ends_the_entry_too() {
+        let text =
+            "[[mcp]]\nname = \"first\"\ncommand = \"run\"\nargs = [\"\"\"\n[Chorus]\n\"\"\"]\n\n\
+                    [[mcp]]\nname = \"second\"\ncommand = \"run\"\n";
+        let out = mcp_remove(text, "second").expect("the second entry is a block of its own");
+        assert!(out.contains("name = \"first\""), "{out}");
+        assert!(!out.contains("second"), "{out}");
+        assert!(parse_text(&out).is_ok(), "the rest loads:\n{out}");
     }
 
     /// `#2182`: a TOML literal string has no escapes, so `['C:\']` closes at its own quote. Read
