@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.6] — 2026-12-17
+
+A bug-fix release: a message sent to a Telegram lane mid-turn now steers the run in flight, and
+the dashboard can steer a Telegram run; the config shape does not move, and this build ships **33**.
+
+### Telegram mid-run steering (`#2374`)
+
+The Telegram lane kept no steer queue: `lane_options` built every run with `RunOptions::default()`
+and a message sent while the turn was working waited behind it as a second turn, while the
+`LiveRun` row `ForeignRun::register` stored held a queue nothing drained. The turn now owns its
+`Steer`, registers it per `(bot, chat)` while the model works, passes it to the run and registers
+the same handle with `ForeignRun`, so `POST /api/runs/:id/steer` reaches a Telegram run too; plain
+words sent in that window join the run at its next iteration boundary, a command, a photo or a
+file still takes its place in the FIFO, and words left in the queue when the run returns become
+the next turn.
+
 ## [0.37.5] — 2026-12-16
 
 A bug-fix release repairing all 57 findings of the audit-0373 whole-tree sweep (`#2311`–`#2369`),

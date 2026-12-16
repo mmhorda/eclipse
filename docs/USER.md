@@ -2499,9 +2499,9 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
 ```
 
 - **`run` has no keyboard, so it has nothing to steer.** The runtime carries the same channel the
-  interface and the dashboard fill — a message typed mid-run joins the run's next request — and
-  this front simply never opens it: one prompt, one process, and no keystroke to arrive between
-  the requests. `cron` and the gateway's API turns are the same.
+  interface, the dashboard and the Telegram lane fill — a message typed mid-run joins the run's
+  next request — and this front simply never opens it: one prompt, one process, and no keystroke
+  to arrive between the requests. `cron` and the gateway's API turns are the same.
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
 - `--max-iterations N` gives **this run** a different turn budget than
   `[agent] max_iterations`: the loop stops after `N` model <-> tool round-trips and the
@@ -4948,6 +4948,13 @@ already had the first time this chat speaks and minted fresh after that, moved o
 the same transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
 `eclipse sessions list`, badged `[bot · <name>]`. The badge is provenance, not ownership: open one
 of those rows in the dashboard and the dashboard's agent answers it.
+
+**Words sent while the bot is working steer the turn.** A plain message that arrives mid-turn — no
+slash command, no photo or file — joins the run in flight at its next step instead of waiting behind
+it as a new turn, the same way Enter steers in the terminal and the dashboard's composer steers the
+page. A command, a photo or a file is not a steer and keeps its place in the queue as the next turn,
+and words that arrive after the run's last model request become that next turn too. The dashboard's
+steer on a Telegram run reaches the same queue.
 
 **The lane marks the message it answers.** ⚡ the moment the lane accepts it — before anything is
 downloaded, so it answers *did it land* no matter how long the turn takes — then 🧠 once the turn

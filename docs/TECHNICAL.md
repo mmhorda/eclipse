@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.5`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.6`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -2310,7 +2310,12 @@ transcript keeps the bubble marked `not read`, the same honest row a stopped run
 
 Fronts: the interface turns Enter while busy into a push (`tui/mod.rs`, `steer`); the dashboard posts
 `POST /api/runs/:id/steer`, echoes the bubble, and on `404` — the run settled between the press and
-the request — sends the words as the next turn; `eclipse run`, cron and the gateway's API turns
+the request — sends the words as the next turn. The Telegram lane (`telegram.rs`, `#2374`) keeps a
+queue per `(bot, chat)` turn: the turn registers it while the model works, a message that arrives
+in that window carrying plain words is pushed into it rather than waiting in the lane's FIFO, and
+the same handle is the `LiveRun` the dashboard reaches — so `POST /api/runs/:id/steer` reaches a
+Telegram run too. A command, a photo or a file is not a steer and keeps its place in the FIFO;
+words a run never reached become the next turn. `eclipse run`, cron and the gateway's API turns
 never fill the queue they were given.
 
 ## Context management
