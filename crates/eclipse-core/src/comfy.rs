@@ -1058,8 +1058,26 @@ impl Renderer {
         })
     }
 
+    /// The base URL's path with `path` joined onto it, keeping its query and fragment.
+    ///
+    /// `#2221`: this was `format!("{}{}", base_url, path)`, so a `base_url` carrying a query —
+    /// `?access_token=…`, which the config comments and tests expect — put `/object_info`,
+    /// `/prompt` and `/view` *inside* the query value and every request missed. `AudioRoute`
+    /// has joined onto `Url::path` since `#1881`.
     pub fn url(&self, path: &str) -> String {
-        format!("{}{}", self.route.base_url.trim_end_matches('/'), path)
+        let base = self.route.base_url.trim();
+        match reqwest::Url::parse(base) {
+            Ok(mut url) => {
+                let joined = format!(
+                    "{}/{}",
+                    url.path().trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                );
+                url.set_path(&joined);
+                url.to_string()
+            }
+            Err(_) => format!("{}{}", base.trim_end_matches('/'), path),
+        }
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -1951,18 +1969,25 @@ pub fn validate_graph(graph: &Value, object_info: &Value) -> Result<(), String> 
             ));
         };
         let inputs = node.get("inputs").and_then(Value::as_object);
-        let required = class_info
-            .get("input")
-            .and_then(|i| i.get("required"))
-            .and_then(Value::as_object);
-        if let Some(required) = required {
-            for (name, spec) in required {
+        let declared = class_info.get("input");
+        // `#2222`: only `required` was walked, so an invalid value on an `optional` COMBO reached
+        // `/prompt`; an empty COMBO list was skipped (`!choices.is_empty()`) and a value that is
+        // not a JSON string was never compared. Each cost a GPU eviction in `before_render` for a
+        // graph the server then refused.
+        for (section, mandatory) in [("required", true), ("optional", false)] {
+            let Some(specs) = declared
+                .and_then(|info| info.get(section))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (name, spec) in specs {
                 let Some(value) = inputs.and_then(|i| i.get(name)) else {
                     // `#1850`: a `COMFY_AUTOGROW_V3` input with `min: 0` is a list that may be
                     // empty — `TextEncodeQwenImage21.images` is one, and a text-to-image graph
                     // legitimately omits it. "Required" for the server means "declared", not
                     // "must carry a value", when the minimum is zero.
-                    if optional_autogrow(spec) {
+                    if !mandatory || optional_autogrow(spec) {
                         continue;
                     }
                     return Err(format!(
@@ -1970,23 +1995,37 @@ pub fn validate_graph(graph: &Value, object_info: &Value) -> Result<(), String> 
                     ));
                 };
                 // A COMBO is `[["a", "b"], {...}]`: the first element is the list of answers.
-                if let Some(choices) = spec.get(0).and_then(Value::as_array) {
-                    if choices.iter().all(Value::is_string) && !choices.is_empty() {
-                        if let Some(text) = value.as_str() {
-                            if !choices.iter().any(|c| c.as_str() == Some(text)) {
-                                return Err(format!(
-                                    "node `{id}` (`{class}`) input `{name}` is `{text}`, which \
-                                     this server does not offer (one of: {})",
-                                    choices
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .take(12)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ));
-                            }
-                        }
-                    }
+                let Some(choices) = spec.get(0).and_then(Value::as_array) else {
+                    continue;
+                };
+                if !choices.iter().all(Value::is_string) {
+                    continue;
+                }
+                if choices.is_empty() {
+                    return Err(format!(
+                        "node `{id}` (`{class}`) input `{name}` has no choices on this server \
+                         (its COMBO list is empty)"
+                    ));
+                }
+                // A value that links another node's output is `[id, index]`; the server resolves
+                // that, so only a scalar is compared against the list.
+                let shown = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    Value::Bool(flag) => flag.to_string(),
+                    _ => continue,
+                };
+                if !choices.iter().any(|c| c.as_str() == Some(shown.as_str())) {
+                    return Err(format!(
+                        "node `{id}` (`{class}`) input `{name}` is `{shown}`, which this server \
+                         does not offer (one of: {})",
+                        choices
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
                 }
             }
         }
@@ -2331,6 +2370,48 @@ mod tests {
         assert!(err.contains("images"), "{err}");
     }
 
+    /// `#2222`: only `required` inputs were walked, an empty COMBO list was skipped and a value
+    /// that is not a JSON string was never compared — so a graph `POST /prompt` would refuse got
+    /// past `before_render`, which evicts the resident GPU model to make room for it.
+    #[test]
+    fn an_empty_or_optional_combo_is_still_validated() {
+        let info = serde_json::json!({
+            "KSampler": {"input": {
+                "required": {"sampler_name": [["euler"], {}]},
+                "optional": {"scheduler": [["normal", "karras"], {}]},
+            }},
+            "CheckpointLoaderSimple": {"input": {"required": {
+                "ckpt_name": [[], {}],
+            }}},
+        });
+        // An `optional` value the server does not offer is refused, not waved through.
+        let graph = serde_json::json!({
+            "1": {"class_type": "KSampler", "inputs": {"sampler_name": "euler", "scheduler": "nonesuch"}},
+        });
+        let err = validate_graph(&graph, &info).unwrap_err();
+        assert!(
+            err.contains("scheduler") && err.contains("nonesuch"),
+            "{err}"
+        );
+        // A COMBO the server lists as empty is refused whatever value the template carries.
+        let empty = serde_json::json!({
+            "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "x.safetensors"}},
+        });
+        let err = validate_graph(&empty, &info).unwrap_err();
+        assert!(err.contains("ckpt_name") && err.contains("empty"), "{err}");
+        // A non-string scalar is compared as its text instead of skipping the check.
+        let numeric = serde_json::json!({
+            "1": {"class_type": "KSampler", "inputs": {"sampler_name": 7}},
+        });
+        let err = validate_graph(&numeric, &info).unwrap_err();
+        assert!(err.contains("`7`"), "{err}");
+        // A linked output (`[id, index]`) is the server's business, and a valid graph passes.
+        let linked = serde_json::json!({
+            "1": {"class_type": "KSampler", "inputs": {"sampler_name": ["3", 0]}},
+        });
+        validate_graph(&linked, &info).expect("a linked input is not a COMBO value");
+    }
+
     #[test]
     fn a_hostile_subfolder_or_filename_never_leaves_the_output_directory() {
         let dir = std::env::temp_dir().join("eclipse-comfy-hostile");
@@ -2444,6 +2525,24 @@ mod tests {
             4096,
         )
         .unwrap()
+    }
+
+    // ---- `#2221`: a `base_url` with a query keeps the endpoint on the path ---
+
+    /// `#2221`: `?access_token=…` is a documented `base_url` shape, and the endpoint path used to
+    /// be pasted onto the string — `/object_info` landed inside the query value and every request
+    /// missed. The path joins onto `Url::path` now, leaving the query and fragment alone.
+    #[test]
+    fn a_base_url_with_a_query_keeps_the_endpoint_on_the_path() {
+        let dir = std::env::temp_dir().join("eclipse-comfy-url");
+        let renderer = mock_renderer("https://comfy.example/api?access_token=abc", dir.clone());
+        assert_eq!(
+            renderer.url("/object_info"),
+            "https://comfy.example/api/object_info?access_token=abc"
+        );
+        // A bare host still reads exactly as it did.
+        let plain = mock_renderer("http://127.0.0.1:8188/", dir);
+        assert_eq!(plain.url("/prompt"), "http://127.0.0.1:8188/prompt");
     }
 
     // ---- `#1913` / `#1924`: redacted failure sentences, and a queue answer that is an outage ---

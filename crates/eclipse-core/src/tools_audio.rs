@@ -277,6 +277,16 @@ fn infer_format(requested_format: Option<&str>, path: Option<&str>) -> Result<St
     Ok("mp3".into())
 }
 
+/// Whether the container the bytes are answers the format that was asked for.
+///
+/// `#2223`: `sniff_media` names an Ogg stream `Ogg`, while `infer_format` speaks codec names — so
+/// a valid Ogg Opus reply, exactly what `format = "opus"` asks for, was reported as ", Ogg bytes
+/// rather than opus".
+fn container_answers_format(container: &str, format: &str) -> bool {
+    container.eq_ignore_ascii_case(format)
+        || (container.eq_ignore_ascii_case("ogg") && format.eq_ignore_ascii_case("opus"))
+}
+
 #[async_trait]
 impl Tool for SpeakTool {
     fn name(&self) -> &str {
@@ -461,7 +471,9 @@ impl Tool for SpeakTool {
         // format, not a contradiction of it — the tool used to complain "audio bytes rather than
         // pcm" about exactly the reply `#1087` taught it to accept.
         let container_note = match crate::audio::container_of(&audio_bytes) {
-            Some(container) if container.eq_ignore_ascii_case(&format) => format!(", {container}"),
+            Some(container) if container_answers_format(container, &format) => {
+                format!(", {container}")
+            }
             Some(container) => format!(", {container} bytes rather than {format}"),
             None if format == "pcm" => ", pcm (headerless)".to_string(),
             None => ", audio".to_string(),
@@ -1141,6 +1153,39 @@ mod tests {
         assert!(
             out.output.contains("WAV bytes rather than mp3"),
             "the reply must name the container that arrived: {}",
+            out.output
+        );
+    }
+
+    /// `#2223`: `sniff_media` names an Ogg stream `Ogg` while the caller asked for `opus`, so a
+    /// valid Ogg Opus reply was reported as ", Ogg bytes rather than opus" — a mismatch sentence
+    /// about a file that matched the request.
+    #[tokio::test]
+    async fn an_ogg_opus_reply_is_not_reported_as_a_mismatch() {
+        let ws = tempfile::tempdir().unwrap();
+        // One Ogg page (`OggS`, version 0, BOS) whose first packet is an `OpusHead`.
+        let mut ogg = b"OggS\0\x02".to_vec();
+        ogg.extend_from_slice(&[0u8; 20]);
+        ogg.push(1);
+        ogg.push(19);
+        ogg.extend_from_slice(b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00");
+        let (base, _req_rx) = mock_http("200 OK", "audio/ogg", ogg).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+        let out = dispatch(tool, "speak", json!({"text": "hello", "format": "opus"})).await;
+
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains(", Ogg"), "{}", out.output);
+        assert!(
+            !out.output.contains("rather than"),
+            "a valid Ogg Opus reply matches the format that was asked for: {}",
             out.output
         );
     }
