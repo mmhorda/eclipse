@@ -6,6 +6,73 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.3] — 2026-12-16
+
+The whole-tree audit that followed 0.37.2 filed 57 findings (`#2247`–`#2303`), and Telegram's
+`/model` picker now marks the provider and model in force (`#2246`). It is a bug-fix release:
+the config shape does not move, and this build ships **33**. `#2276` was investigated and closed
+not-planned: `eclipse run -s <id>` creating a session is the documented contract its tests depend
+on.
+
+### Telegram /model and runtime (`#2246`–`#2250`)
+
+The provider row and model row of Telegram's `/model` picker carry `· current` (`#2246`); a stop
+reaches a run through `on_run_start` and `on_completion_call` (`#2247`); a verify-gate retry is
+answered before the turn announces LSP notes or its diagnosis, and the diagnosis rides on the retry
+note (`#2248`); a run resumed after an approval deferral restores the interrupted turn's write
+ledger (`#2249`); and an idempotent write inside a repeated cycle no longer resets the cycle
+guards (`#2250`).
+
+### Config, wrappers and redaction (`#2251`–`#2267`)
+
+`xargs --max-lines` no longer swallows the program behind it (`#2251`) and an `env -S` payload that
+starts with `env`'s own long flags is re-classified with `env` in front (`#2252`); route and MCP
+writers keep a newline-bearing string on one escaped line (`#2258`), `value_end` reads a closing
+bracket written after a block string's delimiter (`#2259`), a bracket-leading line inside a
+multiline string no longer hides an MCP entry (`#2260`), `settings` renders a list holding a newline
+on one line (`#2261`), and clearing a path setting is not reported as an unknown key (`#2262`).
+Redaction catches JSON-escaped URL passwords and absolute paths and treats a percent escape that
+spells a word byte as part of a word (`#2263`–`#2265`); a denial naming a path under an extra read
+root escalates (`#2266`), and store errors are not reported as `no such session` (`#2267`).
+
+### Compaction and tools (`#2268`–`#2271`)
+
+Merging an older handoff keeps call/result pairing and does not restack omission notes (`#2268`),
+two identical tool calls in one message keep both rows (`#2269`), and commands dropped by
+`max_commands` are counted (`#2270`). `shadowed_by` finds installed skills in category folders
+(`#2271`).
+
+### Telegram and shutdown (`#2272`–`#2282`)
+
+The full tool display stops clipping approval-card arguments at 400 characters (`#2272`), a reply to
+an edited message in a forum topic stays in that topic (`#2273`), and a reply carrying only a
+`MEDIA:` file is marked done (`#2274`). The dashboard server drains in-flight `/loop` and `/goal`
+turns on SIGTERM (`#2275`); `tools list` and `mcp list` sanitize server-supplied text (`#2277`);
+every approval menu row is clipped to the terminal width (`#2278`); a silent `systemctl` reads as
+unknown rather than down or disabled (`#2279`, `#2282`); the startup panel describes a
+provider-pinned context rail as such (`#2280`); and a monitored cron job whose route no longer
+resolves fails alone instead of aborting the tick (`#2281`).
+
+### Core probes and stores (`#2283`–`#2286`)
+
+`doctor` stays offline, with the memory-bank probes moved to its online pass (`#2283`); an LSP
+baseline header sanitizes its path (`#2284`); a symlinked subfolder cannot open a file outside the
+ComfyUI output directory (`#2285`); and a disabled checkpoint store answers unknown even with a
+snapshot on disk (`#2286`).
+
+### Tests, dashboard and docs (`#2287`–`#2303`)
+
+Tool-listing tests take their baseline from the registry (`#2287`), setup re-run tests stop starting
+a discarded mock server (`#2288`), and the monitor test is not tied to `/bin/cat` (`#2289`).
+`TECHNICAL.md`, `USER.md` and `TODO.md` match the tree on the memory default, the title role,
+`call_scoped`, the 0.70 compaction rail and the deferred default (`#2290`–`#2293`, `#2301`).
+The dashboard stops approval cards and timers on `clearLog` (`#2294`), measures lane age against
+the paint clock (`#2295`), writes a new session id to the URL (`#2296`) and draws the fold caret
+once (`#2297`). `docs_claims` requires the newest release to be this build (`#2298`), expands sweep
+range headings in its duplicate check (`#2302`, with the overlapping historical headings repaired),
+and the cancellation and vision tests assert their real outcomes (`#2299`, `#2300`). The 0.37.2
+notes now account for `#2205` (`#2303`).
+
 ## [0.37.2] — 2026-12-16
 
 The whole-tree audit that followed 0.37.1 filed 78 findings (`#2165`–`#2242`), and the shipped
