@@ -162,6 +162,11 @@ pub struct Installed {
     pub dir: String,
     /// `git:url@ref`, or the path it was copied from.
     pub source: String,
+    /// Where inside the source the directory came from: relative to the checkout root, `""` for the
+    /// root itself. Absent on an entry an older build wrote, where `update` can only look for a
+    /// directory named after the skill (`#2195`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
     /// The commit the ref resolved to. Recorded because a tag can move and a branch always does.
@@ -556,8 +561,12 @@ pub enum Pick {
 }
 
 /// Copy `from` into `dest`, verify it, and hand back the entry.
+///
+/// `subpath` is where `from` sits inside the source it was fetched from (`""` for the root): it is
+/// what lets a later `update` find the same directory again (`#2195`).
 fn place(
     from: &Path,
+    subpath: &str,
     dest: &Path,
     kind: Kind,
     origin: &Origin,
@@ -596,9 +605,39 @@ fn place(
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
-    if let Err(e) = verify(&stage, kind) {
+    if let Err(e) = verify(&stage, kind, &name) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
+    }
+    // `#2197`: discovery keys a skill by its frontmatter `name`, not its directory, and resolves
+    // equal names last-wins — so a differently-named directory declaring an installed skill's name
+    // is a silent shadow. Refused here, where the person can still rename it.
+    let shadow = if kind == Kind::Skill {
+        declared_name(&stage).and_then(|declared| match declared {
+            Some(declared) => {
+                let taken = shadowed_by(dest, &declared)?;
+                Ok(taken.map(|taken| (declared, taken)))
+            }
+            None => Ok(None),
+        })
+    } else {
+        Ok(None)
+    };
+    match shadow {
+        Ok(None) => {}
+        Ok(Some((declared, taken))) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(Error::Install(format!(
+                "`{declared}` is already installed at {}; this directory declares the same \
+                 `name` and would shadow it — rename it in `SKILL.md`, or remove the other copy \
+                 first",
+                taken.display()
+            )));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
     }
     // `#1550`: the digest is taken from the stage, *before* the rename. The directory that is
     // renamed in is the directory the digest describes, so this is the same answer — and a failure
@@ -611,6 +650,7 @@ fn place(
         name,
         dir: target.display().to_string(),
         source: origin.describe(),
+        subpath: Some(subpath.to_string()),
         reference: match origin {
             Origin::Git { reference, .. } => reference.clone(),
             Origin::Path(_) => None,
@@ -643,7 +683,12 @@ fn digest_stage(stage: &Path) -> Result<String, Error> {
 /// This is the difference between installing a skill and installing a typo: a `SKILL.md` with no
 /// frontmatter is a directory that silently never appears in the agent's list. Finding that out now
 /// is a message; finding it out in a week is a mystery.
-fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
+///
+/// `name` is the directory name the staged copy will be renamed to. A plugin's manifest has to
+/// match it — `plugins::read_manifest` refuses one that does not at startup, so installing it would
+/// report a plugin that never loads (`#2196`). The stage is called `.{name}.installing`, so the
+/// staged path's own file name is not the answer.
+fn verify(dir: &Path, kind: Kind, name: &str) -> Result<(), Error> {
     let manifest = kind.manifest();
     let mut found = 0usize;
     for (rel, path) in walk(dir)? {
@@ -662,14 +707,27 @@ fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
                 // fails here instead of never appearing.
                 let value: toml::Value = toml::from_str(&text)
                     .map_err(|e| Error::Install(format!("{}: {e}", rel.display())))?;
-                if value
+                let declared = value
                     .get("name")
                     .and_then(|n| n.as_str())
                     .unwrap_or_default()
-                    .trim()
-                    .is_empty()
-                {
+                    .trim();
+                if declared.is_empty() {
                     return Err(Error::Install(format!("{} has no `name`", rel.display())));
+                }
+                let dir_name = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(parent) => parent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    None => name.to_string(),
+                };
+                if declared != dir_name {
+                    return Err(Error::Install(format!(
+                        "{} declares `name = \"{declared}\"` but its directory is `{dir_name}`; the \
+                         plugin loader requires them to match",
+                        rel.display()
+                    )));
                 }
             }
         }
@@ -681,6 +739,53 @@ fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// The `name` a staged skill's `SKILL.md` declares, if it declares one.
+///
+/// `verify` has already refused a file that does not parse, so a failure here is an unreadable file
+/// and is reported rather than guessed around.
+fn declared_name(dir: &Path) -> Result<Option<String>, Error> {
+    let path = dir.join(Kind::Skill.manifest());
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+    let skill = crate::skills::parse(&text)
+        .map_err(|e| Error::Install(format!("{}: {e}", path.display())))?;
+    let name = skill.meta.name.trim().to_string();
+    Ok(if name.is_empty() { None } else { Some(name) })
+}
+
+/// The directory already in `dest` whose `SKILL.md` declares `name` (`#2197`).
+///
+/// Discovery resolves equal names last-wins whatever the directories are called, so this is the
+/// question `place` has to ask; a directory whose frontmatter no longer parses cannot shadow
+/// anything — discovery skips it — and is not a collision.
+fn shadowed_by(dest: &Path, name: &str) -> Result<Option<PathBuf>, Error> {
+    let entries = match std::fs::read_dir(dest) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(dest, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(dest, e))?;
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        // A staging or backup directory is not installed yet, and its `SKILL.md` is a copy of a
+        // directory that either exists or does not.
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if let Ok(Some(declared)) = declared_name(&dir) {
+            if declared == name {
+                return Ok(Some(dir));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Copy a directory tree, refusing anything the installer could not have put there.
@@ -740,13 +845,18 @@ pub fn install(
     // `#1297`: a checkout lives on a tmpfs until it is copied, so its size is a ceiling before
     // anything is read out of it — for `Pick::Named` as well as for the whole repository.
     ensure_within(&checkout.dir, Limits::default())?;
-    let picks: Vec<PathBuf> = match &pick {
-        Pick::Root => vec![checkout.dir.clone()],
-        Pick::Named(name) => vec![safe_join(&checkout.dir, name)?],
-        Pick::Set => read_set(&checkout.dir)?
-            .iter()
-            .map(|name| safe_join(&checkout.dir, name))
-            .collect::<Result<_, _>>()?,
+    // Each pick carries where it sits inside the checkout, so `update` can find it again (`#2195`):
+    // the ledger keeps the source, and a name alone does not say which directory of it was used.
+    let picks: Vec<(PathBuf, String)> = match &pick {
+        Pick::Root => vec![(checkout.dir.clone(), String::new())],
+        Pick::Named(name) => vec![(safe_join(&checkout.dir, name)?, name.clone())],
+        Pick::Set => {
+            let mut out = Vec::new();
+            for name in read_set(&checkout.dir)? {
+                out.push((safe_join(&checkout.dir, &name)?, name));
+            }
+            out
+        }
     };
     if picks.is_empty() {
         return Err(Error::Install("the set names nothing".to_string()));
@@ -757,8 +867,8 @@ pub fn install(
     let _lock = LedgerLock::take(ledger_path)?;
     let mut ledger = Ledger::load(ledger_path)?;
     let mut placed: Vec<Installed> = Vec::new();
-    for from in picks {
-        match place(&from, dest, kind, origin, checkout.commit.clone()) {
+    for (from, subpath) in picks {
+        match place(&from, &subpath, dest, kind, origin, checkout.commit.clone()) {
             Ok(entry) => placed.push(entry),
             Err(e) => {
                 // A set is one install: a third skill that fails must not leave the first two
@@ -947,12 +1057,15 @@ pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result
     let origin = origin_of(&entry)?;
     let checkout = fetch(&origin)?;
     ensure_within(&checkout.dir, Limits::default())?;
-    // The same name has to be found again in the source: a directory named for the skill, else the
-    // source root (a `Pick::Root` install).
-    let from = if checkout.dir.join(name).is_dir() {
-        checkout.dir.join(name)
-    } else {
-        checkout.dir.clone()
+    // The same directory has to be found again in the source (`#2195`). The ledger now says which
+    // one it was: the subpath relative to the checkout root, `""` for the root itself. An entry
+    // from before that field existed has only the old guess — a directory named after the skill,
+    // else the root — which is kept for those entries.
+    let from = match entry.subpath.as_deref() {
+        Some("") => checkout.dir.clone(),
+        Some(rel) => safe_join(&checkout.dir, rel)?,
+        None if checkout.dir.join(name).is_dir() => checkout.dir.join(name),
+        None => checkout.dir.clone(),
     };
 
     let upstream = files_of(&from)?;
@@ -1021,7 +1134,7 @@ pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
-    if let Err(e) = verify(&stage, entry.kind) {
+    if let Err(e) = verify(&stage, entry.kind, name) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
@@ -1209,6 +1322,56 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dest.join("my-skill/notes.txt")).unwrap(),
             "edited\n"
+        );
+    }
+
+    /// `#2195`: a skill installed from a nested path is updated from that same path. The ledger
+    /// kept only the repo URL and the directory's own name, so `update` looked for `dest/skills`…
+    /// missed, fell back to the repository root, and compared the skill against the whole repo.
+    #[test]
+    fn an_update_reads_a_nested_install_from_the_path_it_came_from() {
+        let root = temp();
+        let repo = root.0.join("repo");
+        let source = repo.join("skills/my-skill");
+        skill(&source, "my-skill");
+        std::fs::write(repo.join("README.md"), "the repository\n").unwrap();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+
+        let done = install(
+            &Origin::Path(repo.clone()),
+            Pick::Named("skills/my-skill".into()),
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(
+            done[0].entry.subpath.as_deref(),
+            Some("skills/my-skill"),
+            "the ledger remembers which directory of the source was installed"
+        );
+
+        std::fs::write(source.join("notes.txt"), "two\n").unwrap();
+        match update(Kind::Skill, "my-skill", &dest, &ledger).unwrap() {
+            Changed::Replaced {
+                added,
+                changed,
+                removed,
+            } => {
+                assert_eq!(changed, vec!["notes.txt".to_string()]);
+                assert!(added.is_empty(), "{added:?}");
+                assert!(removed.is_empty(), "{removed:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(dest.join("my-skill/notes.txt")).unwrap(),
+            "two\n"
+        );
+        assert!(
+            !dest.join("my-skill/README.md").exists(),
+            "the repository root was not what got updated"
         );
     }
 
@@ -1424,6 +1587,71 @@ mod tests {
         assert!(dest.join("good/plugin.toml").is_file());
     }
 
+    /// `#2196`: a plugin's `name` has to be its directory name — `plugins::read_manifest` refuses
+    /// any manifest that disagrees, so an install of one "succeeded" and the plugin was reported
+    /// broken at the next startup instead.
+    #[test]
+    fn a_plugin_named_differently_from_its_directory_is_refused() {
+        let root = temp();
+        let dest = root.0.join("plugins");
+        let ledger = root.0.join("state/installed.json");
+        let source = root.0.join("src/foo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("plugin.toml"),
+            "name = \"bar\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Plugin,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("`name = \"bar\"`"), "{text}");
+        assert!(text.contains("`foo`"), "it names the directory too: {text}");
+        assert!(!dest.join("foo").exists(), "nothing was installed");
+        assert!(
+            Ledger::load(&ledger).unwrap().installed.is_empty(),
+            "and nothing was recorded"
+        );
+    }
+
+    /// `#2197`: discovery keys a skill by its frontmatter `name`, and equal names resolve
+    /// last-wins — so a directory of another name declaring an installed skill's `name` was a
+    /// silent shadow. The install is refused, and the skill that was there is untouched.
+    #[test]
+    fn a_skill_that_would_shadow_an_installed_name_is_refused() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        std::fs::create_dir_all(&dest).unwrap();
+        skill(&dest.join("existing-skill"), "existing-skill");
+
+        let source = root.0.join("src/new-dir");
+        skill(&source, "existing-skill");
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("`existing-skill`"), "{text}");
+        assert!(text.contains("shadow"), "{text}");
+        assert!(!dest.join("new-dir").exists(), "nothing was installed");
+        assert!(
+            dest.join("existing-skill/SKILL.md").is_file(),
+            "the skill that was already there is untouched"
+        );
+    }
+
     /// `#1199`: a name that reaches outside the source is refused before anything is read from it.
     #[test]
     fn an_absolute_path_in_the_source_is_refused() {
@@ -1508,6 +1736,7 @@ mod tests {
             name: "r".to_string(),
             dir: "/skills/r".to_string(),
             source: source.to_string(),
+            subpath: None,
             reference: None,
             commit: None,
             installed_ms: 0,
