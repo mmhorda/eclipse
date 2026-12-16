@@ -2156,13 +2156,11 @@ fn gateway_in_the_repl_reports_the_unit_the_port_and_the_jobs() {
     std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
     std::fs::create_dir_all(root.join("cron")).unwrap();
     std::fs::create_dir_all(root.join("state")).unwrap();
-    // A port nothing listens on: the answer has to be "down" without waiting for a timeout.
-    let free = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        port
-    };
+    // A port nothing listens on: the answer has to be "down" without waiting for a timeout. Port 1,
+    // not a `:0` bind that is dropped again — a released ephemeral port is free for a parallel
+    // test's server to take before the probe, and then the row says "answers" (`#2227`). Nothing
+    // in the suite binds port 1.
+    let free = 1;
     std::fs::write(
         &cfg,
         format!("[provider]\nmax_retries = 0\n\n[web]\nport = {free}\n"),
@@ -5017,11 +5015,12 @@ fn a_run_writes_a_script_and_a_later_run_calls_it_by_name() {
 
 // ---- M12: routes --------------------------------------------------------------------------
 
+/// The `local` route's base: port 1, which nothing in the suite binds, rather than a `:0` bind
+/// that is dropped again — a released ephemeral port is free for a parallel test's mock server or
+/// gateway to take before the CLI dials it, and then the "dead" route answers instead of refusing
+/// (`#2226`).
 fn dead_base() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    drop(listener);
-    base
+    "http://127.0.0.1:1/v1".to_string()
 }
 
 /// A chain of a dead `local` route and a live `big` one, written to `home/routes.toml`.

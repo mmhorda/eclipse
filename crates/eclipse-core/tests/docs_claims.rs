@@ -69,6 +69,11 @@ fn section(document: &str, heading: &str) -> String {
 /// Every release section (`## [x.y.z] …`), newest first, headings included.
 ///
 /// `[Unreleased]` carries no version and is not a release.
+///
+/// `#2238`: a `## ` heading that is neither `[Unreleased]` nor `[<digit>…]` is a failure, not a
+/// line to skip. Skipping it merged its body into the release above, and a malformed *newest*
+/// heading left `releases[0]` as the previous release — so the shape assertion below validated a
+/// release this build is not, in silence.
 fn releases(document: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current: Option<Vec<&str>> = None;
@@ -83,6 +88,11 @@ fn releases(document: &str) -> Vec<String> {
                 .is_some_and(|c| c.is_ascii_digit());
             if versioned {
                 current = Some(vec![line]);
+            } else {
+                assert!(
+                    line.starts_with("## [Unreleased]"),
+                    "a `## ` heading is `[Unreleased]` or `[x.y.z]`, nothing else: {line:?}"
+                );
             }
         } else if let Some(block) = current.as_mut() {
             block.push(line);
@@ -124,16 +134,39 @@ fn the_changelog_carries_no_merge_markers() {
 }
 
 /// Every `` `#1234` `` issue tag in the `### ` headings of one section, in order.
+///
+/// `#2237`: a heading the reader cannot parse used to skip out of this list, so its issue never
+/// reached the duplicate check in `every_release_names_each_issue_and_each_shape_once` and a second
+/// `### ` section for it went unseen. A heading beside one that names its issue has to name its
+/// own, and naming an issue by hand — `### Fix foo (#1639)`, `` ### `#1639` Fix foo `` — is a
+/// failure wherever it is. A section that names no issue at all is left alone: `### Added` and
+/// `### Fixed` are releases from before the convention and have no issue to point at.
 fn heading_issues(section: &str) -> Vec<String> {
-    section
+    let headings: Vec<&str> = section
         .lines()
         .filter(|line| line.starts_with("### "))
+        .collect();
+    let names_issues = headings.iter().any(|line| line.contains("(`#"));
+    headings
+        .into_iter()
         .filter_map(|line| {
             // A heading names its issue the way the file does everywhere else: ``(`#1639`)``.
-            let (open, _) = line.match_indices("(`#").next()?;
-            let rest = &line[open + 3..];
-            let (tag, _) = rest.split_once('`')?;
-            Some(tag.to_string())
+            let tag = line
+                .match_indices("(`#")
+                .next()
+                .and_then(|(open, _)| line[open + 3..].split_once('`'))
+                .map(|(tag, _)| tag.to_string());
+            let by_hand = line.match_indices('#').any(|(at, _)| {
+                line[at + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            });
+            assert!(
+                tag.is_some() || !(by_hand || names_issues),
+                "a `### ` heading names its issue as `(`#1234`)`: {line:?}"
+            );
+            tag
         })
         .collect()
 }
@@ -200,6 +233,52 @@ fn every_release_names_each_issue_and_each_shape_once() {
             "the newest release never names the shape this build ships ({ships}), it names {shapes:?}"
         );
     }
+}
+
+/// `#2238`: a release heading the reader cannot parse is a failure, not a line it skips.
+///
+/// `## [v0.37.1]` used to leave `current` empty, so its body merged into the release above and
+/// `releases[0]` was the *previous* release: the shape assertion above then named the wrong
+/// release, and nothing said so.
+#[test]
+fn a_release_heading_that_does_not_parse_fails_the_reader() {
+    let changelog = "## [0.37.0] — yesterday\n\n## [v0.37.1] — today\n";
+    let unparsed = std::panic::catch_unwind(|| releases(changelog));
+    assert!(
+        unparsed.is_err(),
+        "a `## ` heading that names no version has to fail, not be skipped: {changelog:?}"
+    );
+    assert_eq!(
+        releases("## [Unreleased]\n\n## [0.37.1] — today\n").len(),
+        1
+    );
+}
+
+/// `#2237`: a heading that names no issue is a failure, not a section that vanishes.
+///
+/// `filter_map` dropped `### Fix foo (#1639)` and `### Fix bar` alike, so their issues never reached
+/// the duplicate check and a second `### ` section for one of them went unseen. A section from
+/// before the convention (`### Added`) names no issue at all and still parses to nothing.
+#[test]
+fn a_heading_without_an_issue_tag_fails_the_reader() {
+    assert_eq!(heading_issues("### Fix foo (`#1639`)\n"), ["1639"]);
+    for written in [
+        // A heading beside one that names its issue has to name its own.
+        "### Fix foo (`#1639`)\n### Fix bar\n",
+        // Naming an issue by hand is not naming it: the duplicate check would never see either.
+        "### Fix foo (#1639)\n",
+        "### `#1639` Fix foo\n",
+    ] {
+        let unparsed = std::panic::catch_unwind(|| heading_issues(written));
+        assert!(
+            unparsed.is_err(),
+            "a `### ` heading has to name its issue as `(`#1234`)`: {written:?}"
+        );
+    }
+    assert!(
+        heading_issues("### Added\n### Fixed\n").is_empty(),
+        "a section from before the convention names no issue to check"
+    );
 }
 
 /// `#1707`: the approvals bullet describes the card the page actually draws.
