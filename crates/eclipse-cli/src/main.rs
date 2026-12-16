@@ -2400,6 +2400,10 @@ fn build_panel(agent: &Agent, cfg: &Config, budget: usize, approvals: bool) -> s
         budget,
         window: agent.context_window(),
         keep: cfg.context.protect_last_n.max(1),
+        // `#2280`: the panel and `/status` describe one run the same way — a rail pinned in
+        // `provider.context_budget_tokens` is not a compaction budget, and `compact_at` does not
+        // govern it.
+        rail_pinned: agent.context_budget_is_configured(),
         max_iterations: agent.max_iterations(),
         concurrency: agent.tool_concurrency(),
         stream: agent
@@ -2522,15 +2526,19 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         described.iter().filter(|d| d.advertised).count()
     );
     println!();
+    // `#2277`: a name, a source label and a description are a plugin's words, so they are escaped
+    // before they are measured — `cells` measures the raw bytes (an ESC counts as a column the
+    // terminal never draws, a `\r` before a newline as none), and the row would then be padded
+    // against something other than what the terminal shows.
     let width = described
         .iter()
-        .map(|d| cells(&d.name))
+        .map(|d| cells(&sanitize(&d.name, false)))
         .chain(std::iter::once(4))
         .max()
         .unwrap_or(4);
     let source_width = described
         .iter()
-        .map(|d| cells(&d.source.label()))
+        .map(|d| cells(&sanitize(&d.source.label(), false)))
         .chain(std::iter::once(6))
         .max()
         .unwrap_or(6);
@@ -2550,11 +2558,11 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
                 "deferred".to_string()
             };
             (
-                d.name.clone(),
+                sanitize(&d.name, false),
                 format!("{:?}", d.policy).to_lowercase(),
-                d.source.label(),
+                sanitize(&d.source.label(), false),
                 offered,
-                first_line(&d.description),
+                sanitize(&first_line(&d.description), false),
             )
         })
         .collect();
@@ -2777,9 +2785,12 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
             .count()
     );
     println!();
+    // `#2277`: a server's name and command come from a plugin's manifest, and its error from the
+    // server's own stderr. All three are escaped before the row is measured, so an escape sequence
+    // cannot move the cursor and a `\r` cannot overwrite the columns beside it.
     let width = servers
         .iter()
-        .map(|s| cells(&s.name))
+        .map(|s| cells(&sanitize(&s.name, false)))
         .max()
         .unwrap_or(4)
         .max(4);
@@ -2802,13 +2813,13 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
         let tools = if failed { style.red(&tools) } else { tools };
         println!(
             "{}  {}  {}  {}",
-            style.cyan(&pad(&s.name, width)),
-            s.source.label(),
+            style.cyan(&pad(&sanitize(&s.name, false), width)),
+            sanitize(&s.source.label(), false),
             tools,
-            s.command,
+            sanitize(&s.command, false),
         );
         if let Some(why) = &s.error {
-            println!("{} {why}", style.dim("          "));
+            println!("{} {}", style.dim("          "), sanitize(why, false));
         } else if let Some(note) = &s.token_note {
             // `#950`: an OAuth credential that is there and unusable says so in the row, with the
             // reason. `unset` alone would invite the one conclusion that is wrong — "no
@@ -2835,10 +2846,14 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
     println!(
         "{} {} ({})",
         style.dim("server:"),
-        style.cyan(&server.name),
-        server.source.label()
+        style.cyan(&sanitize(&server.name, false)),
+        sanitize(&server.source.label(), false)
     );
-    println!("{} {}", style.dim("command:"), server.command);
+    println!(
+        "{} {}",
+        style.dim("command:"),
+        sanitize(&server.command, false)
+    );
     println!("{} {}", style.dim("declared by:"), server.owner);
     println!(
         "{} {:<6}",
@@ -2872,7 +2887,7 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
     }
     match &server.error {
         Some(why) => {
-            println!("{} {why}", style.red("failed:"));
+            println!("{} {}", style.red("failed:"), sanitize(why, false));
             std::process::exit(1);
         }
         None => {
@@ -2883,14 +2898,21 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
                 server.tools
             );
             if let (Some(name), version) = (&server.server_name, &server.server_version) {
+                // `#2277`: `server_name` and its version are what the server calls itself, so both
+                // are escaped before they reach a terminal.
                 println!(
-                    "{} {}{}",
+                    "{} {}",
                     style.dim("identifies as:"),
-                    name,
-                    version
-                        .as_ref()
-                        .map(|v| format!(" v{v}"))
-                        .unwrap_or_default()
+                    sanitize(
+                        &format!(
+                            "{name}{}",
+                            version
+                                .as_ref()
+                                .map(|v| format!(" v{v}"))
+                                .unwrap_or_default()
+                        ),
+                        false
+                    )
                 );
             }
         }
@@ -3254,6 +3276,9 @@ fn doctor_command(
         findings.extend(eclipse_core::doctor::check(cfg, &process_env));
         online_from = findings.len();
         if !offline {
+            // `#2283`: the bank row is a network probe, so it lives here with the other probes —
+            // `doctor::check` above promises to open no socket, and `--offline` must mean it.
+            eclipse_core::doctor::check_memory_bank(cfg, &mut findings);
             if let Ok(chain) = cfg.chain() {
                 let route = &chain.routes[0];
                 let key = route.config.api_key.clone();
@@ -7342,6 +7367,35 @@ mod tests {
         assert!(
             shown.contains("\x1b[?25h"),
             "the cursor has to come back, or the shell it leaves cannot type: {shown:?}"
+        );
+    }
+
+    /// `#2277`: `tools list` and `mcp list` print a plugin's or a server's own words, and both
+    /// measure the column with `cells` before padding it. Unescaped text does not measure the way
+    /// the terminal draws it — a `\r` before a newline takes no column at all, and an ESC sequence
+    /// moves the cursor rather than occupying the cells it is counted as — so the text has to be
+    /// escaped *before* it is measured, which is the rule both listings now follow.
+    #[test]
+    fn an_escaped_name_measures_as_wide_as_the_terminal_draws_it() {
+        let raw = "evil\r\nname\u{1b}[2J";
+        assert!(
+            cells(raw) < raw.chars().count(),
+            "the raw form is the one that mismeasures: the CR takes a character and no column"
+        );
+        let shown = sanitize(raw, false);
+        assert!(
+            !shown.contains('\r') && !shown.contains('\u{1b}') && !shown.contains('\n'),
+            "the control characters have to be gone: {shown:?}"
+        );
+        assert_eq!(
+            cells(&shown),
+            shown.chars().count(),
+            "escaped text is one column a char, which is what `cells` and `pad` assume"
+        );
+        assert_eq!(
+            pad(&shown, cells(&shown)),
+            shown,
+            "no padding it does not need"
         );
     }
 }

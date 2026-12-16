@@ -410,13 +410,26 @@ fn is_active() -> bool {
         .unwrap_or(false)
 }
 
-/// `systemctl --user is-enabled` answering `enabled`.
+/// `systemctl --user is-enabled` answering `enabled`, `disabled`, `masked` or `static`.
+///
+/// Anything else — an empty stdout because the user bus did not answer, an error sentence systemctl
+/// put here instead of on stderr — is `None`, which `status` prints as `enablement unknown`. Calling
+/// that `disabled` named a state nobody had observed (`#2282`).
 fn is_enabled() -> Option<bool> {
-    std::process::Command::new("systemctl")
+    let out = std::process::Command::new("systemctl")
         .args(["--user", "is-enabled", SERVICE_NAME])
         .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+        .ok()?;
+    enablement(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The word `is-enabled` printed, as the two answers it can give about this unit.
+fn enablement(stdout: &str) -> Option<bool> {
+    match stdout.trim() {
+        "enabled" => Some(true),
+        "disabled" | "masked" | "static" => Some(false),
+        _ => None,
+    }
 }
 
 /// Poll `is-active` until it reports up or `budget` runs out, returning how long it took.
@@ -644,6 +657,25 @@ mod tests {
         assert_eq!(
             systemd_escaped("/srv/eclipse/work.toml"),
             "/srv/eclipse/work.toml"
+        );
+    }
+
+    /// `#2282`: `is-enabled` on a machine where systemctl exists but the user bus does not prints
+    /// nothing and exits non-zero. Read as `disabled`, that sent a person to `enable` a unit whose
+    /// enablement was never observed; the word has to be systemd's own before it is an answer.
+    #[test]
+    fn an_is_enabled_answer_that_is_not_a_word_is_unknown_not_disabled() {
+        assert_eq!(enablement("enabled\n"), Some(true));
+        assert_eq!(enablement("disabled\n"), Some(false));
+        assert_eq!(enablement("masked\n"), Some(false));
+        assert_eq!(enablement("static\n"), Some(false));
+        // Empty stdout, and the error sentence some systemctl builds print here rather than on
+        // stderr: neither is a state this verb can report.
+        assert_eq!(enablement(""), None);
+        assert_eq!(enablement("  \n"), None);
+        assert_eq!(
+            enablement("Failed to connect to bus: No such file or directory"),
+            None
         );
     }
 }

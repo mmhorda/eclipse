@@ -611,6 +611,10 @@ pub struct Panel {
     /// Turns kept verbatim at the tail by the compaction policy; 0 = not known here, and then
     /// the policy line leaves the clause out rather than inventing one.
     pub keep: usize,
+    /// `#2280`: whether `provider.context_budget_tokens` is the rail in force. Such a rail is
+    /// honoured whatever `context.compact_at` says, so this row has to name it the way `/status`
+    /// does — the panel called it a compaction budget and contradicted the other surface.
+    pub rail_pinned: bool,
     /// The loop's own two numbers: how many turns a run gets and how many tool calls may
     /// run at once (0 turns = not known, and the row is omitted).
     pub max_iterations: usize,
@@ -692,12 +696,14 @@ impl Panel {
         for problem in &self.plugin_problems {
             emit(&mut out, style, "", &style.yellow(problem));
         }
-        emit(
-            &mut out,
-            style,
-            "context",
-            &budget_line(self.budget, self.window, self.keep),
-        );
+        // `#2280`: the same sentence `/status` uses, so a provider-pinned rail is not printed as a
+        // compaction budget on the one surface a session starts with.
+        let context = if self.rail_pinned {
+            budget_line_pinned(self.budget, self.window, self.keep)
+        } else {
+            budget_line(self.budget, self.window, self.keep)
+        };
+        emit(&mut out, style, "context", &context);
         if self.max_iterations > 0 {
             emit(
                 &mut out,
@@ -887,6 +893,7 @@ mod tests {
             budget: 1000,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             max_iterations: 0,
             concurrency: 0,
             stream: true,
@@ -956,6 +963,7 @@ mod tests {
             budget: 0,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -1049,6 +1057,7 @@ mod tests {
             budget: 0,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -1197,6 +1206,7 @@ mod tests {
             budget: 327_680,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             max_iterations: 10,
             concurrency: 3,
             stream: true,
@@ -1222,6 +1232,47 @@ mod tests {
         assert!(flat(&text).contains("session new"), "{text}");
     }
 
+    /// `#2280`/`#1304`: one run, one sentence. A budget pinned in `provider.context_budget_tokens`
+    /// is honoured whatever `compact_at` says, so the startup panel printed `budget 131K of 131K
+    /// window` for a rail `/status` was already calling a rail — the two surfaces describing one
+    /// run differently, which is exactly what [`budget_line`]'s doc comment forbids.
+    #[test]
+    fn the_panel_describes_a_pinned_rail_the_way_status_does() {
+        let panel = Panel {
+            version: "0.1.0".into(),
+            model: "m".into(),
+            endpoint: "h".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 131_072,
+            window: 131_072,
+            keep: 1,
+            rail_pinned: true,
+            max_iterations: 0,
+            concurrency: 1,
+            stream: true,
+            approvals: false,
+            judged: false,
+            routes: vec![],
+            roles: vec![],
+            pinned: false,
+            tools: vec![],
+            plugins: vec![],
+            plugin_problems: vec![],
+        };
+        let row = budget_line_pinned(panel.budget, panel.window, panel.keep);
+        let shown = flat(&panel.render(&plain()));
+        assert!(
+            shown.contains(&flat(&format!("context {row}"))),
+            "the panel prints the pinned sentence: {shown}"
+        );
+        assert!(
+            !shown.contains("budget 131K of 131K window"),
+            "and never the compaction wording: {shown}"
+        );
+    }
+
     #[test]
     fn the_panel_omits_empty_sections() {
         let panel = Panel {
@@ -1234,6 +1285,7 @@ mod tests {
             budget: 0,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             max_iterations: 0,
             concurrency: 1,
             stream: false,

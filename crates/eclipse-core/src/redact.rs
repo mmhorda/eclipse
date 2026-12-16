@@ -194,8 +194,13 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
         return private_key(b, i);
     }
     // Most patterns start on a word edge, so `task-…` and `desk_…` do not begin `sk-`. A `%XX`
-    // escape is not part of a word even though its last byte is a hex digit (`#1786`).
-    let word_edge = after_hit || i == 0 || !is_word(b[i - 1]) || escape_ending_at(b, i).is_some();
+    // escape is not part of a word even though its last byte is a hex digit (`#1786`) — unless the
+    // byte it spells is one itself (`#2265`): `%2D` is a `-`, so `task%2Dsk-` is the same glued
+    // word as `task-sk-`.
+    let word_edge = after_hit
+        || i == 0
+        || !is_word(b[i - 1])
+        || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_word(byte));
     let found = if word_edge {
         prefixed_token(b, i)
             .or_else(|| url_password(b, i))
@@ -209,8 +214,10 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
         // `#1940`: a name right after a `%XX` escape (`%20token=…`, `%26api_key=…`) has a hex
         // digit in front of it, so the ident test refused it — the escape is a delimiter, the
         // same reading `word_edge` above gives it (`#1786`).
-        let name_edge =
-            after_hit || i == 0 || !is_ident(b[i - 1]) || escape_ending_at(b, i).is_some();
+        let name_edge = after_hit
+            || i == 0
+            || !is_ident(b[i - 1])
+            || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_ident(byte));
         name_edge.then(|| assignment(b, i)).flatten()
     })
 }
@@ -288,6 +295,23 @@ fn run(b: &[u8], from: usize, pred: impl Fn(u8) -> bool) -> usize {
         .iter()
         .position(|&c| !pred(c))
         .map_or(b.len(), |n| from + n)
+}
+
+/// [`run`], except that a `/` a JSON body escaped ends the run where the `/` it stands for would
+/// (`#2263`). A URL's user and password are bounded by slashes; in a JSON string those slashes are
+/// spelled `\/`, and a run that stepped over them carried the rest of the URL into the password.
+fn run_url(b: &[u8], from: usize, pred: impl Fn(u8) -> bool) -> usize {
+    let mut k = from;
+    while k < b.len() {
+        if b[k] == b'\\' && b.get(k + 1) == Some(&b'/') {
+            return k;
+        }
+        if !pred(b[k]) {
+            return k;
+        }
+        k += 1;
+    }
+    b.len()
 }
 
 /// The byte a `%XX` escape at `k` stands for, when there is one there.
@@ -473,8 +497,9 @@ fn after_authorization(b: &[u8], i: usize) -> bool {
     // exactly here is a delimiter too (`#2188`): in `%20Authorization%3A%20Bearer tok` the byte
     // before the name is the `0` of `%20`, which read as a letter hid the header and dropped the
     // token back onto the headerless floor.
-    let boundary =
-        start == 0 || !b[start - 1].is_ascii_alphanumeric() || escape_ending_at(b, start).is_some();
+    let boundary = start == 0
+        || !b[start - 1].is_ascii_alphanumeric()
+        || escape_ending_at(b, start).is_some_and(|(_, byte)| !byte.is_ascii_alphanumeric());
     boundary && b[start..k].eq_ignore_ascii_case(NAME)
 }
 
@@ -487,26 +512,32 @@ fn url_password(b: &[u8], i: usize) -> Option<Hit> {
         .iter()
         .take(32)
         .position(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-')))?;
-    if !at(b, scheme_end, b"://") {
+    // `#2263`: a JSON body escapes the slashes of a URL, and the literal `://` check refused every
+    // escaped one — the password of `https:\/\/alice:…@host` went out in the clear while `bearer`
+    // and `assignment` had long since stepped over `\/`.
+    let user_start = if at(b, scheme_end, b"://") {
+        scheme_end + 3
+    } else if at(b, scheme_end, b":\\/\\/") {
+        scheme_end + 5
+    } else {
         return None;
-    }
-    let user_start = scheme_end + 3;
+    };
     let stop = |c: u8| {
         c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'/' | b'?' | b'#')
     };
     // `[` ends the user so that a marker already standing there is never read as one.
-    let user_end = run(b, user_start, |c| {
+    let user_end = run_url(b, user_start, |c| {
         !stop(c) && !matches!(c, b':' | b'@' | b'[' | b']')
     });
     // The user may be empty: `scheme://:password@host` is the basic-auth form git, curl and
     // Nexus all accept, and refusing it whole left an ordinary password in the text — the
     // placeholder and prefix rules rescue a token of that shape, not a password (`#1425`).
-    // `run` above already stopped on the colon, so it is still the delimiter of the password.
+    // The walk above already stopped on the colon, so it is still the delimiter of the password.
     if b.get(user_end) != Some(&b':') {
         return None;
     }
     let pass_start = user_end + 1;
-    let region_end = run(b, pass_start, |c| !stop(c));
+    let region_end = run_url(b, pass_start, |c| !stop(c));
     // A password may hold an unescaped `@`; the host starts after the last one.
     let at_sign = b[pass_start..region_end].iter().rposition(|&c| c == b'@')? + pass_start;
     let pass = &b[pass_start..at_sign];
@@ -697,7 +728,9 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     // the pass is no longer a fixed point. `~` is listed for the same reason the rule was written:
     // a value that starts with one is a home-relative path, while a `~` *inside* one continues it
     // (`#1940`), so `token=abc~def…` is a key and `token=~/notes` is not.
-    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(' | b'~')) {
+    // `#2264`: a JSON body spells the leading `/` of a path `\/`, and the single-byte match saw a
+    // backslash — so the escaped spelling of a path was redacted where the plain one is kept.
+    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(' | b'~')) || at(b, j, b"\\/") {
         return None;
     }
     // `#1698`: `token: process.env.API_KEY` and `api_key: config.keys.signing` are the shapes a
@@ -1584,6 +1617,52 @@ mod tests {
         fires(
             "{\"password\": \"a\\/bcdef\"}",
             "{\"password\": \"[redacted:password]\"}",
+        );
+    }
+
+    /// `#2263`: a JSON body escapes the slashes of a URL, and `url_password` required a literal
+    /// `://` after the scheme — so the password of `https:\/\/alice:…@host` went out in the clear
+    /// while `bearer` and `assignment` had long since been taught to step over `\/`.
+    #[test]
+    fn a_json_escaped_url_still_loses_only_its_password() {
+        fires(
+            "{\"repo\": \"https:\\/\\/alice:hunter2@example.com\\/org\\/repo.git\"}",
+            "{\"repo\": \"https:\\/\\/alice:[redacted:password]@example.com\\/org\\/repo.git\"}",
+        );
+        // The empty-user form, with a port and a path behind the host: the escaped spelling of a
+        // URL that loses its password whole without escapes.
+        fires(
+            "{\"dsn\": \"postgres:\\/\\/:hunter2@db.internal:5432\\/app\"}",
+            "{\"dsn\": \"postgres:\\/\\/:[redacted:password]@db.internal:5432\\/app\"}",
+        );
+    }
+
+    /// `#2264`: the leading-character exclusion read one byte, so a JSON body's escaped absolute
+    /// path (`"\/var\/run\/…"`) was redacted where the plain spelling of the same path is kept.
+    #[test]
+    fn a_json_escaped_absolute_path_is_kept_like_the_plain_one() {
+        passes("{\"token\": \"/var/run/secrets/serviceaccount/token\"}");
+        passes("{\"token\": \"\\/var\\/run\\/secrets\\/serviceaccount\\/token\"}");
+    }
+
+    /// `#2265`: `escape_ending_at` hands back the byte a `%XX` spells, and every boundary test
+    /// asked only whether an escape was there — so `%2D` (a `-`) in front of `sk-` and `%61` (an
+    /// `a`) in front of `Authorization` cleared an edge and a floor a literal byte would refuse.
+    #[test]
+    fn an_escape_that_spells_a_word_byte_is_not_a_boundary() {
+        // `%2D` is `-`, so `task%2Dsk-…` is the same glued word as `task-sk-…`: no key begins.
+        passes("the task%2Dsk-abcdefghij0123456789 queue");
+        // `%61` is `a`, so this reads `mauthorization` and is not a header with a relaxed floor.
+        passes("m%61authorization: Bearer abcdefgh");
+        // An escape that spells a delimiter is still an edge: the header and the assignment behind
+        // one are read through it exactly as they are through the literal byte.
+        fires(
+            "%2DAuthorization%3A%20Bearer abcdefgh",
+            "%2DAuthorization%3A%20Bearer [redacted:bearer-token]",
+        );
+        fires(
+            "q%2Dapi_key=abcdef0123456789",
+            "q%2Dapi_key=[redacted:api_key]",
         );
     }
 }

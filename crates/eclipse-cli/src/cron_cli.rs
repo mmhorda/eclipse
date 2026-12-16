@@ -299,9 +299,13 @@ pub async fn run(
         // run, not a skip, because silence from a broken check reads exactly like silence from a
         // quiet one.
         let mut note: Option<String> = None;
-        if let Some(monitor) = &job.monitor {
+        // `#2281`: a job whose `route` no longer resolves is that job's failure, not the tick's. Its
+        // config cannot be built, so the monitor is skipped — `run_one` below meets the same error
+        // and records this job as failed — and the jobs behind it still get their turn, with a
+        // `--json` summary at the end.
+        let cwd = monitor_cwd(cfg, job);
+        if let (Some(monitor), Some(cwd)) = (job.monitor.as_ref(), cwd) {
             let previous = state.jobs.get(&job.name).cloned().unwrap_or_default();
-            let cwd = job_config(cfg, job)?.workspace_root(&process_env);
             match cron::monitor_text(monitor, &cwd).await {
                 Ok(text) => {
                     let hash = cron::fingerprint(&text);
@@ -541,6 +545,18 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
         job_cfg.tools.workspace_root = Some(expand_path(workdir));
     }
     Ok(job_cfg)
+}
+
+/// The directory a monitored job's check runs in, or `None` when there is no check to run — no
+/// monitor, or a job config that cannot be built (`#2281`).
+///
+/// An unresolvable `route` is that job's failure, not the tick's: the caller skips the gate and lets
+/// `run_one` meet the same error and record it, so the due jobs behind this one still run.
+fn monitor_cwd(cfg: &Config, job: &Job) -> Option<std::path::PathBuf> {
+    job.monitor
+        .as_ref()
+        .and_then(|_| job_config(cfg, job).ok())
+        .map(|job_cfg| job_cfg.workspace_root(&process_env))
 }
 
 /// A fence tag no body carries (`#1289`).
@@ -1465,6 +1481,33 @@ mod tests {
             plain.tools.workspace_root,
             Some(std::path::PathBuf::from("/work"))
         );
+    }
+
+    /// `#2281`: a monitored job whose `route` no longer resolves cannot build its config, and the
+    /// `?` there ended the whole tick — every due job behind it was skipped and a `--json` tick
+    /// printed no summary at all. The gate now has no directory to look from, and the job fails on
+    /// its own run instead of taking the tick down with it.
+    #[test]
+    fn a_monitored_job_with_a_dead_route_fails_alone_rather_than_ending_the_tick() {
+        let cfg = Config::default();
+        let mut broken = job(Some("/srv/notes"));
+        broken.monitor = Some(cron::Monitor::Url("https://example.invalid/status".into()));
+        broken.route = Some("gone".into());
+        assert!(
+            job_config(&cfg, &broken).is_err(),
+            "the premise: an unknown route cannot be pinned"
+        );
+        assert_eq!(monitor_cwd(&cfg, &broken), None);
+
+        // A monitored job whose config can be built still gets its directory.
+        let mut watched = job(Some("/srv/notes"));
+        watched.monitor = Some(cron::Monitor::Url("https://example.invalid/status".into()));
+        assert_eq!(
+            monitor_cwd(&cfg, &watched),
+            Some(std::path::PathBuf::from("/srv/notes"))
+        );
+        // And a job with no monitor is never given one.
+        assert_eq!(monitor_cwd(&cfg, &job(Some("/srv/notes"))), None);
     }
 
     /// `#230`: the composer's table is the command's table, not a second rendering of the same

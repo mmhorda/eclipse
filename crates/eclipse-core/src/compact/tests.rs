@@ -1560,3 +1560,93 @@ fn a_pair_split_by_an_interleaved_call_goes_whole() {
         "the pair that stayed is still a pair: {text:?}"
     );
 }
+
+/// `#2268`: the merged log carries text only, so a previous round's groups have to be rebuilt from
+/// the arrows. Re-imported as plain notes, a `→` call and its `←` answer were trimmed one row at a
+/// time and the call could go while its answer stayed; the older round's own "… N older" note was
+/// re-imported too, on top of the one this round adds.
+#[test]
+fn a_merged_round_keeps_its_call_and_answer_in_one_group() {
+    let limits = Limits::default();
+    let mut proj = Projection::default();
+    let previous = format!(
+        "# Handoff\n\n{LOG_HEADING}\n\
+         … 4 older log line(s) omitted; use session_search to read them.\n\
+         [#2] → terminal: `pwd`\n\
+         [#3] ← terminal ok: /tmp\n"
+    );
+
+    merge_previous(&previous, &mut proj, &limits, 4000);
+
+    let texts: Vec<&str> = proj.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["[#2] → terminal: `pwd`", "[#3] ← terminal ok: /tmp"],
+        "the older round's omission note was re-imported: {texts:?}"
+    );
+    assert_eq!(proj.lines[0].kind, Kind::Call, "the call came back untyped");
+    assert_eq!(
+        proj.lines[1].kind,
+        Kind::Result,
+        "the answer came back untyped"
+    );
+    assert!(
+        proj.lines[0].pair.is_some() && proj.lines[0].pair == proj.lines[1].pair,
+        "the merged pair was split: {:?}",
+        proj.lines.iter().map(|line| line.pair).collect::<Vec<_>>()
+    );
+}
+
+/// `#2269`: one assistant message with two tool calls that name the same target renders two
+/// identical `→` lines — same `[#N]`, same tool, same target — and both are real calls. Deduping by
+/// the rendered text dropped the second, so its `←` answer arrived with no call to answer.
+#[test]
+fn two_identical_calls_in_one_message_keep_both_lines() {
+    let mut messages = vec![Message::user("run both halves")];
+    let mut asks = Message::assistant_tool_calls(
+        None,
+        vec![
+            call("c1", "terminal", r#"{"command":"make check"}"#),
+            call("c2", "terminal", r#"{"command":"make check"}"#),
+        ],
+    );
+    asks.seq = Some(2);
+    messages.push(asks);
+    let mut first = Message::tool_result("c1", r#"{"output":"ok","exit_code":0}"#);
+    first.seq = Some(3);
+    messages.push(first);
+    let mut second = Message::tool_result("c2", r#"{"output":"ok","exit_code":0}"#);
+    second.seq = Some(4);
+    messages.push(second);
+
+    let text = compile(&messages, &Options::new("s", 20_000));
+    let calls = text.matches("→ terminal: `make check`").count();
+    let answers = text.matches("← terminal").count();
+    assert_eq!(
+        (calls, answers),
+        (2, 2),
+        "an identical second call was collapsed and left its answer orphaned:\n{text}"
+    );
+}
+
+/// `#2270`: `select_commands` drops the oldest commands past `max_commands` without touching
+/// `commands_omitted`, so the section lost entries with no count at all — the module's "each
+/// removal says how much it removed" broken by the plain cap.
+#[test]
+fn commands_cut_by_the_cap_say_how_many_went() {
+    let limits = Limits {
+        max_commands: 2,
+        ..Limits::default()
+    };
+    let proj = Projection {
+        commands: (0..5).map(|index| format!("echo {index}")).collect(),
+        ..Projection::default()
+    };
+
+    let text = render(&proj, "s", &limits, &[]);
+
+    assert!(
+        text.contains("(… 3 older command(s) omitted to fit the budget.)"),
+        "the three commands the cap dropped went uncounted:\n{text}"
+    );
+}

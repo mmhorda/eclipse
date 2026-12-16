@@ -257,7 +257,10 @@ async fn a_stored_description_is_not_asked_for_twice() {
     ));
     agent.store().append(&id, &message).unwrap();
     for turn in 0..2 {
-        let _ = agent
+        // The result is *checked*, not discarded: a second turn that failed before the vision
+        // planner left the count at one and made "not asked twice" true of a run that never
+        // finished (`#2300`).
+        agent
             .run_with(
                 Some(&id),
                 "and now?",
@@ -268,7 +271,8 @@ async fn a_stored_description_is_not_asked_for_twice() {
                     ..Default::default()
                 },
             )
-            .await;
+            .await
+            .unwrap_or_else(|error| panic!("turn {turn} has to finish, not fail: {error}"));
     }
     assert_eq!(
         sight_bodies.lock().unwrap().len(),
@@ -468,7 +472,10 @@ async fn a_fresh_attach_stores_its_description_and_pays_for_it_once() {
         .clone();
     assert_eq!(seen.as_deref(), Some("a red square"), "beside the picture");
 
-    let _ = fresh_turn(&agent, &id, "and now?", None).await;
+    let text = fresh_turn(&agent, &id, "and now?", None).await;
+    // A follow-up turn that answered with an error would leave the describe count at one and make
+    // "paid for it once" true of a run that never reached the planner (`#2300`).
+    assert!(!text.contains("error:"), "{text}");
     assert_eq!(
         sight_bodies.lock().unwrap().len(),
         1,

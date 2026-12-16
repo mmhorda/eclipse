@@ -12614,6 +12614,24 @@ mod tests {
         );
     }
 
+    /// `#2294`: leaving a session dropped the transcript but kept the two card maps and the fuses
+    /// behind them — so `paintJump()` counted approvals whose cards were gone, a countdown ticked
+    /// into a note no longer in the page, and words held for the old run's `session` event were
+    /// steered into the next session's run.
+    #[test]
+    fn leaving_a_session_stops_the_cards_it_was_waiting_on() {
+        let clear = function_body(INDEX_HTML, "clearLog").expect("clearLog");
+        for bit in [
+            "for (const p of pendingApprovals.values()) p.stop();",
+            "pendingApprovals.clear();",
+            "for (const p of pendingQuestions.values()) p.stop();",
+            "pendingQuestions.clear();",
+            "held = null;",
+        ] {
+            assert!(clear.contains(bit), "`clearLog` does `{bit}`: {clear}");
+        }
+    }
+
     /// `#2236`: a `<ul>` is not a listing. A directory whose `/api/fs/list` failed keeps an empty
     /// one without `dataset.loaded`, and a removal that read it as "no entries" asked the server to
     /// delete a directory it had never counted — and was refused for holding them.
@@ -12929,6 +12947,23 @@ mod tests {
         assert!(
             page.contains("if (!gwpanel.hidden) gwRefresh();"),
             "a closed card does not refresh: one request per tab per tick for a number nobody reads"
+        );
+    }
+
+    /// `#2295`: the card's "polling 40m ago" was measured against `cronNow`, the `now_ms` of the last
+    /// Scheduled Jobs fetch — a lane that went quiet after that tab was closed read "just now", which
+    /// is the one line `laneLine` exists to catch.
+    #[test]
+    fn a_lane_age_is_measured_against_the_clock_the_card_is_painted_with() {
+        let line = function_body(INDEX_HTML, "laneLine").expect("laneLine");
+        assert!(
+            line.contains("agoWords(lane.last_poll_ms, now)"),
+            "the lane age ignores the clock it was handed: {line}"
+        );
+        let words = function_body(INDEX_HTML, "agoWords").expect("agoWords");
+        assert!(
+            words.contains("(now || cronNow || Date.now())"),
+            "the caller's clock does not override the frozen Cron one: {words}"
         );
     }
 
@@ -14517,9 +14552,10 @@ mod tests {
         );
         assert_eq!(
             INDEX_HTML.matches("p.stop();").count(),
-            4,
-            "every way out of a card stops its clock: resolved, resolved, and both kinds when the \
-             gateway that asked is being replaced (`#1613`)"
+            6,
+            "every way out of a card stops its clock: resolved, resolved, both kinds when the \
+             gateway that asked is being replaced (`#1613`), and both again when the pane is \
+             emptied under them (`#2294`)"
         );
     }
 
@@ -14888,6 +14924,18 @@ mod tests {
         assert!(
             cleared.contains("writeUrl(null)"),
             "`/new` in the run leaves the URL blank: {cleared}"
+        );
+
+        // `#2296`: a run that starts a session from `+ New session` or `/new` — both of which left
+        // `?session=` blank — names it in the URL too, or a reload lands on a blank pane.
+        let named = html
+            .split("case 'session':")
+            .nth(1)
+            .and_then(|rest| rest.split("case 'reasoning':").next())
+            .expect("the session event");
+        assert!(
+            named.contains("writeUrl(data.session_id)"),
+            "a run's new session is not written to the URL: {named}"
         );
 
         // A blank pane says it is new, in the place the open bar lives — the same bar that
@@ -15764,6 +15812,25 @@ mod tests {
         assert!(
             !INDEX_HTML.contains("body.parentElement.querySelector('summary').textContent"),
             "the thinking header is repainted without erasing its caret"
+        );
+    }
+
+    /// `#2297`: the panel's fold mark is the CSS glyph, keyed on `aria-expanded` — so writing the
+    /// same caret into the span drew `▸ ▸` on every section header.
+    #[test]
+    fn a_panel_header_draws_its_fold_mark_once() {
+        assert!(
+            INDEX_HTML.contains(".phead .mark::before { content:\"▸ \"; }"),
+            "the caret the header shows is the CSS one"
+        );
+        let paint = function_body(INDEX_HTML, "paintPanel").expect("paintPanel");
+        assert!(
+            !paint.contains("mark.textContent"),
+            "the script draws the caret a second time: {paint}"
+        );
+        assert!(
+            paint.contains("head.setAttribute('aria-expanded', open ? 'true' : 'false');"),
+            "and the glyph follows the state it is keyed on: {paint}"
         );
     }
 

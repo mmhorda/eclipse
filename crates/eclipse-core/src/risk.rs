@@ -356,6 +356,10 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
         // `rm` after them is the program. Read as value flags they swallowed `rm`, `-rf` followed,
         // and `build` was classified: the `rm` ran with no approval card. `-E` stays: it takes a
         // separate argument.
+        // `#2251`: `--max-lines` is absent for that same reason — GNU `xargs` takes its argument
+        // only attached (`--max-lines=N`). Read as a value flag it consumed `rm` as its value,
+        // `-rf` was stepped over and `build` was classified, so `xargs --max-lines rm -rf build`
+        // ran with no approval card.
         // `#1085`: the long spellings were missing, and the loop above skips an unknown `-flag`
         // as a boolean — so `--unset HOME` consumed the flag, broke on `HOME`, and read the value
         // as the program.
@@ -372,7 +376,6 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
             "--delimiter",
             "--arg-file",
             "--max-procs",
-            "--max-lines",
             "--max-chars",
             // `#1915`: `--process-slot-var NAME` is `xargs`'s other value flag; read as a boolean,
             // `NAME` became the program and the command behind it was never classified.
@@ -451,6 +454,11 @@ fn command_flags(wrapper: &str) -> &'static [&'static str] {
 /// `flock -c 'rm -rf build' /tmp/l` and `env -S 'rm -rf build'` hand a whole line to themselves;
 /// the payload is joined back into one string because the quotes the shell strips are not part of
 /// it, and a value that is not a command (nothing follows the flag) yields nothing.
+///
+/// `#2252`: `env`'s split string is a command line *minus the `env` that runs it*, so
+/// `env -S'--unset HOME rm -rf build'` re-classified as `--unset HOME rm -rf build` — and
+/// [`program_position`] read `HOME` as the program while the `rm` behind it ran unclassified. The
+/// `env` is put back in front of the payload so its own value flags are walked as such.
 fn wrapper_payloads(words: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, word) in words.iter().enumerate() {
@@ -510,7 +518,13 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
             }
             let line = line.trim_matches(|c: char| c == '"' || c == '\'' || c == '\\');
             if !line.is_empty() {
-                out.push(line.to_string());
+                // `#2252`: the split string is what `env` runs, so the wrapper itself belongs in
+                // front of it — without it the payload's first word is read as the program.
+                if name == "env" {
+                    out.push(format!("env {line}"));
+                } else {
+                    out.push(line.to_string());
+                }
             }
             break;
         }
@@ -1199,6 +1213,49 @@ mod tests {
         }
         // Mentioning the words is still not doing it.
         for cmd in ["echo push && git push origin main", "cd push; git status"] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2251`: GNU `xargs` takes `--max-lines`'s argument only attached (`--max-lines=N`), so the
+    /// word after it is the program — `-e`/`--eof`/`--replace` are absent for the same reason.
+    /// Read as a value flag it swallowed `rm`, `-rf` was stepped over, and `build` came back as the
+    /// program, so the `rm` ran with no approval card.
+    #[test]
+    fn xargs_max_lines_does_not_swallow_the_program() {
+        for cmd in [
+            "echo a | xargs --max-lines rm -rf build",
+            "echo a | xargs --max-lines=2 rm -rf build",
+            // `-L` does take a separate argument, and that spelling still finds the `rm` behind it.
+            "echo a | xargs -L 2 rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        for cmd in [
+            "echo a | xargs --max-lines echo",
+            "echo a | xargs --max-lines=2 echo",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2252`: `env -S'…'` hands `env` a command line of its own, but the line was re-classified
+    /// without the `env` in front — so `env -S'--unset HOME rm -rf build'` read `HOME` as the
+    /// program, and the `rm` behind `env`'s own value flag ran with no approval card.
+    #[test]
+    fn an_env_split_string_that_starts_with_envs_own_flags_does_not_hide_the_program() {
+        for cmd in [
+            "env -S'--unset HOME rm -rf build'",
+            "env --split-string='--chdir /tmp rm -rf build'",
+            "env -S'--unset HOME -C /tmp rm -rf build'",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // The same split string over ordinary work is still not a reason to stop.
+        for cmd in [
+            "env -S'--unset HOME ls'",
+            "env --split-string='--chdir /tmp cargo fmt --all'",
+        ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
     }

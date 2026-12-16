@@ -781,6 +781,12 @@ impl Checkpoints {
     /// write to one file in a turn diffs against the copy taken before the *first*: that is the
     /// truth of the store, and a caller says so rather than dressing it up.
     pub fn before_write(&self, file: &Path) -> Before {
+        // `#2286`: an off store claims nothing, whatever happens to be on disk under it. The diff
+        // arm below is the one that cannot make the decision for itself — a snapshot already in the
+        // store would answer `Diff` on a store whose own doc says `Unknown`.
+        if !self.enabled {
+            return Before::Unknown;
+        }
         // The path as the tool resolved it: a relative argument is against the workspace, exactly
         // as `before_call` resolves it for the snapshot this is reading back.
         let absolute = if file.is_absolute() {
@@ -810,9 +816,7 @@ impl Checkpoints {
         // `EXCLUDES` match or an oversize skip is missing from the snapshot by design, so a
         // missing copy must not become the all-additions answer for a `.env` or a `.log` that was
         // there all along (`#1923`).
-        let ignored = !self.enabled
-            || rel.split('/').any(excluded)
-            || entry.skipped.iter().any(|s| s == &rel);
+        let ignored = rel.split('/').any(excluded) || entry.skipped.iter().any(|s| s == &rel);
         match self.copied(&dir, &entry.hash, &rel) {
             // Nothing of this path in the snapshot: the write created it.
             Ok(false) if !ignored => Before::Absent,
@@ -2537,6 +2541,38 @@ mod tests {
         let cp = Checkpoints::new(&cfg, work.0.join(".store"), work.0.clone());
         let file = work.0.join("d.txt");
         fs::write(&file, "hello\n").unwrap();
+        assert_eq!(cp.before_write(&file), Before::Unknown);
+    }
+
+    /// `#2286`: and it claims nothing when there *is* a snapshot on disk, which is the arm that
+    /// used to slip through — `Ok(true)` diffed against it and answered `Diff` on a store whose own
+    /// doc says an off store answers `Unknown`.
+    #[test]
+    fn an_off_store_claims_nothing_even_with_a_snapshot_on_disk() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("before-off-snapshot");
+        let base = work.0.join(".store");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        let on = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let stored = Checkpoints::new(&on, base.clone(), work.0.clone());
+        assert!(stored.capture_file(&file, "before write_file"));
+        // Same base, same workspace, switched off: the snapshot is there and is not an answer.
+        let off = CheckpointsConfig {
+            enabled: false,
+            ..on
+        };
+        fs::write(&file, "two\n").unwrap();
+        let cp = Checkpoints::new(&off, base, work.0.clone());
         assert_eq!(cp.before_write(&file), Before::Unknown);
     }
 

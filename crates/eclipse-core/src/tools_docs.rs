@@ -492,10 +492,16 @@ impl Docs {
             // The first row is always shown (`#1532`): a notice that says "40 more" and nothing
             // else teaches less than one clipped row.
             if used + row.len() + widest.len() > self.max_bytes && index > 0 {
-                out.push_str(&format!(
+                // `#2253`: the row above was admitted unconditionally, so `used` can already be
+                // past the budget when the page stops here — and the notice then went on top of
+                // it. A notice that does not fit is dropped, exactly as the footer's is.
+                let notice = format!(
                     "\n… {} more line(s) answer it; narrow the query.\n",
                     found - index
-                ));
+                );
+                if out.len() + notice.len() <= self.max_bytes {
+                    out.push_str(&notice);
+                }
                 return out;
             }
             used += row.len();
@@ -503,11 +509,15 @@ impl Docs {
         }
         if found > chosen.len() {
             // Reserved above, so this fits: a notice the budget cannot carry is not written on top
-            // of the page (`#1764`).
-            out.push_str(&format!(
+            // of the page (`#1764`) — unless the first row was forced in past the budget, which
+            // `#2253` is the case this guard covers.
+            let notice = format!(
                 "\n… {} more line(s) answer it; raise `limit` or narrow the query.\n",
                 found - chosen.len()
-            ));
+            );
+            if out.len() + notice.len() <= self.max_bytes {
+                out.push_str(&notice);
+            }
         }
         out
     }
@@ -1113,6 +1123,46 @@ mod tests {
             assert!(
                 out.len() <= max_bytes,
                 "{max_bytes}-byte budget, {} bytes returned: {out}",
+                out.len()
+            );
+        }
+    }
+
+    /// `#2253`: the first row is admitted even when it does not fit (`#1532`), so a small budget
+    /// ends the page already over it — and the "more line(s)" sentence was then appended on top,
+    /// past the budget the footer's own comment says a notice never crosses. In this band the
+    /// header and the first row alone are over `max_bytes`, so the page cannot fit; what must not
+    /// happen is the notice adding to it.
+    #[tokio::test]
+    async fn a_notice_is_dropped_rather_than_added_to_a_page_the_first_row_already_overran() {
+        let files: Vec<(String, String)> = (0..12)
+            .map(|i| {
+                (
+                    format!("docs/f{i:02}.md"),
+                    format!("# Doc {i}\n\nthe needle is here in doc {i}\n"),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let dir = tree(&refs);
+        let sources = Sources {
+            install_docs: Some(dir.path().join("docs")),
+            checkout: None,
+        };
+        // 60 bytes is under the header and one row (~110); 140 is over them and still under the
+        // point where a row and the notice both fit.
+        for max_bytes in 60..=140 {
+            let docs = Docs::new(sources.clone(), "0.0.0-test", max_bytes);
+            let out = docs
+                .call(json!({"action": "search", "query": "needle"}))
+                .await
+                .unwrap();
+            assert!(
+                !out.contains("more line(s)") || out.len() <= max_bytes,
+                "{max_bytes}-byte budget, notice appended at {} bytes: {out}",
                 out.len()
             );
         }

@@ -264,18 +264,38 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
 
 /// Bind and serve until Ctrl-C. The router is the caller's: the dashboard passes the
 /// dashboard router, the gateway passes the dashboard router with the API merged on.
+///
+/// `#2275`: it also does not return until the `/loop` and `/goal` turns the sweeper had in flight
+/// have ended. A stop is not a crash on the HTTP side alone.
 pub async fn serve(prepared: Prepared, router: axum::Router, banner: &str) -> Result<()> {
     // `#173`: a loop started from the browser belongs to this process, not to the tab. The
     // sweeper is started with the server and lives as long as it does, which is what makes
     // `/loop` here a timer rather than a promise the window has to keep open.
-    crate::loops_gateway::spawn(prepared.state.clone());
+    //
+    // `#2275`: the handle is kept, not dropped on the floor. The turns it fires are tasks on this
+    // runtime, and this function returning is what ends them.
+    let sweeper = crate::loops_gateway::spawn(prepared.state.clone());
+    let stop = sweeper.stopper();
     // `#2204`: bound by `prepare`, before the pollers and the marker — not here, where a second
     // instance had already done both before learning the port was taken.
     let listener = prepared.listener;
     println!("{} on http://{}", banner, listener.local_addr()?);
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // `#2275`: the clock stops with the signal, not with the last connection. A browser tab
+            // holding an SSE stream open drains for as long as it likes, and `/loop` and `/goal`
+            // turns must not keep arriving in a process that is on its way out.
+            let _ = stop.send(true);
+        })
+        .await;
+    // `#2275`: the HTTP side draining is not the process being done. A turn was spawned by the
+    // sweeper and nothing awaited it, so returning here dropped the runtime — and the turn — mid
+    // run: no `RunScope` cleanup, no tool process groups reaped, no session write, which is the
+    // exact loss `shutdown_signal` exists to prevent. Drained before the error is even looked at,
+    // so a failed `serve` still lets its turns finish.
+    sweeper.drain().await;
+    served?;
     Ok(())
 }
 

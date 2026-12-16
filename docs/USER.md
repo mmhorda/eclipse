@@ -53,7 +53,7 @@ repository; where something is approximate or missing, it says so.
   What a machine cannot do is not offered: `web_search` without `[search] url`, the browser
   without `[browser] url`, `transcribe`/`speak`/`generate_image` without their endpoints,
   `delegate`/`flares` without a route for a child, and the deferral trio only when
-  `[tools] deferred` matches something (`plugin:mcp:*` is the shipped default);
+  `[tools] deferred` matches something (`["plugin:mcp:*", "config:mcp:*"]` is the shipped default);
 - a conversation store: one SQLite database under your state directory
   (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
   written by older builds as `<id>.jsonl` are imported once and left on disk.
@@ -4612,13 +4612,13 @@ deferred = ["shell", "patch"]
 ```
 
 A pattern is matched against a tool's **name** *and* its **source** (`builtin`, `plugin:<name>`,
-`plugin:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
+`plugin:mcp:<server>`, `config:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
 server published (`mcp_github_list_issues` is the server's, not Eclipse's), so they cannot be
 deferred by name:
 
 ```toml
 [tools]
-deferred = ["plugin:mcp:*"]   # the shipped default (`#351`)
+deferred = ["plugin:mcp:*", "config:mcp:*"]   # the shipped default (`#351`)
 ```
 
 **MCP is deferred out of the box.** An MCP server is where forty tools come from, and forty

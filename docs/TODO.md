@@ -17,12 +17,10 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.2**, dated **2026-12-16** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release repairing all 78 findings
-  of the whole-tree audit that followed 0.37.1 and moving the default compaction rail to 0.70: the
-  runtime loop and rail accounting, the config walkers and redaction, the tools, the dashboard,
-  Telegram, the CLI/TUI, the skill store, the verification gate and the shipped docs. The config
-  shape is v33 because the shipped default changed; the key set did not move.
+- **0.37.3**, dated **2026-12-16** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release repairing the 57 findings
+  of the whole-tree audit that followed 0.37.2 and marking the provider and model in force in
+  Telegram's `/model` picker (`#2246`). The config shape does not move: it stays **33**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -69,6 +67,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.3** | The 57 findings of the audit-0372 whole-tree audit, repaired, plus the Telegram `/model` picker marking the provider and model in force (`#2246`): runtime guards and resumed writes, config walkers, risk wrappers and redaction, compaction, tools, Telegram cards, CLI and dashboard, web shutdown, and docs/tests |
 | **0.37.2** | All 78 findings of the 0.37.1 whole-tree audit, repaired, plus the default compaction rail at 70% of the window (`#2164`): runtime guard and retrim accounting, config walkers, tool redaction and wrappers, dashboard script, Telegram cards, CLI/TUI, skill installs, verification gate and docs |
 | **0.37.1** | All 112 findings of the 0.37.0 whole-tree audit, repaired: runtime cycle guard and rail accounting, dashboard run lifecycle and page script, Telegram card and turn paths, config redaction/interpolation, tool caps and confinement, the verification gate, the CLI/TUI and the docs that describe them |
 | **0.37.0** | The whole-tree audit's 133 findings, repaired: credentials no longer print in error sentences, the risk walk closes its wrapper gaps, tool images and memory edits go through the taint/sight checks, the config family, runtime resume path, Telegram gateway, dashboard, TUI, tools and verification gate all follow their own promises — and the docs that describe them are checked against the tree |
@@ -81,11 +80,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.2 is released**, a bug-fix release carrying all 78 findings of the whole-tree audit that
-followed 0.37.1 — the runtime loop and rail accounting, the config walkers and redaction, the tools,
-the dashboard, Telegram, the CLI/TUI, the skill store, the verification gate and the prose that
-describes them — and moving the default compaction rail (`context.compact_at`) to 0.70. The config
-shape is **33** because the shipped default changed; the key set did not move.
+**0.37.3 is released**, a bug-fix release carrying the 57 findings of the whole-tree audit that
+followed 0.37.2 — runtime guards and resumed writes, config walkers, risk wrappers and redaction,
+compaction, tools, Telegram cards, CLI and dashboard, web shutdown, and the prose and tests that
+describe them — plus the Telegram `/model` picker marking the provider and model in force
+(`#2246`). The config shape does not move: it stays **33**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
@@ -195,13 +194,14 @@ which is what the workflow's ancestor check exists to refuse.
     (at `compact_at`) and **manual** (`/compress`, alias `/compact`). 22d's `compare` therefore
     has no A/B reference left: it measures wall clock, size and fact retention against the
     transcript, which is the honest baseline.
-13. **Compaction defaults are 0.85 / 6 turns / 6000 chars.** The 20-turn tail was Max's 2026-11-29
+13. **Compaction defaults are 0.70 / 6 turns / 6000 chars.** (Amended in 0.37.2 from 0.85:
+    `context.compact_at` moved to 0.70 because the estimate rail ran above the real token budget.) The 20-turn tail was Max's 2026-11-29
     decision, held open until 22d had numbers from Eclipse's own sessions. It has them (2026-12-09):
     session `1796819126949-1689556-0` reached 286K of a 328K window at 87% with nothing compacted,
     and after a manual `/compress` — 12 turns and 222 messages replaced by a 5 933-char handoff —
     it was still 234K, because the twenty newest turns were 175 519 estimated tokens on their own
     (turn 27 alone: 74 552, from twelve tool calls). That session's last six turns are 34 558. The
-    rail and `handoff_chars` stay: 0.85 is where a person notices, and 6 000 chars of handoff
+    rail and `handoff_chars` stay: 0.70 is where a person notices, and 6 000 chars of handoff
     compiles to ~1.5K tokens against a 34K tail.
 14. **The Session Log outranks the ledgers, and gets 40% of the budget.** Decided 2026-11-29 on
     precedent plus a number, not taste. In the old order the log was the first thing the budget

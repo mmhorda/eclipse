@@ -6,11 +6,79 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.3] — 2026-12-16
+
+The whole-tree audit that followed 0.37.2 filed 57 findings (`#2247`–`#2303`), and Telegram's
+`/model` picker now marks the provider and model in force (`#2246`). It is a bug-fix release:
+the config shape does not move, and this build ships **33**. `#2276` was investigated and closed
+not-planned: `eclipse run -s <id>` creating a session is the documented contract its tests depend
+on.
+
+### Telegram /model and runtime (`#2246`–`#2250`)
+
+The provider row and model row of Telegram's `/model` picker carry `· current` (`#2246`); a stop
+reaches a run through `on_run_start` and `on_completion_call` (`#2247`); a verify-gate retry is
+answered before the turn announces LSP notes or its diagnosis, and the diagnosis rides on the retry
+note (`#2248`); a run resumed after an approval deferral restores the interrupted turn's write
+ledger (`#2249`); and an idempotent write inside a repeated cycle no longer resets the cycle
+guards (`#2250`).
+
+### Config, wrappers and redaction (`#2251`–`#2267`)
+
+`xargs --max-lines` no longer swallows the program behind it (`#2251`) and an `env -S` payload that
+starts with `env`'s own long flags is re-classified with `env` in front (`#2252`); route and MCP
+writers keep a newline-bearing string on one escaped line (`#2258`), `value_end` reads a closing
+bracket written after a block string's delimiter (`#2259`), a bracket-leading line inside a
+multiline string no longer hides an MCP entry (`#2260`), `settings` renders a list holding a newline
+on one line (`#2261`), and clearing a path setting is not reported as an unknown key (`#2262`).
+Redaction catches JSON-escaped URL passwords and absolute paths and treats a percent escape that
+spells a word byte as part of a word (`#2263`–`#2265`); a denial naming a path under an extra read
+root escalates (`#2266`), and store errors are not reported as `no such session` (`#2267`).
+
+### Compaction and tools (`#2268`–`#2271`)
+
+Merging an older handoff keeps call/result pairing and does not restack omission notes (`#2268`),
+two identical tool calls in one message keep both rows (`#2269`), and commands dropped by
+`max_commands` are counted (`#2270`). `shadowed_by` finds installed skills in category folders
+(`#2271`).
+
+### Telegram and shutdown (`#2272`–`#2282`)
+
+The full tool display stops clipping approval-card arguments at 400 characters (`#2272`), a reply to
+an edited message in a forum topic stays in that topic (`#2273`), and a reply carrying only a
+`MEDIA:` file is marked done (`#2274`). The dashboard server drains in-flight `/loop` and `/goal`
+turns on SIGTERM (`#2275`); `tools list` and `mcp list` sanitize server-supplied text (`#2277`);
+every approval menu row is clipped to the terminal width (`#2278`); a silent `systemctl` reads as
+unknown rather than down or disabled (`#2279`, `#2282`); the startup panel describes a
+provider-pinned context rail as such (`#2280`); and a monitored cron job whose route no longer
+resolves fails alone instead of aborting the tick (`#2281`).
+
+### Core probes and stores (`#2283`–`#2286`)
+
+`doctor` stays offline, with the memory-bank probes moved to its online pass (`#2283`); an LSP
+baseline header sanitizes its path (`#2284`); a symlinked subfolder cannot open a file outside the
+ComfyUI output directory (`#2285`); and a disabled checkpoint store answers unknown even with a
+snapshot on disk (`#2286`).
+
+### Tests, dashboard and docs (`#2287`–`#2303`)
+
+Tool-listing tests take their baseline from the registry (`#2287`), setup re-run tests stop starting
+a discarded mock server (`#2288`), and the monitor test is not tied to `/bin/cat` (`#2289`).
+`TECHNICAL.md`, `USER.md` and `TODO.md` match the tree on the memory default, the title role,
+`call_scoped`, the 0.70 compaction rail and the deferred default (`#2290`–`#2293`, `#2301`).
+The dashboard stops approval cards and timers on `clearLog` (`#2294`), measures lane age against
+the paint clock (`#2295`), writes a new session id to the URL (`#2296`) and draws the fold caret
+once (`#2297`). `docs_claims` requires the newest release to be this build (`#2298`), expands sweep
+range headings in its duplicate check (`#2302`, with the overlapping historical headings repaired),
+and the cancellation and vision tests assert their real outcomes (`#2299`, `#2300`). The 0.37.2
+notes now account for `#2205` (`#2303`).
+
 ## [0.37.2] — 2026-12-16
 
 The whole-tree audit that followed 0.37.1 filed 78 findings (`#2165`–`#2242`), and the shipped
-default compaction rail moves to 70% of the window (`#2164`). Every finding is repaired here. It is
-a bug-fix release: the config shape goes to **33** because the shipped default of
+default compaction rail moves to 70% of the window (`#2164`). Every confirmed finding is repaired
+here; `#2205` was investigated and closed not-planned because `eclipse run -s <id>` creating a
+session is the documented contract its tests depend on. It is a bug-fix release: the config shape goes to **33** because the shipped default of
 `context.compact_at` moved from 0.85 to 0.70 (the key set itself is unchanged).
 
 ### Context rail and the runtime loop (`#2164`–`#2172`)
@@ -154,7 +222,7 @@ formatter that deletes or empties a file fails (`#1935`), a deleted file drops i
 (`#1936`), compact overflow keeps the surviving pair (`#1988`), a FIFO row is refused (`#1990`), a
 started `Once` job has no next due (`#1991`) and leading `..` normalises (`#1992`).
 
-### Tools, verification and worktrees (`#1990`–`#2021`, `#2041`)
+### Tools, verification and worktrees (`#1990`–`#2021`)
 
 Browser failures print the redacted address (`#1950`), the navigate schema names only accepted
 schemes (`#2012`) and the web-research skill says when the browser tools exist (`#2042`);
@@ -1077,7 +1145,7 @@ Nothing here adds, removes or renames a key — the config shape does not move, 
 no longer draws a tool's raw arguments, and a chat now has a conversation of its own instead of
 sharing the bot's. Both are described where they are fixed.
 
-### The turn, the transcript, and the run nobody was reading (`#1673`–`#1693`)
+### The turn, the transcript, and the run nobody was reading (`#1673`–`#1674`, `#1685`–`#1693`)
 
 A multi-call turn used to be split by its own warning: the repeated-call sentence was appended as a
 `Message::user` inside the per-call result loop, so a two-call turn was committed as `assistant →
@@ -1111,7 +1179,7 @@ directory holding entries it cannot draw, by saying what it is not showing (#169
 same-named dangling links both reach the trash instead of one renaming over the other (#1692). On
 the terminal, a hidden call takes its result with it (#1693).
 
-### A credential is a value, and every surface that printed one (`#1694`–`#1702`)
+### A credential is a value, and every surface that printed one (`#1694`, `#1696`–`#1698`, `#1700`–`#1702`)
 
 Four surfaces printed secrets they were supposed to hide. A provider's transport error printed the
 credential its `url` field redacts (#1700); a redirect hint printed the token from the `Location`
@@ -1130,7 +1198,7 @@ where the notice fits, the room is what is left after it (#1694). And `fetch` tr
 then pushing the result back over the cap with its `status` line; the read is bounded, and the
 runtime caps what the model reads, after redaction (#1648).
 
-### The language server: a write that never waits, and a stall with a ceiling (`#1654`–`#1703`)
+### The language server: a write that never waits, and a stall with a ceiling (`#1654`–`#1658`, `#1664`–`#1665`, `#1703`)
 
 `Hook::after_write` awaited `client_for_edit` before spawning the check and outside `wait_timeout`,
 holding `Registry::gate` while a cold server handshake ran — so the write, and every write behind it,
