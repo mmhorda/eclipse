@@ -1116,7 +1116,13 @@ impl Projection {
     }
 
     fn add_line(&mut self, text: String, kind: Kind, pair: Option<u32>) {
-        let key = format!("{kind:?}:{text}");
+        // `#2269`: one assistant message can make two tool calls that render identically — same
+        // `[#N]`, same tool, same target — and they are two calls, not a repeat. The pair id is
+        // what tells them apart, so it is part of the key; an unpaired line keeps the plain one.
+        let key = match pair {
+            Some(id) => format!("{kind:?}:{id}:{text}"),
+            None => format!("{kind:?}:{text}"),
+        };
         if !self.seen_lines.insert(key) {
             return; // an exact duplicate: merges stay idempotent
         }
@@ -1744,6 +1750,37 @@ fn prepend_older<T: PartialEq>(newer: &mut Vec<T>, mut older: Vec<T>, cap: usize
     *newer = older;
 }
 
+/// The tool a rendered log line names, and whether the line is a call: `[#7] → read: `x`` is
+/// `(true, "read")`, `[#8] ← read ok: …` is `(false, "read")`. `None` for a line that is neither.
+///
+/// `#2268`: the log carries text, not the group ids the walker issued, so a round that merges an
+/// older handoff has to rebuild the call/result pairing from the rendered line alone — and the
+/// tool's name is the only thing a call and its answer share. Only the arrow right after the ref
+/// counts: a `→` quoted inside an excerpt or a user message is prose, not a call.
+fn log_line_tool(line: &str) -> Option<(bool, &str)> {
+    let (_, rest) = line.split_once(' ')?;
+    let (arrow, rest) = rest.split_once(' ')?;
+    let is_call = match arrow {
+        "→" => true,
+        "←" => false,
+        _ => return None,
+    };
+    // A call renders `name` or `name: `target``; an answer renders `name <status>: …`.
+    let name = if is_call {
+        rest.split(':').next().unwrap_or(rest)
+    } else {
+        rest.split(|c: char| c == ' ' || c == ':')
+            .next()
+            .unwrap_or(rest)
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some((is_call, name))
+    }
+}
+
 fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget: usize) {
     let (_, sections) = split_sections(previous);
     let cap = (budget as f64 * limits.earlier_share) as usize;
@@ -1848,20 +1885,51 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                 // `lines[0]`), so appending here inverted the order and made the budget pressure
                 // drop the work the user had just done while keeping last round's.
                 let mut older: Vec<Line> = Vec::new();
+                // `#2268`: the previous round's groups are not in the text, so they are rebuilt
+                // from the arrow — a `→` call opens a group, the first later `←` answer from the
+                // same tool closes it. Re-imported as notes, a call and its answer were trimmed
+                // one row at a time, so a `→` could go while its `←` stayed behind as an answer to
+                // a call the session never made.
+                let mut next_pair = proj
+                    .lines
+                    .iter()
+                    .filter_map(|line| line.pair)
+                    .max()
+                    .map_or(0, |id| id + 1);
+                let mut open: Vec<(String, u32)> = Vec::new();
                 for line in body.lines() {
                     let line = line.trim();
-                    if line.is_empty() || line.starts_with(LOG_MARKER) || line.starts_with('(') {
+                    if line.is_empty()
+                        || line.starts_with(LOG_MARKER)
+                        || line.starts_with('(')
+                        // A previous round's own "… N older log line(s) omitted" describes the
+                        // document, not the session: re-importing it stacked a second note on top.
+                        || line.starts_with('…')
+                    {
                         continue;
                     }
-                    // Re-add as a note so a merge keeps the order it had and stays deduped.
-                    if proj.seen_lines.insert(format!("merged:{line}")) {
-                        older.push(Line {
-                            text: line.to_string(),
-                            kind: Kind::Note,
-                            keep: false,
-                            pair: None,
-                        });
+                    if !proj.seen_lines.insert(format!("merged:{line}")) {
+                        continue;
                     }
+                    let (kind, pair) = match log_line_tool(line) {
+                        Some((true, name)) => {
+                            let id = next_pair;
+                            next_pair += 1;
+                            open.push((name.to_string(), id));
+                            (Kind::Call, Some(id))
+                        }
+                        Some((false, name)) => {
+                            let at = open.iter().position(|(tool, _)| tool.as_str() == name);
+                            (Kind::Result, at.map(|at| open.remove(at).1))
+                        }
+                        None => (Kind::Note, None),
+                    };
+                    older.push(Line {
+                        text: line.to_string(),
+                        kind,
+                        keep: false,
+                        pair,
+                    });
                 }
                 older.append(&mut proj.lines);
                 proj.lines = older;
@@ -1965,7 +2033,11 @@ fn split_once_str<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
 /// Last N commands, but every command that ever failed keeps its place first: recency alone
 /// drops the failures that happened earlier in the window, which are the ones a continuation
 /// most needs to avoid repeating.
-fn select_commands(proj: &Projection, limits: &Limits) -> Vec<String> {
+///
+/// `#2270`: the returned count is how many entries the cap itself removed — the renderer has to
+/// say so, and `proj.commands` cannot be asked, since it also holds the duplicates a merge of two
+/// rounds leaves behind and those are not removals.
+fn select_commands(proj: &Projection, limits: &Limits) -> (Vec<String>, usize) {
     let mut ordered: Vec<String> = Vec::new();
     for command in &proj.commands {
         if !ordered.contains(command) {
@@ -1973,7 +2045,7 @@ fn select_commands(proj: &Projection, limits: &Limits) -> Vec<String> {
         }
     }
     if ordered.len() <= limits.max_commands {
-        return ordered;
+        return (ordered, 0);
     }
     let mut keep: Vec<String> = Vec::new();
     let failed: Vec<&String> = ordered
@@ -2003,8 +2075,9 @@ fn select_commands(proj: &Projection, limits: &Limits) -> Vec<String> {
             slots -= 1;
         }
     }
+    let total = ordered.len();
     ordered.retain(|command| keep.contains(command));
-    ordered
+    (ordered, total - ordered.len())
 }
 
 fn outcome_text(runs: &[String]) -> String {
@@ -2187,8 +2260,12 @@ fn render_with(
         }
         out.push(String::new());
     }
-    let commands = select_commands(proj, limits);
-    if !commands.is_empty() {
+    let (commands, cut) = select_commands(proj, limits);
+    // `#2270`: `select_commands` drops the oldest commands past `max_commands` without touching
+    // `commands_omitted`, so counting that field alone lost entries with no count at all. The
+    // heading follows the ledger rather than the selection, as `## Files Touched` does, so the
+    // count is still said when the cap leaves nothing to list.
+    if !proj.commands.is_empty() {
         out.push(COMMANDS_HEADING.to_string());
         for command in &commands {
             let runs = proj
@@ -2199,10 +2276,10 @@ fn render_with(
                 .unwrap_or_default();
             out.push(format!("- `{command}` — {}", outcome_text(&runs)));
         }
-        if proj.commands_omitted > 0 {
+        let omitted = cut + proj.commands_omitted;
+        if omitted > 0 {
             out.push(format!(
-                "(… {} older command(s) omitted to fit the budget.)",
-                proj.commands_omitted
+                "(… {omitted} older command(s) omitted to fit the budget.)"
             ));
         }
         out.push(String::new());
