@@ -4209,7 +4209,7 @@ async fn press(
                     // the route being listed *is* the route in force. A model name is meaningful on
                     // its route alone: marked on a card that would pin another endpoint, it would
                     // claim a model that press would not pick.
-                    let current = model_in_force(&agent, route.as_deref());
+                    let current = model_in_force(&agent, Some(route.as_str()));
                     // The model list closes as well as climbs (`#1124`); `Back` is not a way out
                     // of the picker, only of that step of it. Both sit on the last row (`#1128`):
                     // they leave the step, so they are buttons, not two more models.

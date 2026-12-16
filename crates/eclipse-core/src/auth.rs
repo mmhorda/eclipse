@@ -286,20 +286,29 @@ pub fn write_env_vars(path: &std::path::Path, pairs: &[(&str, &str)]) -> Result<
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
     for (key, value) in pairs {
         let mut found = false;
-        for line in lines.iter_mut() {
+        let mut kept: Vec<String> = Vec::with_capacity(lines.len() + 1);
+        for line in lines {
             // `#2255`: the match reads the line the way the loader does (`dotenv::parse`) — the
             // same `strip_export`, the same key trim — because `export  KEY=…` and `KEY = …` are
             // the same assignment to it. Matching `KEY=` byte for byte left those lines in place
             // and appended a second value for a key the doc above says this function keeps single.
             let body = crate::dotenv::strip_export(line.trim_start());
-            let Some((name, _)) = body.split_once('=') else {
-                continue;
-            };
-            if name.trim() == *key {
-                *line = format!("{key}={value}");
+            let matches = body
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim() == *key);
+            if matches {
+                if found {
+                    // A second assignment for the same key is the two-values file the doc comment
+                    // above says this function exists to avoid; the first line takes the value.
+                    continue;
+                }
+                kept.push(format!("{key}={value}"));
                 found = true;
+            } else {
+                kept.push(line);
             }
         }
+        lines = kept;
         if !found {
             // Appended, not inserted: the file's own order is somebody's reading order.
             lines.push(format!("{key}={value}"));

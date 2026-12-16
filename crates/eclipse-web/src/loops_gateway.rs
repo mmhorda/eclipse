@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 /// How often the record is looked at. A loop's shortest interval is a minute, so a few seconds of
 /// lag is invisible and a tighter poll would read the disk for nothing.
+#[cfg(test)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a shutdown waits for a turn the sweeper fired before letting the process go (`#2275`).

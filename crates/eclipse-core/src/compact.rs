@@ -2077,7 +2077,8 @@ fn select_commands(proj: &Projection, limits: &Limits) -> (Vec<String>, usize) {
     }
     let total = ordered.len();
     ordered.retain(|command| keep.contains(command));
-    (ordered, total - ordered.len())
+    let dropped = total - ordered.len();
+    (ordered, dropped)
 }
 
 fn outcome_text(runs: &[String]) -> String {

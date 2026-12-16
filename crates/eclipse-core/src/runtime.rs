@@ -13718,11 +13718,15 @@ memory = {memory:?}
                 .any(|m| m.role == crate::message::Role::User && diagnosed(m)),
             "the diagnosis the retrying turn needed is missing: {saved:#?}"
         );
-        assert!(
-            !saved
-                .iter()
-                .any(|m| m.role == crate::message::Role::Assistant && diagnosed(m)),
-            "a sentence about a discarded answer was stored as the answer: {saved:#?}"
+        // Only the final verdict (after `MAX_ATTEMPTS` retries) may announce the diagnosis as an
+        // assistant row; a retry turn's announcement would be an orphan the history never carries.
+        let announced = saved
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant && diagnosed(m))
+            .count();
+        assert_eq!(
+            announced, 1,
+            "a retry turn announced a diagnosis it then discarded: {saved:#?}"
         );
     }
 
