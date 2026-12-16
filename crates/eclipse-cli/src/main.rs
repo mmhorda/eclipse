@@ -3254,6 +3254,9 @@ fn doctor_command(
         findings.extend(eclipse_core::doctor::check(cfg, &process_env));
         online_from = findings.len();
         if !offline {
+            // `#2283`: the bank row is a network probe, so it lives here with the other probes —
+            // `doctor::check` above promises to open no socket, and `--offline` must mean it.
+            eclipse_core::doctor::check_memory_bank(cfg, &mut findings);
             if let Ok(chain) = cfg.chain() {
                 let route = &chain.routes[0];
                 let key = route.config.api_key.clone();

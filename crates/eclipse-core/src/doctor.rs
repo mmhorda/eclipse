@@ -640,20 +640,41 @@ fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
     }
 }
 
+/// The external memory bank's last run, read from this machine's own state (`#802`).
+///
+/// Only what is on disk: a run records what the bank said in `state/memory-retain.json`, and a
+/// failure there is a fact about the last run that only this file remembers. It is a `Note` and not
+/// a `Warn` when the bank was merely unreachable — the run answered, and the live row already says
+/// the server is down.
+///
+/// The bank *itself* is asked in [`check_memory_bank`], which is not part of [`check`]: that pass
+/// promises "everything that can be checked without a network" (`#2283`), and a synchronous
+/// `TcpStream` probe is the opposite of that.
+fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let bank = &cfg.memory;
+    if bank.backend != crate::config::MemoryBackend::File
+        && bank.bank_retain == crate::config::RetainWhen::Settled
+    {
+        if let Ok(state) = cfg.state_dir(env) {
+            if let Some(report) = crate::memory_bank::RetainReport::read(&state) {
+                if !report.ok {
+                    found.push(Finding::new(Level::Note, "memory", report.line()));
+                }
+            }
+        }
+    }
+}
+
 /// The external memory bank, when `[memory] backend = "hindsight"` names one (`#802`).
 ///
-/// Two questions, because they fail differently. `/health/ready` says whether the server is up at
-/// all; `GET /v1/default/banks/<bank>/stats` says whether *that bank* exists, and its 404 is the one
-/// answer that names the bank rather than the host. Both are one status line over a `TcpStream`
-/// with a short bound — a doctor that hung on a dead bank would be worse than no row — and an
-/// `https` URL is answered by the connect alone, because a hand-written TLS handshake for a status
-/// code is not worth the code.
-///
-/// The second row is the last retain: a run records what the bank said in
-/// `state/memory-retain.json`, and a failure there is a fact about the last run that only this file
-/// remembers. It is a `Note` and not a `Warn` when the bank was merely unreachable — the run
-/// answered, and the row above already says the server is down.
-fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+/// The online half of the `memory` rows, called by the caller's probe pass and never by
+/// [`check`] (`#2283`). Two questions, because they fail differently. `/health/ready` says whether
+/// the server is up at all; `GET /v1/default/banks/<bank>/stats` says whether *that bank* exists, and
+/// its 404 is the one answer that names the bank rather than the host. Both are one status line over
+/// a `TcpStream` with a short bound — a doctor that hung on a dead bank would be worse than no row —
+/// and an `https` URL is answered by the connect alone, because a hand-written TLS handshake for a
+/// status code is not worth the code.
+pub fn check_memory_bank(cfg: &Config, found: &mut Vec<Finding>) {
     if cfg.memory.backend != crate::config::MemoryBackend::File {
         let bank = &cfg.memory;
         let url = bank.bank_url.trim().trim_end_matches('/').to_string();
@@ -765,15 +786,6 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                      until it is back — no run fails because of it"
                 ),
             )),
-        }
-        if bank.bank_retain == crate::config::RetainWhen::Settled {
-            if let Ok(state) = cfg.state_dir(env) {
-                if let Some(report) = crate::memory_bank::RetainReport::read(&state) {
-                    if !report.ok {
-                        found.push(Finding::new(Level::Note, "memory", report.line()));
-                    }
-                }
-            }
         }
     }
 }
@@ -2807,7 +2819,7 @@ mod tests {
             (r#"{"total_nodes": 7}"#, Level::Ok, "7 fact(s)"),
         ] {
             let port = serve_ok(body);
-            let (_dir, env) = temp();
+            let (_dir, _env) = temp();
             let cfg = Config::from_toml_str(&format!(
                 "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
                  [memory]\nbackend = \"hindsight\"\nbank = \"b\"\n\
@@ -2815,7 +2827,7 @@ mod tests {
             ))
             .unwrap();
             let mut found = Vec::new();
-            check_memory(&cfg, &env, &mut found);
+            check_memory_bank(&cfg, &mut found);
             let row = found
                 .iter()
                 .find(|f| f.area == "memory" && !f.detail.contains("/health/ready"))
@@ -2823,6 +2835,45 @@ mod tests {
             assert_eq!(row.level, want, "{}: {}", body, row.detail);
             assert!(row.detail.contains(needle), "{}", row.detail);
         }
+    }
+
+    /// `#2283`: `check` promises "everything that can be checked without a network", and the bank
+    /// row was the one exception — two synchronous 1,500 ms probes sitting inside the offline pass,
+    /// so `doctor --offline` blocked on and touched the network anyway. The offline half reads only
+    /// this machine's state; the socket is opened by `check_memory_bank`, which the online pass calls.
+    #[test]
+    fn the_offline_check_never_opens_a_socket_to_the_bank() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (_dir, env) = temp();
+        let cfg = Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [memory]\nbackend = \"hindsight\"\nbank = \"b\"\n\
+             bank_url = \"http://127.0.0.1:{port}\"\n"
+        ))
+        .unwrap();
+
+        let mut found = Vec::new();
+        check_memory(&cfg, &env, &mut found);
+        assert!(
+            !found.iter().any(|f| f.area == "memory"),
+            "the offline half has nothing to say about a bank it did not ask: {found:?}"
+        );
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("the offline check connected to the bank: {other:?}"),
+        }
+
+        // The online half does ask, and the listener is what it asks.
+        let mut found = Vec::new();
+        check_memory_bank(&cfg, &mut found);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.area == "memory" && f.detail.contains(&port.to_string())),
+            "{found:?}"
+        );
     }
 
     /// `#1993`: a music lane that warned is not also reported `ok`. The summary row is what a
