@@ -3518,10 +3518,26 @@ fn endpoint_addr(endpoint: &str) -> Option<String> {
     if authority.is_empty() {
         return None;
     }
-    Some(if authority.contains(':') {
-        authority.to_string()
+    // `#2345`: `user:pass@` is userinfo, not a port, and a bracketed IPv6 literal carries colons
+    // of its own — so the port is only what follows the closing `]` of a bracketed host, or a
+    // colon in a plain hostname/IPv4. Any colon used to count, which left `[::1]` and
+    // `user:pass@host` unparseable and the endpoint reported down while it was up.
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        return None;
+    }
+    let has_port = match host.strip_prefix('[') {
+        Some(after) => after
+            .split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':')),
+        None => host.contains(':'),
+    };
+    Some(if has_port {
+        host.to_string()
     } else {
-        format!("{authority}:{default_port}")
+        format!("{host}:{default_port}")
     })
 }
 
@@ -4656,12 +4672,14 @@ fn panel_html(
         // The plan is open at rest, as it was under `#657`; the rest cost a line until something
         // opens them — a click, or news of their own.
         let open = section.kind == eclipse_core::panel::Kind::Plan || section.has_news();
+        // `#2344`: the fold mark is the CSS `::before` glyph keyed on `aria-expanded` (`#2297`),
+        // so the served span is empty — writing the caret here drew `▸ ▸` until the script
+        // repainted the panel.
         out.push_str(&format!(
             "<section class=\"psec\" data-section=\"{}\"><button class=\"phead\" type=\"button\" \
-             aria-expanded=\"{}\"><span class=\"mark\">{}</span>{}</button>",
+             aria-expanded=\"{}\"><span class=\"mark\"></span>{}</button>",
             section.kind.word(),
             open,
-            if open { "▾" } else { "▸" },
             escape_html(&section.header),
         ));
         out.push_str("<ul class=\"prows\"");
@@ -6399,34 +6417,29 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
         _ => Vec::new(),
     };
     let primary = eff_fallback.first().cloned();
-    let eff_aux = cfg.provider.aux.clone().or_else(|| primary.clone());
-    let eff_approver = cfg
-        .provider
-        .approver
-        .clone()
-        .or_else(|| cfg.provider.aux.clone())
+    // `#2346`: a layer that clears a role writes `""` (`update_route_roles`), and `Config::chain`
+    // resolves that as unset — so the panel reports the fallback too, never a route named `""`.
+    let slot = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    let eff_aux = slot(&cfg.provider.aux).or_else(|| primary.clone());
+    let eff_approver = slot(&cfg.provider.approver)
+        .or_else(|| slot(&cfg.provider.aux))
         .or_else(|| primary.clone());
-    let eff_title = cfg
-        .provider
-        .title
-        .clone()
-        .or_else(|| cfg.provider.aux.clone())
+    let eff_title = slot(&cfg.provider.title)
+        .or_else(|| slot(&cfg.provider.aux))
         .or_else(|| primary.clone());
-    let eff_judge = cfg
-        .provider
-        .judge
-        .clone()
-        .or_else(|| cfg.provider.aux.clone())
+    let eff_judge = slot(&cfg.provider.judge)
+        .or_else(|| slot(&cfg.provider.aux))
         .or_else(|| primary.clone());
-    let eff_delegate = cfg.provider.delegate.clone().or(primary);
+    let eff_delegate = slot(&cfg.provider.delegate).or(primary);
     let vision_route = non_empty_trimmed(&cfg.vision.route);
     let audio_transcribe = non_empty_trimmed(&cfg.audio.transcribe);
     let audio_speak = non_empty_trimmed(&cfg.audio.speak);
-    let eff_flares: Vec<String> = cfg
-        .flares
-        .routes
-        .clone()
-        .unwrap_or_else(|| cfg.declared_routes().into_iter().map(|r| r.name).collect());
+    // `#2346`: an empty `flares.routes` is what `write_role_list` leaves when the list is cleared
+    // under an overlay, and core reads it as "every declared route" — the same as unset.
+    let eff_flares: Vec<String> = match cfg.flares.routes.as_deref() {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ => cfg.declared_routes().into_iter().map(|r| r.name).collect(),
+    };
     let items = json!([
         {
             "key": "fallback",
@@ -7472,6 +7485,39 @@ struct RouteTestRequest {
     route: Option<String>,
 }
 
+/// The key a `POST /api/routes/test` probe would send, and where it comes from.
+///
+/// `#2347`: the default route follows [`route_key_status`]'s order — `ECLIPSE_API_KEY`, then
+/// `api_key_env`, then a literal — because core's `apply_key_env` lets the variable beat
+/// `api_key_env`. An empty draft key (`api_key: ""`) is the form saying "no key": it clears the
+/// saved literal, but it does not hide the variable the listing reports.
+fn test_route_key(
+    is_default: bool,
+    api_key_env: Option<&str>,
+    body_api_key: Option<&str>,
+    saved_key: Option<&str>,
+    lookup: impl Fn(&str) -> Option<(String, &'static str)>,
+) -> (Option<String>, &'static str) {
+    let draft = body_api_key.map(str::trim).filter(|k| !k.is_empty());
+    let saved = saved_key
+        .filter(|k| !k.is_empty())
+        .filter(|_| body_api_key.is_none());
+    let named = api_key_env.map(str::trim).filter(|v| !v.is_empty());
+    let variable = if is_default {
+        lookup("ECLIPSE_API_KEY")
+    } else {
+        None
+    };
+    let resolved = variable
+        .or_else(|| named.and_then(|var| lookup(var)))
+        .or_else(|| draft.map(|k| (k.to_string(), "literal")))
+        .or_else(|| saved.map(|k| (k.to_string(), "literal")));
+    match resolved {
+        Some((key, source)) => (Some(key), source),
+        None => (None, "unset"),
+    }
+}
+
 /// `POST /api/routes/test` — probe a draft or saved route with `provider::list_models` (5 s
 /// timeout). Answers HTTP 200 even when the probe fails, never echoes the key, and never logs it.
 async fn test_route(State(st): State<Shared>, Json(body): Json<RouteTestRequest>) -> Response {
@@ -7561,39 +7607,15 @@ async fn test_route(State(st): State<Shared>, Json(body): Json<RouteTestRequest>
     let is_default = saved
         .as_ref()
         .is_some_and(|r| r.name == eclipse_core::config::DEFAULT_ROUTE);
-    let (resolved_key, api_key_status): (Option<String>, &'static str) =
-        if let Some(var) = api_key_env.as_deref() {
-            if let Some((v, src)) = lookup(var) {
-                (Some(v), src)
-            } else if let Some(k) = body.api_key.as_deref().filter(|k| !k.is_empty()) {
-                (Some(k.to_string()), "literal")
-            } else if body.api_key.is_none() {
-                match saved.as_ref().and_then(|r| r.config.api_key.clone()) {
-                    Some(k) if !k.is_empty() => (Some(k), "literal"),
-                    _ => (None, "unset"),
-                }
-            } else {
-                (None, "unset")
-            }
-        } else if let Some(k) = body.api_key.as_deref() {
-            if k.is_empty() {
-                (None, "unset")
-            } else {
-                (Some(k.to_string()), "literal")
-            }
-        } else if is_default {
-            if let Some((v, src)) = lookup("ECLIPSE_API_KEY") {
-                (Some(v), src)
-            } else if let Some(k) = saved.as_ref().and_then(|r| r.config.api_key.clone()) {
-                (Some(k), "literal")
-            } else {
-                (None, "unset")
-            }
-        } else if let Some(k) = saved.as_ref().and_then(|r| r.config.api_key.clone()) {
-            (Some(k), "literal")
-        } else {
-            (None, "unset")
-        };
+    // `#2347`: the default route resolves its key in the order `route_key_status` reports it, so
+    // the listing and the probe cannot disagree about where the key comes from.
+    let (resolved_key, api_key_status) = test_route_key(
+        is_default,
+        api_key_env.as_deref(),
+        body.api_key.as_deref(),
+        saved.as_ref().and_then(|r| r.config.api_key.as_deref()),
+        lookup,
+    );
 
     let started = Instant::now();
     let probed = eclipse_core::provider::list_models(
@@ -24929,6 +24951,148 @@ model = \"small\"
         assert!(
             st.checkpoints().is_some_and(|c| Arc::ptr_eq(&c, &store)),
             "the store the rebuilt runtime carries is the one the handlers read"
+        );
+    }
+
+    /// `#2344`: the fold mark is the CSS `::before` glyph keyed on `aria-expanded` (`#2297`), so
+    /// the panel the page is served carries an empty span — writing the caret here drew `▸ ▸`
+    /// until the script repainted the region.
+    #[test]
+    fn a_served_panel_header_leaves_its_fold_mark_to_the_css() {
+        let scope = eclipse_core::panel::Scope::Session(Some("mine"));
+        let queued = vec!["next thing".to_string()];
+        let html = panel_html(None, &[], &queued, &[], &[], scope);
+        assert!(
+            html.contains("data-section=\"queued\""),
+            "the section is drawn: {html}"
+        );
+        assert!(
+            html.contains("<span class=\"mark\"></span>"),
+            "the mark span is empty, so the CSS draws the caret: {html}"
+        );
+        assert!(
+            !html.contains('▸') && !html.contains('▾'),
+            "a literal caret in the markup doubles the CSS one: {html}"
+        );
+        assert!(
+            html.contains("aria-expanded=\"true\""),
+            "the state the CSS keys the glyph on still travels: {html}"
+        );
+    }
+
+    /// `#2345`: a bracketed IPv6 literal carries colons of its own and `user:pass@` is userinfo,
+    /// so only a colon after the closing `]` (or in a plain host) is a port — counting any colon
+    /// left `[::1]` and `user:pass@host` unparseable and reported an endpoint that was up as down.
+    #[test]
+    fn an_endpoint_probe_reads_a_port_only_after_a_bracketed_host_or_a_plain_name() {
+        assert_eq!(
+            endpoint_addr("http://[::1]/v1").as_deref(),
+            Some("[::1]:80"),
+            "a bracketed host without a port gets the scheme's"
+        );
+        assert_eq!(
+            endpoint_addr("https://[::1]:8443/v1").as_deref(),
+            Some("[::1]:8443"),
+            "and keeps the port when it names one"
+        );
+        assert_eq!(
+            endpoint_addr("https://user:pass@gw.internal/v1").as_deref(),
+            Some("gw.internal:443"),
+            "userinfo is not a port and is not part of the address"
+        );
+        assert_eq!(
+            endpoint_addr("http://127.0.0.1:8080/v1").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(
+            endpoint_addr("https://ollama.com/v1").as_deref(),
+            Some("ollama.com:443")
+        );
+    }
+
+    /// `#2346`: a cleared `flares.routes` (`routes = []`, what the overlay write leaves) means
+    /// every declared route, exactly as `Config::chain` reads it — not an empty pool. A cleared
+    /// string role (`""`) falls back the same way rather than being reported as a route name.
+    #[test]
+    fn a_cleared_role_list_reports_the_routes_a_run_would_actually_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"m\"\n\
+             \n\
+             [[provider.route]]\n\
+             name = \"local\"\n\
+             base_url = \"http://127.0.0.1:2/v1\"\n\
+             model = \"m\"\n\
+             \n\
+             [flares]\n\
+             routes = [\"default\"]\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| -> Option<String> { None };
+        let mut cfg = eclipse_core::config::Config::load_with_profile(Some(&path), None, &no_env)
+            .expect("config loads");
+        cfg.flares.routes = Some(Vec::new());
+        cfg.provider.aux = Some(String::new());
+
+        let roles = roles_json(&cfg);
+        assert_eq!(
+            roles["effective"]["flares.routes"],
+            json!(["default", "local"]),
+            "an emptied flare pool is every declared route: {roles}"
+        );
+        assert_eq!(
+            roles["effective"]["aux"],
+            json!("default"),
+            "a cleared role falls back to the primary: {roles}"
+        );
+        assert_eq!(roles["effective"]["approver"], json!("default"), "{roles}");
+        assert_eq!(roles["effective"]["delegate"], json!("default"), "{roles}");
+    }
+
+    /// `#2347`: the route test resolves the default route's key the way `GET /api/routes` reports
+    /// it — `ECLIPSE_API_KEY` before `api_key_env` (core's `apply_key_env`), and an empty draft
+    /// key does not hide the variable the listing says is set.
+    #[test]
+    fn the_route_test_resolves_the_default_key_the_way_the_listing_reports_it() {
+        let env = |var: &str| -> Option<(String, &'static str)> {
+            match var {
+                "ECLIPSE_API_KEY" => Some(("from-variable".to_string(), "env")),
+                "MY_ROUTE_KEY" => Some(("from-route-env".to_string(), ".env")),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            test_route_key(true, Some("MY_ROUTE_KEY"), Some(""), None, env),
+            (Some("from-variable".to_string()), "env"),
+            "the variable wins over `api_key_env`, and an empty draft does not hide it"
+        );
+        assert_eq!(
+            test_route_key(true, Some("MY_ROUTE_KEY"), None, None, env),
+            (Some("from-variable".to_string()), "env")
+        );
+        assert_eq!(
+            test_route_key(false, Some("MY_ROUTE_KEY"), None, None, env),
+            (Some("from-route-env".to_string()), ".env"),
+            "a named route keeps its own `api_key_env` first"
+        );
+
+        let bare = |_: &str| -> Option<(String, &'static str)> { None };
+        assert_eq!(
+            test_route_key(true, None, Some("draft"), None, bare),
+            (Some("draft".to_string()), "literal")
+        );
+        assert_eq!(
+            test_route_key(true, None, Some(""), Some("saved"), bare),
+            (None, "unset"),
+            "an empty draft key is the form clearing the saved one"
+        );
+        assert_eq!(
+            test_route_key(true, None, None, Some("saved"), bare),
+            (Some("saved".to_string()), "literal")
         );
     }
 }
