@@ -116,7 +116,7 @@ never learns exists.
 | `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. |
 | `deliver` | `MEDIA:` delivery: `MEDIA:/absolute/path` alone on its line is the marker every surface that can draw a file looks for, and the extension list decides what may be handed over at all. |
 | `vision` | `#346`: what a turn does with a picture — `native` (the turn's own model, refused before the turn starts when it cannot see), `text` (a describe route) and `auto` — and the cloud gate the describe route keeps. |
-| `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
+| `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `ask` by default (prompting on tainted writes). |
 | `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, `flare_registry` / `flare_write_registry`, and `describe_children` for the readout. |
 | `tools_patch` | `patch` — an edit rather than a rewrite: the text to replace and the text to put there instead, so a one-line change to a 200-line file costs one line of output. |
 | `tools_search` | `search_files` and `find_files` in one tool, because they answer the same question — where is this? — and a model made to choose between them chooses wrong at least once a session. |
@@ -1158,11 +1158,10 @@ readouts cannot disagree. A `RoleRoute` renders as `judgement → cheap`, or
 `/status` and the panel print a `roles` row only when some role has a route of its own, so a
 config that uses neither sees nothing new.
 
-**Only roles that exist get a row.** `judgement` and `delegate` exist. There is no `title` role:
-nothing in the tree generates a session title (a title is `SessionStore::rename`, typed by the
-user), so a `title` row would be a config key with no consumer. That was not forgotten and M12
-does not deliver it. Adding a role means adding it to `ROLES` together with the code that
-consumes it.
+**Only roles that exist get a row.** `router::ROLES` carries `approver`, `title`, `judgement` and
+`delegate`. `title` resolves its own key and then `aux`; `runtime` generates session titles through
+`naming::upgrade_prompt` / `naming::clean_reply` and stores `TitleSource::Llm`. Adding a role means
+adding it to `ROLES` together with the code that consumes it.
 
 ## Subagents (the `delegate` tool)
 
@@ -1187,7 +1186,9 @@ child never shares one with its parent) → `SessionStore::begin_subagent` → r
 the route's context budget, no judgement pass, the child preamble plus the optional `system`.
 
 **`call_scoped`.** `Tool::call_scoped(args, &CallScope)` is additive: its default is `call`, and
-only `delegate` overrides it. `CallScope` carries the approver and the run's `RunScope`
+tools that need the run/session scope (such as `delegate`, `flares`, `plan`, `execute_code`,
+`script`, `session_search`, `diagnostics`, `mcp`, and deferred-tool dispatch) override it.
+`CallScope` carries the approver and the run's `RunScope`
 (`session`, `children: ChildLedger`). `ToolRegistry::dispatch_scoped` is `dispatch_call` plus a
 scope; `drive` builds one `RunScope` per run, so the cap is per run and a `Tool` stays stateless.
 

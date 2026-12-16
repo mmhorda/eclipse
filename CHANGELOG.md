@@ -9,8 +9,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [0.37.2] — 2026-12-16
 
 The whole-tree audit that followed 0.37.1 filed 78 findings (`#2165`–`#2242`), and the shipped
-default compaction rail moves to 70% of the window (`#2164`). Every finding is repaired here. It is
-a bug-fix release: the config shape goes to **33** because the shipped default of
+default compaction rail moves to 70% of the window (`#2164`). Every confirmed finding is repaired
+here; `#2205` was investigated and closed not-planned because `eclipse run -s <id>` creating a
+session is the documented contract its tests depend on. It is a bug-fix release: the config shape goes to **33** because the shipped default of
 `context.compact_at` moved from 0.85 to 0.70 (the key set itself is unchanged).
 
 ### Context rail and the runtime loop (`#2164`–`#2172`)
@@ -154,7 +155,7 @@ formatter that deletes or empties a file fails (`#1935`), a deleted file drops i
 (`#1936`), compact overflow keeps the surviving pair (`#1988`), a FIFO row is refused (`#1990`), a
 started `Once` job has no next due (`#1991`) and leading `..` normalises (`#1992`).
 
-### Tools, verification and worktrees (`#1990`–`#2021`, `#2041`)
+### Tools, verification and worktrees (`#1990`–`#2021`)
 
 Browser failures print the redacted address (`#1950`), the navigate schema names only accepted
 schemes (`#2012`) and the web-research skill says when the browser tools exist (`#2042`);
@@ -1077,7 +1078,7 @@ Nothing here adds, removes or renames a key — the config shape does not move, 
 no longer draws a tool's raw arguments, and a chat now has a conversation of its own instead of
 sharing the bot's. Both are described where they are fixed.
 
-### The turn, the transcript, and the run nobody was reading (`#1673`–`#1693`)
+### The turn, the transcript, and the run nobody was reading (`#1673`–`#1674`, `#1685`–`#1693`)
 
 A multi-call turn used to be split by its own warning: the repeated-call sentence was appended as a
 `Message::user` inside the per-call result loop, so a two-call turn was committed as `assistant →
@@ -1111,7 +1112,7 @@ directory holding entries it cannot draw, by saying what it is not showing (#169
 same-named dangling links both reach the trash instead of one renaming over the other (#1692). On
 the terminal, a hidden call takes its result with it (#1693).
 
-### A credential is a value, and every surface that printed one (`#1694`–`#1702`)
+### A credential is a value, and every surface that printed one (`#1694`, `#1696`–`#1698`, `#1700`–`#1702`)
 
 Four surfaces printed secrets they were supposed to hide. A provider's transport error printed the
 credential its `url` field redacts (#1700); a redirect hint printed the token from the `Location`
@@ -1130,7 +1131,7 @@ where the notice fits, the room is what is left after it (#1694). And `fetch` tr
 then pushing the result back over the cap with its `status` line; the read is bounded, and the
 runtime caps what the model reads, after redaction (#1648).
 
-### The language server: a write that never waits, and a stall with a ceiling (`#1654`–`#1703`)
+### The language server: a write that never waits, and a stall with a ceiling (`#1654`–`#1658`, `#1664`–`#1665`, `#1703`)
 
 `Hook::after_write` awaited `client_for_edit` before spawning the check and outside `wait_timeout`,
 holding `Registry::gate` while a cold server handshake ran — so the write, and every write behind it,

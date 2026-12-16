@@ -141,6 +141,10 @@ fn the_changelog_carries_no_merge_markers() {
 /// own, and naming an issue by hand — `### Fix foo (#1639)`, `` ### `#1639` Fix foo `` — is a
 /// failure wherever it is. A section that names no issue at all is left alone: `### Added` and
 /// `### Fixed` are releases from before the convention and have no issue to point at.
+///
+/// `#2302`: a sweep section heads a contiguous range the way the file writes it everywhere else,
+/// ``(`#2164`–`#2172`)``; it expands to every issue in the span, so the duplicate check still sees
+/// each one instead of only the range's first tag.
 fn heading_issues(section: &str) -> Vec<String> {
     let headings: Vec<&str> = section
         .lines()
@@ -149,13 +153,18 @@ fn heading_issues(section: &str) -> Vec<String> {
     let names_issues = headings.iter().any(|line| line.contains("(`#"));
     headings
         .into_iter()
-        .filter_map(|line| {
+        .flat_map(|line| {
             // A heading names its issue the way the file does everywhere else: ``(`#1639`)``.
-            let tag = line
+            let issues = line
                 .match_indices("(`#")
                 .next()
-                .and_then(|(open, _)| line[open + 3..].split_once('`'))
-                .map(|(tag, _)| tag.to_string());
+                .and_then(|(open, _)| {
+                    line[open + 3..]
+                        .find(')')
+                        .map(|end| &line[open + 3..open + 3 + end])
+                })
+                .map(expand_issue_span)
+                .unwrap_or_default();
             let by_hand = line.match_indices('#').any(|(at, _)| {
                 line[at + 1..]
                     .chars()
@@ -163,12 +172,56 @@ fn heading_issues(section: &str) -> Vec<String> {
                     .is_some_and(|c| c.is_ascii_digit())
             });
             assert!(
-                tag.is_some() || !(by_hand || names_issues),
+                !issues.is_empty() || !(by_hand || names_issues),
                 "a `### ` heading names its issue as `(`#1234`)`: {line:?}"
             );
-            tag
+            issues
         })
         .collect()
+}
+
+/// One `` `#2164` `` or a contiguous sweep range `` `#2164`–`#2172` `` as every issue it names.
+///
+/// A heading may list several items, ``(`#1990`–`#2021`, `#2041`)``; each range expands in place.
+fn expand_issue_span(span: &str) -> Vec<String> {
+    let mut found: Vec<(u32, usize, usize)> = Vec::new();
+    let mut chars = span.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch.is_ascii_digit() && (at == 0 || span[..at].ends_with('#')) {
+            let start = at;
+            let mut end = at + ch.len_utf8();
+            let mut number = ch.to_digit(10).unwrap_or(0);
+            while let Some(&(_, next)) = chars.peek() {
+                let Some(digit) = next.to_digit(10) else {
+                    break;
+                };
+                number = number.saturating_mul(10).saturating_add(digit);
+                end += next.len_utf8();
+                chars.next();
+            }
+            found.push((number, start, end));
+        }
+    }
+    let mut issues = Vec::new();
+    let mut index = 0;
+    while index < found.len() {
+        let (number, _, end) = found[index];
+        let ranged = found.get(index + 1).filter(|(_, next_start, _)| {
+            let between = &span[end..*next_start];
+            !between.contains(',') && (between.contains('–') || between.contains('-'))
+        });
+        match ranged {
+            Some(&(to, _, _)) if number < to => {
+                issues.extend((number..=to).map(|n| n.to_string()));
+                index += 2;
+            }
+            _ => {
+                issues.push(number.to_string());
+                index += 1;
+            }
+        }
+    }
+    issues
 }
 
 /// `#1706`: a release's sections are one per issue, and the shape numbers they name are one per
@@ -272,6 +325,12 @@ fn a_release_heading_that_does_not_parse_fails_the_reader() {
 #[test]
 fn a_heading_without_an_issue_tag_fails_the_reader() {
     assert_eq!(heading_issues("### Fix foo (`#1639`)\n"), ["1639"]);
+    let range: Vec<String> = (2164..=2172).map(|n| n.to_string()).collect();
+    assert_eq!(
+        heading_issues("### Sweep (`#2164`–`#2172`)\n"),
+        range,
+        "a sweep range heading expands to every issue in the span"
+    );
     for written in [
         // A heading beside one that names its issue has to name its own.
         "### Fix foo (`#1639`)\n### Fix bar\n",
