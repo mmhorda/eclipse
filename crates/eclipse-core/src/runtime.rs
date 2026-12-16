@@ -570,6 +570,11 @@ struct RunCtx<'a> {
 /// carrying the sentence the model is about to be told.
 pub type Validator = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
+/// A pending loop-guard note and the key it is marked told under once stored (`#2168`).
+type PollWarning = Option<(Message, ((String, String), u64))>;
+/// A pending cycle-guard note and the key it is marked told under once stored (`#2168`).
+type CycleWarning = Option<(Message, (Vec<(String, String)>, u64))>;
+
 #[async_trait::async_trait]
 impl Approver for SerialApprover<'_> {
     async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
@@ -5559,8 +5564,8 @@ impl Agent {
             // `#2168`: each candidate carries the key it will be marked "already told" under, and
             // the mark is set where the sentence is stored, never where it is made — a note the
             // one-note rule dropped must not leave a stop claiming a warning nobody saw.
-            let mut poll_warning: Option<(Message, ((String, String), u64))> = None;
-            let mut cycle_warning: Option<(Message, (Vec<(String, String)>, u64))> = None;
+            let mut poll_warning: PollWarning = None;
+            let mut cycle_warning: CycleWarning = None;
             // The stops belong to the turn that computed them: one that never returned would
             // otherwise be read again at the end of the next turn's batch.
             let mut identical_stop: Option<(String, usize)> = None;

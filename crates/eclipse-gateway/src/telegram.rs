@@ -4404,7 +4404,7 @@ async fn serve_press(
             .get(token)
             .map(|card| match &card.kind {
                 CardKind::Routes { rows } => {
-                    choice.parse::<usize>().map_or(false, |i| i < rows.len())
+                    choice.parse::<usize>().is_ok_and(|i| i < rows.len())
                 }
                 _ => false,
             })
@@ -4427,9 +4427,26 @@ async fn serve_press(
             .is_ok();
     let pressed = press(state, Some(transport), chat, &api_base, data).await;
     deliver_press(
-        &client, &api_base, &token, timeout, &label, &query, pressed, !answered,
+        &PressTarget {
+            client: &client,
+            api_base: &api_base,
+            token: &token,
+            timeout,
+        },
+        &label,
+        &query,
+        pressed,
+        !answered,
     )
     .await;
+}
+
+/// The endpoint and credentials a press is delivered to (`#2198`).
+struct PressTarget<'a> {
+    client: &'a reqwest::Client,
+    api_base: &'a str,
+    token: &'a str,
+    timeout: Duration,
 }
 
 /// Answer one press in the chat it came from (`#1095`, `#1143`, `#1666`): acknowledge the client,
@@ -4447,15 +4464,18 @@ async fn serve_press(
 /// card still showing `Restart the gateway?` is exactly the failure `#1612`'s ordering exists to
 /// prevent — the message died with the old buttons on it.
 async fn deliver_press(
-    client: &reqwest::Client,
-    api_base: &str,
-    token: &str,
-    timeout: Duration,
+    target: &PressTarget<'_>,
     label: &str,
     query: &CallbackQuery,
     pressed: Pressed,
     answer: bool,
 ) {
+    let PressTarget {
+        client,
+        api_base,
+        token,
+        timeout,
+    } = *target;
     // `#1205`: exactly one answer per `callback_query.id`, and the toast rides it. The lane used to
     // answer here and then answer *again* with the toast on every path that drew nothing;
     // Telegram refuses the second answer, so "closed — the message itself stays" never appeared.
@@ -7446,10 +7466,12 @@ mod tests {
         tg.refuse_method("editMessageText");
         let pressed = press(st, None, 42, &tg.base_url, &data).await;
         deliver_press(
-            &reqwest::Client::new(),
-            &tg.base_url,
-            "111:test-secret",
-            Duration::from_secs(2),
+            &PressTarget {
+                client: &reqwest::Client::new(),
+                api_base: &tg.base_url,
+                token: "111:test-secret",
+                timeout: Duration::from_secs(2),
+            },
             "nox",
             &query,
             pressed,
@@ -8965,10 +8987,12 @@ mod tests {
         }))
         .expect("a callback query");
         deliver_press(
-            &reqwest::Client::new(),
-            &tg.base_url,
-            "111:test-secret",
-            Duration::from_secs(2),
+            &PressTarget {
+                client: &reqwest::Client::new(),
+                api_base: &tg.base_url,
+                token: "111:test-secret",
+                timeout: Duration::from_secs(2),
+            },
             "test",
             &query,
             pressed,
@@ -10877,10 +10901,12 @@ mod tests {
         };
         let pressed = press(st.clone(), Some(transport), chat, &tg.base_url, &data).await;
         deliver_press(
-            &client,
-            &tg.base_url,
-            "111:test-secret",
-            Duration::from_secs(2),
+            &PressTarget {
+                client: &client,
+                api_base: &tg.base_url,
+                token: "111:test-secret",
+                timeout: Duration::from_secs(2),
+            },
             "nox",
             &query,
             pressed,
@@ -13547,10 +13573,12 @@ allowed_chats = []
         tg.refuse_method("editMessageText");
         let (ran, after) = watched();
         deliver_press(
-            &client,
-            &tg.base_url,
-            "111:test-secret",
-            Duration::from_secs(2),
+            &PressTarget {
+                client: &client,
+                api_base: &tg.base_url,
+                token: "111:test-secret",
+                timeout: Duration::from_secs(2),
+            },
             "nox",
             &query,
             Pressed {
@@ -13570,10 +13598,12 @@ allowed_chats = []
         let ok = FakeTelegram::start(vec![]).await;
         let (ran, after) = watched();
         deliver_press(
-            &client,
-            &ok.base_url,
-            "111:test-secret",
-            Duration::from_secs(2),
+            &PressTarget {
+                client: &client,
+                api_base: &ok.base_url,
+                token: "111:test-secret",
+                timeout: Duration::from_secs(2),
+            },
             "nox",
             &query,
             Pressed {
