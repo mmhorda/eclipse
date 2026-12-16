@@ -1,9 +1,9 @@
 //! A cassette is one run's provider traffic, recorded and replayed.
 //!
 //! The point of a cassette is that a prompt does not change by accident: replay the
-//! recorded requests, and the first divergence — in the messages, in the tools offered,
-//! or in the number of turns — fails the run with the effect named. That is a test that
-//! cannot rot, unlike a snapshot of the output.
+//! recorded requests, and the first divergence — in the messages, in the tools offered, in the
+//! settings that are not messages (`#2334`), or in the number of turns — fails the run with the
+//! effect named. That is a test that cannot rot, unlike a snapshot of the output.
 //!
 //! A cassette is deliberately narrow: it covers provider traffic, not tool side effects.
 //! Tool results depend on the filesystem, so a replay would be dishonest about them;
@@ -21,7 +21,8 @@
 //!
 //! [`ReplayProvider`] answers from the cassette instead of the network. Each recorded
 //! request is checked against the live one, so a changed preamble, a different tool
-//! surface or a different history fails with the turn named.
+//! surface, a different history or a differently configured provider — another model,
+//! another temperature — fails with the turn named.
 
 use std::sync::{Arc, Mutex};
 
@@ -35,11 +36,21 @@ use crate::stream::DeltaFn;
 use crate::tools::ToolSpec;
 use crate::usage::TurnUsage;
 
-/// One recorded request: the messages, the tools offered, and the reply that came back.
+/// One recorded request: the messages, the tools offered, the settings that are not messages, and
+/// the reply that came back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordedRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<serde_json::Value>,
+    /// What the provider said it would send apart from the conversation
+    /// ([`ChatProvider::request_settings`]): the model, the temperature, the reply cap, the
+    /// profile's body (`#2334`).
+    ///
+    /// Absent in a cassette written before the field existed. That build compared `(messages,
+    /// tools)` alone, so an absent field passes on `(messages, tools)` alone and the cassette stays
+    /// loadable: no version bump, because the field only *adds* a claim.
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
     pub reply: Message,
 }
 
@@ -126,13 +137,64 @@ impl Cassette {
 }
 
 impl RecordedRequest {
-    fn same_request(&self, messages: &[Message], tools: &[ToolSpec]) -> bool {
+    fn same_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        settings: Option<&serde_json::Value>,
+    ) -> bool {
         let live: Vec<serde_json::Value> = tools
             .iter()
             .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
             .collect();
         // The live side is stubbed too, so a picture is compared by its digest (`#375`).
-        self.messages == stubbed(messages) && self.tools == live
+        self.messages == stubbed(messages) && self.tools == live && self.same_settings(settings)
+    }
+
+    /// Whether the live provider would ask with what this request was recorded under (`#2334`).
+    ///
+    /// `(messages, tools)` are not the whole request: the same conversation against another model,
+    /// a different temperature or a different cap was a different question, and the replay answered
+    /// it with the old reply. A recording with no settings predates the field and has nothing to
+    /// compare, so it passes as it did when it was written.
+    fn same_settings(&self, live: Option<&serde_json::Value>) -> bool {
+        match (&self.settings, live) {
+            (None, _) => true,
+            (Some(recorded), Some(live)) => recorded == live,
+            // The recording knows what it was asked with; a live provider that cannot say cannot be
+            // shown to match it.
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Which settings differ, key by key, for a report that has to name the divergence (`#2334`).
+    fn settings_note(&self, live: Option<&serde_json::Value>) -> String {
+        let Some(recorded) = &self.settings else {
+            return String::new();
+        };
+        let Some(live) = live else {
+            return "; the recording carries request settings and this provider declares none"
+                .into();
+        };
+        let (Some(recorded), Some(live)) = (recorded.as_object(), live.as_object()) else {
+            return "; request settings differ".to_string();
+        };
+        let mut keys: Vec<&str> = recorded
+            .keys()
+            .chain(live.keys())
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let changed: Vec<&str> = keys
+            .into_iter()
+            .filter(|key| recorded.get(*key) != live.get(*key))
+            .collect();
+        if changed.is_empty() {
+            String::new()
+        } else {
+            format!("; request settings differ in {}", changed.join(", "))
+        }
     }
 }
 
@@ -231,6 +293,7 @@ impl ChatProvider for RecordingProvider {
                     .iter()
                     .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
                     .collect(),
+                settings: self.inner.request_settings(),
                 reply: reply.clone(),
             });
         Ok(reply)
@@ -252,6 +315,7 @@ impl ChatProvider for RecordingProvider {
                     .iter()
                     .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
                     .collect(),
+                settings: self.inner.request_settings(),
                 reply: reply.clone(),
             });
         Ok(reply)
@@ -264,9 +328,9 @@ impl ChatProvider for RecordingProvider {
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
     ) -> Result<(Message, Option<TurnUsage>)> {
-        // A cassette has no slot for a patch, and its recorded reply is checked against
-        // `(messages, tools)` alone — so a patched turn recorded here would replay as an *unpatched*
-        // one and answer with a reply only the patch could have produced (`#2191`). `ReplayProvider`
+        // A cassette has no slot for a patch, and the settings it does store are the provider's
+        // standing ones — so a patched turn recorded here would replay as an *unpatched* one and
+        // answer with a reply only the patch could have produced (`#2191`). `ReplayProvider`
         // refuses a patch for the same reason; refusing at record time says so before a cassette
         // exists, instead of at the replay nobody expected to differ.
         if !patch.is_empty() {
@@ -289,6 +353,7 @@ impl ChatProvider for RecordingProvider {
                     .iter()
                     .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
                     .collect(),
+                settings: self.inner.request_settings(),
                 reply: reply.0.clone(),
             });
         Ok((reply.0, reply.1))
@@ -299,6 +364,19 @@ impl ChatProvider for RecordingProvider {
     fn can_see(&self) -> bool {
         self.inner.can_see()
     }
+
+    /// `#2333`: recording is invisible, usage included. This inherited the trait's default `None`,
+    /// so a usage-reporting provider behind a cassette lost every turn's numbers for a caller that
+    /// reads them with `chat` / `chat_stream` and then `take_usage`.
+    fn take_usage(&self) -> Option<TurnUsage> {
+        self.inner.take_usage()
+    }
+
+    /// `#2334`: invisible here too, for the same reason — a recorder describes the request the
+    /// provider it wraps would send, not nothing.
+    fn request_settings(&self) -> Option<serde_json::Value> {
+        self.inner.request_settings()
+    }
 }
 
 /// A provider that answers from a cassette instead of the network.
@@ -307,13 +385,18 @@ impl ChatProvider for RecordingProvider {
 /// named — the cassette is not a hint, it is the test.
 pub struct ReplayProvider {
     cassette: Cassette,
+    /// What the live provider would ask with, apart from the conversation (`#2334`): the model,
+    /// the temperature, the cap. Compared turn by turn, so a replay under another configuration
+    /// fails instead of answering with a reply some other request produced.
+    settings: Option<serde_json::Value>,
     index: Mutex<usize>,
 }
 
 impl ReplayProvider {
-    pub fn new(cassette: Cassette) -> Self {
+    pub fn new(cassette: Cassette, settings: Option<serde_json::Value>) -> Self {
         Self {
             cassette,
+            settings,
             index: Mutex::new(0),
         }
     }
@@ -345,7 +428,7 @@ impl ReplayProvider {
     /// divergence" means.
     fn check(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<&RecordedRequest> {
         let recorded = self.recorded()?;
-        if !recorded.same_request(messages, tools) {
+        if !recorded.same_request(messages, tools, self.settings.as_ref()) {
             let turn = *self.index.lock().unwrap_or_else(|p| p.into_inner()) - 1;
             return Err(Error::Provider(crate::error::ProviderFailure::Response {
                 message: format!(
@@ -353,11 +436,12 @@ impl ReplayProvider {
                     self.cassette.name
                 ),
                 body: Some(format!(
-                    "recorded {} messages / {} tools, live {} messages / {} tools",
+                    "recorded {} messages / {} tools, live {} messages / {} tools{}",
                     recorded.messages.len(),
                     recorded.tools.len(),
                     messages.len(),
-                    tools.len()
+                    tools.len(),
+                    recorded.settings_note(self.settings.as_ref())
                 )),
             }));
         }
@@ -488,10 +572,36 @@ mod tests {
         assert_eq!(cassette.name, "a");
         assert_eq!(cassette.requests.len(), 1);
 
-        let replay = ReplayProvider::new(cassette);
+        let replay = ReplayProvider::new(cassette, None);
         let reply = replay.chat(&messages, &[]).await.unwrap();
         assert_eq!(reply.content.as_deref(), Some("hi there"));
         assert_eq!(replay.remaining(), 0);
+    }
+
+    /// `#2333`: a recorder is invisible, usage included. `take_usage` inherited the trait's `None`,
+    /// so wrapping a metering provider in a cassette dropped every number a caller read afterwards.
+    #[tokio::test]
+    async fn a_recorder_reports_the_usage_the_provider_it_wrapped_reported() {
+        struct Metered;
+        #[async_trait]
+        impl ChatProvider for Metered {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(msg("hi"))
+            }
+
+            fn take_usage(&self) -> Option<TurnUsage> {
+                Some(TurnUsage {
+                    total_tokens: Some(7),
+                    ..Default::default()
+                })
+            }
+        }
+        let recorder = RecordingProvider::new(Arc::new(Metered));
+        recorder.chat(&[Message::user("hello")], &[]).await.unwrap();
+        let usage = recorder
+            .take_usage()
+            .expect("the numbers the wrapped provider measured must survive the recording");
+        assert_eq!(usage.total_tokens, Some(7));
     }
 
     /// `#456`: a cassette holds every message of every request it recorded, so it must not be
@@ -526,7 +636,7 @@ mod tests {
         let messages = vec![Message::user("hello")];
         recorder.chat(&messages, &[]).await.unwrap();
         recorder.save(&path, "c").unwrap();
-        let replay = ReplayProvider::new(Cassette::load(&path).unwrap());
+        let replay = ReplayProvider::new(Cassette::load(&path).unwrap(), None);
         assert_eq!(replay.remaining(), 1);
 
         // Poison the index exactly as a panic inside a recording would: take the guard, panic.
@@ -554,7 +664,7 @@ mod tests {
         recorder.chat(&messages, &[]).await.unwrap();
         recorder.save(&path, "b").unwrap();
 
-        let replay = ReplayProvider::new(Cassette::load(&path).unwrap());
+        let replay = ReplayProvider::new(Cassette::load(&path).unwrap(), None);
         let err = replay
             .chat(&[Message::user("changed")], &[])
             .await
@@ -562,6 +672,110 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("diverged at turn 0"), "{text}");
         assert!(text.contains("cassette `b`"), "{text}");
+    }
+
+    /// `#2334`: `same_request` keyed on `(messages, tools)` alone, and those do not spell a request.
+    /// A cassette recorded against one model at one temperature replayed, silently, under another
+    /// configuration: the turn matched and the old reply came back as though the question had not
+    /// changed.
+    #[tokio::test]
+    async fn a_replay_under_another_model_or_temperature_is_a_divergence() {
+        /// A provider with settings of its own, so a recording has something to store.
+        struct Configured(serde_json::Value);
+
+        #[async_trait]
+        impl ChatProvider for Configured {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(msg("hi"))
+            }
+
+            fn request_settings(&self) -> Option<serde_json::Value> {
+                Some(self.0.clone())
+            }
+        }
+
+        let recorded_with = serde_json::json!({"model": "m", "temperature": 0.2});
+        let recorder = RecordingProvider::new(Arc::new(Configured(recorded_with.clone())));
+        let messages = vec![Message::user("hello")];
+        recorder.chat(&messages, &[]).await.unwrap();
+        let cassette = Cassette {
+            version: CASSETTE_VERSION,
+            name: "settings".into(),
+            can_see: false,
+            requests: recorder.effects(),
+        };
+        assert_eq!(
+            cassette.requests[0].settings.as_ref(),
+            Some(&recorded_with),
+            "the recording carries what the provider said it would ask with"
+        );
+
+        // The same configuration is the same request.
+        let replay = ReplayProvider::new(cassette.clone(), Some(recorded_with));
+        let reply = replay.chat(&messages, &[]).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hi"));
+
+        // Another model is another request — named at the turn, and by the key that changed.
+        let replay = ReplayProvider::new(
+            cassette.clone(),
+            Some(serde_json::json!({"model": "other", "temperature": 0.2})),
+        );
+        let err = replay.chat(&messages, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("diverged at turn 0"), "{err}");
+        let body = match &err {
+            Error::Provider(crate::error::ProviderFailure::Response { body, .. }) => {
+                body.clone().unwrap_or_default()
+            }
+            other => panic!("expected a provider divergence, got {other}"),
+        };
+        assert!(body.contains("request settings differ in model"), "{body}");
+
+        // A temperature change is caught by the same comparison.
+        let replay = ReplayProvider::new(
+            cassette.clone(),
+            Some(serde_json::json!({"model": "m", "temperature": 0.7})),
+        );
+        let err = replay.chat(&messages, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("diverged at turn 0"), "{err}");
+
+        // A live provider that cannot say what it would ask with cannot be shown to match a
+        // recording that does.
+        let replay = ReplayProvider::new(cassette, None);
+        let err = replay.chat(&messages, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("diverged at turn 0"), "{err}");
+    }
+
+    /// `#2334`: a cassette written before the field existed stores no settings, and there is nothing
+    /// to compare — so it keeps replaying on `(messages, tools)`, which is what that build checked,
+    /// instead of failing every old file.
+    #[tokio::test]
+    async fn a_cassette_without_settings_replays_on_messages_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.cassette.json");
+        let inner = Arc::new(Stub {
+            replies: vec![msg("hi")],
+        });
+        let recorder = RecordingProvider::new(inner);
+        let messages = vec![Message::user("hello")];
+        recorder.chat(&messages, &[]).await.unwrap();
+        recorder.save(&path, "old").unwrap();
+
+        // Strip the field exactly as a build that never wrote it would have left it.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for request in json["requests"].as_array_mut().unwrap() {
+            request.as_object_mut().unwrap().remove("settings");
+        }
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let old = Cassette::load(&path).unwrap();
+        assert!(
+            old.requests[0].settings.is_none(),
+            "an absent setting is not a setting"
+        );
+        let replay = ReplayProvider::new(old, Some(serde_json::json!({"model": "other"})));
+        let reply = replay.chat(&messages, &[]).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hi"));
     }
 
     #[tokio::test]
@@ -573,12 +787,15 @@ mod tests {
         let messages = vec![Message::user("hello")];
         recorder.chat(&messages, &[]).await.unwrap();
         let effects = recorder.effects();
-        let replay = ReplayProvider::new(Cassette {
-            version: CASSETTE_VERSION,
-            name: "c".into(),
-            can_see: false,
-            requests: effects,
-        });
+        let replay = ReplayProvider::new(
+            Cassette {
+                version: CASSETTE_VERSION,
+                name: "c".into(),
+                can_see: false,
+                requests: effects,
+            },
+            None,
+        );
         replay.chat(&messages, &[]).await.unwrap();
         let err = replay.chat(&messages, &[]).await.unwrap_err();
         assert!(err.to_string().contains("ran out"), "{err}");
@@ -597,7 +814,7 @@ mod tests {
             can_see: false,
             requests: recorder.effects(),
         };
-        let replay = ReplayProvider::new(cassette);
+        let replay = ReplayProvider::new(cassette, None);
         let deltas = std::sync::Mutex::new(Vec::new());
         let collected = |d: crate::stream::Delta| deltas.lock().unwrap().push(d);
         let reply = replay
@@ -634,7 +851,7 @@ mod tests {
             can_see: false,
             requests: recorder.effects(),
         };
-        let replay = ReplayProvider::new(cassette);
+        let replay = ReplayProvider::new(cassette, None);
         let deltas = std::sync::Mutex::new(Vec::new());
         let collected = |d: crate::stream::Delta| deltas.lock().unwrap().push(d);
         let reply = replay
@@ -668,7 +885,7 @@ mod tests {
             requests: recorder.effects(),
         };
         assert_eq!(cassette.requests[0].reply.tool_calls.len(), 1);
-        let replay = ReplayProvider::new(cassette);
+        let replay = ReplayProvider::new(cassette, None);
         let reply = replay.chat(&[Message::user("hi")], &[]).await.unwrap();
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].function.name, "read_file");
@@ -713,12 +930,12 @@ mod tests {
         assert!(json.contains("sha256="), "{json}");
 
         // The same picture replays, because the digest matches.
-        let replay = ReplayProvider::new(cassette.clone());
+        let replay = ReplayProvider::new(cassette.clone(), None);
         replay.chat(&[live], &[]).await.unwrap();
 
         // A different picture is a divergence, named at the turn — not a silent pass on the
         // strength of "a picture was attached".
-        let replay = ReplayProvider::new(cassette);
+        let replay = ReplayProvider::new(cassette, None);
         let other = shot("data:image/png;base64,iVBORw0KGgo=");
         let err = replay.chat(&[other], &[]).await.unwrap_err();
         assert!(err.to_string().contains("diverged at turn 0"), "{err}");
@@ -759,7 +976,7 @@ mod tests {
         let recorded = Cassette::load(&path).unwrap();
         assert!(recorded.can_see, "the recording says what made it");
         assert!(
-            ReplayProvider::new(recorded).can_see(),
+            ReplayProvider::new(recorded, None).can_see(),
             "a replayed vision run is not refused for being a replay"
         );
 
@@ -771,7 +988,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
         let old = Cassette::load(&path).unwrap();
         assert!(!old.can_see, "an absent claim is not a claim");
-        assert!(!ReplayProvider::new(old).can_see());
+        assert!(!ReplayProvider::new(old, None).can_see());
     }
 
     /// `#1408`: a patched replay dropped the patch and returned the unpatched reply, so a
@@ -790,12 +1007,15 @@ mod tests {
             ..Default::default()
         };
 
-        let replay = ReplayProvider::new(Cassette {
-            version: CASSETTE_VERSION,
-            name: "patched".into(),
-            can_see: false,
-            requests: effects.clone(),
-        });
+        let replay = ReplayProvider::new(
+            Cassette {
+                version: CASSETTE_VERSION,
+                name: "patched".into(),
+                can_see: false,
+                requests: effects.clone(),
+            },
+            None,
+        );
         let err = replay
             .chat_stream_patched(&[Message::user("hi")], &[], &sink, &patch)
             .await
@@ -808,12 +1028,15 @@ mod tests {
         );
 
         // An empty patch *is* an unpatched run, and a recorded run was exactly that.
-        let replay = ReplayProvider::new(Cassette {
-            version: CASSETTE_VERSION,
-            name: "patched".into(),
-            can_see: false,
-            requests: effects,
-        });
+        let replay = ReplayProvider::new(
+            Cassette {
+                version: CASSETTE_VERSION,
+                name: "patched".into(),
+                can_see: false,
+                requests: effects,
+            },
+            None,
+        );
         let (reply, usage) = replay
             .chat_stream_patched(
                 &[Message::user("hi")],
@@ -827,11 +1050,11 @@ mod tests {
         assert!(usage.is_none(), "a recording carries no usage");
     }
 
-    /// `#2191`: a patched turn was recorded as if it were unpatched, and `same_request` keys only on
-    /// `(messages, tools)` — so replaying that cassette through `chat`/`chat_stream` returned a reply
-    /// only the patch could have produced. Recording refuses a patch now, as playback does, and
-    /// refuses it before asking the provider, so no cassette is written around a call it cannot
-    /// describe.
+    /// `#2191`: a patched turn was recorded as if it were unpatched, and the settings a cassette
+    /// stores are the provider's standing ones — so replaying that cassette through
+    /// `chat`/`chat_stream` returned a reply only the patch could have produced. Recording refuses a
+    /// patch now, as playback does, and refuses it before asking the provider, so no cassette is
+    /// written around a call it cannot describe.
     #[tokio::test]
     async fn a_patched_recording_refuses_the_patch_it_cannot_store() {
         /// A provider that would happily take a patch — so the refusal is the recorder's, not the

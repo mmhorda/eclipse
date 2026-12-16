@@ -419,18 +419,31 @@ fn margin(width: usize) -> (&'static str, usize) {
     }
 }
 
-pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
+/// Indented, wrapped lines of a piece of answer text — no rule, no name, no cursor line: the head of
+/// the block already carried those (`#837`).
+///
+/// `from` is where the piece starts, in characters, and the parse still starts at the top of
+/// `text` — see [`reply_lines`]. `#2353`: the finished flush of an answer whose head was handed to
+/// the scrollback while it streamed owes only its remainder, and slicing the text before parsing
+/// it made a seam inside a fence lose its `│ ` gutter, draw the closer as an opener `┌`, and paint
+/// the prose after it as code.
+pub fn reply_fragment(text: &str, from: usize, width: usize) -> Vec<Line<'static>> {
     // `#870`: `tail_chunk` cuts on `\n`, so every line-aligned piece ends with one, and `wrap`
     // reads the trailing newline as an extra empty paragraph — a blank line printed into
     // scrollback at every chunk seam, double-spacing multi-line answers as they streamed.
-    let body = text.trim_start_matches('\n').trim_end_matches('\n');
+    let rest = reply_rest(text, from);
+    let body = rest.trim_matches('\n');
     // Nothing to say is nothing to print: `wrap("")` is one empty line, which would put an indented
     // blank under the chunk that does not correspond to anything in the answer.
     if body.trim().is_empty() {
         return Vec::new();
     }
+    // The offsets the parser is asked for are the piece's, not the slice's: `start` is the first
+    // character after the blank lines the cut left, `end` the last one before the ones it made.
+    let start = from + rest.chars().count() - rest.trim_start_matches('\n').chars().count();
+    let end = start + body.chars().count();
     let (indent, budget) = margin(width);
-    reply_lines(body, 0, body.chars().count(), budget, indent)
+    reply_lines(text, start, end, budget, indent)
 }
 
 /// The style one span of a reply is drawn in (`#901`).
@@ -2639,7 +2652,7 @@ mod tests {
     fn a_fence_with_wide_characters_wraps_on_cells() {
         let text = "```python\nimport urllib.request\n\ndef probe(ep):\n    print(probe(ep))\n\nfor ep in ['a', 'b']:\n    with urllib.request.urlopen(ep, timeout=2) as r:\n        print(ep, '\u{2705}')\n    print(ep, '\u{274c}')\n```";
         for width in (12usize..=100).step_by(2) {
-            let lines = reply_fragment(text, width);
+            let lines = reply_fragment(text, 0, width);
             for line in &lines {
                 let cells: usize = line
                     .spans
@@ -2676,6 +2689,34 @@ mod tests {
         assert_eq!(plain[2], "  └");
     }
 
+    /// `#2353`: the final flush of a handed-over answer sliced the text at the hand-over offset and
+    /// parsed the slice from `0`, so a seam inside a fence lost its `│ ` gutter, drew the closer as
+    /// an opener, and painted the prose after it as code. The remainder is parsed from the top of
+    /// the reply and only the reporting is sliced.
+    #[test]
+    fn the_final_flush_of_a_handed_over_answer_keeps_a_fence_open_across_the_seam() {
+        let text = "head\n```python\nx = 1\ny = 2\n```\nafter\n";
+        let from = "head\n```python\nx = 1\n".chars().count();
+        let lines = reply_fragment(text, from, 40);
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(
+            plain[0], "  │ y = 2",
+            "the seam keeps its gutter: {plain:?}"
+        );
+        assert_eq!(
+            plain[1], "  └",
+            "the closer stays a closer, not an opener: {plain:?}"
+        );
+        assert_eq!(
+            plain[2].trim(),
+            "after",
+            "the prose after the fence is prose: {plain:?}"
+        );
+    }
+
     /// `#870`: indented code in a reply keeps its indentation. Splitting the paragraph on `' '`
     /// skipped the empty words before an indented line, so every reply's code came out flattened
     /// and copying the terminal gave broken code.
@@ -2694,7 +2735,7 @@ mod tests {
     /// paragraph — a blank line at every seam, double-spacing the answer as it streamed.
     #[test]
     fn a_chunk_that_ends_on_a_line_break_does_not_print_a_blank_line() {
-        let lines = reply_fragment("one\ntwo\n", 40);
+        let lines = reply_fragment("one\ntwo\n", 0, 40);
         let text: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -3846,7 +3887,7 @@ mod tests {
     #[test]
     fn a_pane_too_narrow_for_the_margin_keeps_its_text() {
         for width in 1..=2 {
-            let lines = reply_fragment("abc def ghi", width);
+            let lines = reply_fragment("abc def ghi", 0, width);
             assert!(!lines.is_empty(), "width {width}: something is drawn");
             for line in &lines {
                 let drawn: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
@@ -6205,7 +6246,7 @@ mod layout_tests {
     fn a_code_fence_never_draws_a_row_wider_than_the_pane() {
         let text = "before\n```\nlet long_name = 1;\n```\nafter";
         for width in 1..=8usize {
-            let lines = reply_fragment(text, width);
+            let lines = reply_fragment(text, 0, width);
             assert!(!lines.is_empty(), "width {width} drew nothing");
             for line in &lines {
                 let cells: usize = line
@@ -6229,7 +6270,7 @@ mod layout_tests {
     #[test]
     fn the_gutter_survives_the_narrow_width_guard() {
         let text = "```\nlet long_name_here = 1;\n```";
-        let lines = reply_fragment(text, 20);
+        let lines = reply_fragment(text, 0, 20);
         let code_rows: Vec<String> = lines
             .iter()
             .skip(1)

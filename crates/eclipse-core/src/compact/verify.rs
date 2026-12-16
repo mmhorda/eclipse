@@ -123,8 +123,8 @@ pub struct Faithfulness {
     /// Distinct fragments actually looked for, across all lines. Reported so "no violations"
     /// cannot be the answer of a check that never ran.
     pub fragments: usize,
-    /// Log lines whose ref names no stored row. Only reachable from an in-memory transcript
-    /// (`[tN]` refs), which nothing can be read back from — counted, not called a defect.
+    /// Log lines whose ref names a position, not a row (`[tN]`, an in-memory transcript): there is
+    /// nothing to read back from, so they are counted, not called a defect.
     pub unreferenced: usize,
     pub violations: Vec<Violation>,
 }
@@ -358,7 +358,14 @@ pub fn faithfulness(handoff: &str, rows: &[Message]) -> Faithfulness {
             continue;
         };
         let Some(row) = index.get(&seq) else {
-            report.unreferenced += 1;
+            // `#2340`: `[#N]` names a stored row, so one that is missing is a defect of the
+            // document, not an unreadable citation — `unreferenced` is reserved for `[tN]`.
+            report.violations.push(Violation {
+                at: seq,
+                line: line.to_string(),
+                fragment: format!("#{seq}"),
+                why: format!("the handoff cites row {seq}, which the transcript does not have"),
+            });
             continue;
         };
 
@@ -490,6 +497,17 @@ fn check_result(
     let fragments = fragments_of(excerpt);
     let mut violations = Vec::new();
 
+    // `#2341`: only a tool row carries a result, so a `←` line citing a user or assistant row is a
+    // fabrication even when its words happen to appear there — `check_role` and `check_call` both
+    // compare the row's kind, and this one skipped the check whenever `tool_call_id` was `None`.
+    if row.role != Role::Tool {
+        violations.push(Violation {
+            at: *seq,
+            line: line.to_string(),
+            fragment: name.to_string(),
+            why: format!("row {seq} is a {:?} row, not a tool result", row.role),
+        });
+    }
     if let Some(id) = row.tool_call_id.as_deref() {
         if let Some(paired) = calls.get(id) {
             if paired != name {

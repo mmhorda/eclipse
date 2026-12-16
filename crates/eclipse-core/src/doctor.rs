@@ -511,7 +511,8 @@ const JUDGE_RULINGS_BEFORE_WARNING: usize = 3;
 /// this person is the honest evidence.
 ///
 /// Silent when the judge allowed something in its window (a working judge asked to be careful is
-/// not a defect), and silent on an install with no judge history.
+/// not a defect), when it escalated fewer than [`JUDGE_RULINGS_BEFORE_WARNING`] calls — a judge that
+/// denies unsafe calls is ruling, not deferring — and silent on an install with no judge history.
 fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if cfg.cli.approval != crate::config::Approval::Smart {
         // No judge is consulted, so a row about one would be about nothing.
@@ -552,7 +553,11 @@ fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             }
         }
     }
-    if allowed > 0 || ruled < JUDGE_RULINGS_BEFORE_WARNING {
+    // `#2356`: the finding is about a route that *escalates* everything, so the count that has to be
+    // large is the escalations, not the rulings: a judge that denied every call allowed and
+    // escalated nothing, and pointing the operator at `provider.approver` for that would be
+    // telling them to replace a judge that was doing its job.
+    if allowed > 0 || escalated < JUDGE_RULINGS_BEFORE_WARNING {
         return;
     }
     let where_ = match named.len() {
@@ -2622,6 +2627,9 @@ mod tests {
             for i in 0..*count {
                 let answer = match *decision {
                     "allow" => crate::approvals::Decision::Allow,
+                    "deny" => crate::approvals::Decision::Deny(
+                        "it writes outside the working directory".into(),
+                    ),
                     _ => crate::approvals::Decision::Defer,
                 };
                 store
@@ -2678,6 +2686,30 @@ mod tests {
                 .contains("provider.approver"),
             "a finding carries the thing to change: {:?}",
             found[0].fix
+        );
+    }
+
+    /// `#2356`: the row is about a route that *escalates* everything. A judge that denied every
+    /// gated call allowed none and escalated none; the guard counted rulings alone, so `doctor`
+    /// told the operator to repoint `provider.approver` at a judge that was ruling on each call.
+    #[test]
+    fn a_judge_that_denied_every_call_is_not_named_as_an_escalator() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = judge_rows(home.path(), &[("111-1", 2, "deny"), ("222-2", 1, "deny")]);
+        assert!(
+            judge_findings(&cfg, home.path()).is_empty(),
+            "a judge that denied unsafe calls is not a card per call"
+        );
+        // And one escalation in the window is not the pattern either: the finding needs
+        // `escalated` rulings, not just rulings.
+        let mixed = tempfile::tempdir().unwrap();
+        let cfg = judge_rows(
+            mixed.path(),
+            &[("111-1", 2, "deny"), ("222-2", 1, "escalate")],
+        );
+        assert!(
+            judge_findings(&cfg, mixed.path()).is_empty(),
+            "one escalation is a small sample of escalations"
         );
     }
 

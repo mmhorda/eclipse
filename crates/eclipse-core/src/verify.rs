@@ -1180,10 +1180,18 @@ fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
     let note = match child.try_wait() {
         Ok(Some(status)) => {
             exit = Some(status);
+            // `#2357`: the shell exiting is not the server exiting. A `start` that launches it in the
+            // background and returns leaves the server in the shell's process group — and answering
+            // on the port is what made this a `serve` recipe — so a clean exit still tears down
+            // whatever the group is holding. `end_group` cannot be asked: it watches the shell, which
+            // `try_wait` has just reaped, so the group has to be asked by pid.
+            if status.success() {
+                end_group_after_exit(child.id() as i32);
+            }
             let tail = tail_of(&log);
             let last = tail.lines().rev().find(|line| !line.trim().is_empty());
             format!(
-                "the server had already exited (code {}) by the time the run finished{}",
+                "the start shell had already exited (code {}) by the time the run finished{}",
                 status
                     .code()
                     .map(|c| c.to_string())
@@ -1242,6 +1250,32 @@ fn end_group(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// The same teardown for a `start` group whose shell has already exited (`#2357`).
+///
+/// The leader was reaped by `try_wait`, so nothing can be learned from it: `signal 0` asks the group
+/// directly whether any member is left, because a shell that returned after launching a server left
+/// the server behind in that group — and nothing else in this module kills it.
+#[cfg(unix)]
+fn end_group_after_exit(group: i32) {
+    unsafe {
+        libc::kill(-group, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        let empty = unsafe { libc::kill(-group, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if empty {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn end_group_after_exit(_group: i32) {}
 
 /// A file created exclusively under a name nobody can predict, in this process's temp directory.
 ///
@@ -1651,6 +1685,105 @@ mod tests {
             !log.exists(),
             "the start log outlived the run that made it: {}",
             log.display()
+        );
+    }
+
+    /// `#2357`: a `start` that launches a server and returns leaves the server in its own process
+    /// group, and readiness is answered by a process the shell never waited for — so the shell
+    /// exiting `0` first says nothing about the listener. `teardown` read that as "already exited"
+    /// and skipped the group kill, leaving the server listening after the run.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_kills_the_group_a_start_shell_left_behind_when_it_exits_first() {
+        use std::os::unix::process::CommandExt;
+
+        let (log, _held) = fresh_temp_file("eclipse-verify-start-", ".log").unwrap();
+        let root = scratch("teardown-exited-shell");
+        let pidfile = root.join("server.pid");
+        // The shell prints the pid of the server it launched in the background and returns `0`
+        // without waiting for it: the shape `serve` accepts for a daemonised server.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}", pidfile.display()))
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut pid = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                pid = text.trim().to_string();
+                if !pid.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid.is_empty(),
+            "the start shell never wrote its server's pid"
+        );
+        // The shell exits `0` before `teardown` runs: the arm that used to skip the group.
+        for _ in 0..100 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            matches!(child.try_wait(), Ok(Some(status)) if status.success()),
+            "the start shell did not exit cleanly before teardown"
+        );
+        let alive = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+        assert!(
+            alive(),
+            "the server died with the shell, so there is nothing left to prove"
+        );
+        let mut phases = vec![PhaseOutcome {
+            phase: Phase::Start,
+            command: Some("serve".into()),
+            verdict: Verdict::Pass,
+            exit_code: None,
+            duration_ms: 1,
+            output_tail: String::new(),
+            note: Some("answered on 127.0.0.1:9".into()),
+        }];
+        teardown(
+            Server {
+                child,
+                log: log.clone(),
+                port: 9,
+                ready_ms: 1,
+            },
+            &mut phases,
+        );
+        for _ in 0..30 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !alive(),
+            "the server outlived the run that started it (pid {pid})"
+        );
+        assert_eq!(
+            phases[0].verdict,
+            Verdict::Pass,
+            "a clean exit is not a failing server: {:?}",
+            phases[0]
+        );
+        assert!(
+            phases[0]
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already exited (code 0)"),
+            "the note says what was observed: {:?}",
+            phases[0].note
         );
     }
 

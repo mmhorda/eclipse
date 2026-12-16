@@ -358,7 +358,7 @@ order:
 | Question | What it sets |
 |---|---|
 | Where the model lives | a preset: `server` (type the URL), `ollama` (a local Ollama at `127.0.0.1:11434/v1`) or `ollama-cloud`. A preset writes the address and the wire profile for you; only `server` asks for a URL |
-| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing. Typed with terminal echo off, so the key is not printed and stays out of the scrollback |
+| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing. Typed with terminal echo off, so the key is not printed and stays out of the scrollback. Re-running `eclipse setup` and pressing Enter at `API key (empty = none)` writes `api_key_env = ""`, so a token an earlier Ollama Cloud install left in `.env` is no longer sent to the new server |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `custom` for any local OpenAI-compatible server (llama.cpp, llama-swap, vLLM). It was called `llamacpp` before 0.19.0 and that spelling still works. A preset fills this in and does not ask |
 | Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the eight policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Choosing a different preset writes all eight — `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`, `execute_code` and `memory` — because a tool that changes the tree without a prompt is a decision the preset's name makes |
@@ -417,7 +417,8 @@ model". Two cloud routes keep two variables: the default route reads `OLLAMA_API
 The profile's rules are the measured ones: `minimal` is an HTTP 400 on this wire and arrives as
 `low`, `xhigh` arrives as `max`, and thinking is turned off with a top-level
 `reasoning_effort = "none"` — the native `think: false` belongs to an Ollama server on its own
-port, and the host decides which one is sent.
+port, and the host decides which one is sent. A word outside the ladder is not sent: on a bool
+switch a misspelled `reasoning_effort` no longer turns thinking on.
 
 `config init` writes the starter file, prints `wrote <path>` and a reminder to set
 `provider.base_url` and `provider.model`, seeds the three context files (`memory/AGENT.md`,
@@ -2576,7 +2577,8 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   would read as a real one, so a failed run records nothing). `eclipse run --replay-cassette
   <name>` replays from that file instead of the network and fails at the first request that
   does not match the recording, naming the turn — a changed preamble, a different tool
-  surface or a different history is a loud error, not a quiet difference. Cassettes cover
+  surface, a different history or a differently configured provider (another model, temperature
+  or reply cap) is a loud error, not a quiet difference. Cassettes cover
   provider traffic only: the transcript and hooks own tool side effects.
   **A cassette is the run verbatim — every prompt message it sent, the tool surface, and the
   replies — so treat the file as a secret.** It is created `0600` for that reason, and it is not
@@ -2689,7 +2691,9 @@ never reads higher than `ran`.
 with the job, so a job added again under the same name starts from its own schedule instead of
 inheriting the anchor of the one before it — and retiming a job from `every 30m` to `daily 07:30`
 re-anchors it at the edit, because a calendar job measured from an interval's last run was due the
-instant it was edited, while one that had never run could never fall due at all (`#771`).
+instant it was edited, while one that had never run could never fall due at all (`#771`). Editing a
+`daily`/`weekly` job re-anchors it at the edit, while an `every` or `once` job starts with no
+anchor — an `every` job fires on the next tick and a `once` job fires at its new moment.
 
 Schedules, in **local** time:
 
@@ -3382,7 +3386,9 @@ own overlay when it has one (`profiles/<name>/config.toml` — the file that win
 directory (`[sessions] dir` when it is set, so a profile pointed at another disk says so). The
 count is what `/resume` will offer you: the sessions in that profile's store, read from the store
 itself (an install that has not been opened since sessions moved to a database has its `.jsonl`
-files counted instead, because opening it to count would import them).
+files counted instead, because opening it to count would import them). A profile nothing has run
+in yet has no `sessions/` directory and its row says `no sessions yet`; only a store that exists
+and will not open says `sessions unreadable`.
 
 - `/profile` — this session. `profile: default (the default profile)` when none was chosen.
 - `/profile list` — the same table `eclipse profiles list` prints: every profile, its session
@@ -4867,6 +4873,7 @@ skills = ["youtube-content"]             # narrows the index to these; unset = e
 memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
 adapter = "telegram"                     # declared lane; unset = web only
 token_env = "NOX_TELEGRAM_TOKEN"         # .env variable name holding the bot token — never the token itself
+api_base = "https://api.telegram.org"   # Bot API root; http://127.0.0.1:8090 for a local telegram-bot-api --local server
 reactions = true                         # mark the message a turn came from; unset = on
 ```
 
@@ -4928,6 +4935,12 @@ Bot tokens live in `.env` (or the process environment), never in `config.toml`: 
 `token = "..."` key or pasting a token into `token_env` is refused at startup without echoing the
 secret. If `token_env` is omitted or its variable is unset, the gateway skips that Telegram lane and
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
+
+`api_base` is the Bot API root the bot polls and downloads from: leave it out for
+`https://api.telegram.org`, or set `http://127.0.0.1:8090` to run the lane against a self-hosted
+`telegram-bot-api --local` server, where a document may be up to `MAX_FILE_BYTES` (50 MiB) instead
+of the cloud's ~20 MB. Two bots that share a `token_env` must share one `api_base`; a second base
+for the same token is refused at lane build with both names in the log.
 
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses the conversation this
 chat is pointed at — its own `origin = "bot:<name>"` row, adopted from the conversation the bot
@@ -5901,7 +5914,10 @@ that is not in its row is a **violation**, printed with the ref, and the command
 
 That check is the point of the whole document: the handoff tells the model that
 `session_search(around_message_id=N)` recovers what was omitted, so a ref that lands on a row
-which does not say that turns the document's own recovery instructions into a dead end.
+which does not say that turns the document's own recovery instructions into a dead end. A `←`
+line must cite a tool row, and a `[#N]` naming no stored row is a violation, not an unreferenced
+line — `unreferenced` counts only `[tN]`. `--chars` stays a hard cap: anything below 200 is
+raised to 200.
 
 `compare` answers what compaction cost and what it kept, against the transcript — there is no
 second description of the middle to compare with any more:

@@ -314,11 +314,29 @@ just this conversation."
                     jobs.len(),
                     cron::jobs_path(&self.root).display()
                 );
-                for job in &jobs {
-                    out.push_str(&format!("- {}\n", Self::describe_job(job, &state, now)));
-                }
                 // `#2014`: two hundred jobs used to be one unbounded string, then cut wherever the
                 // caller's cap fell. The head of the list survives here and the cut is named.
+                // `#2318`: the notice's own bytes are reserved before the first job is formatted,
+                // so the loop stops at the budget instead of building every row to cut it after.
+                let room = self
+                    .max_bytes
+                    .saturating_sub(crate::tools::TRUNCATION_MARKER.len());
+                let mut cut = false;
+                for job in &jobs {
+                    let line = format!("- {}\n", Self::describe_job(job, &state, now));
+                    if out.len() + line.len() > room {
+                        cut = true;
+                        break;
+                    }
+                    out.push_str(&line);
+                }
+                if cut {
+                    // The notice begins with its own newline: a trailing one here would leave a
+                    // blank line between the last job and the sentence naming the cut.
+                    let keep = out.trim_end_matches('\n').len();
+                    out.truncate(keep);
+                    out.push_str(crate::tools::TRUNCATION_MARKER);
+                }
                 crate::tools::cap_lines(&mut out, self.max_bytes);
                 Ok(out)
             }
@@ -582,6 +600,31 @@ mod tests {
         let listed = t.call(json!({"action": "list"})).await.unwrap();
         assert!(listed.contains("brief (daily 07:30)"), "{listed}");
         assert!(listed.contains("never run"), "{listed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#2318`: listing reserves the truncation notice's bytes before it formats a job, so the
+    /// answer ends inside the cap with the cut named, and the jobs past the budget are never
+    /// formatted at all.
+    #[tokio::test]
+    async fn listing_stops_at_the_byte_budget_and_names_the_cut() {
+        let (t, root) = tool();
+        for i in 0..40 {
+            t.call(json!({
+                "action": "add",
+                "name": format!("job-{i:02}"),
+                "schedule": "daily 07:30",
+                "prompt": "Summarise the overnight changes for the operator"
+            }))
+            .await
+            .unwrap();
+        }
+        let capped = CronTool::new(root.clone(), root.join("work")).with_max_bytes(600);
+        let out = capped.call(json!({"action": "list"})).await.unwrap();
+        assert!(out.len() <= 600, "{} bytes: {out}", out.len());
+        assert!(out.ends_with("[output truncated]"), "{out}");
+        assert!(out.contains("job-00"), "the head survives: {out}");
+        assert!(!out.contains("job-39"), "the tail is not formatted: {out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

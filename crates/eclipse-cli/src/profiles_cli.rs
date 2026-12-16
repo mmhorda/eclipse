@@ -148,6 +148,14 @@ fn sessions(dir: &std::path::Path) -> String {
                     .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
                     .count()
             })
+            // `#2352`: a profile nobody has run in yet has no `sessions/` at all. That is an empty
+            // profile, not an unreadable store — and the old answer sent a person looking at
+            // permissions for a directory that was never created. Every other error is still a fact
+            // to report (`#789`).
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(0),
+                _ => Err(e),
+            })
             .map_err(|e| e.to_string())
     };
     match count {
@@ -380,6 +388,26 @@ mod tests {
         assert!(
             !said.contains("/profile lab:"),
             "it is the reason, not the input"
+        );
+    }
+
+    /// `#2352`: a profile nobody has opened yet has no `sessions/` directory at all, and its row has
+    /// to read as an empty profile — "sessions unreadable: No such file or directory" sent a person
+    /// looking at permissions for a directory that was never made. A path that is a file, not a
+    /// directory, is still a store to report.
+    #[test]
+    fn a_missing_sessions_directory_reads_as_no_sessions_yet() {
+        let home = tempfile::tempdir().unwrap();
+        let absent = home.path().join("state/sessions");
+        assert!(!absent.exists());
+        assert_eq!(sessions(&absent), "no sessions yet");
+
+        let not_a_dir = home.path().join("sessions");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let said = sessions(&not_a_dir);
+        assert!(
+            said.starts_with("sessions unreadable:"),
+            "only absence is an empty profile: {said}"
         );
     }
 

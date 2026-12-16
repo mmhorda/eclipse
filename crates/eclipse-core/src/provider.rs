@@ -74,6 +74,21 @@ pub trait ChatProvider: Send + Sync {
     fn can_see(&self) -> bool {
         false
     }
+
+    /// What this provider would send apart from the conversation: the model, the temperature, the
+    /// reply cap, the profile's body (`#2334`).
+    ///
+    /// A cassette compares every recorded request with the live one, and `(messages, tools)` do not
+    /// spell a request: the same conversation against another model or a different temperature is
+    /// a different question, and a replay used to answer it with the old turn's reply and call it
+    /// a match. Whatever this returns is stored with each recorded turn and compared at replay.
+    ///
+    /// `None` is honest for a provider with no settings of its own — a test double, an embedder —
+    /// and a cassette written before the field existed stores none, so it keeps replaying on
+    /// `(messages, tools)` alone.
+    fn request_settings(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// The optional knobs `[provider]` exposes: *what we want* sent. The wire profile is the
@@ -830,12 +845,18 @@ impl OpenAiProvider {
             body[field] = json!(max);
         }
         if let Some(choice) = &patch.tool_choice {
-            // A choice needs tools to choose from; sending one without them is a 400 from most
-            // servers, so say what happened instead of shipping an invalid request.
-            if body.get("tools").is_none() {
-                body["tools"] = json!([]);
+            // `#2338`: a profile that declares `supports_tools = false` must not be handed tools by
+            // a patch either. The standing path keeps the array off the wire (see above) because
+            // such a backend 400s on it; re-adding `tools: []` here gave the patch a way around
+            // that.
+            if self.profile.supports_tools {
+                // A choice needs tools to choose from; sending one without them is a 400 from most
+                // servers, so say what happened instead of shipping an invalid request.
+                if body.get("tools").is_none() {
+                    body["tools"] = json!([]);
+                }
+                body["tool_choice"] = choice.to_json();
             }
-            body["tool_choice"] = choice.to_json();
         }
         for (key, value) in &patch.extra_params {
             body[key.as_str()] = value.clone();
@@ -1244,6 +1265,20 @@ impl OpenAiProvider {
 impl ChatProvider for OpenAiProvider {
     fn can_see(&self) -> bool {
         self.can_see
+    }
+
+    /// `#2334`: the body this provider would send with an empty conversation — `model`,
+    /// `temperature`, the cap, the profile's body, the request policy — with `messages` dropped,
+    /// because a cassette compares the conversation, stubbed, on its own.
+    ///
+    /// Built through `request_body` rather than copied out of the fields, so a knob added there is
+    /// covered here without anyone remembering to.
+    fn request_settings(&self) -> Option<Value> {
+        let mut body = self.request_body(&[], &[]);
+        if let Some(object) = body.as_object_mut() {
+            object.remove("messages");
+        }
+        Some(body)
     }
 
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
@@ -1933,6 +1968,34 @@ mod tests {
         let p = OpenAiProvider::new(&c).unwrap();
         let b = p.request_body(&[Message::user("hi")], &[]);
         assert_eq!(b["temperature"].to_string(), "0.7");
+    }
+
+    /// `#2334`: a cassette stores what a request asks with, apart from the conversation, so a replay
+    /// can tell another model or temperature from the one recorded. `messages` is left out because
+    /// the cassette compares it on its own.
+    #[test]
+    fn the_settings_a_cassette_stores_are_the_body_without_its_messages() {
+        let mut c = cfg("http://h/v1");
+        c.temperature = Some(0.2);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let settings = p
+            .request_settings()
+            .expect("an OpenAI-compatible provider knows what it would send");
+        assert_eq!(settings["model"], "m");
+        assert_eq!(settings["temperature"].to_string(), "0.2");
+        assert!(
+            settings.get("messages").is_none(),
+            "the conversation is compared on its own: {settings}"
+        );
+
+        let mut other = cfg("http://h/v1");
+        other.model = "other".into();
+        let other = OpenAiProvider::new(&other).unwrap();
+        assert_ne!(
+            other.request_settings().unwrap(),
+            settings,
+            "another model is another request"
+        );
     }
 
     #[test]
@@ -3726,6 +3789,36 @@ mod tests {
         let body = p.request_body(&[Message::user("hi")], &tools);
         assert!(body.get("tools").is_none());
         assert!(body.get("tool_choice").is_none());
+    }
+
+    /// `#2338`: the standing path keeps `tools` off the wire for a profile that breaks on it, but
+    /// the patch arm re-added `tools: []` and a `tool_choice` behind that guard. A hook setting
+    /// `tool_choice` must not be able to hand such a backend the array it 400s on.
+    #[test]
+    fn a_patched_tool_choice_cannot_re_add_tools_a_profile_refuses() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("notools".into());
+        let plugin = ProviderProfile {
+            name: "notools".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: None,
+            supports_tools: false,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+        };
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let patch = crate::hooks::RequestPatch {
+            tool_choice: Some(crate::hooks::ToolChoice::Required),
+            ..Default::default()
+        };
+        let body = p.request_body_with(&[Message::user("hi")], &[], &patch);
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(body.get("tool_choice").is_none(), "{body}");
     }
 
     #[test]

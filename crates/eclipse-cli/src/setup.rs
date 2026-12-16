@@ -409,6 +409,27 @@ fn apply_clears(text: &str, search: bool, audio: bool, generation: bool) -> Stri
     out
 }
 
+/// Which key variable the written file names (`#2350`).
+///
+/// With a key in hand the secret stays in `.env` and the config only names the variable, so the
+/// file remains safe to paste into a bug report. With none, the file must name none either: an
+/// `api_key_env` left over from another install (`OLLAMA_API_KEY`, which an Ollama Cloud run wrote)
+/// is a token the loader still resolves out of `.env` and sends as a Bearer header — to the server
+/// this run has just configured *without* one. The exception is a file that already names the
+/// variable this run derived: that is how a key living only in the process environment stays
+/// reachable, and "empty = keep the saved key" was a question about `.env`.
+fn apply_api_key_env(text: &str, key_env: &str, have_key: bool) -> String {
+    if have_key {
+        return config::toml_set_string(text, "provider", "api_key_env", key_env);
+    }
+    match config::toml_value(text, "provider", "api_key_env") {
+        Some(named) if !named.is_empty() && named != key_env => {
+            config::toml_set_string(text, "provider", "api_key_env", "")
+        }
+        _ => text.to_string(),
+    }
+}
+
 /// The names the second-endpoint prompt must refuse: what the file already declares, plus what the
 /// generation and audio steps claimed earlier in this same run (`#1896`).
 fn seeded_route_names(existing: Vec<String>, comfy: bool, audio: bool) -> Vec<String> {
@@ -1116,11 +1137,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         text = apply_generation_setup(&text, url, allow_cloud);
     }
     text = apply_clears(&text, search_cleared, audio_cleared, comfy_cleared);
-    if key_to_use.is_some() {
-        // The secret stays in .env; the config only names the variable, so the file remains
-        // safe to paste into a bug report.
-        text = config::toml_set_string(&text, "provider", "api_key_env", &key_env);
-    }
+    text = apply_api_key_env(&text, &key_env, key_to_use.is_some());
     if rewrite_policies {
         for (name, policy) in preset.policies() {
             text = config::toml_set_string(&text, "tools", name, policy);
@@ -1376,6 +1393,38 @@ async fn probe_comfy(url: &str) -> std::result::Result<String, String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// `#2350`: reconfiguring from Ollama Cloud to a keyless server left `api_key_env =
+    /// "OLLAMA_API_KEY"` in the written file, so the old token was still resolved out of `.env` and
+    /// sent as a Bearer header to the server the person had just configured without one.
+    #[test]
+    fn a_keyless_reconfiguration_stops_naming_the_token_an_earlier_install_wrote() {
+        let held =
+            "[provider]\nbase_url = \"https://ollama.com/v1\"\napi_key_env = \"OLLAMA_API_KEY\"\n";
+        // `1` (server), a new URL, then Enter at "API key (empty = none)": nothing typed, and
+        // `ECLIPSE_API_KEY` is not in `.env`, so the run has no key.
+        let cleared = apply_api_key_env(held, "ECLIPSE_API_KEY", false);
+        assert_eq!(
+            config::toml_value(&cleared, "provider", "api_key_env").as_deref(),
+            Some(""),
+            "the file must name no key variable: {cleared}"
+        );
+
+        // With a key in hand the same line names the variable this run used.
+        let named = apply_api_key_env(held, "ECLIPSE_API_KEY", true);
+        assert_eq!(
+            config::toml_value(&named, "provider", "api_key_env").as_deref(),
+            Some("ECLIPSE_API_KEY")
+        );
+
+        // A variable only the environment holds is not a leftover: the name is the one this run
+        // would write anyway, and the prompt's "keep" is about `.env`.
+        let held_elsewhere = "[provider]\napi_key_env = \"MY_KEY\"\n";
+        assert_eq!(
+            apply_api_key_env(held_elsewhere, "MY_KEY", false),
+            held_elsewhere
+        );
+    }
 
     /// `#869`: the prompts say `-` clears the search URL and the audio endpoint, but the answer
     /// became an empty string that the write step reads as "nothing wanted", so the old values

@@ -10,9 +10,6 @@
 //! It lives here rather than in `tui`'s own tests because a guard written in the file it scans
 //! would find itself: the words it forbids are the words it carries.
 
-/// The interface's own files, in the directory that holds them.
-const TUI: [&str; 3] = ["mod.rs", "app.rs", "view.rs"];
-
 /// Mouse reporting and the clipboard layer, by the names only code would use for them. Prose is
 /// deliberately not matched: the files below explain the choice, and an explanation of the thing
 /// forbidden is not the thing.
@@ -35,12 +32,23 @@ const FORBIDDEN: [&str; 13] = [
 #[test]
 fn the_interface_never_asks_for_the_pointer_or_touches_a_clipboard() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
-    let mut read = 0;
-    for name in TUI {
-        let path = dir.join(name);
+    // `#2363`: every `.rs` file in the directory, not a list of three — a fourth submodule (input,
+    // events, clipboard) is exactly where this layer would come back, and a hardcoded list would
+    // never look at it.
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|why| panic!("could not list {}: {why}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no Rust sources under {}: the directory moved, or this guard reads nothing",
+        dir.display()
+    );
+    for path in files {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("could not read {}: {why}", path.display()));
-        read += 1;
         for forbidden in FORBIDDEN {
             assert!(
                 !text.contains(forbidden),
@@ -50,5 +58,4 @@ fn the_interface_never_asks_for_the_pointer_or_touches_a_clipboard() {
             );
         }
     }
-    assert_eq!(read, TUI.len(), "every file was read");
 }

@@ -40,6 +40,12 @@ const PENDING_FILE: &str = "maintenance.pending";
 /// minutes from now was not asked for by anybody and must not speak for a request it never saw.
 pub const MAX_AGE_SECS: u64 = 600;
 
+/// How long a marker counts as a request in flight before systemd is asked about its unit
+/// (`#2358`): the marker is linked *before* `systemd-run` is spawned, so for a moment the unit is
+/// neither listed by the bus nor absent, and a second front that read that moment as "nothing
+/// queued" deleted the marker and spawned a duplicate unit under a name of its own.
+pub const SPAWN_GRACE_SECS: u64 = 15;
+
 /// How long a detached upgrade waits for live runs to end before it gives up and says so
 /// (`#1612`): the lock exists so a session is not lost, so the answer is to wait, never to
 /// override it. Five minutes is long enough for a turn to end and short enough that nobody is
@@ -388,6 +394,10 @@ pub fn detach_env(verb: Verb, who: &Who, state: &Path) -> Vec<(String, String)> 
 /// `active` is asked about the unit by name rather than reading systemd's whole unit list, and the
 /// answer is conservative: only a unit systemd says is `active`/`activating`/`deactivating` counts,
 /// so a bus that cannot be reached reads as "nothing queued" instead of blocking the verb forever.
+///
+/// `#2358`: the bus is not asked at all about a marker younger than [`SPAWN_GRACE_SECS`] — the
+/// writer links the marker and only then spawns `systemd-run`, so a unit the bus does not list yet
+/// is this request's own spawn in flight, not a stale record to delete.
 pub fn queued_already(state: &Path, active: impl Fn(&str) -> bool) -> Option<Pending> {
     let text = std::fs::read_to_string(pending_path(state)).ok()?;
     let Ok(pending) = serde_json::from_str::<Pending>(&text) else {
@@ -398,7 +408,8 @@ pub fn queued_already(state: &Path, active: impl Fn(&str) -> bool) -> Option<Pen
         clear_pending(state);
         return None;
     };
-    if now().saturating_sub(pending.at) > MAX_AGE_SECS || !active(&pending.unit) {
+    let age = now().saturating_sub(pending.at);
+    if age > MAX_AGE_SECS || (age > SPAWN_GRACE_SECS && !active(&pending.unit)) {
         // `#1797`: remove the file that was *read*, not whatever is at the path now. A second
         // front can replace a stale marker with its own between this read and the unlink, and an
         // unconditional remove deleted a marker whose `create_new` had just won.
@@ -570,14 +581,12 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
     // `systemd-run --unit=`. Seconds keep the name readable; the rest is what makes it unique.
     let nonce = nonce();
     let unit = unit_name(verb, &nonce);
-    write_pending(
-        state,
-        &Pending {
-            unit: unit.clone(),
-            verb: verb.word().to_string(),
-            at: now(),
-        },
-    )?;
+    let pending = Pending {
+        unit: unit.clone(),
+        verb: verb.word().to_string(),
+        at: now(),
+    };
+    write_pending(state, &pending)?;
     let mut cmd = std::process::Command::new(prog);
     // The environment travels in the argv (`--setenv`), never in this process's own environment:
     // see `detach_argv` for why that distinction cost a whole promise (`#1829`).
@@ -588,7 +597,9 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
     match cmd.output() {
         Ok(out) if out.status.success() => Ok(unit),
         Ok(out) => {
-            clear_pending(state);
+            // `#2358`: only the marker this call wrote. A marker another front linked after it is
+            // that front's request, and this failure says nothing about it.
+            clear_pending_if_unchanged(state, &pending);
             let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
             Err(crate::error::Error::provider(if said.is_empty() {
                 format!(
@@ -607,7 +618,7 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
             }))
         }
         Err(e) => {
-            clear_pending(state);
+            clear_pending_if_unchanged(state, &pending);
             Err(crate::error::Error::provider(format!(
                 "could not queue the {}: `{prog}` could not be run ({e}). Nothing was queued, and \
                  the gateway is unchanged — this needs a systemd user manager, and a `--system` \
@@ -1120,18 +1131,55 @@ mod tests {
     #[test]
     fn a_unit_in_flight_refuses_a_second_request() {
         let dir = state();
-        let _ = write_pending(
-            dir.path(),
-            &Pending {
-                unit: "eclipse-upgrade-ab".into(),
-                verb: "upgrade".into(),
-                at: now(),
-            },
-        );
+        let asked = |at| Pending {
+            unit: "eclipse-upgrade-ab".into(),
+            verb: "upgrade".into(),
+            at,
+        };
+        write_pending(dir.path(), &asked(now())).unwrap();
         assert!(queued_already(dir.path(), |_| true).is_some());
-        // The unit is gone: the pending record is stale and must not keep refusing.
+        // The unit is gone and the marker is older than the spawn grace: the pending record is
+        // stale and must not keep refusing.
+        clear_pending(dir.path());
+        write_pending(
+            dir.path(),
+            &asked(now().saturating_sub(SPAWN_GRACE_SECS + 1)),
+        )
+        .unwrap();
         assert!(queued_already(dir.path(), |_| false).is_none());
         assert!(queued_already(dir.path(), |_| true).is_none());
+    }
+
+    /// `#2358`: `write_pending` links the marker and only then spawns `systemd-run`, so a marker a
+    /// moment old is a request in flight even when the bus does not list its unit yet. Reading that
+    /// moment as "nothing queued" deleted the marker and let a second press spawn a duplicate.
+    #[test]
+    fn a_marker_inside_the_spawn_grace_window_is_still_in_flight() {
+        let dir = state();
+        let asked = Pending {
+            unit: "eclipse-restart-ab".into(),
+            verb: "restart".into(),
+            at: now(),
+        };
+        write_pending(dir.path(), &asked).unwrap();
+        assert!(
+            queued_already(dir.path(), |_| false).is_some(),
+            "a unit systemd has not listed yet may still be the spawn in flight"
+        );
+        assert!(
+            pending_path(dir.path()).exists(),
+            "the marker was deleted inside its own spawn window"
+        );
+
+        // Once the window has passed with no unit on the bus, the record is stale after all.
+        clear_pending(dir.path());
+        let late = Pending {
+            at: now().saturating_sub(SPAWN_GRACE_SECS + 1),
+            ..asked
+        };
+        write_pending(dir.path(), &late).unwrap();
+        assert!(queued_already(dir.path(), |_| false).is_none());
+        assert!(!pending_path(dir.path()).exists());
     }
 
     /// `#1937`: a crash or a full disk between `create_new` and the write left a zero-byte or
