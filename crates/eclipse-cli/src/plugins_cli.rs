@@ -115,6 +115,10 @@ pub async fn test(
         }
     };
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+        // `#2401`: the trust list is what decides whether an `override = true` entry may take a
+        // name, here as in `Plugins::tools` — without it this command could not resolve the
+        // override a real call would run.
+        .with_config_mcp_env(cfg, &process_env)
         .with_scripts_dir(cfg.scripts_dir(&process_env));
     let workspace = cfg.workspace_root(&process_env);
     let run = match loaded

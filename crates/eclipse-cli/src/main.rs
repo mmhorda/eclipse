@@ -3200,13 +3200,26 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
         .or_else(|| process_env("ECLIPSE_PROFILE"));
     if let Some(name) = profile.filter(|p| !p.trim().is_empty()) {
         if name != "default" {
+            // `#2400`: a profile name becomes a directory under `profiles/`, and `profile_dir`
+            // joins it as given — so `--profile ../evil` used to create and write
+            // `<home>/profiles/../evil/config.toml` before the loader refused the name. The name
+            // is validated here, before anything is created, and the refusal is about the name.
+            if config::validate_profile_name(&name).is_err() {
+                bail!(
+                    "invalid profile name `{name}`: a profile name is 1-64 characters of \
+                     letters, digits, `-` and `_`"
+                );
+            }
             // The loader only reads a base file that exists; a missing one means defaults.
             let base = match &cli.config {
                 Some(p) => Some(p.clone()),
                 None => config::config_path(&process_env).filter(|p| p.exists()),
             };
-            let dir = config::profile_dir(&process_env, &name)
-                .context("cannot determine the profile directory: HOME is not set")?;
+            // `None` here is `HOME` unset (`profile_dir` has already been given a valid name);
+            // `config_write_target` words the same failure the same way (`#2400`).
+            let dir = config::profile_dir(&process_env, &name).ok_or_else(|| {
+                anyhow::anyhow!("cannot find the directory for the profile `{name}`")
+            })?;
             return Ok(setup::Target {
                 path: dir.join("config.toml"),
                 base,
@@ -6531,6 +6544,37 @@ mod tests {
         assert!(moves_the_legacy_layout(&command(&["upgrade"])));
         assert!(moves_the_legacy_layout(&command(&["doctor"])));
         assert!(moves_the_legacy_layout(&command(&[])));
+    }
+
+    /// `#2400`: `setup --profile ../evil` built `<home>/profiles/../evil/config.toml` and wrote it
+    /// before the loader refused the name. The name is now refused before a path is built, and the
+    /// refusal is about the name rather than about `HOME`.
+    #[test]
+    fn setup_refuses_a_profile_name_that_would_leave_the_profiles_directory() {
+        let cli = Cli::try_parse_from(["eclipse", "--profile", "../evil", "setup"]).unwrap();
+        match setup_target(&cli) {
+            Ok(target) => panic!("the wizard was pointed at {}", target.path.display()),
+            Err(err) => assert!(
+                err.to_string().contains("invalid profile name `../evil`"),
+                "{err}"
+            ),
+        }
+
+        // A name the loader accepts still reaches the profile's own overlay.
+        let cli = Cli::try_parse_from(["eclipse", "--profile", "work-2026_x", "setup"]).unwrap();
+        match setup_target(&cli) {
+            Ok(target) => assert!(
+                target.path.ends_with("profiles/work-2026_x/config.toml"),
+                "{}",
+                target.path.display()
+            ),
+            // `HOME` unset in this environment: the other half of the same message.
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("cannot find the directory for the profile `work-2026_x`"),
+                "{e}"
+            ),
+        }
     }
 
     /// `#869`: with `--profile` the edit was saved and only then read back, so a value the loader

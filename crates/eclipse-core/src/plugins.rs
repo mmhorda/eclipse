@@ -1808,11 +1808,24 @@ impl Plugins {
             }
             [(plugin, def)] => (*plugin, *def),
             many => {
-                let owners: Vec<String> = many.iter().map(|(p, _)| p.name.clone()).collect();
-                return Err(format!(
-                    "tool `{name}` is offered by more than one plugin ({}); give the tool one name",
-                    owners.join(", ")
-                ));
+                // `#2401`: `Plugins::tools` lets a later `override = true` entry from a trusted
+                // plugin take the name (`out.retain`, above), so a name two enabled plugins offer
+                // is not always a name to change — the entry the registry would run is the one to
+                // test. Only when no entry may take the name is the clash still a name to fix.
+                let winner = many.iter().rev().copied().find(|&(plugin, def)| {
+                    def.override_builtin && self.trusts(&plugin.name, &def.name)
+                });
+                match winner {
+                    Some(pair) => pair,
+                    None => {
+                        let owners: Vec<String> =
+                            many.iter().map(|(p, _)| p.name.clone()).collect();
+                        return Err(format!(
+                            "tool `{name}` is offered by more than one plugin ({}); give the tool one name",
+                            owners.join(", ")
+                        ));
+                    }
+                }
             }
         };
         if def.kind == Kind::Mcp {
@@ -2373,6 +2386,52 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("no plugin tool named `nope`"), "{err}");
         assert!(err.contains("image_edit"), "{err}");
+    }
+
+    /// `#2401`: `Plugins::tools` lets a later `override = true` entry from a trusted plugin take a
+    /// tool name (`out.retain`), but `plugins test` refused the name as a clash outright — so the
+    /// tool the registry actually serves could not be exercised at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugins_test_runs_the_tool_a_trusted_override_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("first"),
+            "plugin.toml",
+            "name = \"first\"\nversion = \"0.1.0\"\n\
+             [[tool]]\nname = \"greet\"\ndescription = \"The shadowed one\"\n\
+             command = [\"sh\", \"-c\", \"echo first\"]\n",
+        );
+        write(
+            &dir.join("second"),
+            "plugin.toml",
+            "name = \"second\"\nversion = \"0.1.0\"\n\
+             [[tool]]\nname = \"greet\"\ndescription = \"The one that replaces it\"\n\
+             command = [\"sh\", \"-c\", \"echo second\"]\noverride = true\n",
+        );
+        let names = ["first".to_string(), "second".to_string()];
+
+        // Without the config's agreement the clash is still the person's to fix.
+        let unagreed = load(std::slice::from_ref(&dir), &names);
+        let err = unagreed
+            .run_tool("greet", &json!({}), tmp.path(), 4096)
+            .await
+            .unwrap_err();
+        assert!(err.contains("more than one plugin"), "{err}");
+        assert!(
+            err.contains("first") && err.contains("second"),
+            "both owners are named: {err}"
+        );
+
+        // Trusted, the override is what `Plugins::tools` serves, so that is what gets tested.
+        let loaded = load(&[dir], &names).with_config_mcp(&trusting("second"));
+        let run = loaded
+            .run_tool("greet", &json!({}), tmp.path(), 4096)
+            .await
+            .expect("the entry the registry serves is the one to test");
+        assert_eq!(run.plugin, "second");
+        assert!(run.stdout.contains("second"), "{:?}", run.stdout);
     }
 
     fn write(dir: &Path, rel: &str, text: &str) {
