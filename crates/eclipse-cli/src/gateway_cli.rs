@@ -310,10 +310,13 @@ pub fn restart(style: &Style) -> Result<()> {
             // `#2409`: the same facts the chat's back line carries, in one line on stdout.
             let turn_word = if turns == 1 { "turn" } else { "turns" };
             let session_word = if sessions == 1 { "" } else { "s" };
+            let health = match gateway_pid() {
+                Some(pid) => format!("gateway active (pid {pid})"),
+                None => "gateway active".to_string(),
+            };
             println!(
                 "  {turns} live {turn_word} dropped, {sessions} session{session_word} intact, \
-                 config unchanged ({shape}), gateway active (pid {})",
-                gateway_pid().unwrap_or(0)
+                 config unchanged ({shape}), {health}"
             );
             Ok(())
         }

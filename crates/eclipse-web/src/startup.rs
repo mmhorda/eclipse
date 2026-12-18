@@ -180,7 +180,9 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     // leaves the previous process's in-flight locks behind, and the count is reported back
     // (`#2409`) to the chat that asked for the maintenance.
     let swept = eclipse_core::session::sweep_stale_locks(&sessions_dir);
-    if let Ok(state) = cfg.state_dir(&process_env) {
+    // Recorded in the plain state directory: that is where `announce_maintenance` reads it on
+    // the way up, also for a profiled gateway.
+    if let Some(state) = eclipse_core::config::state_dir(&process_env) {
         eclipse_core::maintenance::record_sweep(&state, swept, eclipse_core::maintenance::now());
     }
     let mut model_name = cfg.provider.model.clone();

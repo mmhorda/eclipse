@@ -8490,12 +8490,22 @@ async fn answer_question(
 
 /// What `POST /api/secrets/<id>` carries (`#2407`): the typed secret or a decline. The secret is
 /// never logged, never echoed, and goes straight to the waiting tool call's channel.
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct SecretBack {
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
     decline: Option<String>,
+}
+
+/// The secret is never printed by a `{:?}` log line or a panic message.
+impl std::fmt::Debug for SecretBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretBack")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("decline", &self.decline)
+            .finish()
+    }
 }
 
 /// `POST /api/secrets/<id>` — the masked card's answer (`#2407`).

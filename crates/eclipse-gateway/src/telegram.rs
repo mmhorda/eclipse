@@ -853,28 +853,32 @@ fn run_lane_thread(
                     None if carries_something => "(no text — the message is the attachment)",
                     None => continue,
                 };
-                // `#2407`: a pending secret prompt takes the next message in its chat as the
-                // answer — before the lead check (a reply need not repeat the bot name) and before
-                // any turn. The person's message is deleted too, so the secret does not linger in
-                // the chat.
-                let secret_bot = lane
-                    .bots
-                    .iter()
-                    .find(|bot| {
-                        pending_secrets()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains_key(&((*bot).clone(), message.chat.id))
-                    })
-                    .cloned();
-                if let Some(bot) = secret_bot {
+                // `#2407`: a pending secret prompt takes a text reply in its chat — only a message
+                // quoting the prompt (or any plain text in the bot's own DM), never a command, a
+                // photo or another person's message in a group. The person's message is deleted
+                // too, so the secret does not linger in the chat.
+                let secret_key = lane.bots.iter().find_map(|bot| {
                     let key = (bot.clone(), message.chat.id);
+                    let map = pending_secrets().lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = map.get(&key)?;
+                    let text_only = message
+                        .text
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty() && !t.trim_start().starts_with('/'));
+                    let quotes_prompt = message
+                        .reply_to_message
+                        .as_ref()
+                        .is_some_and(|r| r.message_id == entry.prompt_message);
+                    (text_only && (quotes_prompt || message.chat.is_dm())).then_some(key)
+                });
+                if let Some(key) = secret_key {
+                    let text = message.text.clone().unwrap_or_default();
                     let waiter = pending_secrets()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&key);
-                    if let Some(tx) = waiter {
-                        let _ = tx.send(words.to_string());
+                    if let Some(entry) = waiter {
+                        let _ = entry.tx.send(text);
                     }
                     let delete_client = client.clone();
                     let delete_base = lane.api_base.clone();
@@ -6966,28 +6970,44 @@ async fn send_chat_action(lane: &Lane) -> Result<(), String> {
 /// `#2407`: a secret prompt waiting for a plain-text reply in one chat. The channel takes the next
 /// message from that chat as the answer, deletes both the reply and the prompt, and never files
 /// either as a turn or in the transcript.
-type PendingSecrets = std::sync::Mutex<
-    std::collections::HashMap<(String, i64), tokio::sync::oneshot::Sender<String>>,
->;
+type PendingSecrets = std::sync::Mutex<std::collections::HashMap<(String, i64), SecretWaiter>>;
+
+/// One open secret prompt: where the answer goes, which message a reply must quote, and a
+/// generation so a guard only removes the entry it inserted.
+struct SecretWaiter {
+    tx: tokio::sync::oneshot::Sender<String>,
+    prompt_message: i64,
+    generation: u64,
+}
 
 fn pending_secrets() -> &'static PendingSecrets {
     static MAP: std::sync::OnceLock<PendingSecrets> = std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn next_secret_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A secret prompt's prompt message, deleted when the wait ends however it ends.
 struct SecretPrompt {
     key: (String, i64),
+    generation: u64,
     message_id: Option<i64>,
     lane: Lane,
 }
 
 impl Drop for SecretPrompt {
     fn drop(&mut self) {
-        pending_secrets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        let mut map = pending_secrets().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            map.remove(&self.key);
+        }
+        drop(map);
         let Some(message_id) = self.message_id else {
             return;
         };
@@ -7200,8 +7220,30 @@ impl Approver for TelegramApprover {
         asked: &eclipse_core::question::SecretAsked,
     ) -> eclipse_core::question::SecretAnswer {
         use eclipse_core::question::SecretAnswer;
+        let key = (self.lane.bot.clone(), self.lane.chat_id);
+        let generation = next_secret_generation();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut map = pending_secrets().lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&key) {
+                // Another prompt is open in this chat: overwriting it would orphan its waiter
+                // and make the next reply a model turn.
+                return SecretAnswer::Declined(
+                    "another secret prompt is already open in this chat".to_string(),
+                );
+            }
+            map.insert(
+                key.clone(),
+                SecretWaiter {
+                    tx,
+                    prompt_message: 0,
+                    generation,
+                },
+            );
+        }
         let text = format!(
-            "\u{1f512} {}\nReply to this message with the secret. It is used for this call only              and never saved; the message and this prompt are deleted after.",
+            "\u{1f512} {}\nReply to this message with the secret. It is used for this call only \
+             and never saved; the message and this prompt are deleted after.",
             asked.summary()
         );
         let sent = send_message(
@@ -7214,18 +7256,27 @@ impl Approver for TelegramApprover {
         )
         .await;
         let Ok(message_id) = sent else {
+            let mut map = pending_secrets().lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                map.remove(&key);
+            }
             return SecretAnswer::Declined(
                 "could not post the secret prompt in the chat".to_string(),
             );
         };
-        let key = (self.lane.bot.clone(), self.lane.chat_id);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        pending_secrets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), tx);
+        if let Ok(mut map) = pending_secrets().lock() {
+            if let Some(entry) = map.get_mut(&key) {
+                if entry.generation == generation {
+                    entry.prompt_message = message_id;
+                }
+            }
+        }
         let mut prompt = SecretPrompt {
             key,
+            generation,
             message_id: Some(message_id),
             lane: self.lane.clone(),
         };
