@@ -5762,6 +5762,20 @@ bot. `/new` drops the grants of the conversation it files, and the map is in mem
 restart forgets them — the honest lifetime for a permission nobody will remember granting.
 `answer()` still reports `Decider::User` — a person did say yes, earlier.
 
+**The approval card is HTML, and only the gate is (`#2413`).** `gate_card_html` draws it in the
+shape the progress block's tool cards already have: a bold title, the arguments in a `<pre>` block
+(a JSON object is broken into `key: value` lines with the string escapes resolved, so a command or
+a program reads as itself), and a `<blockquote>` beneath carrying only the summary lines the title
+and the block do not already say — a line starting with the tool's name is the title over again,
+and a line contained in the arguments is the code block over again, which leaves the policy part
+(`may call without another card: …`, `shell: yes — …`) and drops the whole quote when nothing is
+left. Backticked words in a summary line become `<code>`, and every interpolated value is escaped
+first: a 400 here downgrades the whole card to plain text, which is the loss this card cannot
+afford. `Lane::gate` takes `html: bool` and sends through `Reply::card_html` (`parse_mode: HTML`,
+`downgrade: true`); the press still redraws with `Reply::redraw` (Markdown), because the `done`
+sentence carries no tags. The `question` card stays Markdown — its words are the model's and the
+person's.
+
 **The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
 `Front::Telegram` once per lane, before the first poll; a typing action ticks every four
 seconds while a turn runs; `edited_message` is subscribed to and answered with one line rather
