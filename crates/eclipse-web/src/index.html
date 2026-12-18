@@ -1877,6 +1877,8 @@
     pendingApprovals.clear();
     for (const p of pendingQuestions.values()) p.stop();
     pendingQuestions.clear();
+    for (const p of pendingSecrets.values()) p.stop();
+    pendingSecrets.clear();
     // `#2294`: words held for a `session` event that never arrived belong to the run of the session
     // this pane just left, and the next run's `session` event would steer them into itself.
     held = null;
@@ -5977,6 +5979,17 @@
       p.note.textContent = why;
       if (p.clock) p.clock.textContent = '';
     }
+    for (const [id, p] of pendingSecrets) {
+      pendingSecrets.delete(id);
+      p.stop();
+      const card = p.note.parentElement;
+      for (const el of card ? card.querySelectorAll('button, input') : []) {
+        el.disabled = true;
+        if (el.tagName === 'INPUT') el.value = '';
+      }
+      p.note.textContent = why;
+      if (p.clock) p.clock.textContent = '';
+    }
     paintJump();
   }
 
@@ -6104,6 +6117,91 @@
     }[p.outcome] || 'Resolved.';
     p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
     status.textContent = 'thinking…';
+  }
+
+  // `#2407`: a masked prompt for a secret a shell command needs. The value stays in the field
+  // until Send, is posted once to the waiting call, and is never appended to the transcript.
+  const pendingSecrets = new Map();
+
+  function showSecret(d) {
+    const el = document.createElement('div');
+    el.className = 'msg approval';
+    const text = document.createElement('div');
+    text.textContent = '\ud83d\udd12 ' + d.prompt;
+    const note = document.createElement('div');
+    note.className = 'meta';
+    note.textContent = 'Type the secret and send. It goes to the command only and is never saved.';
+    const clock = document.createElement('div');
+    clock.className = 'meta';
+    const row = document.createElement('div');
+    row.className = 'actions';
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.autocomplete = 'off';
+    input.placeholder = 'secret';
+    const send = document.createElement('button');
+    send.type = 'button'; send.className = 'yes'; send.textContent = 'Send';
+    const decline = document.createElement('button');
+    decline.type = 'button'; decline.className = 'no'; decline.textContent = 'Decline';
+    const pending = { note, clock, stop: () => {}, outcome: null };
+    const close = () => {
+      for (const b of el.querySelectorAll('button, input')) b.disabled = true;
+      input.value = '';
+    };
+    const settle = async payload => {
+      pending.outcome = payload.decline !== undefined ? 'declined' : 'answered';
+      close();
+      pending.stop();
+      clock.textContent = '';
+      try {
+        const r = await post('/api/secrets/' + encodeURIComponent(d.id), payload);
+        if (r.status === 401) location.reload();
+        else if (!r.ok) {
+          note.textContent = 'The secret could not be delivered (already answered or the run ended).';
+        }
+      } catch (e) {
+        note.textContent = String(e);
+      }
+    };
+    input.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' && input.value) {
+        ev.preventDefault();
+        settle({ secret: input.value });
+      }
+    });
+    send.addEventListener('click', () => { if (input.value) settle({ secret: input.value }); });
+    decline.addEventListener('click', () => settle({ decline: 'declined in the dashboard' }));
+    row.append(input, send, decline);
+    pending.stop = countdown(clock, d.timeout_secs, () => {
+      pending.outcome = 'expired';
+      close();
+      clock.textContent = 'expired';
+      note.textContent = 'expired \u2014 declined without a password';
+    });
+    el.append(text, note, clock, row);
+    pendingSecrets.set(d.id, pending);
+    log.appendChild(el);
+    status.textContent = 'waiting for a password\u2026';
+    follow();
+  }
+
+  function resolveSecret(d) {
+    const p = pendingSecrets.get(d.id);
+    if (!p) return;
+    pendingSecrets.delete(d.id);
+    p.stop();
+    const card = p.note.parentElement;
+    for (const el of card ? card.querySelectorAll('button, input') : []) {
+      el.disabled = true;
+      if (el.tagName === 'INPUT') el.value = '';
+    }
+    p.note.textContent = {
+      answered: 'Secret sent.',
+      declined: 'Declined.',
+      expired: 'Expired \u2014 the run carried on without a password.',
+    }[p.outcome] || 'Resolved.';
+    p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
+    status.textContent = 'thinking\u2026';
   }
 
   // `owner` is the stream this event arrived on (`#1509`): an event from a stream that no longer
@@ -6328,6 +6426,8 @@
       case 'approval_resolved': resolveApproval(data); break;
       case 'question_request': showQuestion(data); break;
       case 'question_resolved': resolveQuestion(data); break;
+      case 'secret_request': showSecret(data); break;
+      case 'secret_resolved': resolveSecret(data); break;
       case 'stats':
         // A turn in flight is the one row that is current, so it carries no `… ago` (#344).
         paintLive(data);

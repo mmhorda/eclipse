@@ -521,11 +521,27 @@ pub struct SessionLock {
     id: String,
     /// The locked file: closing it drops the `flock`.
     _file: std::fs::File,
+    /// The path the file was locked at, so a clean drop can unlink it (`#2408`).
+    path: PathBuf,
 }
 
 impl SessionLock {
     pub fn id(&self) -> &str {
         &self.id
+    }
+}
+
+/// `#2408`: the kernel releases the `flock` when the process dies but leaves the file on disk, so
+/// a finished run used to leave `<id>.lock` behind until `doctor --fix`. A clean drop unlinks the
+/// path while the lock is still held, and only when the path still names the inode this guard
+/// locked — the same rule [`remove_stale_lock`] follows, so a `delete` that replaced the file is
+/// never unlinked from under its new holder.
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let still_ours = path_names_inode(&self.path, &self._file).unwrap_or(false);
+        if still_ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -687,6 +703,22 @@ pub fn remove_stale_lock(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::io_write(path, e)),
     }
+}
+
+/// `#2408`: remove every lock file in `dir` that no live process holds, returning how many went.
+///
+/// The same safe removal as `doctor --fix` (`remove_stale_lock` takes the lock and re-checks the
+/// inode while holding it), run at process start so a crash or restart does not leave a pile for a
+/// person to clean by hand. A directory that does not exist or cannot be read is zero removed, not
+/// an error: startup must not fail over litter.
+pub fn sweep_stale_locks(dir: &Path) -> usize {
+    let mut removed = 0;
+    for stale in stale_locks(dir) {
+        if matches!(remove_stale_lock(&stale.path), Ok(true)) {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// A session some process is running right now, as seen by [`held_locks`].
@@ -1001,6 +1033,7 @@ impl SessionStore {
                     return Ok(SessionLock {
                         id: id.to_string(),
                         _file: file,
+                        path,
                     });
                 }
                 None => {
@@ -1036,6 +1069,7 @@ impl SessionStore {
                 Ok(Some(SessionLock {
                     id: id.to_string(),
                     _file: file,
+                    path,
                 }))
             }
             None => Ok(None),
@@ -6474,7 +6508,7 @@ mod tests {
         let store = store(dir.path());
         let wait = std::time::Duration::from_millis(0);
         let live = store.lock("live", wait).await.unwrap();
-        // A finished run leaves its lock file behind; the OS has dropped the lock itself.
+        // A finished run unlinks its lock file on drop (`#2408`), and the OS drops the lock.
         drop(store.lock("finished", wait).await.unwrap());
 
         let held = held_locks(store.dir());
@@ -7490,5 +7524,32 @@ mod tests {
             1,
             "the same file is a leftover where the probe answers"
         );
+    }
+
+    /// `#2408`: a finished run leaves no lock file behind, and a start sweeps the ones a crash
+    /// or a restart left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_lock_is_unlinked_and_a_sweep_clears_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let sessions = store.dir().to_path_buf();
+        let wait = std::time::Duration::from_millis(0);
+        let held = store.lock("held", wait).await.unwrap();
+        assert!(sessions.join("held.lock").exists());
+
+        // A lock file whose holder is gone: written directly, no flock on it.
+        std::fs::write(sessions.join("orphan.lock"), "pid 999999\n").unwrap();
+
+        // Drop of a live guard removes its own file.
+        drop(store.lock("done", wait).await.unwrap());
+        assert!(!sessions.join("done.lock").exists());
+
+        // The sweep clears the orphan and leaves the live lock alone.
+        assert_eq!(sweep_stale_locks(&sessions), 1);
+        assert!(!sessions.join("orphan.lock").exists());
+        assert!(sessions.join("held.lock").exists());
+        drop(held);
+        assert!(!sessions.join("held.lock").exists());
     }
 }

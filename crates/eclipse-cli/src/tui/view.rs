@@ -85,7 +85,10 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     composer(f, app, rows[4]);
     readout(f, app, rows[5]);
 
-    if let Some(a) = &app.asking {
+    if let Some(s) = &app.secret {
+        // `#2407`: the masked secret prompt is drawn first, above the question and the approval.
+        secret_prompt(f, area, s);
+    } else if let Some(a) = &app.asking {
         // `#714`: the question takes the frame before the picker and the approval, because it is
         // the only one of the three a run can be stopped on with no other key meaning anything.
         asking(f, area, a);
@@ -2254,6 +2257,45 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(" question ", Style::default().fg(ACCENT)));
+    f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+}
+
+/// `#2407`: the masked secret prompt — the typed line is dots, never the characters.
+fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) {
+    let w = (area.width as f32 * 0.7) as u16;
+    let inner = w.saturating_sub(2) as usize;
+    let h = 6u16.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let masked: String = "\u{2022}".repeat(s.text.chars().count().min(inner.saturating_sub(2)));
+    let lines = vec![
+        Line::from(Span::styled(
+            truncate(&s.asked.summary(), inner),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("password: ", Style::default().fg(WARN)),
+            Span::styled(masked, Style::default()),
+            Span::styled("\u{258f}", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "type the secret · enter send · esc decline · it is never saved",
+            Style::default().fg(FAINT),
+        )),
+    ];
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" secret ", Style::default().fg(ACCENT)));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 

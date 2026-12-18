@@ -313,6 +313,27 @@ impl Asking {
     }
 }
 
+/// `#2407`: a masked prompt for a secret (`shell` sudo). It owns the keyboard like a question,
+/// and the typed line is drawn as dots — never as text, never stored in the transcript.
+pub struct SecretPrompt {
+    pub asked: eclipse_core::question::SecretAsked,
+    pub text: String,
+    pub reply: tokio::sync::oneshot::Sender<eclipse_core::question::SecretAnswer>,
+}
+
+impl SecretPrompt {
+    pub fn new(
+        asked: eclipse_core::question::SecretAsked,
+        reply: tokio::sync::oneshot::Sender<eclipse_core::question::SecretAnswer>,
+    ) -> Self {
+        Self {
+            asked,
+            text: String::new(),
+            reply,
+        }
+    }
+}
+
 /// What a key press asks the event loop to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -346,6 +367,8 @@ pub enum Action {
 /// of them a combination nobody had written down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
+    /// `#2407`: the masked secret prompt, above everything else — the call cannot run without it.
+    Secret,
     /// The question panel, with its free-text row and its jump digits.
     Question,
     /// An approval card: answers, movement, and the grace window for keys already being typed.
@@ -365,7 +388,9 @@ pub enum Overlay {
 
 impl App {
     pub fn overlay(&self) -> Overlay {
-        if self.asking.is_some() {
+        if self.secret.is_some() {
+            Overlay::Secret
+        } else if self.asking.is_some() {
             Overlay::Question
         } else if self.approval.is_some() {
             Overlay::Approval
@@ -515,6 +540,8 @@ pub struct App {
     /// `#714`: the model's question, while one is up. It owns the keyboard the way the approval
     /// does, and only one of the two can be up at a time — the loop asks nothing else mid-turn.
     pub asking: Option<Asking>,
+    /// `#2407`: the masked secret prompt, while one is up.
+    pub secret: Option<SecretPrompt>,
     pub running: bool,
     /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
     /// run ends, so a second run in one session counts from its own start rather than from the
@@ -1100,6 +1127,7 @@ impl App {
             approval: None,
             confirm_new: None,
             asking: None,
+            secret: None,
             running: false,
             run_started: None,
             queued: Vec::new(),
@@ -1927,6 +1955,7 @@ impl App {
         // gone. Left up, it took every key and said nothing.
         self.approval = None;
         self.asking = None;
+        self.secret = None;
         self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
@@ -2081,6 +2110,21 @@ impl App {
             let _ = a.reply.send(answer);
         }
         self.show_next_card();
+    }
+
+    /// `#2407`: put the masked secret prompt on the frame. It is never queued behind a card: the
+    /// tool call that raised it is the call the run is stopped on.
+    pub fn offer_secret(&mut self, prompt: SecretPrompt) {
+        self.menu = None;
+        self.secret = Some(prompt);
+    }
+
+    /// `#2407`: answer the secret prompt and close it. A closed receiver means the run ended
+    /// meanwhile, which is the same as nobody answering it.
+    pub fn answer_secret(&mut self, answer: eclipse_core::question::SecretAnswer) {
+        if let Some(p) = self.secret.take() {
+            let _ = p.reply.send(answer);
+        }
     }
 
     /// The answer the cursor is on, without moving it.

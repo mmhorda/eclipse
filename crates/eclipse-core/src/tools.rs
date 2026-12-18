@@ -346,6 +346,22 @@ pub trait Approver: Send + Sync {
         )
     }
 
+    /// `#2407`: a masked prompt for a secret a command needs (a sudo password).
+    ///
+    /// The default is a refusal that says why: an unattended run has nobody to ask, and the
+    /// sentence names the command rather than hanging on a stdin that cannot answer. Every front
+    /// with a person in front of it overrides this; the secret never touches the transcript.
+    async fn ask_secret(
+        &self,
+        asked: &crate::question::SecretAsked,
+    ) -> crate::question::SecretAnswer {
+        crate::question::SecretAnswer::Declined(format!(
+            "no way to ask for a secret in this run ({}) — run the command in a terminal, or \
+             grant passwordless sudo and try again",
+            asked.prompt
+        ))
+    }
+
     async fn approve(&self, tool: &str, summary: &str) -> bool {
         matches!(
             self.decide(&crate::approvals::Pending::new(
@@ -904,6 +920,7 @@ impl ToolRegistry {
                 ask: cfg.shell_ask,
                 description: shell_description(shell_timeout),
                 processes: Some(processes.clone()),
+                secrets: Default::default(),
             }),
             cfg.shell,
         );
@@ -2634,6 +2651,10 @@ pub struct Shell {
     description: String,
     /// The table `background: true` hands a command to (`#2378`); `None` in a bare test registry.
     processes: Option<std::sync::Arc<crate::tools_process::ProcessTable>>,
+    /// `#2407`: secrets a person typed for this process, keyed by the run's session id. Memory
+    /// only — never written to disk, never put in a result — so one sudo password answers the
+    /// session's next sudo call without asking again.
+    secrets: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 /// The `shell` description, naming the ceiling this process actually enforces (`#2378`).
@@ -3239,7 +3260,7 @@ impl Tool for Shell {
         text
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        self.run(args, None).await
+        self.run(args, None, None, "").await
     }
 
     async fn call_scoped(
@@ -3247,7 +3268,13 @@ impl Tool for Shell {
         args: Value,
         scope: &crate::tools::CallScope<'_>,
     ) -> Result<String, ToolError> {
-        self.run(args, scope.run.steer.as_ref()).await
+        self.run(
+            args,
+            scope.run.steer.as_ref(),
+            Some(scope.approver),
+            &scope.run.session,
+        )
+        .await
     }
 }
 
@@ -3256,6 +3283,8 @@ impl Shell {
         &self,
         args: Value,
         steer: Option<&crate::steer::Steer>,
+        approver: Option<&dyn Approver>,
+        session: &str,
     ) -> Result<String, ToolError> {
         let command = str_arg(&args, "command")?;
         let cwd = match args.get("cwd") {
@@ -3274,16 +3303,14 @@ impl Shell {
         };
         let timeout = call_timeout(&args, self.timeout)?;
         let dir = self.working_dir(cwd)?;
-        let mut cmd = self.build_command(command, &dir)?;
-        // The outer process needs a directory too: bubblewrap inherits it and then lands in the
-        // one it was told to `--chdir` to.
-        cmd.current_dir(&dir);
         if background {
             let Some(table) = &self.processes else {
                 return Err(ToolError::Failed(
                     "background processes are not available in this registry".into(),
                 ));
             };
+            let mut cmd = self.build_command(command, &dir)?;
+            cmd.current_dir(&dir);
             // `#2384`: a background job gets the same per-call cgroup a foreground call does.
             // Without it, `memory.max`/`pids.max` never bound the job and `cgroup.kill` cannot
             // reach a `setsid` + double-forked descendant that `process` `kill` misses.
@@ -3309,6 +3336,86 @@ impl Shell {
             };
             return Ok(out);
         }
+        // `#2407` (audit): the secret flow is for `sudo` only. A non-sudo program that merely
+        // prints the words would get a second run with the password on stdin, and anything that
+        // echoes stdin would then put it in the result. A piped sudo (whose stdin is the pipe) is
+        // left alone too — `rewrite_sudo` does not touch it, so `uses_sudo` is false.
+        let session_key = session.to_string();
+        let cache_key = (!session_key.is_empty()).then_some(session_key.as_str());
+        let cached = cache_key.and_then(|key| {
+            self.secrets
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).cloned())
+        });
+        let uses_sudo = command_uses_sudo(command);
+        let mut attempt = command.to_string();
+        let mut feed: Option<String> = None;
+        if let Some(secret) = &cached {
+            if uses_sudo {
+                attempt = rewrite_sudo(command);
+                feed = Some(secret.clone());
+            }
+        }
+        let mut cmd = self.build_command(&attempt, &dir)?;
+        // The outer process needs a directory too: bubblewrap inherits it and then lands in the
+        // one it was told to `--chdir` to.
+        cmd.current_dir(&dir);
+        let (mut out, cgroup_unavailable) = self.exec_foreground(cmd, timeout, steer, feed).await?;
+        if uses_sudo && wants_password(&out) {
+            if let Some(approver) = approver {
+                let asked = crate::question::SecretAsked::new(
+                    format!("a command needs a password: `{}`", clip_command(command)),
+                    "shell",
+                );
+                match approver.ask_secret(&asked).await {
+                    crate::question::SecretAnswer::Deferred => {
+                        return Err(ToolError::Deferred(format!(
+                            "a password is needed to run `{}` and nobody has answered the prompt \
+                             yet",
+                            clip_command(command)
+                        )));
+                    }
+                    crate::question::SecretAnswer::Declined(reason) => {
+                        out = format!("{out}\n[{reason}]");
+                    }
+                    crate::question::SecretAnswer::Answered(secret) => {
+                        if let Some(key) = cache_key {
+                            if let Ok(mut map) = self.secrets.lock() {
+                                map.insert(key.to_string(), secret.clone());
+                            }
+                        }
+                        let retry = rewrite_sudo(command);
+                        let mut c = self.build_command(&retry, &dir)?;
+                        c.current_dir(&dir);
+                        let (again, _) = self
+                            .exec_foreground(c, timeout, steer, Some(secret))
+                            .await?;
+                        // A wrong cached password must not be replayed for the rest of the
+                        // session: forget it so the next call asks again.
+                        if wants_password(&again) {
+                            if let Some(key) = cache_key {
+                                if let Ok(mut map) = self.secrets.lock() {
+                                    map.remove(key);
+                                }
+                            }
+                        }
+                        out = again;
+                    }
+                }
+            }
+        }
+        Ok(self.afterwards(command, out, cgroup_unavailable.as_deref()))
+    }
+
+    /// `#2407`: one bounded foreground run, optionally with a secret on the child's stdin.
+    async fn exec_foreground(
+        &self,
+        cmd: tokio::process::Command,
+        timeout: Duration,
+        steer: Option<&crate::steer::Steer>,
+        stdin: Option<String>,
+    ) -> Result<(String, Option<String>), ToolError> {
         let (cgroup, cgroup_unavailable) = match self.sandbox.enter_cgroup() {
             crate::sandbox::CgroupAttachment::Disabled => (None, None),
             crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
@@ -3317,11 +3424,19 @@ impl Shell {
         let out = match steer {
             // No front steers this run: the ordinary bounded call.
             None => {
-                run_to_completion(cmd, timeout, self.max_bytes, self.kill_grace, cgroup).await?
+                run_to_completion_with_stdin(
+                    cmd,
+                    timeout,
+                    self.max_bytes,
+                    self.kill_grace,
+                    cgroup,
+                    stdin,
+                )
+                .await?
             }
             Some(steer) => {
                 let started = std::time::Instant::now();
-                let mut running = spawn(cmd, self.max_bytes, cgroup)?;
+                let mut running = spawn_with_stdin(cmd, self.max_bytes, cgroup, stdin)?;
                 let waited = tokio::time::timeout(timeout, async {
                     tokio::select! {
                         biased;
@@ -3344,8 +3459,190 @@ impl Shell {
                 }
             }
         };
-        Ok(self.afterwards(command, out, cgroup_unavailable.as_deref()))
+        Ok((out, cgroup_unavailable))
     }
+}
+
+/// `#2407`: a short, single-line rendering of a command for a password prompt.
+fn clip_command(command: &str) -> String {
+    let flat = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(120) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
+}
+
+/// `#2407`: the exit status a `shell` result starts with (`exit code: N`).
+fn exit_code_of(out: &str) -> Option<i32> {
+    out.lines()
+        .next()?
+        .trim()
+        .strip_prefix("exit code:")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `#2407`: output that means the program wanted a password on a terminal it did not have. Only a
+/// **failed** command's **stderr** is read: `grep -r "password is required" .` exits 0, and a
+/// result's stdout is the program's own words.
+fn wants_password(out: &str) -> bool {
+    if exit_code_of(out).is_some_and(|code| code == 0) {
+        return false;
+    }
+    let hay = out
+        .split_once("\nstderr:\n")
+        .map(|(_, err)| err)
+        .unwrap_or(out);
+    let lower = hay.to_ascii_lowercase();
+    [
+        "a password is required",
+        "a terminal is required",
+        "no tty present",
+        "password is required",
+        "requires a password",
+        "incorrect password",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// `#2407`: whether the command line has a `sudo` that [`rewrite_sudo`] can safely turn into a
+/// stdin-reading one at a command position (not inside quotes, not downstream of a pipe).
+fn command_uses_sudo(command: &str) -> bool {
+    rewrite_sudo(command) != command
+}
+
+/// `#2407`: rewrite a `sudo` at a command position to `sudo -S -p ''` so it reads the password
+/// from stdin, and drop `-n`/`--non-interactive` right after it so it will. Quoted text is copied
+/// untouched, a `\n` starts a new command, and a `sudo` downstream of a pipe (whose stdin is the
+/// pipe) is left alone — feeding the password there would replace the piped data.
+fn rewrite_sudo(command: &str) -> String {
+    let mut out = String::new();
+    let mut chars = command.chars().peekable();
+    let mut at_start = true;
+    let mut after_pipe = false;
+    let mut after_sudo_opts = false;
+    let mut skip_value = false;
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\n' {
+            out.push(c);
+            at_start = true;
+            after_pipe = false;
+            after_sudo_opts = false;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            out.push(c);
+            continue;
+        }
+        if c.is_whitespace() {
+            out.push(c);
+            continue;
+        }
+        if c == '|' {
+            // `||` is a separator, not a pipe.
+            if chars.peek() == Some(&'|') {
+                out.push('|');
+                out.push(chars.next().unwrap_or('|'));
+                at_start = true;
+                after_pipe = false;
+                after_sudo_opts = false;
+            } else {
+                out.push(c);
+                at_start = true;
+                after_pipe = true;
+                after_sudo_opts = false;
+            }
+            continue;
+        }
+        if ";&()".contains(c) {
+            out.push(c);
+            at_start = true;
+            after_pipe = false;
+            after_sudo_opts = false;
+            continue;
+        }
+        let mut word = String::new();
+        word.push(c);
+        while let Some(&next) = chars.peek() {
+            if next.is_whitespace() || ";|&()'".contains(next) || next == '"' {
+                break;
+            }
+            word.push(next);
+            chars.next();
+        }
+        if skip_value {
+            // The value of a sudo option such as `-u root`: keep it, and keep reading options.
+            out.push_str(&word);
+            skip_value = false;
+            continue;
+        }
+        if after_sudo_opts && word.starts_with('-') {
+            // Sudo's own options: drop the ones that refuse stdin, transform a short cluster
+            // containing `n`, and keep scanning until the first non-option word.
+            if word == "-n" || word == "--non-interactive" {
+                // Drop the whitespace that preceded the removed option too, so the command
+                // keeps a single space between words.
+                while out.ends_with(' ') || out.ends_with('\t') {
+                    out.pop();
+                }
+                continue;
+            }
+            if word.starts_with("--") {
+                out.push_str(&word);
+                if matches!(word.as_str(), "--user" | "--group" | "--prompt" | "--host") {
+                    skip_value = true;
+                }
+                continue;
+            }
+            let trimmed: String = word.chars().filter(|ch| *ch != 'n').collect();
+            if trimmed.len() > 1 {
+                out.push_str(&trimmed);
+            } else {
+                while out.ends_with(' ') || out.ends_with('\t') {
+                    out.pop();
+                }
+            }
+            if matches!(
+                trimmed.as_str(),
+                "-u" | "-g" | "-p" | "-C" | "-h" | "-U" | "-r" | "-t"
+            ) {
+                skip_value = true;
+            }
+            continue;
+        }
+        if after_sudo_opts {
+            after_sudo_opts = false;
+        }
+        if at_start && word == "sudo" && !after_pipe {
+            out.push_str("sudo -S -p ''");
+            at_start = false;
+            after_sudo_opts = true;
+            continue;
+        }
+        if at_start && matches!(word.as_str(), "then" | "do" | "else" | "if" | "while" | "!") {
+            out.push_str(&word);
+            continue;
+        }
+        if at_start && word.contains('=') && !word.starts_with('-') {
+            // An environment assignment before the command keeps the command position.
+            out.push_str(&word);
+            continue;
+        }
+        at_start = false;
+        out.push_str(&word);
+    }
+    out
 }
 
 /// Start `cmd` with no stdin and piped output, in its own process group, and wait for it.
@@ -3424,6 +3721,7 @@ where
     )
 }
 
+#[allow(dead_code)]
 pub(crate) async fn run_to_completion(
     cmd: tokio::process::Command,
     timeout: Duration,
@@ -3431,7 +3729,20 @@ pub(crate) async fn run_to_completion(
     kill_grace: Duration,
     cgroup: Option<crate::cgroup::CallCgroup>,
 ) -> Result<String, ToolError> {
-    let mut running = spawn(cmd, max_bytes, cgroup)?;
+    run_to_completion_with_stdin(cmd, timeout, max_bytes, kill_grace, cgroup, None).await
+}
+
+/// [`run_to_completion`] for a child that is handed a secret on stdin (`#2407`). The data is
+/// written by a task and the pipe closed, so the child reads one line and sees EOF.
+pub(crate) async fn run_to_completion_with_stdin(
+    cmd: tokio::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+    kill_grace: Duration,
+    cgroup: Option<crate::cgroup::CallCgroup>,
+    stdin: Option<String>,
+) -> Result<String, ToolError> {
+    let mut running = spawn_with_stdin(cmd, max_bytes, cgroup, stdin)?;
     let status = match tokio::time::timeout(timeout, running.wait()).await {
         Ok(done) => done?,
         Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
@@ -3464,32 +3775,68 @@ pub(crate) struct Running {
     err: Drain,
 }
 
+#[allow(dead_code)]
 pub(crate) fn spawn(
     cmd: tokio::process::Command,
     max_bytes: usize,
     cgroup: Option<crate::cgroup::CallCgroup>,
 ) -> Result<Running, ToolError> {
-    start(cmd, max_bytes, cgroup)
+    spawn_with_stdin(cmd, max_bytes, cgroup, None)
+}
+
+/// [`spawn`] with optional stdin data (`#2407`).
+pub(crate) fn spawn_with_stdin(
+    cmd: tokio::process::Command,
+    max_bytes: usize,
+    cgroup: Option<crate::cgroup::CallCgroup>,
+    stdin: Option<String>,
+) -> Result<Running, ToolError> {
+    start_with_stdin(cmd, max_bytes, cgroup, stdin)
         .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))
 }
 
 /// [`spawn`] with the `io::Error` kept: "Text file busy" is a refusal that passes in a moment,
 /// and a caller can only tell it apart from a real failure while the errno is still there.
 pub(crate) fn start(
+    cmd: tokio::process::Command,
+    max_bytes: usize,
+    cgroup: Option<crate::cgroup::CallCgroup>,
+) -> std::io::Result<Running> {
+    start_with_stdin(cmd, max_bytes, cgroup, None)
+}
+
+/// [`start`] with optional stdin data (`#2407`): a password written to the child's stdin and
+/// then the pipe closed. The data never appears in argv, the command string or the result.
+pub(crate) fn start_with_stdin(
     mut cmd: tokio::process::Command,
     max_bytes: usize,
     mut cgroup: Option<crate::cgroup::CallCgroup>,
+    stdin: Option<String>,
 ) -> std::io::Result<Running> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    cmd.stdin(if stdin.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     if let Some(cg) = &cgroup {
         cg.attach(&mut cmd);
     }
     let mut child = cmd.spawn()?;
+    if let Some(data) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = pipe.write_all(data.as_bytes()).await;
+                let _ = pipe.write_all(b"\n").await;
+                let _ = pipe.shutdown().await;
+            });
+        }
+    }
     if let Some(cg) = &mut cgroup {
         cg.after_spawn();
     }
@@ -5614,6 +5961,7 @@ mod tests {
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: None,
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -5692,6 +6040,7 @@ mod tests {
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: None,
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -7058,6 +7407,7 @@ mod tests {
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: None,
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -7142,6 +7492,7 @@ time.sleep(300)
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: Some(processes.clone()),
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -7280,6 +7631,7 @@ time.sleep(300)
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: None,
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -7496,6 +7848,7 @@ time.sleep(300)
                 ask: crate::config::ShellAsk::Dangerous,
                 description: shell_description(Duration::from_secs(30)),
                 processes: None,
+                secrets: Default::default(),
             }),
             Policy::Allow,
         );
@@ -7558,6 +7911,106 @@ time.sleep(300)
         assert!(
             err.to_string().contains("maybe"),
             "it says what it was given: {err}"
+        );
+    }
+
+    /// `#2407`: a command that wants a password asks once, gets the secret on stdin on the retry,
+    /// and the secret never appears in the result.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_command_that_needs_a_password_is_prompted_once_and_fed_on_stdin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Ask(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Approver for Ask {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+            async fn ask_secret(
+                &self,
+                _: &crate::question::SecretAsked,
+            ) -> crate::question::SecretAnswer {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::question::SecretAnswer::Answered("hunter2".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
+                secrets: Default::default(),
+            }),
+            Policy::Allow,
+        );
+        let approver = Ask(AtomicUsize::new(0));
+        let fake = dir.path().join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let sudo = fake.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\nif ! read -r pw; then echo 'sudo: a password is required' >&2; exit 1; fi; echo ok\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = format!("PATH={}:$PATH sudo true", fake.display());
+        let out = r
+            .dispatch("shell", &json!({"command": command}).to_string(), &approver)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("ok"), "{}", out.output);
+        assert_eq!(approver.0.load(Ordering::SeqCst), 1, "one prompt");
+        assert!(
+            !out.output.contains("hunter2"),
+            "the secret must not reach the result: {}",
+            out.output
+        );
+    }
+
+    /// `#2407`: only command-position `sudo` is rewritten — a word or a path is left alone.
+    #[test]
+    fn sudo_is_rewritten_only_at_a_command_position() {
+        assert_eq!(
+            rewrite_sudo("sudo -n systemctl restart x"),
+            "sudo -S -p '' systemctl restart x"
+        );
+        assert_eq!(
+            rewrite_sudo("cd /tmp && sudo apt update"),
+            "cd /tmp && sudo -S -p '' apt update"
+        );
+        assert_eq!(rewrite_sudo("echo sudo is a word"), "echo sudo is a word");
+        assert_eq!(rewrite_sudo("cat /etc/sudoers"), "cat /etc/sudoers");
+        assert_eq!(
+            rewrite_sudo("echo \"x; sudo y\""),
+            "echo \"x; sudo y\"",
+            "quoted text is untouched"
+        );
+        assert_eq!(
+            rewrite_sudo("echo x | sudo tee f"),
+            "echo x | sudo tee f",
+            "piped sudo reads the pipe, not stdin"
+        );
+        assert_eq!(
+            rewrite_sudo("echo a\nsudo apt update"),
+            "echo a\nsudo -S -p '' apt update",
+            "a newline starts a new command"
+        );
+        assert_eq!(
+            rewrite_sudo("sudo -u root -n id"),
+            "sudo -S -p '' -u root id"
         );
     }
 }

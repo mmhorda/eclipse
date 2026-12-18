@@ -3880,6 +3880,11 @@ named in the report. Anything the new layout does not know about is left where i
 
 ## Tools and approvals
 
+When a command asks for a password (typically `sudo`), Eclipse asks for it with masked input: dots in the terminal, a password field on the dashboard, a reply in Telegram. The secret is held in memory only for that session and is never saved in the transcript, the database or the logs; in an unattended run (`eclipse run`, cron) the prompt is declined with a sentence instead of hanging. A typed `sudo` password is reused for the session's next `sudo` calls.
+
+Stale `<id>.lock` files are now cleaned automatically when a front starts (and the gateway sweeps them after a restart), so `eclipse doctor --fix` is no longer needed for them. Restart and upgrade messages report the version change, how long it took, turns affected, sessions intact, config shape, stale locks cleared and the gateway pid.
+
+
 The model can call:
 
 | Tool | Default | What it does |
