@@ -17,10 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.7**, dated **2026-12-18** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release: a foreground `shell` call
-  takes a per-call `timeout`, can run as a background job managed by `process`, and yields to a
-  steered message. The config shape does not move: it stays **33**.
+- **0.37.8**, dated **2026-12-18** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release: all 22 findings of the
+  audit-0377 delta sweep (#2382–#2403), covering background-job containment and the process table,
+  config block parsing, redaction, cassette settings, dashboard cards and role lists, tool caps,
+  cron monitor fetch, `verify` teardown, setup profile names and plugin overrides. The config shape
+  does not move: it stays **33**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -67,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.8** | All 22 findings of the audit-0377 delta sweep, repaired: background-job cgroup containment, bounded process table, escaped triple quotes in config walkers, redaction of JSON-escaped breaks, cassette `tool_choice`, dashboard cards/roles, tool byte caps, cron monitor netguard, verify teardown, setup profile names and plugin overrides (`#2382`–`#2403`) |
 | **0.37.7** | Per-call `shell`/`script`/`execute_code` timeouts capped by `shell_timeout_secs`, `shell` background jobs with a `process` tool, and a steered message interrupting a running shell command (`#2378`) |
 | **0.37.6** | A Telegram message sent mid-turn steers the run in flight instead of queueing behind it, and the dashboard's steer reaches a Telegram run (`#2374`) |
 | **0.37.5** | All 57 findings of the audit-0373 whole-tree sweep, repaired, plus a per-bot Telegram Bot API root (`api_base`) and a `/model` pick that survives an agent rebuild (`#2311`–`#2369`) |
@@ -84,9 +87,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.7 is released**, a bug-fix release: a foreground `shell` call takes a per-call `timeout`
-capped by `shell_timeout_secs`, can run as a background job managed by the new `process` tool, and
-yields to a steered message. The config shape does not move: it stays **33**.
+**0.37.8 is released**, a bug-fix release: all 22 findings of the audit-0377 delta sweep
+(`#2382`–`#2403`) — background-job cgroup containment and the bounded process table, the config
+walkers' escaped triple quotes, redaction word edges, cassette settings, dashboard cards and role
+lists, tool byte caps, cron monitor fetch, `verify` teardown, setup profile names and plugin
+overrides. The config shape does not move: it stays **33**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
