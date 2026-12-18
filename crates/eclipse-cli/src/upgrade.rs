@@ -446,6 +446,14 @@ fn followed_branch(repo: &Repo, workspace: &Path, track: Track) -> Result<String
 /// downloaded and swapped. The choice is the marker's, never a guess from what is on disk.
 pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> Result<Verdict> {
     let marker = load_marker(setup)?;
+    // `#2409`: the facts the final line reports — what was serving, when the request arrived and
+    // what the upgrade will disturb.
+    let started = std::time::Instant::now();
+    let started_at = eclipse_core::maintenance::now();
+    let from_version = installed_version();
+    let from_shape = config_shape();
+    let turns = live_turns(setup);
+    let sessions = session_count(setup);
     let binary = marker.prefix.join("bin").join("eclipse");
     if !binary.is_file() {
         bail!(
@@ -716,17 +724,50 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
             short(&now)
         );
     }
+    let took = started.elapsed().as_secs();
+    let new_version = installed_version();
+    let from_label = if from_version.is_empty() {
+        short(installed.as_deref().unwrap_or(&head)).to_string()
+    } else {
+        from_version.clone()
+    };
+    let to_label = if new_version.is_empty() {
+        short(&now).to_string()
+    } else {
+        new_version
+    };
     writeln!(
         term.out,
-        "{} {} \u{2192} {}.",
-        term.style.green("upgraded:"),
-        short(installed.as_deref().unwrap_or(&head)),
-        short(&now)
+        "{} {from_label} \u{2192} {to_label} in {took} s.",
+        term.style.green("upgraded:")
     )?;
     // The binaries are new; the process is not. Say it and do it — the line that used to stand
     // here told the reader to remember to restart, which is the one thing a command should not do.
     // `#404`: a restart that cannot run is a warning, not a failed upgrade.
-    if let Err(e) = after_the_binaries(term, runner, opts) {
+    //
+    // `#2409`: migration runs before the restart so the gateway comes up on the new shape and the
+    // back line can name the move.
+    let _moved = migrate_config(term, &marker.prefix)?;
+    let to_shape = config_shape();
+    let shape_line = match (from_shape, to_shape) {
+        (Some(a), Some(b)) if a != b => format!("config shape {a} \u{2192} {b} (migrated)"),
+        (_, Some(b)) => format!("config shape unchanged ({b})"),
+        _ => "config shape unchanged".to_string(),
+    };
+    writeln!(term.out, "  {shape_line}")?;
+    let turn_word = if turns == 1 { "turn" } else { "turns" };
+    writeln!(
+        term.out,
+        "  {sessions} session(s) intact, {turns} live {turn_word} finished first"
+    )?;
+    let facts = eclipse_core::maintenance::Facts {
+        from: from_version.clone(),
+        from_shape: from_shape.unwrap_or(0),
+        to_shape: to_shape.unwrap_or(0),
+        turns,
+        started: started_at,
+    };
+    if let Err(e) = after_the_binaries(term, runner, opts, &facts) {
         writeln!(
             term.out,
             "{}",
@@ -734,7 +775,6 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
                 .dim(&format!("the gateway was not restarted ({e})"))
         )?;
     }
-    migrate_config(term, &marker.prefix)?;
     refresh_manual(term, &marker.prefix)?;
     Ok(Verdict::Upgraded)
 }
@@ -749,41 +789,49 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
 ///
 /// Never fatal: an upgrade that swapped the binaries has succeeded, and a config that is one shape
 /// behind still loads. A failure is reported in the output and the exit code stays 0.
-pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Result<()> {
+pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Result<bool> {
     let binary = prefix.join("bin").join("eclipse");
     if !binary.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let output = std::process::Command::new(&binary)
         .arg("config")
         .arg("migrate")
         .output();
-    match output {
+    let moved = match output {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
             // Only say something when the file actually moved: "already current" every time makes
             // an upgrade's output noise, and this runs on every upgrade.
-            if text.contains("migrated:") {
+            let moved = text.contains("migrated:");
+            if moved {
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
                     writeln!(term.out, "  {line}")?;
                 }
             }
+            moved
         }
-        Ok(out) => writeln!(
-            term.out,
-            "{} `config migrate` failed ({}); the config is unchanged and still loads: {}",
-            term.style.yellow("warning:"),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )?,
-        Err(e) => writeln!(
-            term.out,
-            "{} could not run {} config migrate: {e}",
-            term.style.yellow("warning:"),
-            binary.display()
-        )?,
-    }
-    Ok(())
+        Ok(out) => {
+            writeln!(
+                term.out,
+                "{} `config migrate` failed ({}); the config is unchanged and still loads: {}",
+                term.style.yellow("warning:"),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )?;
+            false
+        }
+        Err(e) => {
+            writeln!(
+                term.out,
+                "{} could not run {} config migrate: {e}",
+                term.style.yellow("warning:"),
+                binary.display()
+            )?;
+            false
+        }
+    };
+    Ok(moved)
 }
 
 /// Rewrite the manual beside the config, because it describes *this* build and the build just
@@ -867,12 +915,48 @@ fn installed_version() -> String {
 
 /// Leave the marker a gateway reads on its way up (`#1612`, `#1613`) — written only when a detached
 /// unit asked for this, so a hand-typed `eclipse upgrade` says nothing to a chat nobody asked from.
-fn note_maintenance() {
-    let _ = eclipse_core::maintenance::note_before_restart(
+fn note_maintenance(facts: &eclipse_core::maintenance::Facts) {
+    let _ = eclipse_core::maintenance::note_before_restart_with(
         &eclipse_core::config::process_env,
         &installed_version(),
         eclipse_core::maintenance::now(),
+        facts,
     );
+}
+
+/// The `config_version` line currently in the config file (`#2409`), or `None` when it cannot be
+/// read — the upgrade reports the move only when both sides are known.
+fn config_shape() -> Option<u32> {
+    let path = eclipse_core::config::config_path(&eclipse_core::config::process_env)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config_version") {
+            if let Some(value) = rest.trim().strip_prefix('=') {
+                return value.trim().parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+/// How many stored sessions the upgrade leaves intact (`#2409`).
+fn session_count(setup: &Setup) -> usize {
+    setup
+        .session_dirs
+        .first()
+        .map(|dir| {
+            eclipse_core::session::SessionStore::new(dir.clone())
+                .list()
+                .map(|rows| rows.len())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+/// Live turns across every session directory when the upgrade was asked for (`#2409`).
+fn live_turns(setup: &Setup) -> usize {
+    setup.session_dirs.iter().map(|d| held_locks(d).len()).sum()
 }
 
 /// Take that marker back when the restart it describes did not happen (`#2083`). Nothing to remove
@@ -884,9 +968,32 @@ fn clear_maintenance(env: eclipse_core::config::EnvFn) {
     eclipse_core::maintenance::clear_marker(std::path::Path::new(&state));
 }
 
+/// The gateway's main pid, asked of systemd after the restart (`#2409`).
+fn gateway_pid(runner: &dyn Runner) -> Option<u32> {
+    let out = runner
+        .run(&systemctl(&[
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            crate::gateway_cli::SERVICE_NAME,
+        ]))
+        .ok()?;
+    if !out.success {
+        return None;
+    }
+    let pid: u32 = out.stdout.trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
 /// What an upgrade owes the machine once the binaries are in place: the gateway process holds the
 /// old build in memory, and nothing else is going to replace it.
-pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Opts) -> Result<()> {
+pub(crate) fn after_the_binaries(
+    term: &mut Term,
+    runner: &dyn Runner,
+    opts: &Opts,
+    facts: &eclipse_core::maintenance::Facts,
+) -> Result<()> {
     if crate::gateway_cli::installed_unit().is_none() {
         // No unit, no daemon to be stale — the common case on a machine that only runs the CLI,
         // and it should say nothing at all.
@@ -922,7 +1029,8 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
         )?;
         return Ok(());
     }
-    note_maintenance();
+    note_maintenance(facts);
+    let restart_started = std::time::Instant::now();
     let restarted = runner.run(&systemctl(&["restart", crate::gateway_cli::SERVICE_NAME]))?;
     if !restarted.success {
         // The restart did not happen, so the line it would have announced must not be left for the
@@ -940,9 +1048,14 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
         )?;
         return Ok(());
     }
+    let took = restart_started.elapsed().as_secs();
+    let pid = gateway_pid(runner);
+    let pid_part = pid
+        .map(|p| format!("active (pid {p})"))
+        .unwrap_or_else(|| "active".to_string());
     writeln!(
         term.out,
-        "{} the new binary is the one serving now",
+        "{} the new binary is the one serving now (restarted in {took} s, gateway {pid_part})",
         term.style.green("gateway restarted:")
     )?;
     Ok(())
@@ -1684,6 +1797,7 @@ mod tests {
                 front: "telegram".into(),
                 chat: Some("7".into()),
                 bot: None,
+                ..Default::default()
             },
         )
         .unwrap();

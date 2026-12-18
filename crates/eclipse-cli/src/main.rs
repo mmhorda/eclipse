@@ -1002,6 +1002,14 @@ fn auto_prune_report(outcome: &AutoPrune, style: Style) -> Option<String> {
     }
 }
 
+/// `#2408`: clear stale `<id>.lock` files once at a front's start, so a crashed run or a restart
+/// does not leave a pile for `doctor --fix`. Best effort: a sweep failure never stops a run.
+fn startup_sweep_locks(cfg: &Config) {
+    if let Ok(dir) = cfg.sessions_dir(&process_env) {
+        eclipse_core::session::sweep_stale_locks(&dir);
+    }
+}
+
 /// Apply `[sessions] auto_prune` (off by default) before a prompt or the REPL. Reports on
 /// stderr; a failure only warns, it never stops the run. `protect` is the session about to
 /// be resumed, which is never deleted.
@@ -1505,7 +1513,8 @@ pub(crate) fn maintenance_answer(
         );
     };
     let bin = m::binary(&eclipse_core::config::process_env);
-    match m::queue(&state, &bin, verb, &m::Who::new(front)) {
+    let who = m::Who::new(front).facts(env!("CARGO_PKG_VERSION"), runs.len());
+    match m::queue(&state, &bin, verb, &who) {
         Ok(unit) => (
             format!("{said}\nqueued as {unit}; {}", m::meaning(front, verb)),
             true,
@@ -5488,6 +5497,7 @@ async fn real_main() -> Result<()> {
                         // what every other front already passes here; `None` left `flares run -s
                         // <id>` able to prune the very conversation it was about to write to
                         // (`#1554`).
+                        startup_sweep_locks(&cfg);
                         startup_auto_prune(&cfg, cli.session.as_deref());
                     }
                     // "Call no tool" in the prompt is a request, not a rule — a model that decided
@@ -6063,6 +6073,7 @@ async fn real_main() -> Result<()> {
             let session = session.clone().or_else(|| cli.session.clone());
             warn_about_plugins(&agent);
             warn_about_skills(&agent);
+            startup_sweep_locks(&cfg);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
             let shape = failed_task(&task_run, resolve_schema(schema.as_deref(), &cfg))?
@@ -6334,6 +6345,7 @@ async fn real_main() -> Result<()> {
             }
             // The retention policy runs after the session check above, because a command that is
             // going to be refused should delete nothing.
+            startup_sweep_locks(&cfg);
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             // One switch for both front ends and for the spawner. What it starts as is what

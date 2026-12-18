@@ -126,6 +126,11 @@ pub enum UiEvent {
         asked: eclipse_core::question::Asked,
         reply: tokio::sync::oneshot::Sender<eclipse_core::question::Answer>,
     },
+    /// `#2407`: a masked prompt for a secret a command needs.
+    Secret {
+        asked: eclipse_core::question::SecretAsked,
+        reply: tokio::sync::oneshot::Sender<eclipse_core::question::SecretAnswer>,
+    },
     /// `#2078`: the loop record's answer — read, and written when the tick was due, off the loop
     /// thread.
     LoopTick(TickDue),
@@ -239,6 +244,26 @@ impl Approver for UiApprover {
             return eclipse_core::question::Answer::Deferred;
         }
         rx.await.unwrap_or(eclipse_core::question::Answer::Deferred)
+    }
+
+    /// `#2407`: the masked prompt on the same event channel as a question.
+    async fn ask_secret(
+        &self,
+        asked: &eclipse_core::question::SecretAsked,
+    ) -> eclipse_core::question::SecretAnswer {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(UiEvent::Secret {
+                asked: asked.clone(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return eclipse_core::question::SecretAnswer::Deferred;
+        }
+        rx.await
+            .unwrap_or(eclipse_core::question::SecretAnswer::Deferred)
     }
 }
 
@@ -700,7 +725,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     }
                 }
                 // Only worth a repaint when something is actually moving.
-                redraw = redraw || app.busy() || app.approval.is_some() || app.asking.is_some();
+                redraw = redraw
+                    || app.busy()
+                    || app.approval.is_some()
+                    || app.asking.is_some()
+                    || app.secret.is_some();
             }
             Ok(UiEvent::LoopTick(answer)) => {
                 // `#2078`: a tick the record was asked about off the loop thread. A run that started
@@ -865,6 +894,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.offer_question(app::Asking::new(asked, reply));
                 redraw = true;
             }
+            Ok(UiEvent::Secret { asked, reply }) => {
+                app.picker = None;
+                app.offer_secret(app::SecretPrompt::new(asked, reply));
+                redraw = true;
+            }
             Ok(UiEvent::Models(route, Ok(models))) => {
                 app.listing_models = false;
                 app.set_models_from(route, models);
@@ -955,6 +989,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // the sentence explaining the refusal stayed invisible until an unrelated keystroke.
                 if app.approval.is_some()
                     || app.asking.is_some()
+                    || app.secret.is_some()
                     || app.picker.is_some()
                     || app.confirm_new.is_some()
                 {
@@ -1860,6 +1895,62 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // `#714`: a question owns the keyboard the way an approval does, and comes first because only
     // one of them can be up. The typed line takes every printable key — a label that begins with
     // `e` must be typeable — and escape leaves the line rather than the question.
+    // `#2407`: the masked secret prompt owns the keyboard first — the call is stopped on it, and
+    // the typed line is never echoed.
+    if app.overlay() == Overlay::Secret {
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                app.answer_secret(eclipse_core::question::SecretAnswer::Declined(
+                    "ctrl-c was pressed in the password prompt".to_string(),
+                ));
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.answer_secret(eclipse_core::question::SecretAnswer::Declined(
+                    "ctrl-d was pressed in the password prompt".to_string(),
+                ));
+                return Action::Quit;
+            }
+            KeyCode::Esc => {
+                app.answer_secret(eclipse_core::question::SecretAnswer::Declined(
+                    "escape was pressed in the password prompt".to_string(),
+                ));
+            }
+            KeyCode::Enter => {
+                let text = app
+                    .secret
+                    .as_ref()
+                    .map(|s| s.text.trim().to_string())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    app.answer_secret(eclipse_core::question::SecretAnswer::Declined(
+                        "nothing was typed in the password prompt".to_string(),
+                    ));
+                } else {
+                    app.answer_secret(eclipse_core::question::SecretAnswer::Answered(text));
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(s) = app.secret.as_mut() {
+                    s.text.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !ctrl
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                if let Some(s) = app.secret.as_mut() {
+                    s.text.push(c);
+                }
+            }
+            _ => {}
+        }
+        return Action::None;
+    }
+
     if app.overlay() == Overlay::Question {
         // `#1414`: the two control keys mean here what they mean everywhere else — refuse this and
         // stop the run, or leave. A question used to swallow both, so a person at a modal had to
@@ -3631,6 +3722,7 @@ mod tests {
     /// The overlay's name, exhaustively, for the same reason.
     fn overlay_name(overlay: Overlay) -> &'static str {
         match overlay {
+            Overlay::Secret => "secret",
             Overlay::Question => "question",
             Overlay::Approval => "approval",
             Overlay::NewSession => "new session",
@@ -3727,6 +3819,13 @@ mod tests {
     fn over(overlay: Overlay) -> App {
         let mut a = app();
         match overlay {
+            Overlay::Secret => {
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                a.secret = Some(app::SecretPrompt::new(
+                    eclipse_core::question::SecretAsked::new("sudo needs a password", "shell"),
+                    tx,
+                ));
+            }
             Overlay::Question => {
                 let (tx, _rx) = tokio::sync::oneshot::channel();
                 a.asking = Some(app::Asking::new(question(), tx));

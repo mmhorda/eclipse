@@ -232,6 +232,67 @@ impl Asked {
     }
 }
 
+/// A secret the shell needs from a person (`#2407`): a masked prompt, never a transcript entry.
+///
+/// Deliberately not a tool: the model never sees or writes it. The shell raises it when a command
+/// wants a password, the front asks the person with hidden input, and the answer goes straight to
+/// the child's stdin — never to the session store, the tool result or a log.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecretAsked {
+    /// One line naming what needs the secret.
+    pub prompt: String,
+    /// The tool that raised it (`shell`).
+    pub tool: String,
+}
+
+impl SecretAsked {
+    pub fn new(prompt: impl Into<String>, tool: impl Into<String>) -> Self {
+        SecretAsked {
+            prompt: prompt.into(),
+            tool: tool.into(),
+        }
+    }
+
+    /// The one-liner a front shows above its masked field.
+    pub fn summary(&self) -> String {
+        self.prompt.clone()
+    }
+}
+
+/// What a front answered to a secret prompt.
+///
+/// The value lives only in memory for as long as the call needs it: it is never serialised to a
+/// session, never put in a tool result, and the only thing that reads it is the child's stdin.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretAnswer {
+    /// The secret the person typed, non-empty and unmasked in memory only.
+    Answered(String),
+    /// Nobody answered, with the sentence the model may read (never the value).
+    Declined(String),
+    /// Nobody has answered yet: the loop stops instead of guessing.
+    Deferred,
+}
+
+impl SecretAnswer {
+    /// The value for the child's stdin, if there is one.
+    pub fn secret(&self) -> Option<&str> {
+        match self {
+            SecretAnswer::Answered(secret) if !secret.is_empty() => Some(secret),
+            _ => None,
+        }
+    }
+
+    /// The sentence a person or the model may see — never the secret itself.
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            SecretAnswer::Answered(_) => None,
+            SecretAnswer::Declined(reason) => Some(reason.clone()),
+            SecretAnswer::Deferred => Some("the secret prompt was not answered".to_string()),
+        }
+    }
+}
+
 /// What a front answered.
 ///
 /// Three, the approval gate's own vocabulary: [`Answered`](Self::Answered),

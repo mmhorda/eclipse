@@ -452,6 +452,68 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
     }
 }
 
+/// The facts a maintenance back line carries (`#2409`): version change, duration, turns affected,
+/// sessions intact, config shape, stale locks cleared and the gateway pid. Kept pure so the
+/// sentence is testable without a chat.
+pub fn back_line(
+    marker: &eclipse_core::maintenance::Marker,
+    version: &str,
+    now: u64,
+    sessions: usize,
+    swept: usize,
+) -> String {
+    let upgrade = marker.verb == "upgrade";
+    let took = now.saturating_sub(marker.at);
+    let total = if marker.started > 0 && marker.started <= now {
+        now.saturating_sub(marker.started)
+    } else {
+        took
+    };
+    let mut facts: Vec<String> = Vec::new();
+    let turn_word = if marker.turns == 1 { "turn" } else { "turns" };
+    if upgrade {
+        facts.push(format!("{} live {turn_word} finished first", marker.turns));
+    } else {
+        facts.push(format!("{} live {turn_word} dropped", marker.turns));
+    }
+    facts.push(format!(
+        "{sessions} session{} intact",
+        if sessions == 1 { "" } else { "s" }
+    ));
+    let shape =
+        if marker.from_shape != 0 && marker.to_shape != 0 && marker.from_shape != marker.to_shape {
+            format!(
+                "config {} \u{2192} {} (migrated)",
+                marker.from_shape, marker.to_shape
+            )
+        } else if marker.to_shape != 0 {
+            format!("config unchanged ({})", marker.to_shape)
+        } else {
+            format!(
+                "config unchanged ({})",
+                eclipse_core::config::CONFIG_VERSION
+            )
+        };
+    facts.push(shape);
+    facts.push(format!(
+        "{swept} stale lock{} cleared",
+        if swept == 1 { "" } else { "s" }
+    ));
+    facts.push(format!("gateway active (pid {})", std::process::id()));
+    let was = if !marker.from.is_empty() && marker.from != version {
+        format!(" (was {})", marker.from)
+    } else {
+        String::new()
+    };
+    let verb = if upgrade { "upgrade" } else { "restart" };
+    let header = if upgrade {
+        format!("\u{2705} Back on {version}{was} \u{2014} {verb} {total} s")
+    } else {
+        format!("\u{1f504} Restarted in {total} s")
+    };
+    format!("{header} \u{2014} {}", facts.join(", "))
+}
+
 /// The one line a restart or an upgrade owes the chat that asked (`#1612`, `#1613`).
 ///
 /// The binary wrote `<state>/maintenance.last` *before* it restarted the gateway; this function
@@ -462,7 +524,7 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
 ///
 /// A failure to send is a journal line, never a reason not to serve: the dashboard and the API are
 /// what this process is for.
-pub fn announce_maintenance(cfg: &Config, state_dir: &std::path::Path) {
+pub fn announce_maintenance(cfg: &Config, state_dir: &std::path::Path, sessions: usize) {
     use eclipse_core::maintenance;
     let version = env!("CARGO_PKG_VERSION");
     // Called unconditionally: the marker is cleared here even when there is nothing to say, so it
@@ -470,6 +532,7 @@ pub fn announce_maintenance(cfg: &Config, state_dir: &std::path::Path) {
     let Some(marker) = maintenance::take_marker(state_dir, version, maintenance::now()) else {
         return;
     };
+    let swept = maintenance::take_sweep(state_dir).unwrap_or(0);
     if marker.front != "telegram" {
         return;
     }
@@ -489,12 +552,7 @@ pub fn announce_maintenance(cfg: &Config, state_dir: &std::path::Path) {
         );
         return;
     };
-    let took = maintenance::now().saturating_sub(marker.at);
-    let verb = match marker.verb.as_str() {
-        "upgrade" => "upgraded",
-        _ => "restarted",
-    };
-    let text = format!("back on {version} — {verb} in {took} s");
+    let text = back_line(&marker, version, maintenance::now(), sessions, swept);
     tokio::spawn(async move {
         let client = reqwest::Client::new();
         if let Err(e) = send_message(
@@ -795,6 +853,48 @@ fn run_lane_thread(
                     None if carries_something => "(no text — the message is the attachment)",
                     None => continue,
                 };
+                // `#2407`: a pending secret prompt takes the next message in its chat as the
+                // answer — before the lead check (a reply need not repeat the bot name) and before
+                // any turn. The person's message is deleted too, so the secret does not linger in
+                // the chat.
+                let secret_bot = lane
+                    .bots
+                    .iter()
+                    .find(|bot| {
+                        pending_secrets()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&((*bot).clone(), message.chat.id))
+                    })
+                    .cloned();
+                if let Some(bot) = secret_bot {
+                    let key = (bot.clone(), message.chat.id);
+                    let waiter = pending_secrets()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(words.to_string());
+                    }
+                    let delete_client = client.clone();
+                    let delete_base = lane.api_base.clone();
+                    let delete_token = lane.token.clone();
+                    let delete_chat = message.chat.id;
+                    let delete_message_id = message.message_id;
+                    let delete_timeout = timings.send_timeout;
+                    main_handle.spawn(async move {
+                        let _ = delete_message(
+                            &delete_client,
+                            &delete_base,
+                            &delete_token,
+                            delete_chat,
+                            delete_message_id,
+                            delete_timeout,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
@@ -4156,6 +4256,7 @@ fn settled(
 /// replaces the process that would send it, so a queue inside this function is a queue that can
 /// lose its own answer. That is what `Pressed::after` exists for.
 async fn press_maintenance(
+    state: &Shared,
     bot: String,
     chat: i64,
     api_base: &str,
@@ -4190,6 +4291,10 @@ async fn press_maintenance(
     );
     let after_bot = bot.clone();
     let after_verb = verb;
+    // `#2409`: the version serving now and the live-turn count travel to the marker, so the back
+    // line can say what the restart replaced and what it dropped.
+    let turns = eclipse_core::session::held_locks(state.store.dir()).len();
+    let from = env!("CARGO_PKG_VERSION").to_string();
     let after: After = Box::new(move || {
         Box::pin(async move {
             let queued = tokio::task::spawn_blocking(move || {
@@ -4199,7 +4304,8 @@ async fn press_maintenance(
                 };
                 let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
                 let who =
-                    maintenance::Who::in_chat(Front::Telegram, after_bot.clone(), chat.to_string());
+                    maintenance::Who::in_chat(Front::Telegram, after_bot.clone(), chat.to_string())
+                        .facts(from, turns);
                 eclipse_core::maintenance::queue(&dir, &bin, after_verb, &who)
                     .map_err(|e| format!("{e}"))
             })
@@ -4268,6 +4374,7 @@ async fn press(
     // still has to be restartable — so it is answered before the agent is looked for.
     if let CardKind::Maintenance { ref verb } = card.kind {
         return press_maintenance(
+            &state,
             card.bot.clone(),
             chat,
             api_base,
@@ -6856,6 +6963,52 @@ async fn send_chat_action(lane: &Lane) -> Result<(), String> {
     }
 }
 
+/// `#2407`: a secret prompt waiting for a plain-text reply in one chat. The channel takes the next
+/// message from that chat as the answer, deletes both the reply and the prompt, and never files
+/// either as a turn or in the transcript.
+type PendingSecrets = std::sync::Mutex<
+    std::collections::HashMap<(String, i64), tokio::sync::oneshot::Sender<String>>,
+>;
+
+fn pending_secrets() -> &'static PendingSecrets {
+    static MAP: std::sync::OnceLock<PendingSecrets> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A secret prompt's prompt message, deleted when the wait ends however it ends.
+struct SecretPrompt {
+    key: (String, i64),
+    message_id: Option<i64>,
+    lane: Lane,
+}
+
+impl Drop for SecretPrompt {
+    fn drop(&mut self) {
+        pending_secrets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        let Some(message_id) = self.message_id else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let lane = self.lane.clone();
+        handle.spawn(async move {
+            let _ = delete_message(
+                &lane.client,
+                &lane.api_base,
+                &lane.token,
+                lane.chat_id,
+                message_id,
+                lane.timeout,
+            )
+            .await;
+        });
+    }
+}
+
 /// The two gates on a chat lane (`#1095`): a card with buttons, and a wait for the press.
 struct TelegramApprover {
     lane: Lane,
@@ -7038,6 +7191,69 @@ impl Approver for TelegramApprover {
                     .to_string(),
             ),
         }
+    }
+
+    /// `#2407`: post a prompt and take the chat's next message as the secret. Both the reply and
+    /// the prompt are deleted; neither reaches the transcript, the store or a tool result.
+    async fn ask_secret(
+        &self,
+        asked: &eclipse_core::question::SecretAsked,
+    ) -> eclipse_core::question::SecretAnswer {
+        use eclipse_core::question::SecretAnswer;
+        let text = format!(
+            "\u{1f512} {}\nReply to this message with the secret. It is used for this call only              and never saved; the message and this prompt are deleted after.",
+            asked.summary()
+        );
+        let sent = send_message(
+            &self.lane.client,
+            &self.lane.api_base,
+            &self.lane.token,
+            self.lane.chat_id,
+            Reply::answer(&text, None, self.lane.thread),
+            self.lane.timeout,
+        )
+        .await;
+        let Ok(message_id) = sent else {
+            return SecretAnswer::Declined(
+                "could not post the secret prompt in the chat".to_string(),
+            );
+        };
+        let key = (self.lane.bot.clone(), self.lane.chat_id);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending_secrets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), tx);
+        let mut prompt = SecretPrompt {
+            key,
+            message_id: Some(message_id),
+            lane: self.lane.clone(),
+        };
+        let outcome = match tokio::time::timeout(self.lane.gate, rx).await {
+            Ok(Ok(secret)) if !secret.trim().is_empty() => {
+                SecretAnswer::Answered(secret.trim().to_string())
+            }
+            Ok(Ok(_)) => SecretAnswer::Declined("the reply was empty".to_string()),
+            Ok(Err(_)) => SecretAnswer::Deferred,
+            Err(_) => SecretAnswer::Declined(format!(
+                "no secret arrived in the chat within {} s",
+                self.lane.gate.as_secs()
+            )),
+        };
+        // Take the prompt down whether it was answered, declined or timed out.
+        if let Some(id) = prompt.message_id.take() {
+            let _ = delete_message(
+                &self.lane.client,
+                &self.lane.api_base,
+                &self.lane.token,
+                self.lane.chat_id,
+                id,
+                self.lane.timeout,
+            )
+            .await;
+        }
+        drop(prompt);
+        outcome
     }
 }
 
@@ -14838,5 +15054,46 @@ allowed_chats = [42]
             panic!("a refusal, not a card");
         };
         assert!(said.contains("takes `check`"), "{said}");
+    }
+
+    /// `#2409`: the back line names what changed, who was affected and the gateway's state.
+    #[test]
+    fn a_maintenance_back_line_names_the_facts() {
+        let mut marker = eclipse_core::maintenance::Marker {
+            verb: "upgrade".into(),
+            version: "0.37.9".into(),
+            at: 1_000,
+            front: "telegram".into(),
+            ..Default::default()
+        };
+        marker.from = "0.37.8".into();
+        marker.turns = 2;
+        marker.started = 962;
+        marker.from_shape = 32;
+        marker.to_shape = 33;
+        let line = back_line(&marker, "0.37.9", 1_038, 104, 3);
+        assert!(line.contains("0.37.9"), "{line}");
+        assert!(line.contains("(was 0.37.8)"), "{line}");
+        assert!(line.contains("upgrade 76 s"), "{line}");
+        assert!(line.contains("2 live turns finished first"), "{line}");
+        assert!(line.contains("104 sessions intact"), "{line}");
+        assert!(line.contains("config 32 \u{2192} 33 (migrated)"), "{line}");
+        assert!(line.contains("3 stale locks cleared"), "{line}");
+        assert!(line.contains("gateway active (pid "), "{line}");
+
+        let restart = eclipse_core::maintenance::Marker {
+            verb: "restart".into(),
+            version: "0.37.9".into(),
+            at: 2_000,
+            front: "telegram".into(),
+            turns: 1,
+            ..Default::default()
+        };
+        let line = back_line(&restart, "0.37.9", 2_004, 1, 0);
+        assert!(line.contains("Restarted in 4 s"), "{line}");
+        assert!(line.contains("1 live turn dropped"), "{line}");
+        assert!(line.contains("1 session intact"), "{line}");
+        assert!(line.contains("0 stale locks cleared"), "{line}");
+        assert!(!line.contains("(was "), "{line}");
     }
 }

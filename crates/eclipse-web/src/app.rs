@@ -325,6 +325,35 @@ impl Questions {
     }
 }
 
+/// `#2407`: secrets waiting for a masked prompt's answer, by id. Memory only — never persisted,
+/// dropped with the run.
+struct WaitingSecret {
+    run: u64,
+    reply: oneshot::Sender<eclipse_core::question::SecretAnswer>,
+}
+
+#[derive(Default)]
+struct Secrets {
+    pending: Mutex<HashMap<String, WaitingSecret>>,
+}
+
+impl Secrets {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, WaitingSecret>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliver an answer. `false` if the id is unknown, already answered or expired.
+    fn resolve(&self, id: &str, answer: eclipse_core::question::SecretAnswer) -> bool {
+        match self.lock().remove(id) {
+            Some(p) => {
+                let _ = p.reply.send(answer);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Drops every approval still pending for a run, and the run's cancel handle, when the
 /// run's task ends.
 struct RunScope {
@@ -488,6 +517,7 @@ impl Drop for RunScope {
         // A question whose run has ended is not answerable: its card goes, and nobody is told
         // anything — the run is over, which the page has already drawn.
         self.state.questions.lock().retain(|_, q| q.run != self.run);
+        self.state.secrets.lock().retain(|_, s| s.run != self.run);
         self.state
             .cancels
             .lock()
@@ -698,6 +728,54 @@ impl Approver for WebApprover {
         self.state.questions.lock().remove(&id);
         let _ = self.events.send(Out::QuestionResolved { id });
         outcome.unwrap_or(Answer::Deferred)
+    }
+
+    /// `#2407`: a masked password prompt. The value is held only in memory between the browser's
+    /// POST and the waiting tool call, is never echoed into the transcript or the store, and a
+    /// card nobody answers within the fuse is a decline, the same as a question's.
+    async fn ask_secret(
+        &self,
+        asked: &eclipse_core::question::SecretAsked,
+    ) -> eclipse_core::question::SecretAnswer {
+        use eclipse_core::question::SecretAnswer;
+        let Ok(id) = eclipse_core::token::random_hex(16) else {
+            return SecretAnswer::Deferred;
+        };
+        let (reply, answer) = oneshot::channel();
+        self.state.secrets.lock().insert(
+            id.clone(),
+            WaitingSecret {
+                run: self.run,
+                reply,
+            },
+        );
+        let request = Out::SecretRequest {
+            id: id.clone(),
+            prompt: asked.summary(),
+            timeout_secs: self
+                .state
+                .approval_timeout()
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let timeout = self.state.approval_timeout();
+        let outcome = if self.events.send(request).is_err() {
+            Some(SecretAnswer::Deferred)
+        } else {
+            tokio::select! {
+                r = answer => Some(r.unwrap_or(SecretAnswer::Deferred)),
+                _ = bounded(timeout) => Some(SecretAnswer::Declined(match timeout {
+                    Some(limit) if limit.as_secs() > 0 => {
+                        format!("no password within {}s", limit.as_secs())
+                    }
+                    _ => "no password before the deadline".to_string(),
+                })),
+                _ = self.events.closed() => Some(SecretAnswer::Deferred),
+            }
+        };
+        self.state.secrets.lock().remove(&id);
+        let _ = self.events.send(Out::SecretResolved { id });
+        outcome.unwrap_or(SecretAnswer::Deferred)
     }
 }
 
@@ -915,6 +993,8 @@ pub struct AppState {
     approvals: Approvals,
     /// `#714`: the questions a run is stopped on.
     questions: Questions,
+    /// `#2407`: the masked secret prompts a run is stopped on.
+    secrets: Secrets,
     /// `#1612`, `#1613`: the confirm cards `/restart` and `/upgrade` draw, by token. Same
     /// bookkeeping as [`Questions`] — one entry per card, spent by the press and by nothing else —
     /// and a map of its own because the value is a verb, not a bool or a label.
@@ -1035,6 +1115,7 @@ impl AppState {
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
             questions: Questions::default(),
+            secrets: Secrets::default(),
             maintenance: Mutex::default(),
             cancels: Mutex::default(),
             hubs: Mutex::default(),
@@ -1429,6 +1510,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // consent — the line that was typed minted it and could not spend it.
         .route("/api/maintenance/:token", post(decide_maintenance))
         .route("/api/questions/:id", post(answer_question))
+        .route("/api/secrets/:id", post(answer_secret))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
         // `#1633`: take one queued message back. A separate route rather than a word on the one
@@ -8123,6 +8205,16 @@ enum Out {
     QuestionResolved {
         id: String,
     },
+    /// `#2407`: a masked prompt for a secret a command needs.
+    SecretRequest {
+        id: String,
+        prompt: String,
+        timeout_secs: u64,
+    },
+    /// The secret card is gone: answered, declined, lapsed, or the run ended.
+    SecretResolved {
+        id: String,
+    },
     /// The run stopped because it was cancelled (the browser's Stop button, or the
     /// connection closing).
     Cancelled,
@@ -8396,6 +8488,57 @@ async fn answer_question(
     }
 }
 
+/// What `POST /api/secrets/<id>` carries (`#2407`): the typed secret or a decline. The secret is
+/// never logged, never echoed, and goes straight to the waiting tool call's channel.
+#[derive(Debug, serde::Deserialize)]
+struct SecretBack {
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    decline: Option<String>,
+}
+
+/// `POST /api/secrets/<id>` — the masked card's answer (`#2407`).
+async fn answer_secret(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<SecretBack>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid secret prompt id").into_response();
+    }
+    let answer = match (body.secret, body.decline) {
+        (Some(_), Some(_)) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "send a secret or decline it, not both",
+            )
+            .into_response()
+        }
+        (Some(secret), None) if secret.is_empty() => {
+            return error(StatusCode::BAD_REQUEST, "the secret is empty").into_response()
+        }
+        (Some(secret), None) => eclipse_core::question::SecretAnswer::Answered(secret),
+        (None, Some(reason)) => eclipse_core::question::SecretAnswer::Declined(reason),
+        (None, None) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "the post carries neither a secret nor a decline",
+            )
+            .into_response()
+        }
+    };
+    if st.secrets.resolve(&id, answer) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        error(
+            StatusCode::NOT_FOUND,
+            "no such pending secret prompt (already answered or expired)",
+        )
+        .into_response()
+    }
+}
+
 fn sse(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
@@ -8482,7 +8625,9 @@ async fn decide_maintenance(
         .into_response();
     };
     let bin = maintenance::binary(&eclipse_core::config::process_env);
-    let who = maintenance::Who::new(eclipse_core::commands::Front::Web);
+    let turns = eclipse_core::session::held_locks(st.store.dir()).len();
+    let who = maintenance::Who::new(eclipse_core::commands::Front::Web)
+        .facts(env!("CARGO_PKG_VERSION"), turns);
     let queued = blocking(move || maintenance::queue(&state, &bin, verb, &who)).await;
     let text = match queued {
         Some(Ok(unit)) => format!(
@@ -9144,6 +9289,15 @@ impl RenderCtx {
                 }),
             ),
             Out::QuestionResolved { id } => Frame::new("question_resolved", json!({ "id": id })),
+            Out::SecretRequest {
+                id,
+                prompt,
+                timeout_secs,
+            } => Frame::new(
+                "secret_request",
+                json!({"id": id, "prompt": prompt, "timeout_secs": timeout_secs}),
+            ),
+            Out::SecretResolved { id } => Frame::new("secret_resolved", json!({ "id": id })),
             Out::Cancelled => Frame::new("cancelled", json!({})),
             Out::Failed(message) => Frame::new("error", json!({"message": message})),
             Out::Done => Frame::new("done", json!({})),
@@ -17958,7 +18112,10 @@ mod tests {
             Out::ApprovalResolved { .. } => {
                 panic!("the approval resolved before it was sent")
             }
-            Out::QuestionRequest { .. } | Out::QuestionResolved { .. } => {
+            Out::QuestionRequest { .. }
+            | Out::QuestionResolved { .. }
+            | Out::SecretRequest { .. }
+            | Out::SecretResolved { .. } => {
                 panic!("an approval test saw a question")
             }
         };

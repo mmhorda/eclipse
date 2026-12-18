@@ -174,7 +174,15 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     // pollers and schedules only to exit on `cannot bind`.
     let listener = bind_listener(addr).await?;
 
-    let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let sessions_dir = cfg.sessions_dir(&process_env)?;
+    let store = SessionStore::new(sessions_dir.clone());
+    // `#2408`: clear lock files whose holder died, once at startup — a restart or an upgrade
+    // leaves the previous process's in-flight locks behind, and the count is reported back
+    // (`#2409`) to the chat that asked for the maintenance.
+    let swept = eclipse_core::session::sweep_stale_locks(&sessions_dir);
+    if let Ok(state) = cfg.state_dir(&process_env) {
+        eclipse_core::maintenance::record_sweep(&state, swept, eclipse_core::maintenance::now());
+    }
     let mut model_name = cfg.provider.model.clone();
     // One long-lived process serves every run, so the hooks' report is said once, not once per
     // run: the same sentence for each prompt would teach whoever reads stderr to skip it.

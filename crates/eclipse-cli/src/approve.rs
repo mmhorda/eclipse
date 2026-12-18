@@ -166,6 +166,108 @@ impl Approver for TtyApprover {
                 )
             })
     }
+
+    /// `#2407`: a masked line on the terminal. Raw mode hides what is typed; no terminal (a pipe,
+    /// a script) or a terminal that will not go raw is a decline, never a hang.
+    async fn ask_secret(
+        &self,
+        asked: &eclipse_core::question::SecretAsked,
+    ) -> eclipse_core::question::SecretAnswer {
+        let style = self.style;
+        let asked = asked.clone();
+        tokio::task::spawn_blocking(move || secret_line(&style, &asked))
+            .await
+            .unwrap_or_else(|_| {
+                eclipse_core::question::SecretAnswer::Declined(
+                    "the password prompt could not be read in this run".to_string(),
+                )
+            })
+    }
+}
+
+/// `#2407`: read one secret line with the echo off — dots for each character, nothing kept.
+fn secret_line(
+    style: &Style,
+    asked: &eclipse_core::question::SecretAsked,
+) -> eclipse_core::question::SecretAnswer {
+    use eclipse_core::question::SecretAnswer;
+    use ratatui::crossterm::{
+        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !interactive {
+        return SecretAnswer::Declined(
+            "no terminal to ask for a password on — run the command yourself".to_string(),
+        );
+    }
+    if terminal::enable_raw_mode().is_err() {
+        return SecretAnswer::Declined(
+            "this terminal cannot hide a password — run the command yourself".to_string(),
+        );
+    }
+    let _restore = Restore;
+    let mut err = std::io::stderr();
+    let _ = write!(
+        err,
+        "{} {} {}: ",
+        style.yellow("?"),
+        ui::sanitize(&asked.summary(), false),
+        style.dim("(hidden, enter to send, esc to cancel)")
+    );
+    let _ = err.flush();
+    let mut text = String::new();
+    loop {
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter => {
+                    let _ = writeln!(err);
+                    let _ = err.flush();
+                    if text.trim().is_empty() {
+                        return SecretAnswer::Declined(
+                            "nothing was typed at the password prompt".to_string(),
+                        );
+                    }
+                    return SecretAnswer::Answered(text.trim().to_string());
+                }
+                KeyCode::Esc => {
+                    let _ = writeln!(err);
+                    return SecretAnswer::Declined(
+                        "escape was pressed at the password prompt".to_string(),
+                    );
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let _ = writeln!(err);
+                    return SecretAnswer::Declined(
+                        "ctrl-c was pressed at the password prompt".to_string(),
+                    );
+                }
+                KeyCode::Backspace => {
+                    if text.pop().is_some() {
+                        let _ = write!(err, "\u{8} \u{8}");
+                        let _ = err.flush();
+                    }
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    text.push(c);
+                    let _ = write!(err, "\u{2022}");
+                    let _ = err.flush();
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(_) => {
+                return SecretAnswer::Declined(
+                    "the terminal stopped answering the password prompt".to_string(),
+                )
+            }
+        }
+    }
 }
 
 /// `#714`: the question, as the REPL's numbered prompt.

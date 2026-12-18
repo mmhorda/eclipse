@@ -249,13 +249,41 @@ pub fn restart(style: &Style) -> Result<()> {
     // `systemctl restart` on a stopped unit starts it. That is not what "restart" means when
     // someone stopped the gateway on purpose, so the verb says which of the two it did.
     let was_active = is_active();
+    // `#2408`: clear stale locks before the restart — the old unit is going away and whatever it
+    // leaves behind is a leftover this restart owns.
+    let cfg = eclipse_core::config::Config::load(None).ok();
+    let (sessions_dir, sessions, shape) = match &cfg {
+        Some(cfg) => match cfg.sessions_dir(&eclipse_core::config::process_env) {
+            Ok(dir) => {
+                let count = eclipse_core::session::SessionStore::new(dir.clone())
+                    .list()
+                    .map(|rows| rows.len())
+                    .unwrap_or(0);
+                (Some(dir), count, eclipse_core::config::CONFIG_VERSION)
+            }
+            Err(_) => (None, 0, eclipse_core::config::CONFIG_VERSION),
+        },
+        None => (None, 0, eclipse_core::config::CONFIG_VERSION),
+    };
+    let turns = sessions_dir
+        .as_deref()
+        .map(|d| eclipse_core::session::held_locks(d).len())
+        .unwrap_or(0);
     // `#1613`: a `/restart` asked from a chat gets one line back when the gateway is up, and this
     // is where it is left — before the restart, because the process that comes up reads it on its
     // way in. A person typing this by hand leaves no verb in the environment and gets nothing.
-    let _ = eclipse_core::maintenance::note_before_restart(
+    let facts = eclipse_core::maintenance::Facts {
+        from: env!("CARGO_PKG_VERSION").to_string(),
+        from_shape: shape,
+        to_shape: shape,
+        turns,
+        started: eclipse_core::maintenance::now(),
+    };
+    let _ = eclipse_core::maintenance::note_before_restart_with(
         &eclipse_core::config::process_env,
         env!("CARGO_PKG_VERSION"),
         eclipse_core::maintenance::now(),
+        &facts,
     );
     let took_it = std::process::Command::new("systemctl")
         .args(["--user", "restart", SERVICE_NAME])
@@ -276,6 +304,14 @@ pub fn restart(style: &Style) -> Result<()> {
                 style.green(verb),
                 SERVICE_NAME
             );
+            // `#2409`: the same facts the chat's back line carries, in one line on stdout.
+            let turn_word = if turns == 1 { "turn" } else { "turns" };
+            let session_word = if sessions == 1 { "" } else { "s" };
+            println!(
+                "  {turns} live {turn_word} dropped, {sessions} session{session_word} intact, \
+                 config unchanged ({shape}), gateway active (pid {})",
+                gateway_pid().unwrap_or(0)
+            );
             Ok(())
         }
         None => bail!(
@@ -283,6 +319,19 @@ pub fn restart(style: &Style) -> Result<()> {
              `journalctl --user -u {SERVICE_NAME} --no-pager -n 30` says why"
         ),
     }
+}
+
+/// The gateway unit's main pid, read from systemd (`#2409`).
+fn gateway_pid() -> Option<u32> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "MainPID", "--value", SERVICE_NAME])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid > 0).then_some(pid)
 }
 
 /// `systemctl --user is-active` answering `active`, for callers that already have a [`Runner`].
