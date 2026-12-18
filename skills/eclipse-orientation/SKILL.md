@@ -57,7 +57,10 @@ reached with `shell` + `curl`, or with a `script` in `scripts/`.
   are readable and writable from `shell`, because `process` scopes only the process tree. The hide
   list (`[tools] shell_isolate_hide`) is applied by `shell_isolate = "fs"` alone — and `fs` also
   makes the machine read-only, with only `workspace_root` and the scripts directory writable.
-- Background work dies with the command's process group.
+- Background work started inside a foreground call (`cmd &`) dies with the call's process group.
+  `shell` with `background: true` is the other case: it starts a managed job that the `process`
+  tool lists, waits on and kills, and that lives as long as the Eclipse process — a gateway
+  restart loses it.
 
 `write_file` and `patch` are confined to `[tools] workspace_root` — default: the directory `eclipse`
 was started in — **and** to the scripts directory, which needs an absolute path. A path outside both

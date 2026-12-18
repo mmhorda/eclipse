@@ -1037,6 +1037,11 @@ fn serve(
         }
         // A server that died has nothing left to poll. Its output is the whole diagnosis.
         if let Ok(Some(status)) = child.try_wait() {
+            // `#2399`: a shell that exits — cleanly or not — is not a server that exits. A `start`
+            // that backgrounds the server and then fails is exactly the shape this arm sees, and
+            // the server it left is still listening on `port`; `try_wait` reaped the shell, so the
+            // group is asked by pid.
+            end_group_after_exit(child.id() as i32);
             let tail = tail_and_remove(&log);
             return (
                 outcome(
@@ -1183,11 +1188,12 @@ fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
             // `#2357`: the shell exiting is not the server exiting. A `start` that launches it in the
             // background and returns leaves the server in the shell's process group — and answering
             // on the port is what made this a `serve` recipe — so a clean exit still tears down
-            // whatever the group is holding. `end_group` cannot be asked: it watches the shell, which
-            // `try_wait` has just reaped, so the group has to be asked by pid.
-            if status.success() {
-                end_group_after_exit(child.id() as i32);
-            }
+            // whatever the group is holding. `#2399`: and so does a *failing* exit, which is what a
+            // shell that backgrounds a server and then gives up does; gating the kill on
+            // `status.success()` left that server listening after the run failed. `end_group` cannot
+            // be asked: it watches the shell, which `try_wait` has just reaped, so the group has to
+            // be asked by pid — either way the shell went.
+            end_group_after_exit(child.id() as i32);
             let tail = tail_of(&log);
             let last = tail.lines().rev().find(|line| !line.trim().is_empty());
             format!(
@@ -1784,6 +1790,164 @@ mod tests {
                 .contains("already exited (code 0)"),
             "the note says what was observed: {:?}",
             phases[0].note
+        );
+    }
+
+    /// The server pid a start shell wrote, once it is there.
+    #[cfg(unix)]
+    fn server_pid(path: &Path) -> String {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let pid = text.trim().to_string();
+                if !pid.is_empty() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "the start shell never wrote its server's pid to {}",
+            path.display()
+        );
+    }
+
+    /// `#2399`: the background server must not outlive a shell that exited *non-zero*. The group
+    /// kill sat behind `status.success()`, so the failing arm — a start script that daemonises its
+    /// server and then gives up — left the server listening on the port after the run failed.
+    #[cfg(unix)]
+    #[test]
+    fn teardown_kills_the_group_when_the_start_shell_exits_non_zero() {
+        use std::os::unix::process::CommandExt;
+
+        let (log, _held) = fresh_temp_file("eclipse-verify-start-", ".log").unwrap();
+        let root = scratch("teardown-failed-shell");
+        let pidfile = root.join("server.pid");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 30 & echo $! > {}; exit 1",
+                pidfile.display()
+            ))
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = server_pid(&pidfile);
+        for _ in 0..100 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            matches!(child.try_wait(), Ok(Some(status)) if !status.success()),
+            "the start shell did not exit non-zero before teardown"
+        );
+        let alive = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+        assert!(
+            alive(),
+            "the server died with the shell, so there is nothing left to prove"
+        );
+        let mut phases = vec![PhaseOutcome {
+            phase: Phase::Start,
+            command: Some("serve".into()),
+            verdict: Verdict::Pass,
+            exit_code: None,
+            duration_ms: 1,
+            output_tail: String::new(),
+            note: Some("answered on 127.0.0.1:9".into()),
+        }];
+        teardown(
+            Server {
+                child,
+                log: log.clone(),
+                port: 9,
+                ready_ms: 1,
+            },
+            &mut phases,
+        );
+        for _ in 0..30 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !alive(),
+            "the failed start's server outlived the run that started it (pid {pid})"
+        );
+        assert_eq!(
+            phases[0].verdict,
+            Verdict::Fail,
+            "a shell that exited non-zero did not keep the phase's promise: {:?}",
+            phases[0]
+        );
+        assert_eq!(phases[0].exit_code, Some(1));
+        assert!(
+            phases[0]
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already exited (code 1)"),
+            "{:?}",
+            phases[0].note
+        );
+    }
+
+    /// `#2399`: the same orphan seen from `serve`. A `start` that backgrounds a server and then
+    /// exits non-zero before the port answers returned without a group kill, so `serve` reported
+    /// the failure while the server it left was still listening.
+    #[cfg(unix)]
+    #[test]
+    fn serve_kills_the_group_when_the_start_shell_fails_before_it_answers() {
+        let root = scratch("serve-failed-shell");
+        let pidfile = root.join("server.pid");
+        let port = free_port();
+        let recipe = Recipe {
+            name: "failing-serve".into(),
+            start: Some(format!(
+                "sleep 30 & echo $! > {}; exit 2",
+                pidfile.display()
+            )),
+            port: Some(port),
+            ..Recipe::default()
+        };
+        let opts = Options {
+            ready_timeout: Duration::from_secs(20),
+            ..Options::default()
+        };
+        let report = run(&root, &recipe, &opts);
+        let pid = server_pid(&pidfile);
+        let alive = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert_eq!(
+            start.verdict,
+            Verdict::Fail,
+            "a start that exited 2 before answering is a failure: {:?}",
+            start
+        );
+        assert_eq!(start.exit_code, Some(2));
+        for _ in 0..30 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !alive(),
+            "the server the failed start left is still running (pid {pid})"
+        );
+        assert!(
+            !listening(port),
+            "nothing should be listening on {port} after the run"
         );
     }
 

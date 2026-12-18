@@ -9,14 +9,24 @@
 //! The table lives for the life of the process, not the turn: a background job outlives the tool
 //! call that started it, which is the point. A gateway restart drops the table and the jobs with
 //! it, and the `shell` description says so rather than promising persistence across a restart.
+//! What it does not do is grow without bound: finished jobs are evicted oldest-first past
+//! [`MAX_JOBS`], and a table of live jobs refuses a new one (`#2385`).
 
-use crate::tools::{call_timeout, str_arg, Drain, Tool, ToolError};
+use crate::tools::{call_timeout, cap_lines, str_arg, Drain, Tool, ToolError, DRAIN_GRACE};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How many jobs the table tracks at once.
+///
+/// A finished job's buffers are the only copy of what it printed, so eviction is oldest-first and
+/// only ever of jobs that have already reported an exit. Past this many *running* jobs a new
+/// `shell` call is refused with a sentence saying so, rather than forking a child whose output
+/// nothing would keep (`#2385`).
+const MAX_JOBS: usize = 32;
 
 /// A table of background processes started by `shell`.
 pub struct ProcessTable {
@@ -33,8 +43,16 @@ struct Job {
     command: String,
     started: Instant,
     pgid: u32,
-    /// `Some("exit code: N")` once the child has been reaped; `None` while it runs.
+    /// `Some("exit code: N")` once the child has been reaped *and* its readers have settled;
+    /// `None` while it runs.
     exit: Option<String>,
+    /// Set the moment the child is reaped, before its readers get `DRAIN_GRACE` to reach the end
+    /// of the pipe. `kill` must not signal a process group the kernel has taken back (`#2383`).
+    reaped: bool,
+    /// The per-call cgroup this job was started in, when isolation was active. Torn down when
+    /// the job is killed or exits, so `memory.max`, `pids.max` and `cgroup.kill` hold for a
+    /// background job exactly as they do for a foreground call (`#2384`).
+    cgroup: Option<crate::cgroup::CallCgroup>,
     out: Drain,
     err: Drain,
 }
@@ -45,6 +63,29 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 impl Default for ProcessTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Table {
+    /// Drop the oldest finished jobs until at most `keep` remain, returning how many went. A job
+    /// that is still running is never evicted: its id is a promise to whoever started it, and its
+    /// buffers are the only copy of what it has printed (`#2385`).
+    fn evict_finished(&mut self, keep: usize) -> usize {
+        let mut dropped = 0;
+        while self.jobs.len() > keep {
+            let Some(id) = self
+                .order
+                .iter()
+                .find(|id| self.jobs.get(*id).is_some_and(|job| job.exit.is_some()))
+                .cloned()
+            else {
+                break;
+            };
+            self.order.retain(|other| other != &id);
+            self.jobs.remove(&id);
+            dropped += 1;
+        }
+        dropped
     }
 }
 
@@ -63,15 +104,38 @@ impl ProcessTable {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Make room for one more job, or say why there is none.
+    ///
+    /// Checked before the child is forked: a table that is full of live jobs has nothing to evict
+    /// and no business starting a process it could not follow.
+    fn make_room(&self) -> Result<(), ToolError> {
+        let mut table = self.lock();
+        if table.jobs.len() < MAX_JOBS {
+            return Ok(());
+        }
+        // One place has to be free for the job about to be inserted.
+        table.evict_finished(MAX_JOBS - 1);
+        if table.jobs.len() < MAX_JOBS {
+            return Ok(());
+        }
+        Err(ToolError::Failed(format!(
+            "{MAX_JOBS} background processes are already tracked and none has exited; \
+             `{{\"action\": \"kill\"}}` or `\"wait\"` on one of them before starting another"
+        )))
+    }
+
     /// Start `cmd` in its own process group and return the job id.
     ///
     /// Output is drained through [`Drain`], which bounds each stream at `max_bytes` and keeps the
     /// child from blocking on a full pipe. The child is not killed when the tool call returns.
+    /// `cgroup` is the per-call cgroup the child is forked into, when isolation gave us one
+    /// (`#2384`).
     pub fn spawn(
         self: &Arc<Self>,
         mut cmd: tokio::process::Command,
         command: String,
         max_bytes: usize,
+        mut cgroup: Option<crate::cgroup::CallCgroup>,
     ) -> Result<String, ToolError> {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -79,15 +143,27 @@ impl ProcessTable {
             .kill_on_drop(false);
         #[cfg(unix)]
         cmd.process_group(0);
+        if let Some(cg) = &cgroup {
+            cg.attach(&mut cmd);
+        }
+        self.make_room()?;
         let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))?;
+        if let Some(cg) = &mut cgroup {
+            cg.after_spawn();
+        }
         let pgid = child.id().unwrap_or(0);
         let out = Drain::start(child.stdout.take(), max_bytes);
         let err = Drain::start(child.stderr.take(), max_bytes);
+        // Taken now, while the readers are still here: the table never lends its `Drain` out
+        // across an `.await` (`#2382`).
+        let mut out_eof = out.eof();
+        let mut err_eof = err.eof();
         let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         {
             let mut table = self.lock();
+            table.evict_finished(MAX_JOBS - 1);
             table.jobs.insert(
                 id.clone(),
                 Job {
@@ -95,6 +171,8 @@ impl ProcessTable {
                     started: Instant::now(),
                     pgid,
                     exit: None,
+                    reaped: false,
+                    cgroup,
                     out,
                     err,
                 },
@@ -104,25 +182,56 @@ impl ProcessTable {
         let table = Arc::clone(self);
         let watched = id.clone();
         tokio::spawn(async move {
-            let status = child.wait().await;
-            let exit = match status {
-                Ok(status) => format!(
-                    "exit code: {}",
-                    status
-                        .code()
-                        .map_or_else(|| "signal".to_string(), |c| c.to_string())
-                ),
-                Err(e) => format!("wait failed: {e}"),
+            // `try_wait` *under the table lock*, not `child.wait()` beside it: `kill` takes the
+            // same lock, so the reap and the signal can never interleave and no SIGKILL is ever
+            // sent to a group id the kernel has already handed out again (`#2383`).
+            let exit = loop {
+                tokio::time::sleep(WAIT_POLL).await;
+                let mut guard = table.lock();
+                match child.try_wait() {
+                    Ok(None) => {}
+                    Ok(Some(status)) => {
+                        if let Some(job) = guard.jobs.get_mut(&watched) {
+                            job.reaped = true;
+                        }
+                        break exit_text(status.code());
+                    }
+                    Err(e) => {
+                        if let Some(job) = guard.jobs.get_mut(&watched) {
+                            job.reaped = true;
+                        }
+                        break format!("wait failed: {e}");
+                    }
+                }
             };
+            // The child is reaped; its readers may not be. A cgroup goes first: `cgroup.kill`
+            // stops anything it left behind and closes the write end a double-forked descendant
+            // inherited. Without one, the readers get the same `DRAIN_GRACE` a foreground call
+            // gives them (`#2382`) — a real drain has nothing left to read once the child is
+            // gone, and only an inherited write end keeps it open.
+            let cgroup = table
+                .lock()
+                .jobs
+                .get_mut(&watched)
+                .and_then(|job| job.cgroup.take());
+            if let Some(mut cg) = cgroup {
+                cg.kill_and_remove_async().await;
+            }
+            let _ = tokio::time::timeout(DRAIN_GRACE, async {
+                out_eof.eof().await;
+                err_eof.eof().await;
+            })
+            .await;
             let mut guard = table.lock();
             if let Some(job) = guard.jobs.get_mut(&watched) {
                 job.exit = Some(exit);
             }
+            guard.evict_finished(MAX_JOBS);
         });
         Ok(id)
     }
 
-    fn list(&self) -> String {
+    fn list(&self, max: usize) -> String {
         let table = self.lock();
         if table.order.is_empty() {
             return "no background processes".to_string();
@@ -139,15 +248,29 @@ impl ProcessTable {
                 first_line(&job.command)
             ));
         }
-        text.trim_end().to_string()
+        // `#2385`: the listing is this tool's own answer, so it is bounded here instead of being
+        // allocated in full and cut by the caller wherever `tools.max_output_bytes` falls.
+        let mut text = text.trim_end().to_string();
+        cap_lines(&mut text, max);
+        text
+    }
+
+    /// Exit state and elapsed time, without touching the buffers.
+    ///
+    /// What a `wait` polls: re-copying up to `2 * max_bytes` twenty times a second made a slow
+    /// job's wait cost more than the job (`#2385`).
+    fn state(&self, id: &str) -> Result<(Option<String>, Duration), ToolError> {
+        let table = self.lock();
+        let Some(job) = table.jobs.get(id) else {
+            return Err(no_such_job(id));
+        };
+        Ok((job.exit.clone(), job.started.elapsed()))
     }
 
     fn find(&self, id: &str) -> Result<JobSnapshot, ToolError> {
         let table = self.lock();
         let Some(job) = table.jobs.get(id) else {
-            return Err(ToolError::Failed(format!(
-                "no background process `{id}`; `{{\"action\": \"list\"}}` names the ones running"
-            )));
+            return Err(no_such_job(id));
         };
         let (out, out_cut) = job.out.take();
         let (err, err_cut) = job.err.take();
@@ -155,7 +278,6 @@ impl ProcessTable {
             id: id.to_string(),
             command: job.command.clone(),
             elapsed: job.started.elapsed(),
-            pgid: job.pgid,
             exit: job.exit.clone(),
             out,
             out_cut,
@@ -163,13 +285,62 @@ impl ProcessTable {
             err_cut,
         })
     }
+
+    /// Stop `id` and everything it started, or say it has already gone.
+    ///
+    /// The state check and the signal happen under one lock, and the child is only ever reaped
+    /// under that same lock, so a group id the kernel has taken back is never signalled (`#2383`).
+    fn stop(&self, id: &str) -> Result<String, ToolError> {
+        let cgroup;
+        let message = {
+            let mut table = self.lock();
+            let Some(job) = table.jobs.get_mut(id) else {
+                return Err(no_such_job(id));
+            };
+            if let Some(exit) = &job.exit {
+                return Ok(format!("process {id} has already exited ({exit})"));
+            }
+            if job.reaped {
+                return Ok(format!(
+                    "process {id} has exited; its output is still being collected — \
+                     `{{\"action\": \"wait\", \"id\": \"{id}\"}}` returns it"
+                ));
+            }
+            // `pgid == 0` means the child never got an id; nothing to signal then.
+            if job.pgid != 0 {
+                crate::tools::kill_process_group(job.pgid);
+            }
+            // The group signal cannot see a `setsid` descendant; `cgroup.kill` can (`#2384`).
+            cgroup = job.cgroup.take();
+            format!(
+                "sent SIGKILL to process {id} and its children ({}s elapsed)",
+                job.started.elapsed().as_secs()
+            )
+        };
+        // `CallCgroup::drop` writes `cgroup.kill` and removes the leaf directory.
+        drop(cgroup);
+        Ok(message)
+    }
+}
+
+fn no_such_job(id: &str) -> ToolError {
+    ToolError::Failed(format!(
+        "no background process `{id}`; `{{\"action\": \"list\"}}` names the ones running"
+    ))
+}
+
+/// The state line a finished job renders: the same wording `Running::finish` uses.
+fn exit_text(code: Option<i32>) -> String {
+    format!(
+        "exit code: {}",
+        code.map_or_else(|| "signal".to_string(), |c| c.to_string())
+    )
 }
 
 struct JobSnapshot {
     id: String,
     command: String,
     elapsed: Duration,
-    pgid: u32,
     exit: Option<String>,
     out: String,
     out_cut: bool,
@@ -178,10 +349,15 @@ struct JobSnapshot {
 }
 
 impl JobSnapshot {
-    fn render(&self) -> String {
+    /// The job's whole result, bounded at `max` bytes.
+    ///
+    /// `command` plus two drained streams could be `1 + 2 * max_bytes` long, and the caller's cut
+    /// would land wherever it fell (`#2385`). This is the tool's own ceiling, on a line boundary,
+    /// with the notice every truncated answer ends with.
+    fn render(&self, max: usize) -> String {
         let state = self.exit.as_deref().unwrap_or("running");
         let note = |cut: bool| if cut { "\n[truncated]" } else { "" };
-        format!(
+        let mut text = format!(
             "process {} ({state}, {}s)\ncommand: {}\nstdout:\n{}{}\nstderr:\n{}{}",
             self.id,
             self.elapsed.as_secs(),
@@ -190,7 +366,9 @@ impl JobSnapshot {
             note(self.out_cut),
             self.err,
             note(self.err_cut)
-        )
+        );
+        cap_lines(&mut text, max);
+        text
     }
 }
 
@@ -209,11 +387,18 @@ fn first_line(command: &str) -> String {
 pub struct ProcessTool {
     table: Arc<ProcessTable>,
     timeout: Duration,
+    /// The same per-tool ceiling `shell` uses. `list` and a job's rendered output are this tool's
+    /// own answers, so they are bounded here rather than left to the caller's cut (`#2385`).
+    max_bytes: usize,
 }
 
 impl ProcessTool {
-    pub fn new(table: Arc<ProcessTable>, timeout: Duration) -> Self {
-        Self { table, timeout }
+    pub fn new(table: Arc<ProcessTable>, timeout: Duration, max_bytes: usize) -> Self {
+        Self {
+            table,
+            timeout,
+            max_bytes,
+        }
     }
 }
 
@@ -227,7 +412,8 @@ impl Tool for ProcessTool {
         "Inspect, wait on or stop a background process started by `shell` with `background: true`. \
          `action` is `list` (all jobs), `status` (one job's state and output), `wait` (block until \
          it exits or `timeout` seconds pass) or `kill` (stop it and its children). Jobs live for \
-         as long as this Eclipse process does: a gateway restart loses them."
+         as long as this Eclipse process does: a gateway restart loses them, and the oldest \
+         finished jobs are dropped once more than 32 are tracked."
     }
 
     fn parameters(&self) -> Value {
@@ -267,40 +453,23 @@ impl Tool for ProcessTool {
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let action = str_arg(&args, "action")?;
         if action == "list" {
-            return Ok(self.table.list());
+            return Ok(self.table.list(self.max_bytes));
         }
         let id = str_arg(&args, "id")?;
         match action {
-            "status" => Ok(self.table.find(id)?.render()),
-            "kill" => {
-                let snap = self.table.find(id)?;
-                if snap.exit.is_some() {
-                    return Ok(format!(
-                        "process {} has already exited ({})",
-                        snap.id,
-                        snap.exit.unwrap_or_default()
-                    ));
-                }
-                // `pgid == 0` means the child never got an id; nothing to signal then.
-                if snap.pgid != 0 {
-                    crate::tools::kill_process_group(snap.pgid);
-                }
-                Ok(format!(
-                    "sent SIGKILL to process {} and its children ({}s elapsed)",
-                    snap.id,
-                    snap.elapsed.as_secs()
-                ))
-            }
+            "status" => Ok(self.table.find(id)?.render(self.max_bytes)),
+            "kill" => self.table.stop(id),
             "wait" => {
                 let timeout = call_timeout(&args, self.timeout)?;
                 let deadline = Instant::now() + timeout;
-                let mut snap = self.table.find(id)?;
-                while snap.exit.is_none() && Instant::now() < deadline {
+                // Poll the state, not the buffers: the text is taken once, when the job is done
+                // or the wait gives up (`#2385`).
+                while self.table.state(id)?.0.is_none() && Instant::now() < deadline {
                     tokio::time::sleep(WAIT_POLL).await;
-                    snap = self.table.find(id)?;
                 }
+                let snap = self.table.find(id)?;
                 let elapsed = snap.elapsed.as_secs();
-                let mut text = snap.render();
+                let mut text = snap.render(self.max_bytes);
                 if snap.exit.is_none() {
                     text.push_str(&format!(
                         "\n[still running after {elapsed}s; the wait limit was {}s — call `wait` again or use `background: true` for an even longer job]",
@@ -321,19 +490,24 @@ mod tests {
     use super::*;
     use crate::tools::{AllowAll, ToolRegistry};
 
+    fn registry(table: Arc<ProcessTable>, max_bytes: usize) -> ToolRegistry {
+        let mut r = ToolRegistry::new(max_bytes);
+        r.register(
+            Arc::new(ProcessTool::new(table, Duration::from_secs(10), max_bytes)),
+            crate::config::Policy::Allow,
+        );
+        r
+    }
+
     #[tokio::test]
     async fn a_background_job_runs_past_the_call_and_its_output_is_readable() {
         let table = Arc::new(ProcessTable::new());
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "echo started; sleep 0.2; echo done"]);
         let id = table
-            .spawn(cmd, "echo started; sleep 0.2; echo done".into(), 4096)
+            .spawn(cmd, "echo started; sleep 0.2; echo done".into(), 4096, None)
             .unwrap();
-        let mut r = ToolRegistry::new(4096);
-        r.register(
-            Arc::new(ProcessTool::new(table.clone(), Duration::from_secs(5))),
-            crate::config::Policy::Allow,
-        );
+        let r = registry(table.clone(), 4096);
         let out = r
             .dispatch("process", &json!({"action": "list"}).to_string(), &AllowAll)
             .await;
@@ -357,11 +531,15 @@ mod tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "echo half; sleep 30"]);
         let id = table
-            .spawn(cmd, "echo half; sleep 30".into(), 4096)
+            .spawn(cmd, "echo half; sleep 30".into(), 4096, None)
             .unwrap();
         let mut r = ToolRegistry::new(4096);
         r.register(
-            Arc::new(ProcessTool::new(table.clone(), Duration::from_secs(5))),
+            Arc::new(ProcessTool::new(
+                table.clone(),
+                Duration::from_secs(5),
+                4096,
+            )),
             crate::config::Policy::Allow,
         );
         let out = r
@@ -380,5 +558,140 @@ mod tests {
             .await;
         assert!(out.output.contains("still running"), "{}", out.output);
         assert!(out.output.contains("half"), "{}", out.output);
+    }
+
+    /// `#2382`: the child is reaped before its readers have taken the kernel's pipe buffers, so
+    /// the first snapshot that saw `exit` came back with the exit line and half the text.
+    #[tokio::test]
+    async fn a_jobs_reported_exit_carries_every_line_its_readers_had_left() {
+        let table = Arc::new(ProcessTable::new());
+        // Builtins only: no `seq` on a minimal image, and a shell loop is enough to fill the
+        // pipe past what the kernel buffers.
+        let script = "i=1; while [ $i -le 20000 ]; do echo $i; i=$((i+1)); done";
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", script]);
+        // 100 kB of output: more than a pipe holds, so at the moment of the reap some of it is
+        // still in the kernel's buffers and not yet in `Drain`'s.
+        let id = table.spawn(cmd, script.into(), 1 << 20, None).unwrap();
+        let r = registry(table.clone(), 1 << 20);
+        let waited = r
+            .dispatch(
+                "process",
+                &json!({"action": "wait", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(!waited.is_error, "{}", waited.output);
+        assert!(waited.output.contains("exit code: 0"), "{}", waited.output);
+        assert!(waited.output.contains("\n19999\n"), "{}", waited.output);
+        assert!(waited.output.contains("\n20000\n"), "{}", waited.output);
+    }
+
+    /// `#2383`: `sh -c 'sleep 2 & exit 0'` is reaped at once while the `sleep` it left behind
+    /// holds the pipe, so the job sits in the window between "reaped" and "exit known". `kill`
+    /// used to signal the group in that window, which is a group id the kernel may already have
+    /// handed to someone else.
+    #[tokio::test]
+    async fn kill_refuses_a_group_whose_child_has_already_been_reaped() {
+        let table = Arc::new(ProcessTable::new());
+        let script = "sleep 2 & exit 0";
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", script]);
+        let id = table.spawn(cmd, script.into(), 4096, None).unwrap();
+        let r = registry(table.clone(), 4096);
+        // One watcher poll reaps the child; `DRAIN_GRACE` then gives the readers 500 ms, so this
+        // lands inside the window rather than after it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let killed = r
+            .dispatch(
+                "process",
+                &json!({"action": "kill", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(!killed.is_error, "{}", killed.output);
+        assert!(
+            killed.output.contains("has exited"),
+            "a reaped job must not be signalled: {}",
+            killed.output
+        );
+        assert!(
+            !killed.output.contains("sent SIGKILL"),
+            "the group id was already the kernel's to reuse: {}",
+            killed.output
+        );
+    }
+
+    /// `#2385`: finished jobs are evicted oldest-first, so a long-lived gateway does not keep
+    /// every buffer it ever drained and `list` does not grow with the process's history.
+    #[tokio::test]
+    async fn finished_jobs_are_evicted_so_the_table_stays_bounded() {
+        let table = Arc::new(ProcessTable::new());
+        let mut ids = Vec::new();
+        for _ in 0..MAX_JOBS {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "exit 0"]);
+            ids.push(table.spawn(cmd, "exit 0".into(), 4096, None).unwrap());
+        }
+        // Let every job be reaped and settled, so the next spawn has something to evict.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let newest = table.spawn(cmd, "exit 0".into(), 4096, None).unwrap();
+        let r = registry(table.clone(), 4096);
+        let listed = r
+            .dispatch("process", &json!({"action": "list"}).to_string(), &AllowAll)
+            .await;
+        assert!(!listed.is_error, "{}", listed.output);
+        // Line-wise, not `contains`: `p3` is a substring of `p30`.
+        let named = |output: &str, id: &str| {
+            output
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(id))
+        };
+        assert!(named(&listed.output, &newest), "{}", listed.output);
+        assert!(
+            !named(&listed.output, &ids[0]),
+            "the oldest finished job should have been dropped: {}",
+            listed.output
+        );
+        assert_eq!(
+            listed.output.lines().count(),
+            MAX_JOBS,
+            "the table holds {} jobs: {}",
+            MAX_JOBS,
+            listed.output
+        );
+    }
+
+    /// `#2385`: `list` and a job's rendered output are bounded by the tool's own ceiling, not by
+    /// wherever the caller's cut happens to fall.
+    #[tokio::test]
+    async fn list_and_a_jobs_output_are_bounded_by_the_tools_ceiling() {
+        let table = Arc::new(ProcessTable::new());
+        let script = format!("echo {}; sleep 5", "x".repeat(500));
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", script.as_str()]);
+        let id = table.spawn(cmd, script.clone(), 4096, None).unwrap();
+        let r = registry(table.clone(), 80);
+        let listed = r
+            .dispatch("process", &json!({"action": "list"}).to_string(), &AllowAll)
+            .await;
+        assert!(!listed.is_error, "{}", listed.output);
+        assert!(
+            listed.output.len() <= 80,
+            "list is {} bytes: {}",
+            listed.output.len(),
+            listed.output
+        );
+        // The command text alone is longer than the ceiling, so the listing says it was cut.
+        assert!(listed.output.contains("truncated"), "{}", listed.output);
+        let _ = r
+            .dispatch(
+                "process",
+                &json!({"action": "kill", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
     }
 }
