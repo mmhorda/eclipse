@@ -200,7 +200,9 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
     let word_edge = after_hit
         || i == 0
         || !is_word(b[i - 1])
-        || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_word(byte));
+        || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_word(byte))
+        // `#2397`: an escaped `\n`/`\r`/`\t` ends in a letter, so `log\nsk-…` read as one word.
+        || json_escape_ending_at(b, i);
     let found = if word_edge {
         prefixed_token(b, i)
             .or_else(|| url_password(b, i))
@@ -217,7 +219,9 @@ fn try_at(b: &[u8], i: usize, after_hit: bool) -> Option<Hit> {
         let name_edge = after_hit
             || i == 0
             || !is_ident(b[i - 1])
-            || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_ident(byte));
+            || escape_ending_at(b, i).is_some_and(|(_, byte)| !is_ident(byte))
+            // `#2397`: `env\ntoken=…` was one identifier, so the name behind the escape was refused.
+            || json_escape_ending_at(b, i);
         name_edge.then(|| assignment(b, i)).flatten()
     })
 }
@@ -256,6 +260,18 @@ fn escape_ending_at(b: &[u8], k: usize) -> Option<(usize, u8)> {
 /// the `r`/`n` — so an escaped fold ended a token at its first byte and hid the credential.
 fn fold_escape(b: &[u8], k: usize) -> bool {
     b.get(k) == Some(&b'\\') && matches!(b.get(k + 1), Some(b'n' | b'r'))
+}
+
+/// Whether a JSON escape ending exactly at `k` is a break: `\n`, `\r` or `\t` (`#2397`).
+///
+/// The raw bytes a break comes as are in the word-edge tests' world already — a `\n` is not a word
+/// byte — but a body copied out of a JSON string spells it with a backslash, and the `n`/`r`/`t`
+/// of that escape is a letter to `is_word`/`is_ident`. So `log\nsk-…` looked like one long word and
+/// the secret behind it was never matched, and `…\nAuthorization: Bearer …` lost its header and
+/// dropped onto the headerless floor. [`fold_escape`] reads the same two bytes for the walks
+/// between a header's parts; this is the word-edge reading of them.
+fn json_escape_ending_at(b: &[u8], k: usize) -> bool {
+    k >= 2 && b[k - 2] == b'\\' && matches!(b[k - 1], b'n' | b'r' | b't')
 }
 
 /// The gap between a scheme word and the token behind it, walked forwards (`#1941`).
@@ -513,7 +529,9 @@ fn after_authorization(b: &[u8], i: usize) -> bool {
     // token back onto the headerless floor.
     let boundary = start == 0
         || !b[start - 1].is_ascii_alphanumeric()
-        || escape_ending_at(b, start).is_some_and(|(_, byte)| !byte.is_ascii_alphanumeric());
+        || escape_ending_at(b, start).is_some_and(|(_, byte)| !byte.is_ascii_alphanumeric())
+        // `#2397`: a header that follows an escaped `\n` in a JSON body ends on the escape's `n`.
+        || json_escape_ending_at(b, start);
     boundary && b[start..k].eq_ignore_ascii_case(NAME)
 }
 
@@ -1112,6 +1130,34 @@ mod tests {
         fires(
             "{\"Authorization\":\\r\\n \"Bearer abcdefgh\"}",
             "{\"Authorization\":\\r\\n \"Bearer [redacted:bearer-token]\"}",
+        );
+    }
+
+    /// `#2397`: a JSON body spells a break with a backslash, and the `n`/`r`/`t` of that escape is a
+    /// word byte — so a secret standing right behind one had no edge in front of it and went out
+    /// in the clear, and a header behind one lost its header and dropped onto the bare-token floor.
+    #[test]
+    fn a_secret_after_a_json_escaped_break_is_still_redacted() {
+        fires(
+            concat!("log\\n", "sk-abcdefghijklmnopqrst"),
+            concat!("log\\n", "[redacted:api-key]"),
+        );
+        fires(
+            concat!("env\\r\\n", "token=abcdefgh1234"),
+            concat!("env\\r\\n", "token=[redacted:token]"),
+        );
+        fires(
+            concat!("log\\t", "sk-abcdefghijklmnopqrst"),
+            concat!("log\\t", "[redacted:api-key]"),
+        );
+        // The header walk reads the same escape as the boundary of the name it walks back over.
+        fires(
+            concat!("x\\r\\n", "Authorization: Bearer ", "abcdefghijkl"),
+            concat!(
+                "x\\r\\n",
+                "Authorization: Bearer ",
+                "[redacted:bearer-token]"
+            ),
         );
     }
 

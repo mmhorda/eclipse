@@ -154,6 +154,21 @@ fn clip_chars(input: &str, max_chars: usize) -> String {
     }
 }
 
+/// `input` cut to at most `max_bytes`, backing up to a character boundary.
+///
+/// `#2393`: `reflect` counted its answer's *characters* against a byte cap, so a passage of
+/// multi-byte text came back several times the size the tool promises.
+fn clip_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 pub struct MemoryTool {
     memory: Memory,
     /// The bank `[memory] backend = "hindsight"` names, when there is one (`#802`). `None` is the
@@ -357,20 +372,28 @@ impl MemoryTool {
     ) -> Result<String, ToolError> {
         let query = str_arg(args, "query")?;
         let answer = bank.reflect(query).await.map_err(ToolError::Failed)?;
-        let cap = bank.budget_tokens.saturating_mul(4);
-        let mut chars = answer.chars();
-        let head: String = chars.by_ref().take(cap).collect();
-        if chars.next().is_some() {
-            Ok(format!(
-                "{} reflected on {query:?}:\n\n{head}\n\n(the answer was cut at \
-                 memory.bank_budget_tokens = {})",
-                bank.describe(),
-                bank.budget_tokens
-            ))
+        // `#2393`: the same cap `recall` keeps (`#2322`) — the smaller of the bank's four bytes a
+        // token and `tools.max_output_bytes` — with the heading and the cut notice weighed out of
+        // it first and the answer measured in bytes at a character boundary. Counting characters
+        // against the token budget alone let a page of multi-byte prose ride past both caps.
+        let cap = bank.budget_tokens.saturating_mul(4).min(self.max_bytes);
+        let header = format!("{} reflected on {query:?}:\n\n", bank.describe());
+        if header.len() + answer.len() <= cap {
+            return Ok(format!("{header}{answer}"));
+        }
+        let notice = format!(
+            "\n\n(the answer was cut at memory.bank_budget_tokens = {})",
+            bank.budget_tokens
+        );
+        let room = cap.saturating_sub(header.len() + notice.len());
+        if room > 0 {
+            Ok(format!("{header}{}{notice}", clip_bytes(&answer, room)))
         } else {
+            // No room for the notice: the answer is cut to what the heading leaves, so the cap is
+            // kept even when it is too small to say why the prose stops.
             Ok(format!(
-                "{} reflected on {query:?}:\n\n{head}",
-                bank.describe()
+                "{header}{}",
+                clip_bytes(&answer, cap.saturating_sub(header.len()))
             ))
         }
     }
@@ -748,6 +771,53 @@ mod tests {
         assert!(
             out.trim_end().ends_with("= 100)"),
             "the notice closes its parenthesis: {out:?}"
+        );
+    }
+
+    /// `#2393`: `reflect` holds to the same cap `recall` does — the smaller of `budget_tokens * 4`
+    /// and the configured `tools.max_output_bytes` — with the heading and the cut notice weighed
+    /// out of it first. Counted in characters against the token budget alone, a page of multi-byte
+    /// prose came back several times the size the tool promises.
+    #[tokio::test]
+    async fn a_reflect_lands_inside_max_bytes_as_well_as_the_token_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Three bytes a character: 700 of them are 2100 bytes, seven times the token budget and
+        // seven times `max_bytes` below.
+        let wide = "境".repeat(700);
+        let (url, server) = serve_once(&format!(r#"{{"text":"{wide}"}}"#)).await;
+        let t = banked(tmp.path(), &url).with_max_bytes(300);
+        let out = t
+            .call(json!({"action": "reflect", "query": "compaction budget"}))
+            .await
+            .unwrap();
+        let _ = server.await.unwrap();
+        assert!(
+            out.len() <= 300,
+            "{} bytes for a 300-byte cap: {out}",
+            out.len()
+        );
+        assert!(out.contains('境'), "the prose is kept, cut: {out}");
+        assert!(
+            out.contains("was cut at memory.bank_budget_tokens = 100"),
+            "the cut is named: {out}"
+        );
+
+        // With no `max_bytes` of its own the token budget is the cap: `banked` sets 100 tokens.
+        let (url, server) = serve_once(&format!(r#"{{"text":"{}"}}"#, "a".repeat(700))).await;
+        let t = banked(tmp.path(), &url);
+        let out = t
+            .call(json!({"action": "reflect", "query": "compaction budget"}))
+            .await
+            .unwrap();
+        let _ = server.await.unwrap();
+        assert!(
+            out.len() <= 400,
+            "{} bytes for a 400-byte budget: {out}",
+            out.len()
+        );
+        assert!(
+            out.contains("was cut at memory.bank_budget_tokens = 100"),
+            "the cut is named: {out}"
         );
     }
 

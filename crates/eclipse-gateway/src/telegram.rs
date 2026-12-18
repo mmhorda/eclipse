@@ -604,6 +604,8 @@ fn run_lane_thread(
         let chats: ChatQueues = ChatQueues::default();
         // `#2374`: the steer queue of each conversation's running turn, live only while it runs.
         let steers: ChatSteers = ChatSteers::default();
+        // `#2388`: the message each queued steer was sent as, so a leftover turn answers it.
+        let steer_origins: ChatSteerOrigins = ChatSteerOrigins::default();
 
         loop {
             if *shutdown_rx.borrow() {
@@ -854,7 +856,7 @@ fn run_lane_thread(
                 // the FIFO below.
                 if stop_answer.is_none()
                     && steerable(&message, &line)
-                    && push_steer(&steers, &bot_name, message.chat.id, &prompt)
+                    && push_steer(&steers, &steer_origins, &bot_name, &message, &prompt)
                 {
                     continue;
                 }
@@ -869,6 +871,7 @@ fn run_lane_thread(
                     timeout: timings.send_timeout,
                     shutdown: shutdown_rx.clone(),
                     steers: Arc::clone(&steers),
+                    steer_origins: Arc::clone(&steer_origins),
                     chat_id: message.chat.id,
                     message,
                     line,
@@ -912,6 +915,9 @@ struct TurnJob {
     shutdown: watch::Receiver<bool>,
     /// This lane's map of live steer queues (`#2374`); the worker arms it around a model turn.
     steers: ChatSteers,
+    /// Where a leftover steer's message was (`#2388`). The steer queue holds the words alone, so
+    /// the message they were sent as waits here for the turn that has to answer them.
+    steer_origins: ChatSteerOrigins,
     chat_id: i64,
     /// The update as Telegram sent it: `ingest` downloads whatever it carried.
     message: TelegramMessage,
@@ -928,14 +934,58 @@ struct TurnJob {
 
 impl TurnJob {
     /// The same conversation carrying `text` as its prompt instead of the update's words —
-    /// the shape a steer that arrived after the run's last request takes (`#2374`).
+    /// the shape a steer that arrived after the run's last request takes (`#2374`, `#2388`).
+    ///
+    /// The steer it answers was plain words by construction (`steerable`), so this is a text-only
+    /// message: carrying the first turn's `message` forward would make `ingest` download its
+    /// attachment a second time, echo its transcript again, and hang its file notes on an answer
+    /// that has nothing to do with them (`#2388`). The ids are the steer's own, so the ⚡/🔥 mark
+    /// lands on the message the person actually sent and the reply hangs under it — the first
+    /// turn's message is finished and is left alone.
     fn follow_up(&self, text: String) -> TurnJob {
+        let origin = self
+            .steer_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.bot.clone(), self.chat_id));
+        let (message_id, thread) = match origin {
+            Some(origin) => (origin.message_id, origin.thread),
+            // Nothing recorded — a steer from the dashboard, which has no chat message to point
+            // at. The answer still belongs to this conversation, so it answers its first turn.
+            None => (self.message.message_id, self.message.message_thread_id),
+        };
+        let message = TelegramMessage {
+            message_id,
+            chat: self.message.chat.clone(),
+            from: self.message.from.clone(),
+            text: Some(text.clone()),
+            caption: None,
+            message_thread_id: thread,
+            reply_to_message: None,
+            photo: None,
+            document: None,
+            voice: None,
+            audio: None,
+            video: None,
+        };
         TurnJob {
             line: text.clone(),
             prompt: text,
             answered: None,
+            message,
             ..self.clone()
         }
+    }
+
+    /// Forget the message a steer came from when no follow-up turn will answer it (`#2388`).
+    ///
+    /// The run read that steer at a boundary, so it was answered inside the turn it steered; the
+    /// record must not reach a later follow-up that has an origin of its own.
+    fn forget_steer(&self) {
+        self.steer_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.bot.clone(), self.chat_id));
     }
 }
 
@@ -954,6 +1004,21 @@ type ChatQueues = Arc<
 /// into, and the queue the dashboard's `LiveRun` reaches through `POST /api/runs/:id/steer` are
 /// all one handle.
 type ChatSteers = Arc<Mutex<HashMap<(String, i64), Steer>>>;
+
+/// The message a steer was sent as, by `(bot, chat)` (`#2388`).
+///
+/// A `Steer` holds the words alone — that is what the run reads, and the queue is the runtime's,
+/// not this lane's. The follow-up turn that runs what a finished turn could not reach needs more
+/// than the words: the message to mark ⚡/🔥 and to answer under. It is kept here, one per
+/// conversation, written when the steer is queued and taken by `follow_up`.
+type ChatSteerOrigins = Arc<Mutex<HashMap<(String, i64), SteerOrigin>>>;
+
+/// Where a leftover steer was sent: the message id it answers, in the topic it was asked in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SteerOrigin {
+    message_id: i64,
+    thread: Option<i64>,
+}
 
 /// Takes the conversation's live queue back out when the turn ends, however it ends.
 struct LiveSteer<'a> {
@@ -997,16 +1062,38 @@ fn steerable(message: &TelegramMessage, line: &str) -> bool {
 ///
 /// `false` covers both "no turn is working in this chat" and a refusal (the cap or the length):
 /// in either case the message is still owed a turn, and the caller queues it as one.
-fn push_steer(steers: &ChatSteers, bot: &str, chat: i64, text: &str) -> bool {
+///
+/// A steer that is taken also records its own `message_id` beside the queue (`#2388`): if the run
+/// returns without reading it, the follow-up turn answers *that* message rather than the one the
+/// finished turn is already marked for.
+fn push_steer(
+    steers: &ChatSteers,
+    origins: &ChatSteerOrigins,
+    bot: &str,
+    message: &TelegramMessage,
+    text: &str,
+) -> bool {
+    let key = (bot.to_string(), message.chat.id);
     let steer = steers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(bot.to_string(), chat))
+        .get(&key)
         .cloned();
-    matches!(
+    let queued = matches!(
         steer.map(|s| s.push(text.to_string())),
         Some(SteerPush::Queued { .. })
-    )
+    );
+    if queued {
+        let origin = SteerOrigin {
+            message_id: message.message_id,
+            thread: message.message_thread_id,
+        };
+        origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, origin);
+    }
+    queued
 }
 /// Hand one turn to its conversation's worker, starting the worker on first use.
 ///
@@ -1034,6 +1121,9 @@ fn enqueue_turn(
                 loop {
                     let leftover = run_turn(next.clone()).await;
                     if leftover.is_empty() {
+                        // `#2388`: a steer the run read at a boundary was answered inside it, so
+                        // the message it came from is owed no follow-up turn.
+                        next.forget_steer();
                         break;
                     }
                     next = next.follow_up(leftover.join("\n\n"));
@@ -1069,6 +1159,8 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
         timeout: send_timeout,
         shutdown: turn_rx,
         steers: turn_steers,
+        // `#2388`: read by the worker that re-runs a leftover steer, not by the turn itself.
+        steer_origins: _,
         chat_id,
         message,
         line,
@@ -8199,6 +8291,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             shutdown: rx,
             steers: ChatSteers::default(),
+            steer_origins: ChatSteerOrigins::default(),
             chat_id: 42,
             message,
             line: "first".into(),
@@ -8211,6 +8304,100 @@ mod tests {
         assert_eq!(next.line, "check the tests first");
         assert!(next.answered.is_none());
         assert_eq!(next.chat_id, 42, "the follow-up lands in the same chat");
+    }
+
+    /// `#2388`: the turn that answers a steer its run never reached is *that steer's* message —
+    /// text-only and in its own topic — not the first turn's photo, quote and transcript again.
+    ///
+    /// `follow_up` used to clone the original `TelegramMessage`, so the re-run downloaded the first
+    /// turn's attachment a second time, echoed its transcript again, and painted ⚡/🔥 and
+    /// `reply_to` onto a message that was already finished.
+    #[test]
+    fn a_leftover_steer_is_answered_under_its_own_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 12,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+            "text": "look at this",
+            "message_thread_id": 5,
+            "photo": [{ "file_id": "photo-1", "file_size": 10 }],
+            "reply_to_message": { "message_id": 3, "chat": { "id": 42 }, "text": "earlier" }
+        }))
+        .expect("a photo message");
+        let steers: ChatSteers = ChatSteers::default();
+        let steer = Steer::new();
+        steers
+            .lock()
+            .unwrap()
+            .insert(("nox".into(), 42), steer.clone());
+        let origins: ChatSteerOrigins = ChatSteerOrigins::default();
+        let job = TurnJob {
+            state: st,
+            bot: "nox".into(),
+            client: reqwest::Client::new(),
+            api_base: "http://127.0.0.1:9".to_string(),
+            token: "111:test-secret".into(),
+            label: "nox".into(),
+            status: Arc::new(Mutex::new(LaneStatus::default())),
+            timeout: Duration::from_secs(2),
+            shutdown: rx,
+            steers: steers.clone(),
+            steer_origins: origins.clone(),
+            chat_id: 42,
+            message,
+            line: "look at this".into(),
+            prompt: "look at this".into(),
+            answered: None,
+            reacts: true,
+        };
+        // The steer arrives while the run works, as message 31 in topic 9.
+        let sent: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 31,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+            "text": "check the tests first",
+            "message_thread_id": 9
+        }))
+        .expect("a steer");
+        assert!(push_steer(
+            &steers,
+            &origins,
+            "nox",
+            &sent,
+            "check the tests first"
+        ));
+        assert_eq!(
+            steer.drain(),
+            vec!["check the tests first".to_string()],
+            "the words went to the live queue, as a steer does"
+        );
+
+        // The run returned before reading them: they become the next turn, from the steer's message.
+        let next = job.follow_up("check the tests first".into());
+        assert_eq!(next.message.message_id, 31, "the answer marks the steer");
+        assert_eq!(
+            next.message.message_thread_id,
+            Some(9),
+            "and lands in the topic it was asked in"
+        );
+        assert_eq!(next.message.words(), Some("check the tests first"));
+        assert!(
+            next.message.photo.is_none()
+                && next.message.document.is_none()
+                && next.message.voice.is_none()
+                && next.message.audio.is_none()
+                && next.message.video.is_none(),
+            "nothing of the first turn's attachment is ingested a second time"
+        );
+        assert!(
+            next.message.reply_to_message.is_none(),
+            "nor is the first turn's quote carried into the answer"
+        );
+        // The record is spent: a later follow-up answers where the conversation started.
+        assert_eq!(job.follow_up("again".into()).message.message_id, 12);
     }
 
     /// `#2028`: a shutdown joins the poller threads, and the turns are not the poller threads.
@@ -12484,6 +12671,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             shutdown: leaving,
             steers: ChatSteers::default(),
+            steer_origins: ChatSteerOrigins::default(),
             chat_id: 42,
             message,
             line: "look at this".into(),

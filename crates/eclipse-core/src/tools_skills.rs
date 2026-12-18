@@ -162,13 +162,22 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
 /// handed it to [`crate::tools::cap_lines`] to cut. A skill file may be `skills::MAX_SKILL_FILE_BYTES`
 /// long, so walking the lines stops the copy at the cap instead of making a second one of the lot.
 fn push_capped(out: &mut String, text: &str, budget: usize) -> bool {
-    let room = budget.saturating_sub(crate::tools::TRUNCATION_MARKER.len());
+    let marker = crate::tools::TRUNCATION_MARKER;
+    let room = budget.saturating_sub(marker.len());
     for line in text.split_inclusive('\n') {
         if out.len() + line.len() > room {
             // The notice starts with its own newline; a trailing one here would leave a blank line.
-            let keep = out.trim_end_matches('\n').len();
+            // `#2394`: what is already in `out` is cut back into the room as well — a heading that
+            // filled the budget left none for the notice, and the answer then ended past `budget`
+            // before the line meant to say so was measured.
+            let mut keep = out.trim_end_matches('\n').len().min(room);
+            while !out.is_char_boundary(keep) {
+                keep -= 1;
+            }
             out.truncate(keep);
-            out.push_str(crate::tools::TRUNCATION_MARKER);
+            if !out.ends_with(marker) {
+                out.push_str(marker);
+            }
             return false;
         }
         out.push_str(line);
@@ -195,7 +204,17 @@ fn render_skill(found: &Found, max_bytes: usize) -> String {
     }
     let linked = skills::linked_files(&found.dir);
     if !linked.is_empty() {
-        out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
+        // `#2394`: the header went in unconditionally, and on a cap small enough that
+        // `reserved` drops under its own length the answer crossed `max_bytes` before the first
+        // entry was weighed. It is measured like every other line now, and a cap that cannot
+        // carry it ends the answer here instead of overrunning.
+        if !push_capped(
+            &mut out,
+            "\nLinked files (read one with `skill_view` and `path`):\n",
+            max_bytes,
+        ) {
+            return out;
+        }
         for file in &linked {
             if !push_capped(&mut out, &format!("- {file}\n"), max_bytes) {
                 return out;
@@ -1144,6 +1163,39 @@ mod tests {
             out.contains("Linked files"),
             "the list of files it links survives the body's cap: {out}"
         );
+    }
+
+    /// `#2394`: the `Linked files` header is a line of the answer like any other, weighed against
+    /// `max_bytes` before it goes in — it used to be pushed unconditionally, so on a cap small
+    /// enough that `reserved = max_bytes / 4` drops under the header's own length the answer ended
+    /// past its ceiling before the first entry was measured. The band is swept rather than one
+    /// budget guessed: the header's room moves with the skill's own path.
+    #[tokio::test]
+    async fn a_small_cap_never_ends_past_max_bytes_on_the_linked_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let body = "line of the procedure\n".repeat(500);
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            &format!("---\nname: backup\ndescription: Run the script.\n---\n{body}"),
+        );
+        for max_bytes in 96..=400 {
+            let out = SkillViewTool::new(root(tmp.path()))
+                .with_max_bytes(max_bytes)
+                .call(json!({"name": "backup"}))
+                .await
+                .unwrap();
+            // The `# skill:` heading has no cap of its own; a cap it does not fit is a different
+            // question from this one.
+            if out.lines().next().map_or(0, |line| line.len() + 1) >= max_bytes {
+                continue;
+            }
+            assert!(
+                out.len() <= max_bytes,
+                "{max_bytes}-byte cap, {} bytes returned: {out}",
+                out.len()
+            );
+        }
     }
 
     /// `#2321`: the body and the linked file are appended a line at a time, so the line that would

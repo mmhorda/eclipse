@@ -2203,13 +2203,17 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
         for problem in &agent.plugins().problems {
             eprintln!("plugin: {problem}");
         }
-        let dropped = previous
-            .as_deref()
-            .and_then(|old| agent.adopt_picks_from(old));
+        // `#2390`: read the file's model off the agent *before* the picks land on it. `route_infos`
+        // leads with the picked hop wearing the picked model, so asking afterwards filed a runtime
+        // choice as the configured one — and `configured_model()` then equalled `current_model()`,
+        // taking away the page's only way back to what the file names.
         let mut model = cfg.provider.model.clone();
         if let Some(first) = agent.route_infos().into_iter().next() {
             model = first.model;
         }
+        let dropped = previous
+            .as_deref()
+            .and_then(|old| agent.adopt_picks_from(old));
         let approval_timeout = agent.approval_timeout();
         // `#2202`: read off the agent being swapped in, not the one this process started with —
         // a provider configured after start builds its first checkpoint store here.
@@ -6454,12 +6458,20 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
         Some(list) if !list.is_empty() => list.to_vec(),
         _ => cfg.declared_routes().into_iter().map(|r| r.name).collect(),
     };
+    // `#2391`: a layer that clears a list writes `[]` (`write_role_list`), and core reads that as
+    // unset — the same reading `effective` above follows (`#2346`). Sent as `[]`, the page's draft
+    // took it for an explicit empty list and drew `(none)` over the rows a run would actually use,
+    // even right after "reset to default"; `null` is the word both sides already agree on.
+    let listed = |value: &Option<Vec<String>>| match value {
+        Some(items) if !items.is_empty() => json!(items),
+        _ => serde_json::Value::Null,
+    };
     let items = json!([
         {
             "key": "fallback",
             "label": "fallback chain",
             "about": eclipse_core::config::about("provider.fallback"),
-            "value": cfg.provider.fallback,
+            "value": listed(&cfg.provider.fallback),
             "effective": eff_fallback,
             "kind": "many",
         },
@@ -6531,7 +6543,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "flares.routes",
             "label": "flare routes",
             "about": eclipse_core::config::about("flares.routes"),
-            "value": cfg.flares.routes,
+            "value": listed(&cfg.flares.routes),
             "effective": eff_flares,
             "kind": "many",
         },
@@ -12868,8 +12880,12 @@ mod tests {
     fn a_press_while_the_run_is_starting_empties_the_box_and_keeps_what_it_held() {
         let steer = function_body(INDEX_HTML, "steer").expect("steer");
         assert!(
-            steer.contains("? { typed: held.typed + '\\n\\n' + typed"),
+            steer.contains("typed: held.typed + '\\n\\n' + typed"),
             "a second press replaced the message the first one held: {steer}"
+        );
+        assert!(
+            steer.contains("pastes: held.pastes.concat(heldPastes)"),
+            "the chips of the first message are not carried into the joined hold: {steer}"
         );
         assert!(
             steer.contains("input.value = '';\n        pastes.length = 0;"),
@@ -24237,6 +24253,94 @@ model = \"gemma-small\"
         );
     }
 
+    /// `#2390`: a model picked in the dashboard survives the rebuild a `NextRun` write causes
+    /// (`#2312`), but the rebuild must not file that pick as the *configured* model — the page
+    /// offers the way back only while `configured` differs from `model`, and `GET /api/models`
+    /// reads the same two values.
+    #[tokio::test]
+    async fn a_reload_keeps_the_pick_without_calling_it_the_configured_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let workspace = toml_quote_str(&dir.path().display().to_string());
+        std::fs::write(
+            &config_path,
+            format!(
+                "[provider]\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\n\
+                 model = \"configured-model\"\n\
+                 \n\
+                 [[provider.route]]\n\
+                 name = \"local\"\n\
+                 base_url = \"http://127.0.0.1:2/v1\"\n\
+                 model = \"route-model\"\n\
+                 \n\
+                 [sessions]\n\
+                 dir = {sessions}\n\
+                 [tools]\n\
+                 workspace_root = {workspace}\n"
+            ),
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::Config::load_with_profile(
+            Some(&config_path),
+            None,
+            &eclipse_core::config::process_env,
+        )
+        .unwrap();
+        let agent = Arc::new(
+            Agent::from_config_reporting(
+                &cfg,
+                &eclipse_core::config::process_env,
+                eclipse_core::hooks::Reporting::default(),
+            )
+            .unwrap(),
+        );
+        // What the dashboard's menus do: pin the declared route, then a model on it.
+        agent.set_route(Some("local")).unwrap();
+        agent.set_model(Some("picked-model".to_string())).unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let st = Arc::new(
+            authed(Some(agent), store, "configured-model", None)
+                .with_config_path(Some(config_path), None),
+        );
+        let app = router(st.clone());
+
+        // A `NextRun` key that is not the model, so only the rebuild can change either answer.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/settings",
+                Some(TEST_CSRF),
+                Some(json!({"key": "provider.timeout_secs", "value": "120"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        assert!(
+            body.get("reload_error").is_none_or(|v| v.is_null()),
+            "reload should succeed: {body}"
+        );
+
+        assert_eq!(
+            st.current_model().as_deref(),
+            Some("picked-model"),
+            "the pick the person made survives the reload (#2312)"
+        );
+        assert_eq!(
+            st.configured_model().as_deref(),
+            Some("configured-model"),
+            "and is not filed as the model the file names, which is the way back (#2390)"
+        );
+        assert_ne!(
+            st.current_model(),
+            st.configured_model(),
+            "the page hides \"back to <configured>\" when the two agree: {body}"
+        );
+    }
+
     #[tokio::test]
     async fn a_route_write_without_the_csrf_header_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -25064,6 +25168,60 @@ model = \"small\"
         );
         assert_eq!(roles["effective"]["approver"], json!("default"), "{roles}");
         assert_eq!(roles["effective"]["delegate"], json!("default"), "{roles}");
+    }
+
+    /// `#2391`: the panel is handed the same reading of a cleared list that `effective` already
+    /// follows — `null`, not `[]`. The page's draft takes any array for an explicit list, so `[]`
+    /// drew `(none)` rows where a run would walk the default ones.
+    #[test]
+    fn a_cleared_role_list_reaches_the_panel_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"m\"\n\
+             \n\
+             [[provider.route]]\n\
+             name = \"local\"\n\
+             base_url = \"http://127.0.0.1:2/v1\"\n\
+             model = \"m\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| -> Option<String> { None };
+        let mut cfg = eclipse_core::config::Config::load_with_profile(Some(&path), None, &no_env)
+            .expect("config loads");
+        // What `write_role_list` leaves when a list is cleared under an overlay.
+        cfg.flares.routes = Some(Vec::new());
+        cfg.provider.fallback = Some(Vec::new());
+
+        let roles = roles_json(&cfg);
+        let row = |key: &str| {
+            roles["items"]
+                .as_array()
+                .expect("an items array")
+                .iter()
+                .find(|i| i["key"].as_str() == Some(key))
+                .cloned()
+                .unwrap_or_else(|| panic!("no `{key}` row: {roles}"))
+        };
+        let flares = row("flares.routes");
+        assert_eq!(
+            flares["value"],
+            serde_json::Value::Null,
+            "a cleared list is unset for the panel too: {roles}"
+        );
+        assert_eq!(
+            flares["effective"],
+            json!(["default", "local"]),
+            "and `effective` still names what a run would use: {roles}"
+        );
+        assert_eq!(
+            row("fallback")["value"],
+            serde_json::Value::Null,
+            "the same for the fallback chain: {roles}"
+        );
     }
 
     /// `#2347`: the route test resolves the default route's key the way `GET /api/routes` reports

@@ -49,8 +49,10 @@ repository; where something is approximate or missing, it says so.
   `script`, `execute_code`, `delegate`, and the three deferral tools. The rest have a fixed
   policy and no key at all: `skill_view`, `skill_search`, `session_search`, `docs`, `plan` and
   `question` are always `allow` — each only reads, or writes one row in the session's own store,
-  so a gate would have nothing to refuse — and `skill_manage` and `cronjob_manage` are always
-  `ask`. `plan` is the steps of the job in hand, kept per session with which one is being done.
+  so a gate would have nothing to refuse — and so is `process`, which only lists, waits on or
+  stops the background jobs `shell` has already started under its own policy. `skill_manage` and
+  `cronjob_manage` are always `ask`. `plan` is the steps of the job in hand, kept per session with
+  which one is being done.
   What a machine cannot do is not offered: `web_search` without `[search] url`, the browser
   without `[browser] url`, `transcribe`/`speak`/`generate_image` without their endpoints,
   `delegate`/`flares` without a route for a child, and the deferral trio only when
@@ -2723,7 +2725,9 @@ agent is only started when the reading differs from the last one, and its prompt
 The first tick always runs, because "unchanged" against nothing would swallow a change that was
 already there. A monitor that cannot answer is a run, not a silence — a broken check and a quiet one
 look identical otherwise. `cron add --monitor-url …` / `--monitor-script …` writes one, and
-`--force` runs past the gate.
+`--force` runs past the gate. A `monitor` URL is read under the same policy as `fetch`: public
+hosts only, no redirect followed, and at most 8 MiB of body — a loopback or LAN address is refused,
+and a reading past the cap fails the check rather than being stored.
 
 The reading is fenced in the prompt as untrusted data, under a heading that says so, because an
 endpoint or a command decides what that text is and the job runs with every `ask` tool auto-approved.
@@ -4486,7 +4490,7 @@ A command that should outlive the call is started with `background: true`: `shel
 id immediately, and the `process` tool follows it — `action: "list"` lists jobs, `"status"` shows
 one job's state and output, `"wait"` blocks up to `timeout` seconds (capped by the same ceiling)
 for it to exit, and `"kill"` stops it and its process group. Jobs live as long as the Eclipse
-process does; a gateway restart loses them.
+process does; a gateway restart loses them. A background job is contained the way a foreground call is: with a writable cgroup v2 hierarchy it runs in its own per-call cgroup (`memory.max`, `pids.max`) which is torn down with `cgroup.kill` when the job is killed or exits, and the table keeps the 32 most recent jobs, dropping the oldest finished ones first.
 
 A message steered into a run while a foreground `shell` command is blocked is a soft interrupt:
 the command is stopped, what it printed so far is returned to the model, and the message joins
