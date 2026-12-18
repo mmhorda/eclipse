@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.7] — 2026-12-18
+
+A bug-fix release: a foreground `shell` call no longer blocks a turn for the whole timeout ceiling —
+it takes a per-call `timeout`, can be started as a background job managed by the new `process` tool,
+and yields to a steered message; the config shape does not move, and this build ships **33**.
+
+### Shell timeout, background jobs and steering (`#2378`)
+
+`shell`, `script` and `execute_code` take a per-call `timeout` in whole seconds, capped by
+`[tools] shell_timeout_secs`; `shell` takes `background: true`, returning a job id immediately and
+handing the command to a per-registry `ProcessTable` that the new `process` tool lists, reports,
+waits on or kills; `Shell::description()` names the configured ceiling; and a message steered into
+a run while a foreground shell command is blocked stops the command, returns what it printed so far,
+and joins the conversation at the next iteration boundary.
+
 ## [0.37.6] — 2026-12-17
 
 A bug-fix release: a message sent to a Telegram lane mid-turn now steers the run in flight, and
