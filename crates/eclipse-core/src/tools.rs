@@ -3523,6 +3523,7 @@ fn rewrite_sudo(command: &str) -> String {
     let mut at_start = true;
     let mut after_pipe = false;
     let mut after_sudo_opts = false;
+    let mut skip_value = false;
     let mut quote: Option<char> = None;
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
@@ -3580,19 +3581,43 @@ fn rewrite_sudo(command: &str) -> String {
             word.push(next);
             chars.next();
         }
+        if skip_value {
+            // The value of a sudo option such as `-u root`: keep it, and keep reading options.
+            out.push_str(&word);
+            skip_value = false;
+            continue;
+        }
         if after_sudo_opts && word.starts_with('-') {
             // Sudo's own options: drop the ones that refuse stdin, transform a short cluster
             // containing `n`, and keep scanning until the first non-option word.
             if word == "-n" || word == "--non-interactive" {
+                // Drop the whitespace that preceded the removed option too, so the command
+                // keeps a single space between words.
+                while out.ends_with(' ') || out.ends_with('\t') {
+                    out.pop();
+                }
                 continue;
             }
             if word.starts_with("--") {
                 out.push_str(&word);
+                if matches!(word.as_str(), "--user" | "--group" | "--prompt" | "--host") {
+                    skip_value = true;
+                }
                 continue;
             }
             let trimmed: String = word.chars().filter(|ch| *ch != 'n').collect();
             if trimmed.len() > 1 {
                 out.push_str(&trimmed);
+            } else {
+                while out.ends_with(' ') || out.ends_with('\t') {
+                    out.pop();
+                }
+            }
+            if matches!(
+                trimmed.as_str(),
+                "-u" | "-g" | "-p" | "-C" | "-h" | "-U" | "-r" | "-t"
+            ) {
+                skip_value = true;
             }
             continue;
         }
@@ -7960,7 +7985,7 @@ time.sleep(300)
     fn sudo_is_rewritten_only_at_a_command_position() {
         assert_eq!(
             rewrite_sudo("sudo -n systemctl restart x"),
-            "sudo -S -p ''  systemctl restart x"
+            "sudo -S -p '' systemctl restart x"
         );
         assert_eq!(
             rewrite_sudo("cd /tmp && sudo apt update"),
