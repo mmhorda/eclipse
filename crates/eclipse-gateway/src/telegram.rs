@@ -2002,6 +2002,25 @@ impl<'a> Reply<'a> {
         }
     }
 
+    /// `#2413`: a card whose words are already HTML — the approval gate, drawn like the progress
+    /// block's tool cards. `downgrade` is on for the same reason it is on the Markdown card: a
+    /// refused tag is answered by the same words without a parser, never by a missing card.
+    fn card_html(
+        text: &'a str,
+        reply_to: Option<i64>,
+        thread: Option<i64>,
+        markup: &'a serde_json::Value,
+    ) -> Self {
+        Self {
+            text,
+            reply_to,
+            thread,
+            parse_mode: Some("HTML"),
+            markup: Some(markup),
+            downgrade: true,
+        }
+    }
+
     /// A card rewritten in place: no reply, no topic, because the message already sits where
     /// it belongs.
     fn redraw(text: &'a str, markup: &'a serde_json::Value) -> Self {
@@ -6375,23 +6394,71 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// Text on its way into a `Markdown` card, with the four characters Telegram's legacy parser reads
-/// as markup escaped (`#1771`).
-///
-/// `_`, `*`, `` ` `` and `[` start emphasis, a code span or a link. A filename with an underscore in
-/// it was enough to make the card a `400`, and the downgrade that followed re-sent the same words
-/// with the backticks still in them — so the card was both wrong and unreadable. A backslash is
-/// escaped first, or it would swallow the escape put after it.
-fn markdown_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '_' | '*' | '`' | '[' => {
-                out.push('\\');
-                out.push(ch);
+/// `#2413`: the approval card as the chat draws it — Telegram HTML, the same shape the progress
+/// block's tool cards use. A bold title naming the call, the arguments in a `<pre>` block (which
+/// the client draws as a code card with a copy button), and beneath it only the summary lines
+/// neither of those already says. Everything interpolated is escaped, so a command carrying `<`,
+/// `>` or `&` renders instead of breaking the parse.
+fn gate_card_html(icon: &str, tool: &str, summary: &str, args: &str) -> String {
+    let mut out = format!("<b>🔐 {} {} wants to run</b>", escape(icon), escape(tool));
+    if !args.is_empty() {
+        out.push_str(&format!("\n\n<pre>{}</pre>", escape(&gate_args(args))));
+    }
+    let details = gate_details(tool, summary, args);
+    if !details.is_empty() {
+        out.push_str(&format!("\n\n<blockquote>{details}</blockquote>"));
+    }
+    out
+}
+
+/// The summary lines the card still has to say: a line that names the tool is the title over
+/// again, and a line the arguments already carry is the code block over again. What is left is
+/// the policy part (`may call without another card: …`, `shell: yes — …`), and a card whose
+/// summary adds nothing renders with no quote panel at all.
+fn gate_details(tool: &str, summary: &str, args: &str) -> String {
+    let plain = gate_args(args);
+    summary
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.starts_with(tool))
+        .filter(|line| !plain.contains(*line))
+        .map(inline_code)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One summary line with its `backticked` words as `<code>`, HTML-escaped first.
+fn inline_code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for (i, part) in line.split('`').enumerate() {
+        if i % 2 == 1 {
+            out.push_str(&format!("<code>{}</code>", escape(part)));
+        } else {
+            out.push_str(&escape(part));
+        }
+    }
+    out
+}
+
+/// The arguments as the `<pre>` block shows them: a JSON object is one `key: value` line per
+/// field with the string escapes resolved, so a command or a program reads as itself and not as a
+/// quoted JSON string. Anything that is not an object is shown as it arrived.
+fn gate_args(args: &str) -> String {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(args) else {
+        return args.to_string();
+    };
+    let mut out = String::new();
+    for (key, value) in &map {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        match value {
+            serde_json::Value::String(text) if text.contains('\n') => {
+                out.push_str(&format!("{key}:\n{text}"));
             }
-            other => out.push(other),
+            serde_json::Value::String(text) => out.push_str(&format!("{key}: {text}")),
+            other => out.push_str(&format!("{key}: {other}")),
         }
     }
     out
@@ -6851,6 +6918,8 @@ impl Lane {
     /// the card is rewritten to say so.
     /// `inline` puts every choice on one row — a yes/no/a-dozen-times question reads as one
     /// decision, while a list of model names has to stay one per row to be legible.
+    /// `html` says the words are already Telegram HTML (`#2413`), which is the approval card and
+    /// not the question card: a question is the model's and the person's words, escaped Markdown.
     async fn gate(
         &self,
         text: &str,
@@ -6858,6 +6927,7 @@ impl Lane {
         done: &[String],
         expired: &str,
         inline: bool,
+        html: bool,
     ) -> Option<usize> {
         let token = card_token()?;
         let buttons: Vec<(String, String)> = labels
@@ -6890,21 +6960,21 @@ impl Lane {
                 },
             },
         );
+        let markup = if inline {
+            keyboard_rows(std::slice::from_ref(&buttons))
+        } else {
+            keyboard(&buttons)
+        };
         let sent = send_message(
             &self.client,
             &self.api_base,
             &self.token,
             self.chat_id,
-            Reply::card(
-                &body,
-                None,
-                self.thread,
-                &if inline {
-                    keyboard_rows(std::slice::from_ref(&buttons))
-                } else {
-                    keyboard(&buttons)
-                },
-            ),
+            if html {
+                Reply::card_html(&body, None, self.thread, &markup)
+            } else {
+                Reply::card(&body, None, self.thread, &markup)
+            },
             self.timeout,
         )
         .await;
@@ -7077,18 +7147,17 @@ impl Approver for TelegramApprover {
         // units a phone can read and `hidden` draws none of them.
         let args = match (self.display, self.lane.dm) {
             (eclipse_core::config::ToolDisplay::Hidden, _) | (_, false) => String::new(),
-            (eclipse_core::config::ToolDisplay::Full, true) => {
-                format!("\n\n{}", markdown_text(&call.args))
-            }
-            (eclipse_core::config::ToolDisplay::Folded, true) => {
-                format!("\n\n{}", markdown_text(&clip(&call.args, 400)))
-            }
+            (eclipse_core::config::ToolDisplay::Full, true) => call.args.clone(),
+            (eclipse_core::config::ToolDisplay::Folded, true) => clip(&call.args, 400),
         };
-        let text = format!(
-            "🔐 {} `{}` wants to run\n\n{}{args}",
+        // `#2413`: the card is drawn the way the progress block's tool cards are — a bold title, the
+        // arguments in a `<pre>` block, and only the summary lines neither already says. The
+        // question card (`ask`) stays Markdown: its words are not ours to shape.
+        let text = gate_card_html(
             eclipse_core::tools::icon(&call.tool),
-            call.tool,
-            markdown_text(&call.summary),
+            &call.tool,
+            &call.summary,
+            &args,
         );
         let labels = [
             "✅ Allow".to_string(),
@@ -7112,6 +7181,7 @@ impl Approver for TelegramApprover {
                 "⌛ expired — nobody answered, so the call was refused",
                 // One decision, one row: short labels, and a refusal beside the yes is what
                 // makes it a choice rather than a wall.
+                true,
                 true,
             )
             .await
@@ -7198,7 +7268,14 @@ impl Approver for TelegramApprover {
         );
         match self
             .lane
-            .gate(&text, &labels, &done, "⌛ expired — nobody answered", false)
+            .gate(
+                &text,
+                &labels,
+                &done,
+                "⌛ expired — nobody answered",
+                false,
+                false,
+            )
             .await
         {
             Some(i) if i < asked.options.len() => {
@@ -11355,13 +11432,108 @@ mod tests {
             sent[0].text
         );
         assert!(
-            sent[0].text.contains("read deploy\\_keys.txt"),
-            "the summary is escaped, or a filename is a 400 waiting to happen: {}",
+            sent[0].text.contains("read deploy_keys.txt"),
+            "the summary is escaped for HTML, or a filename is a 400 waiting to happen: {}",
             sent[0].text
+        );
+        assert_eq!(
+            sent[0].parse_mode.as_deref(),
+            Some("HTML"),
+            "`#2413`: the approval card is drawn as an HTML card"
         );
         // Nobody presses: the lane's clock answers, which is the card's own deadline and not a
         // failure of this test.
         let _ = asked.await.unwrap();
+    }
+
+    /// `#2413`: the approval card reads like the progress block's tool cards — a bold title, the
+    /// arguments in a `<pre>` block, and beneath it only the summary lines neither of those
+    /// already says. For `execute_code` that is the policy part alone: the header line repeats the
+    /// title and the program lines repeat the code block.
+    #[test]
+    fn an_approval_card_puts_the_arguments_in_a_pre_block_and_keeps_only_the_policy_lines() {
+        let code = "import os\nprint(os.getcwd())";
+        let summary = format!(
+            "execute_code python3: 2 line(s), 31 chars, abcd —\nmay call without another card: \
+             read_file, shell\nshell: yes — this script may run programs, under the same policy \
+             and sandbox `shell` gets, and it will not ask again\n{code}"
+        );
+        let args = serde_json::json!({"code": code, "language": "python3"}).to_string();
+        let html = gate_card_html("🐍", "execute_code", &summary, &args);
+
+        assert!(
+            html.starts_with("<b>🔐 🐍 execute_code wants to run</b>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<pre>"),
+            "the arguments are a code block: {html}"
+        );
+        assert!(
+            html.contains("code:\nimport os\nprint(os.getcwd())"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("2 line(s)"),
+            "the header line is dropped — the title says it: {html}"
+        );
+        assert!(
+            html.matches("print(os.getcwd())").count() == 1,
+            "the program is in the card once, not in the quote panel too: {html}"
+        );
+        let quote = html.split("<blockquote>").nth(1).expect("the policy lines");
+        assert!(
+            quote.starts_with("may call without another card:"),
+            "{html}"
+        );
+        assert!(
+            quote.contains("sandbox <code>shell</code> gets"),
+            "a backticked word renders as code, not as backticks: {html}"
+        );
+        assert!(quote.ends_with("</blockquote>"), "{html}");
+    }
+
+    /// `#2413`: a card whose summary adds nothing beyond the title renders no quote panel at all —
+    /// the default `describe_call` is the tool name and its arguments, which the title and the
+    /// code block already carry.
+    #[test]
+    fn an_approval_card_whose_summary_adds_nothing_has_no_quote_panel() {
+        let args = serde_json::json!({"command": "ls -la", "timeout": 30}).to_string();
+        let summary = format!("shell {args}");
+        let html = gate_card_html("💻", "shell", &summary, &args);
+
+        assert!(
+            html.contains("<pre>command: ls -la\ntimeout: 30</pre>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<blockquote>"),
+            "an empty quote panel is furniture: {html}"
+        );
+
+        let hidden = gate_card_html("💻", "shell", &summary, "");
+        assert!(
+            hidden.ends_with("</b>"),
+            "hidden arguments leave no block: {hidden}"
+        );
+    }
+
+    /// `#2413`: everything a person typed is escaped before it reaches the parser — a command with
+    /// `<`, `>` or `&` in it must render, because a 400 here downgrades the whole card to plain
+    /// text and the arguments are the part a person is deciding on.
+    #[test]
+    fn an_approval_card_escapes_the_arguments_and_the_summary() {
+        let args = serde_json::json!({"path": "a<b>.txt", "content": "<script>&"}).to_string();
+        let summary = "write 12 bytes to a<b>.txt".to_string();
+        let html = gate_card_html("📝", "write_file", &summary, &args);
+
+        assert!(html.contains("path: a&lt;b&gt;.txt"), "{html}");
+        assert!(html.contains("content: &lt;script&gt;&amp;"), "{html}");
+        assert!(html.contains("write 12 bytes to a&lt;b&gt;.txt"), "{html}");
+        assert!(
+            !html.contains("<script>"),
+            "nothing raw reaches the parser: {html}"
+        );
     }
 
     /// The other half of `#1771`: in a DM the arguments are shown, because the person who asked the
