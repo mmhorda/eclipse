@@ -59,6 +59,11 @@ pub const ENV_FRONT: &str = "ECLIPSE_MAINTENANCE_FRONT";
 pub const ENV_CHAT: &str = "ECLIPSE_MAINTENANCE_CHAT";
 pub const ENV_BOT: &str = "ECLIPSE_MAINTENANCE_BOT";
 pub const ENV_STATE: &str = "ECLIPSE_MAINTENANCE_STATE";
+/// The version that was serving when the request was queued (`#2409`), so the back line can say
+/// `(was 0.37.7)`. Empty when the front could not tell.
+pub const ENV_FROM: &str = "ECLIPSE_MAINTENANCE_FROM";
+/// Live turns at the moment the request was queued (`#2409`), as a decimal count.
+pub const ENV_TURNS: &str = "ECLIPSE_MAINTENANCE_TURNS";
 
 /// Which maintenance verb, in the words the marker, the unit name and the env var all use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +106,10 @@ pub struct Who {
     pub chat: Option<String>,
     /// The bot that owns that chat: a token belongs to a bot, not to the gateway.
     pub bot: Option<String>,
+    /// The version serving when the request was queued (`#2409`).
+    pub from: String,
+    /// Live turns when the request was queued (`#2409`).
+    pub turns: usize,
 }
 
 impl Who {
@@ -109,6 +118,8 @@ impl Who {
             front,
             chat: None,
             bot: None,
+            from: String::new(),
+            turns: 0,
         }
     }
 
@@ -117,12 +128,21 @@ impl Who {
             front,
             chat: Some(chat.into()),
             bot: Some(bot.into()),
+            from: String::new(),
+            turns: 0,
         }
+    }
+
+    /// Attach the version being replaced and the live-turn count (`#2409`).
+    pub fn facts(mut self, from: impl Into<String>, turns: usize) -> Who {
+        self.from = from.into();
+        self.turns = turns;
+        self
     }
 }
 
 /// `<state>/maintenance.last`, as it is written and read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
     /// `restart` or `upgrade` ([`Verb::word`]).
     pub verb: String,
@@ -139,6 +159,20 @@ pub struct Marker {
     pub chat: Option<String>,
     #[serde(default)]
     pub bot: Option<String>,
+    /// The version serving before this restart, when known (`#2409`).
+    #[serde(default)]
+    pub from: String,
+    /// Config shape before and after a migration (`#2409`); `0` when unknown.
+    #[serde(default)]
+    pub from_shape: u32,
+    #[serde(default)]
+    pub to_shape: u32,
+    /// Live turns when the maintenance was queued (`#2409`).
+    #[serde(default)]
+    pub turns: usize,
+    /// Unix seconds when the maintenance was queued (`#2409`); `0` when unknown.
+    #[serde(default)]
+    pub started: u64,
 }
 
 /// The unit that was queued. Written before the spawn and removed by whoever consumes the marker,
@@ -383,6 +417,12 @@ pub fn detach_env(verb: Verb, who: &Who, state: &Path) -> Vec<(String, String)> 
     }
     if let Some(bot) = &who.bot {
         env.push((ENV_BOT.to_string(), bot.clone()));
+    }
+    if !who.from.is_empty() {
+        env.push((ENV_FROM.to_string(), who.from.clone()));
+    }
+    if who.turns > 0 {
+        env.push((ENV_TURNS.to_string(), who.turns.to_string()));
     }
     env
 }
@@ -639,6 +679,49 @@ fn queue_with(prog: &str, state: &Path, bin: &Path, verb: Verb, who: &Who) -> Re
 /// `None` when no verb is set: a person typing `eclipse gateway restart` by hand is not owed a
 /// message in a chat they did not ask from.
 pub fn note_before_restart(env: crate::config::EnvFn, version: &str, at: u64) -> Option<Marker> {
+    // Validate the verb here so a marker with no verb is never written.
+    Verb::from_word(&env(ENV_VERB)?)?;
+    let state = PathBuf::from(env(ENV_STATE)?);
+    let facts = Facts {
+        from: env(ENV_FROM).unwrap_or_default(),
+        from_shape: 0,
+        to_shape: 0,
+        turns: env(ENV_TURNS)
+            .and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or(0),
+        started: read_pending_at(&state),
+    };
+    note_before_restart_with(env, version, at, &facts)
+}
+
+/// The extra facts a maintenance marker carries so the back line can say what actually changed
+/// (`#2409`). Defaults are "unknown", which the reader omits rather than invents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub from: String,
+    pub from_shape: u32,
+    pub to_shape: u32,
+    pub turns: usize,
+    pub started: u64,
+}
+
+/// When the maintenance was queued, from the pending marker; `0` when there is none.
+fn read_pending_at(state: &Path) -> u64 {
+    std::fs::read_to_string(pending_path(state))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Pending>(&t).ok())
+        .map(|p| p.at)
+        .unwrap_or(0)
+}
+
+/// [`note_before_restart`] with the facts the detached upgrade knows and the environment cannot
+/// carry: the version being replaced and the config shapes on either side of a migration.
+pub fn note_before_restart_with(
+    env: crate::config::EnvFn,
+    version: &str,
+    at: u64,
+    facts: &Facts,
+) -> Option<Marker> {
     let verb = Verb::from_word(&env(ENV_VERB)?)?;
     let front = env(ENV_FRONT).unwrap_or_else(|| "cli".to_string());
     let state = PathBuf::from(env(ENV_STATE)?);
@@ -649,6 +732,11 @@ pub fn note_before_restart(env: crate::config::EnvFn, version: &str, at: u64) ->
         front,
         chat: env(ENV_CHAT),
         bot: env(ENV_BOT),
+        from: facts.from.clone(),
+        from_shape: facts.from_shape,
+        to_shape: facts.to_shape,
+        turns: facts.turns,
+        started: facts.started,
     };
     // `#1683`: `let _ = write_marker(...)` reported a marker that may not exist — the box would
     // come back with nothing to tell the chat, and the failure was the only clue. And the pending
@@ -668,6 +756,60 @@ pub fn note_before_restart(env: crate::config::EnvFn, version: &str, at: u64) ->
             Some(marker)
         }
     }
+}
+
+/// `<state>/maintenance.sweep`: how many stale session locks a starting process cleared
+/// (`#2408`, `#2409`), so the back line can name the count.
+const SWEEP_FILE: &str = "maintenance.sweep";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Sweep {
+    at: u64,
+    cleared: usize,
+}
+
+/// Record the stale-lock sweep a starting gateway just ran. Best effort: a failure to write the
+/// note must never fail startup.
+pub fn record_sweep(state: &Path, cleared: usize, at: u64) {
+    let path = state.join(SWEEP_FILE);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(text) = serde_json::to_string(&Sweep { at, cleared }) else {
+        return;
+    };
+    let _ = std::fs::write(&path, text + "\n");
+}
+
+/// Take the sweep count for a gateway that has just started: removed once read, and only while it
+/// is recent — a count from an hour ago is not about this start.
+pub fn take_sweep(state: &Path) -> Option<usize> {
+    let path = state.join(SWEEP_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let sweep: Sweep = serde_json::from_str(&text).ok()?;
+    if now().saturating_sub(sweep.at) > MAX_AGE_SECS {
+        return None;
+    }
+    Some(sweep.cleared)
+}
+
+/// `#2409`: the `config_version` line currently in the config file, or `None` when it cannot be
+/// read. Reads the file `config_path` names (so `ECLIPSE_CONFIG` is honoured) and tolerates a
+/// trailing `#` comment.
+pub fn config_shape(env: crate::config::EnvFn) -> Option<u32> {
+    let path = crate::config::config_path(&env)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config_version") {
+            if let Some(value) = rest.trim().strip_prefix('=') {
+                let value = value.split('#').next().unwrap_or("").trim();
+                return value.parse::<u32>().ok();
+            }
+        }
+    }
+    None
 }
 
 /// The `eclipse` binary a detached unit should run: the install record's, else the sibling of
@@ -953,6 +1095,7 @@ mod tests {
             front: "telegram".into(),
             chat: Some("42".into()),
             bot: Some("nox".into()),
+            ..Default::default()
         };
         write_marker(dir.path(), &marker).unwrap();
         assert_eq!(take_marker(dir.path(), "0.31.5", 1_010), Some(marker));
@@ -973,6 +1116,7 @@ mod tests {
                 front: "telegram".into(),
                 chat: Some("42".into()),
                 bot: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -995,6 +1139,7 @@ mod tests {
                 front: "web".into(),
                 chat: None,
                 bot: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1118,6 +1263,7 @@ mod tests {
             front: "cli".into(),
             chat: None,
             bot: None,
+            ..Default::default()
         };
         write_marker(dir.path(), &marker).unwrap();
         assert!(take_marker(dir.path(), "0.33.0", now()).is_some());
@@ -1326,5 +1472,21 @@ mod tests {
         clear_pending_if_unchanged(dir.path(), &stale);
         let held = queued_already(dir.path(), |_| true).expect("the fresh marker survives");
         assert_eq!(held.unit, "eclipse-upgrade-new");
+    }
+
+    /// `#2408`/`#2409`: the sweep count is reported once, and only while it is recent.
+    #[test]
+    fn a_sweep_count_is_taken_once_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(take_sweep(dir.path()), None);
+        record_sweep(dir.path(), 3, now());
+        assert_eq!(take_sweep(dir.path()), Some(3));
+        assert_eq!(take_sweep(dir.path()), None, "read once");
+        record_sweep(dir.path(), 2, now() - MAX_AGE_SECS - 1);
+        assert_eq!(
+            take_sweep(dir.path()),
+            None,
+            "stale sweep is not this start"
+        );
     }
 }

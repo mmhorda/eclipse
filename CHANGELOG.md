@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.9] — 2026-12-18
+
+A bug-fix release: three defects raised on the tracker, plus the audit findings on the fix. Nothing
+here is a config key, so the config shape does not move, and this build ships **33**.
+
+### Masked password prompts (`#2407`)
+
+`shell` no longer fails silently when a `sudo` command needs a password: the command's failed
+stderr raises a masked prompt — dots in the TUI and REPL, a password field on the dashboard, a
+reply in Telegram — and the answer is fed to the retry's stdin with `sudo` rewritten to
+`sudo -S -p ''` (and `-n` dropped). The secret is held in memory per session only, never in the
+transcript, the session store, logs or argv; unattended runs decline with a sentence instead of
+hanging, and piped or quoted `sudo` is left untouched.
+
+### Session locks and maintenance back lines (`#2408`–`#2409`)
+
+A finished run unlinks its `<id>.lock` on drop and stale locks are swept when a front starts or the
+gateway comes up, so `doctor --fix` is no longer needed for them. Restart and upgrade messages now
+carry the facts a person checks: before→after version, duration, turns affected, sessions intact,
+config shape, stale locks cleared and the gateway pid; `eclipse upgrade` migrates config before
+restarting and prints the same facts.
+
 ## [0.37.8] — 2026-12-18
 
 A bug-fix release: every finding of the audit-0377 delta sweep, repaired. Nothing here is a config

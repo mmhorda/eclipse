@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.8`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.9`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -200,7 +200,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | Module | Purpose |
 |--------|---------|
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful shutdown on Ctrl-C **and `SIGTERM`** (`#425` — `systemctl stop` used to kill the process with in-flight runs and their cleanup still open). |
-| `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, questions (`#714`: `question_request` / `question_resolved`, answered through `POST /api/questions/<id>` with the label), concurrency semaphore. |
+| `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, questions (`#714`: `question_request` / `question_resolved`, answered through `POST /api/questions/<id>` with the label), secret prompts (`#2407`: `secret_request` / `secret_resolved`, `POST /api/secrets/<id>` with `{secret}` or `{decline}`, never stored), concurrency semaphore. |
 | `terminal` | `#813`: the one socket in this crate. Four gates, then a pty with `$SHELL` on it in the workspace; the shape, the syscalls and the close codes are in *The terminal socket* below. |
 | `loops_gateway` | `/loop` in the dashboard (`#173`): a sweeper started with the server that reads the records every five seconds and fires what is due, one task per tick; `Unattended`, the approver a tick runs under (a call that needs a card is refused with a reason, because there is no browser listening to a tick's stream); `manage`, which is `loops::manage` with `Owner::Gateway`. See *`/loop`*. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
@@ -5010,6 +5010,7 @@ mitigated and not tested.
 
 ### `shell`
 
+- `#2407`: a command whose output says it wanted a password (`a password is required`, `a terminal is required`, `no tty present`, ...) raises a masked secret prompt through `Approver::ask_secret` (TUI, dashboard card, Telegram reply, REPL raw mode; unattended runs decline with a sentence). An answered secret is held in memory, keyed by the run's session id, and fed to the retry's stdin; a `sudo` at a command position is rewritten to `sudo -S -p ''` (and `-n` dropped). The secret never enters the transcript, the session store, a tool result or a log. A deferred prompt returns `ToolError::Deferred`; a decline keeps the original output plus the refusal sentence.
 - Runs in the workspace root with stdin closed (null). `childenv::scrub` calls
   `cmd.clear_env()` and copies back only its allow-list — `PATH` (widened by
   `loginpath::path_floor`), `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TMPDIR`, `TMP`,
@@ -6962,3 +6963,8 @@ arrive at the same string. The wire shape is built where the wire is built.
   whose content was `Some("")` — a picture and no text — wrote `""` and left the session with an
   empty title for the rest of its life.
 
+## Session lock sweep and maintenance back lines
+
+`#2408`: `SessionLock` unlinks its `<id>.lock` on a clean drop while still holding the `flock` and only when the path still names the locked inode, so a finished run leaves no file. `session::sweep_stale_locks(dir)` runs at a front's start (CLI `run`/`repl`/TUI entry, and the gateway's `startup::prepare` before the maintenance announcement), removing leftovers a crash or restart left without touching a live lock. The gateway records the count in `<state>/maintenance.sweep` and consumes it on the way up.
+
+`#2409`: the maintenance marker carries `from`, `from_shape`, `to_shape`, `turns` and `started`, and the gateway announces a back line naming version change, duration, turns affected, sessions intact, config shape, stale locks cleared and the gateway pid (`telegram::back_line`). `eclipse upgrade` runs `config migrate` before restarting the gateway and prints the same facts on stdout; `eclipse gateway restart` prints them too.

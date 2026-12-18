@@ -5127,6 +5127,8 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_MAINTENANCE_CHAT", "Set by a detached maintenance unit: the chat to answer, when a chat asked"),
     ("ECLIPSE_MAINTENANCE_BOT", "Set by a detached maintenance unit: the bot that owns that chat, because a token belongs to a bot"),
     ("ECLIPSE_MAINTENANCE_STATE", "Set by a detached maintenance unit: the state directory to leave `maintenance.last` in, which the unit does not inherit"),
+    ("ECLIPSE_MAINTENANCE_FROM", "Set by a detached maintenance unit: the version that was serving before the restart, so the back line can say `(was X)` (`#2409`)"),
+    ("ECLIPSE_MAINTENANCE_TURNS", "Set by a detached maintenance unit: how many turns were live when it was queued, so the back line can say what it dropped or waited for (`#2409`)"),
     ("ECLIPSE_WEB_USER", "The dashboard's sign-in name, when it asks for a name and a password instead of the token"),
     ("ECLIPSE_WEB_PASSWORD_HASH", "That password, as `eclipse web passwd` writes it: `pbkdf2-sha256$<iterations>$<salt>$<digest>`"),
     ("ECLIPSE_HOME", "The one directory everything lives in (`~/.eclipse` otherwise). Read from the shell, never from this file"),
@@ -5182,6 +5184,8 @@ pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_MAINTENANCE_CHAT",
     "ECLIPSE_MAINTENANCE_BOT",
     "ECLIPSE_MAINTENANCE_STATE",
+    "ECLIPSE_MAINTENANCE_FROM",
+    "ECLIPSE_MAINTENANCE_TURNS",
 ];
 
 /// The shipped `.env`: every variable, nothing set, and the dashboard token already generated.

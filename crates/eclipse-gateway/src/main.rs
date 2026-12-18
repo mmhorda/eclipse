@@ -96,7 +96,8 @@ async fn main() -> anyhow::Result<()> {
     // while it is still current — so a stale file says nothing rather than announcing a build this
     // process is not running.
     if let Some(dir) = eclipse_core::config::state_dir(&eclipse_core::config::process_env) {
-        telegram::announce_maintenance(&prepared.cfg, &dir);
+        let sessions = state.store.list().map(|rows| rows.len()).unwrap_or(0);
+        telegram::announce_maintenance(&prepared.cfg, &dir, sessions);
     }
     let telegram_adapters = telegram::spawn_from_config(state.clone(), &prepared.cfg);
     let served = startup::serve(
