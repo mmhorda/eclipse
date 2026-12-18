@@ -1128,10 +1128,11 @@ pub struct ToolsConfig {
     /// spends tokens, possibly on a bigger model than the one you are talking to, and may run
     /// tools of its own.
     pub delegate: Policy,
-    /// Timeout for `shell` and for `script`: they are the same kind of thing, a process the
-    /// agent started, and one number keeps them honest with each other.
     /// Whether the shell asks about every command or only about the dangerous ones.
     pub shell_ask: ShellAsk,
+    /// Ceiling for `shell`, `script` and `execute_code`: they are the same kind of thing, a
+    /// process the agent started, and one ceiling keeps them honest with each other. A call may
+    /// pass a shorter `timeout`; a longer one is capped here (`#2378`).
     pub shell_timeout_secs: u64,
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,

@@ -38,6 +38,11 @@ pub struct Steer {
 #[derive(Debug, Default)]
 struct Inner {
     queue: Mutex<VecDeque<String>>,
+    /// Wakes a tool call that is waiting for a steer while it runs (`#2378`). A message pushed
+    /// while a foreground command is blocked is a soft interrupt: the command stops and the
+    /// message joins the conversation at the next iteration boundary instead of waiting for the
+    /// call to finish.
+    wake: tokio::sync::Notify,
 }
 
 /// What [`Steer::push`] did, so a front can echo what it accepted and name what it refused.
@@ -78,9 +83,28 @@ impl Steer {
                  one was not queued"
             ));
         }
-        queue.push_back(text.to_string());
-        SteerPush::Queued {
-            pending: queue.len(),
+        let pending = {
+            queue.push_back(text.to_string());
+            queue.len()
+        };
+        drop(queue);
+        self.inner.wake.notify_waiters();
+        SteerPush::Queued { pending }
+    }
+
+    /// Resume once at least one message is waiting (`#2378`).
+    ///
+    /// A tool call that may block the turn for minutes awaits this beside its child process, so
+    /// a steer arrives as a soft interrupt rather than sitting unseen until the tool returns.
+    pub async fn wait_for_message(&self) {
+        loop {
+            let notified = self.inner.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_empty() {
+                return;
+            }
+            notified.await;
         }
     }
 

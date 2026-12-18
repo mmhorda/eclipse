@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.6`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.7`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -156,6 +156,7 @@ never learns exists.
 | `goals` | `/goal` (`#172`): the typed line as a `Request`, the `Goal` record, the three-word judgement (`continue` / `done` / `blocked`), its prompt and its strict reader, and `manage` — the verb handling every front shares. Pure: the judgement call is `Agent::goal_after_turn`, the row is in `sessions.db`. See *`/goal`*. |
 | `plans` | `#657`: the list a session keeps. `Item` / `Plan` / `Status` and the four rules a surface would otherwise re-invent — `validate` (an empty step is refused, naming it), `merge` (patched by `id`, in place, because position *is* priority), `one_in_progress` (the first kept, the rest demoted and named), and `summary` / `render_text` (`plan 3/8 · next #550`, the one line all three surfaces print). Pure: the rows are in `sessions.db` (`plans`, `plan_items`) and the tool is `tools_plan`. |
 | `tools_plan` | The `plan` tool: `{items: [{id, content, status, parent?}], merge?}` — omit `items` to read. No `Policy` key and registered unconditionally, because it writes one row in the store the session already owns. See *A plan the session keeps*. |
+| `tools_process` | `#2378`: the `process` tool (`list`, `status`, `wait`, `kill`) and the per-registry `ProcessTable` that `shell` hands `background: true` commands to. A job runs in its own process group outside any per-call cgroup, drains output through `Drain`, and lives as long as the Eclipse process does. |
 | `loops` | `/loop` (`#173`): the typed line as a `Request`, one record per session (`State` in `<root>/state/loops/<session>.json`), and the decisions that need no clock of their own — `due`, `record`, `pause`/`resume`, the `--until` verdict and its prompt, and `manage` (the verb handling every front shares). No agent, no provider: the run belongs to the front, and `loop_tick_begin`/`loop_tick_end` in `runtime` are the two calls it makes back into the record. See *`/loop`*. |
 | `naming` | Two pure functions and one prompt: `derive` (first line, whitespace collapsed, 60 characters, cut at a word) and `clean_reply` (a JSON object, 1–8 words, one line, not the opening handed back). No store, no provider — so what counts as a usable name is testable without a model. |
 | `question` | The second gate (`#714`): `Asked` is only ever built by `Asked::parse`, so its existence means well-formed — two to nine options, non-empty and distinct labels, one line of question — and a broken call is a `ToolError::InvalidArgs` that names the rule, never a menu. `Answer` is `Answered(words)`, `Declined(reason)` or `Deferred`; the loop hands the model the words verbatim, because a model reading `2` cannot tell a reordered list from the same list. The tool itself is registered `Allow` and never asks approval of itself: it *is* the gate, and its one channel is `Approver::ask`, whose default refuses in a sentence for a run with no front. |
@@ -5040,7 +5041,16 @@ mitigated and not tested.
   group**; on timeout the group gets `SIGTERM`, a 2-second grace period, then `SIGKILL`.
   A guard also `SIGKILL`s the group if the run is cancelled/dropped. A child that calls
   `setsid`/`setpgid` to leave the group escapes. On non-Unix targets only the direct
-  child is killed.
+  child is killed. A per-call `timeout` (whole seconds) shortens the ceiling and is capped by it;
+  a wrong type or zero is refused. A steered message during a foreground `shell` call stops the
+  child the same way and returns what it printed so far (`#2378`).
+- **Background jobs** (`#2378`): `background: true` starts the command in its own process group
+  outside any per-call cgroup, drains its output through the same bounded `Drain`, and records it
+  in a per-registry `ProcessTable`; the call returns a job id (`p1`, `p2`, …). The `process` tool
+  (`list`, `status`, `wait`, `kill`) reads that table, and `kill` sends `SIGKILL` to the group and
+  every descendant. The table lives for the Eclipse process; a restart drops it. Jobs are not
+  attached to a turn's cgroup, so `shell_isolate` still wraps their launch but `cgroup.kill` on a
+  foreground call returning does not reach them.
 - **Output cap**: stdout and stderr are each capped at `max_output_bytes`; when the cap is
   hit the reader pipe is dropped, so a child that keeps writing gets `SIGPIPE`. Result
   format: `exit code: N`, `stdout:`, `stderr:`, with `[truncated]` notes.

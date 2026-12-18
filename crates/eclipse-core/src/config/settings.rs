@@ -833,7 +833,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.shell_isolate_writable", "Extra paths bound read-write in `fs` mode, beyond the workspace and the scripts directory"),
         ("tools.shell_memory_max_mb", "Memory ceiling (`memory.max`) per `shell` call under cgroups v2, in MiB (16–1048576)"),
         ("tools.shell_pids_max", "Process and thread ceiling (`pids.max`) per `shell` call under cgroups v2 (4–1048576)"),
-        ("tools.shell_timeout_secs", "Timeout in seconds for one `shell`, `script`, or `execute_code` call"),
+        ("tools.shell_timeout_secs", "Ceiling in seconds for one `shell`, `script`, or `execute_code` call; a per-call `timeout` may shorten it, never lengthen it"),
         ("tools.tool_call", "Policy (`allow`/`ask`/`deny`) to invoke a deferred tool (target's policy still applies); `ask` prompts in CLI/web, refuses unattended"),
         ("tools.tool_describe", "Policy (`allow`/`ask`/`deny`) to fetch a deferred tool's full schema; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.tool_search", "Policy (`allow`/`ask`/`deny`) to search deferred tools by keyword; `ask` prompts in CLI/web and refuses unattended"),

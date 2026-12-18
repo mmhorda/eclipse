@@ -796,6 +796,7 @@ mod tests {
             ("search_files", r#"{"pattern":"voice","file_glob":"*.rs"}"#),
             ("fetch", r#"{"url":"https://example.com/status"}"#),
             ("shell", r#"{"command":"cargo test -p eclipse-gateway"}"#),
+            ("process", r#"{"action":"list"}"#),
             (
                 "execute_code",
                 r#"{"language":"python","code":"print(1)\nprint(2)"}"#,

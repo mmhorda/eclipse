@@ -115,6 +115,10 @@ pub struct RunScope {
     /// agent: two runs on the same agent used to clear each other's observations, which approved
     /// a write of untrusted output without a prompt (`#549`).
     pub turn_results: Arc<crate::tools_memory::TurnResults>,
+    /// `#2378`: the run's steer queue, so a blocking tool call (a foreground `shell` command) can
+    /// stop on a new message instead of holding the turn until the command dies. `None` for a run
+    /// with no front that steers.
+    pub steer: Option<crate::steer::Steer>,
     /// The paths this run has written, in the order it wrote them (`#1295`).
     ///
     /// The same one-ledger rule as `turn_results`, and for the same reason: it was a local `Vec` in
@@ -223,12 +227,19 @@ impl RunScope {
             cancel: crate::cancel::Cancel::new(),
             turn_results: Arc::default(),
             writes: RunWrites::new(),
+            steer: None,
         }
     }
 
     /// The same scope, carrying the run's cancellation flag.
     pub fn cancellable(mut self, cancel: &crate::cancel::Cancel) -> Self {
         self.cancel = cancel.clone();
+        self
+    }
+
+    /// The same scope, carrying the run's steer queue (`#2378`).
+    pub fn steered(mut self, steer: crate::steer::Steer) -> Self {
+        self.steer = Some(steer);
         self
     }
 }
@@ -876,19 +887,34 @@ impl ToolRegistry {
             Arc::new(crate::diagnostics::Diagnostics::new(root.clone())),
             cfg.diagnostics,
         );
+        // One process table per registry (`#2378`): `shell` starts background jobs into it and
+        // the `process` tool reads, waits on or kills them. Both share the same handle.
+        let processes = std::sync::Arc::new(crate::tools_process::ProcessTable::new());
+        let shell_timeout = Duration::from_secs(cfg.shell_timeout_secs);
         r.register(
             Arc::new(Shell {
                 root: root.clone(),
                 skill_roots,
                 scripts_dir: scripts_dir.clone(),
                 sandbox: sandbox.clone(),
-                timeout: Duration::from_secs(cfg.shell_timeout_secs),
+                timeout: shell_timeout,
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
                 kill_grace: SHELL_KILL_GRACE,
                 ask: cfg.shell_ask,
+                description: shell_description(shell_timeout),
+                processes: Some(processes.clone()),
             }),
             cfg.shell,
+        );
+        // The `process` tool only makes sense beside a `shell` that can start jobs; it is always
+        // registered so a listing is stable, and it answers "no background processes" otherwise.
+        r.register(
+            Arc::new(crate::tools_process::ProcessTool::new(
+                processes,
+                shell_timeout,
+            )),
+            Policy::Allow,
         );
         if let Some(dir) = scripts_dir {
             // `script` and `execute_code` share a directory and a runner: one is a program that
@@ -1532,6 +1558,35 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
         ))),
         Some(other) => Err(ToolError::InvalidArgs(format!(
             "`{key}` must be a string, not {} — got {}",
+            json_kind(other),
+            clip_value(other)
+        ))),
+    }
+}
+
+/// The timeout one tool call asked for, capped by the configured ceiling (`#2378`).
+///
+/// Absent or `null` keeps the ceiling. A positive whole number of seconds shortens the call; a
+/// larger request is capped rather than refused, because the ceiling is the promise the profile
+/// made and a model asking for more is asking for something the profile already declined.
+pub(crate) fn call_timeout(args: &Value, max: Duration) -> Result<Duration, ToolError> {
+    match args.get("timeout") {
+        None | Some(Value::Null) => Ok(max),
+        Some(Value::Number(n)) => {
+            let secs = n.as_u64().ok_or_else(|| {
+                ToolError::InvalidArgs(
+                    "`timeout` must be a positive whole number of seconds".into(),
+                )
+            })?;
+            if secs == 0 {
+                return Err(ToolError::InvalidArgs(
+                    "`timeout` must be at least 1 second".into(),
+                ));
+            }
+            Ok(Duration::from_secs(secs).min(max))
+        }
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`timeout` must be a number of seconds, not {} — got {}",
             json_kind(other),
             clip_value(other)
         ))),
@@ -2573,6 +2628,29 @@ pub struct Shell {
     sandbox: crate::sandbox::Sandbox,
     /// Whether a person is asked about every command or only about the dangerous ones.
     ask: crate::config::ShellAsk,
+    /// Built once at registry creation: `Tool::description` borrows it, and the ceiling is the
+    /// configured `shell_timeout_secs` (`#2378`).
+    description: String,
+    /// The table `background: true` hands a command to (`#2378`); `None` in a bare test registry.
+    processes: Option<std::sync::Arc<crate::tools_process::ProcessTable>>,
+}
+
+/// The `shell` description, naming the ceiling this process actually enforces (`#2378`).
+pub(crate) fn shell_description(timeout: Duration) -> String {
+    format!(
+        "Run a command in the workspace directory and return its exit code, stdout and stderr. \
+         Pass `cwd` to run it somewhere else inside the workspace, inside the scripts directory, \
+         or inside a skill's own directory (to run that skill's `bash scripts/x.sh` as written); \
+         any other directory is refused. The scripts directory is last on `PATH` (unless a shell \
+         allowlist is set) and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare \
+         command unless a real command has that name. Each call is bounded by {secs} s \
+         (`[tools] shell_timeout_secs`): pass `timeout` (whole seconds, capped at that) to ask \
+         for less. A broad scan can outrun any ceiling — narrow it (`--include`, a directory you \
+         know is small, `2>/dev/null`) or wrap it in `timeout N`. Pass `background: true` for a \
+         command that should outlive the call: it returns a job id immediately and the `process` \
+         tool polls, waits on or kills it. Jobs live while this Eclipse process does.",
+        secs = timeout.as_secs()
+    )
 }
 
 pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
@@ -2732,6 +2810,12 @@ pub(crate) mod pgroup {
     }
 
     /// SIGKILL to the group and to every descendant reachable by its parent link, synchronously.
+    /// Used by the `process` tool to stop a background job (`#2378`).
+    pub(crate) fn kill_group(pgid: u32) {
+        stop_tree(pgid, libc::SIGKILL, &descendants(pgid));
+    }
+
+    /// SIGKILL to the group and to every descendant reachable by its parent link, synchronously.
     ///
     /// For a `Drop` with no runtime to wait on: an MCP server is driven over plain blocking pipes
     /// (`#418`), and killing only its direct child left an `npx`/`sh -c` grandchild running — and
@@ -2772,6 +2856,8 @@ mod pgroup {
         let _ = child.kill().await;
     }
 
+    pub(crate) fn kill_group(_pgid: u32) {}
+
     pub struct Guard;
 
     impl Guard {
@@ -2780,6 +2866,11 @@ mod pgroup {
         }
         pub fn disarm(&mut self) {}
     }
+}
+
+/// SIGKILL a process group started with `process_group(0)` (`#2378`).
+pub(crate) fn kill_process_group(pgid: u32) {
+    pgroup::kill_group(pgid);
 }
 
 /// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
@@ -3077,12 +3168,7 @@ impl Tool for Shell {
         }
     }
     fn description(&self) -> &str {
-        "Run a command in the workspace directory and return its exit code, stdout and stderr. \
-Pass `cwd` to run it somewhere else inside the workspace, inside the scripts directory, or \
-inside a skill's own directory (to run that skill's `bash scripts/x.sh` as written); any other \
-directory is refused. The scripts directory is last on `PATH` (unless a shell allowlist is set) \
-and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command unless a real \
-command has that name."
+        &self.description
     }
     fn parameters(&self) -> Value {
         json!({
@@ -3092,6 +3178,14 @@ command has that name."
                 "cwd": {
                     "type": "string",
                     "description": "Directory to run in: relative to the workspace, or absolute. It must resolve inside the workspace, the scripts directory or a skill's directory."
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Seconds this call may run before it is stopped (whole seconds, capped by `[tools] shell_timeout_secs`)."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Start the command as a tracked background job and return its id immediately; use the `process` tool to poll, wait on or kill it."
                 }
             },
             "required": ["command"]
@@ -3099,30 +3193,103 @@ command has that name."
     }
     fn describe_call(&self, args: &Value) -> String {
         let command = args["command"].as_str().unwrap_or("?");
-        match args["cwd"].as_str() {
+        let mut text = match args["cwd"].as_str() {
             Some(cwd) => format!("run `{command}` in {cwd}"),
             None => format!("run `{command}`"),
+        };
+        if args.get("background").and_then(Value::as_bool) == Some(true) {
+            text.push_str(" in the background");
         }
+        text
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
+        self.run(args, None).await
+    }
+
+    async fn call_scoped(
+        &self,
+        args: Value,
+        scope: &crate::tools::CallScope<'_>,
+    ) -> Result<String, ToolError> {
+        self.run(args, scope.run.steer.as_ref()).await
+    }
+}
+
+impl Shell {
+    async fn run(
+        &self,
+        args: Value,
+        steer: Option<&crate::steer::Steer>,
+    ) -> Result<String, ToolError> {
         let command = str_arg(&args, "command")?;
         let cwd = match args.get("cwd") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
             Some(_) => return Err(ToolError::InvalidArgs("`cwd` must be a string".into())),
         };
+        let background = match args.get("background") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(ToolError::InvalidArgs(
+                    "`background` must be a boolean".into(),
+                ))
+            }
+        };
+        let timeout = call_timeout(&args, self.timeout)?;
         let dir = self.working_dir(cwd)?;
         let mut cmd = self.build_command(command, &dir)?;
         // The outer process needs a directory too: bubblewrap inherits it and then lands in the
         // one it was told to `--chdir` to.
         cmd.current_dir(&dir);
+        if background {
+            let Some(table) = &self.processes else {
+                return Err(ToolError::Failed(
+                    "background processes are not available in this registry".into(),
+                ));
+            };
+            let id = table.spawn(cmd, command.to_string(), self.max_bytes)?;
+            return Ok(format!(
+                "started background process {id}: `{command}`\n\
+                 Use the `process` tool to check, wait on or stop it: \
+                 {{\"action\": \"status\"|\"wait\"|\"kill\", \"id\": \"{id}\"}}"
+            ));
+        }
         let (cgroup, cgroup_unavailable) = match self.sandbox.enter_cgroup() {
             crate::sandbox::CgroupAttachment::Disabled => (None, None),
             crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
             crate::sandbox::CgroupAttachment::Unavailable(why) => (None, Some(why)),
         };
-        let out =
-            run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace, cgroup).await?;
+        let out = match steer {
+            // No front steers this run: the ordinary bounded call.
+            None => {
+                run_to_completion(cmd, timeout, self.max_bytes, self.kill_grace, cgroup).await?
+            }
+            Some(steer) => {
+                let started = std::time::Instant::now();
+                let mut running = spawn(cmd, self.max_bytes, cgroup)?;
+                let waited = tokio::time::timeout(timeout, async {
+                    tokio::select! {
+                        biased;
+                        done = running.wait() => Some(done),
+                        _ = steer.wait_for_message() => None,
+                    }
+                })
+                .await;
+                match waited {
+                    Err(_) => return Err(running.timed_out(timeout, self.kill_grace).await),
+                    Ok(None) => {
+                        return Err(running
+                            .interrupted(started.elapsed(), self.kill_grace)
+                            .await)
+                    }
+                    Ok(Some(status)) => {
+                        let status = status?;
+                        running.finish(status).await
+                    }
+                }
+            }
+        };
         Ok(self.afterwards(command, out, cgroup_unavailable.as_deref()))
     }
 }
@@ -3311,6 +3478,47 @@ impl Running {
     /// `cgroup.kill` stops every process in it — including any double-forked daemon reparented to
     /// init — without walking `/proc`. Without one, `pgroup::terminate` honours `kill_grace`.
     pub(crate) async fn timed_out(&mut self, timeout: Duration, kill_grace: Duration) -> ToolError {
+        let (out, out_cut, err, err_cut) = self.collect_after_stop(kill_grace).await;
+        // What it managed to say before the axe (#866): a long build or test run that hits the
+        // timeout has usually printed the file it was on, and dropping that sent the model back to
+        // retry blind — the timeout alone is a fact about the clock, not about the work.
+        let mut message = format!("timed out after {}s", timeout.as_secs());
+        if !out.trim().is_empty() || !err.trim().is_empty() {
+            let note = |cut| if cut { "\n[truncated]" } else { "" };
+            message.push_str(&format!(
+                "\nstdout:\n{out}{}\nstderr:\n{err}{}",
+                note(out_cut),
+                note(err_cut)
+            ));
+        }
+        ToolError::Failed(message)
+    }
+
+    /// The command was stopped because a new message arrived (`#2378`). What it printed before the
+    /// interrupt is returned so the model can decide whether to re-run it in the background.
+    pub(crate) async fn interrupted(
+        &mut self,
+        elapsed: Duration,
+        kill_grace: Duration,
+    ) -> ToolError {
+        let (out, out_cut, err, err_cut) = self.collect_after_stop(kill_grace).await;
+        let mut message = format!(
+            "interrupted by a new message from the user after {}s; the command was stopped. \
+             The message joins the conversation next. What it printed so far:",
+            elapsed.as_secs()
+        );
+        let note = |cut| if cut { "\n[truncated]" } else { "" };
+        message.push_str(&format!(
+            "\nstdout:\n{out}{}\nstderr:\n{err}{}",
+            note(out_cut),
+            note(err_cut)
+        ));
+        ToolError::Failed(message)
+    }
+
+    /// Stop the child and everything it started, disarm the drop guard, and take the output read so
+    /// far. Shared by the timeout and soft-interrupt paths.
+    async fn collect_after_stop(&mut self, kill_grace: Duration) -> (String, bool, String, bool) {
         if let Some(mut cg) = self.cgroup.take() {
             cg.kill_now();
             let _ = self.child.wait().await;
@@ -3322,21 +3530,9 @@ impl Running {
         // guard must not fire on the way out: on a host with a small `pid_max` that kill reaches
         // whoever was given the id next.
         self.guard.disarm();
-        // What it managed to say before the axe (#866): a long build or test run that hits the
-        // timeout has usually printed the file it was on, and dropping that sent the model back to
-        // retry blind — the timeout alone is a fact about the clock, not about the work.
         let (out, out_cut) = self.out.take();
         let (err, err_cut) = self.err.take();
-        let mut message = format!("timed out after {}s", timeout.as_secs());
-        if !out.trim().is_empty() || !err.trim().is_empty() {
-            let note = |cut| if cut { "\n[truncated]" } else { "" };
-            message.push_str(&format!(
-                "\nstdout:\n{out}{}\nstderr:\n{err}{}",
-                note(out_cut),
-                note(err_cut)
-            ));
-        }
-        ToolError::Failed(message)
+        (out, out_cut, err, err_cut)
     }
 
     /// The result text every process tool returns, in one spelling.
@@ -3566,6 +3762,8 @@ pub fn icon(name: &str) -> &'static str {
         // cell while the name starts right after it — `🖥shell({…})` sat flush while every other
         // face had a gap (`#1129`). Do not swap it back for a monochrome monitor.
         "shell" | "script" => "💻",
+        // The `process` tool manages background `shell` jobs (`#2378`).
+        "process" => "🔧",
         "execute_code" => "🐍",
         "read_file" => "📄",
         // `#1190`: the first tool whose answer is a picture. `📷` is U+1F4F7, *Wide* — the same
@@ -4407,6 +4605,7 @@ mod tests {
                 "diagnostics",
                 "fetch",
                 "patch",
+                "process",
                 "question",
                 "read_file",
                 "search_files",
@@ -5181,6 +5380,116 @@ mod tests {
         assert!(shown.len() < 300, "{} bytes", shown.len());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_per_call_timeout_shortens_a_shell_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.shell_timeout_secs = 10);
+        let started = std::time::Instant::now();
+        let out = r
+            .dispatch("shell", r#"{"command":"sleep 30","timeout":1}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error && out.output.contains("timed out after 1s"),
+            "{}",
+            out.output
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_per_call_timeout_above_the_ceiling_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.shell_timeout_secs = 1);
+        let out = r
+            .dispatch("shell", r#"{"command":"sleep 30","timeout":999}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error && out.output.contains("timed out after 1s"),
+            "{}",
+            out.output
+        );
+        // A wrong type and a zero are refused rather than silently ignored.
+        for bad in [
+            r#"{"command":"echo hi","timeout":"5"}"#,
+            r#"{"command":"echo hi","timeout":0}"#,
+        ] {
+            let out = r.dispatch("shell", bad, &DenyAll).await;
+            assert!(
+                out.is_error && out.output.contains("`timeout`"),
+                "{}",
+                out.output
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_shell_returns_a_job_id_and_process_tool_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.shell_timeout_secs = 10);
+        let out = r
+            .dispatch(
+                "shell",
+                r#"{"command":"echo bg-hello; sleep 0.3; echo bg-done","background":true}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        let id = out
+            .output
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(':'))
+            .find(|w| {
+                w.starts_with('p') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit())
+            })
+            .expect(&out.output)
+            .to_string();
+        let waited = r
+            .dispatch(
+                "process",
+                &json!({"action": "wait", "id": id, "timeout": 5}).to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(!waited.is_error, "{}", waited.output);
+        assert!(waited.output.contains("exit code: 0"), "{}", waited.output);
+        assert!(waited.output.contains("bg-hello"), "{}", waited.output);
+        assert!(waited.output.contains("bg-done"), "{}", waited.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_steer_interrupts_a_running_shell_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.shell_timeout_secs = 20);
+        let steer = crate::steer::Steer::new();
+        let pushed = steer.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            pushed.push("stop scanning and answer");
+        });
+        let scope = RunScope::new("s1").steered(steer);
+        let started = std::time::Instant::now();
+        let out = r
+            .dispatch_scoped(
+                "shell",
+                r#"{"command":"echo partial; sleep 30"}"#,
+                &DenyAll,
+                Some("c1"),
+                &scope,
+            )
+            .await;
+        assert!(
+            out.is_error && out.output.contains("interrupted by a new message"),
+            "{}",
+            out.output
+        );
+        assert!(out.output.contains("partial"), "{}", out.output);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
     /// `#368`: a drain ends at pipe EOF, which is when the *last* holder of the write end closes it
     /// — and a background process the command started inherits that end. `sleep 5 & echo started`
     /// returns in a millisecond and then held the turn for five seconds, because `wait` saw the
@@ -5249,6 +5558,8 @@ mod tests {
                 kill_grace: grace,
                 sandbox: crate::sandbox::Sandbox::off(),
                 ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
             }),
             Policy::Allow,
         );
@@ -5325,6 +5636,8 @@ mod tests {
                 kill_grace: Duration::from_secs(2),
                 sandbox: crate::sandbox::Sandbox::off(),
                 ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
             }),
             Policy::Allow,
         );
@@ -6689,6 +7002,8 @@ mod tests {
                     &cfg,
                 ),
                 ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
             }),
             Policy::Allow,
         );
@@ -6789,6 +7104,8 @@ time.sleep(300)
                     "read-only /sys/fs/cgroup",
                 ),
                 ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
             }),
             Policy::Allow,
         );
@@ -7003,6 +7320,8 @@ time.sleep(300)
                 kill_grace: SHELL_KILL_GRACE,
                 sandbox: crate::sandbox::Sandbox::off(),
                 ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
             }),
             Policy::Allow,
         );
