@@ -14848,10 +14848,10 @@ mod tests {
         );
         assert_eq!(
             INDEX_HTML.matches("p.stop();").count(),
-            6,
+            9,
             "every way out of a card stops its clock: resolved, resolved, both kinds when the \
-             gateway that asked is being replaced (`#1613`), and both again when the pane is \
-             emptied under them (`#2294`)"
+             gateway that asked is being replaced (`#1613`), both again when the pane is \
+             emptied under them (`#2294`), and the secret card in all three places (`#2407`)"
         );
     }
 
