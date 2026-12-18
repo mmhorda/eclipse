@@ -5474,9 +5474,8 @@ fn array_spans(
             // opened on the block's first line, and losing it kept `depth` above zero, so every
             // later header was read as part of this entry (`#2259`).
             if let Some(delim) = block_string.take() {
-                match line.find(delim) {
-                    Some(at) => {
-                        let tail = &line[at + delim.len()..];
+                match block_tail(line, delim) {
+                    Some(tail) => {
                         if open.is_some() {
                             depth = (depth + bracket_depth(tail)).max(0);
                         }
@@ -6115,6 +6114,27 @@ fn scan_multiline(line: &str, open: Option<&'static str>) -> Option<&'static str
     open
 }
 
+/// The text a line carries *after* a block's real closing delimiter, for a line that begins
+/// inside the block (`None`: the block runs past this line).
+///
+/// `find` stops at the first `"""` it sees, but in a basic string `\"""` is content — the
+/// backslash escapes one quote, so those three close nothing. [`scan_multiline`] is the one place
+/// that knows that rule, so this asks it instead of repeating the walk: the closer is the first
+/// candidate after which the line is no longer open. Reading the raw `find` ended a value and an
+/// entry span a line early and left the real closing delimiter — and whatever followed it —
+/// dangling (`#2386`, `#2387`).
+fn block_tail<'a>(line: &'a str, delim: &'static str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(delim) {
+        let at = from + rel;
+        if scan_multiline(&line[..at + delim.len()], Some(delim)).is_none() {
+            return Some(&line[at + delim.len()..]);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// For each line, whether it *begins* inside a `"""`/`'''` block.
 ///
 /// The line that opens one is `false` — it is still the key's own first line — and every line
@@ -6144,8 +6164,7 @@ fn value_end(lines: &[String], i: usize) -> usize {
         match open {
             Some(delim) => {
                 // The whole line is the string, so nothing on it is value syntax.
-                if let Some(at) = lines[end].find(delim) {
-                    let tail = &lines[end][at + delim.len()..];
+                if let Some(tail) = block_tail(&lines[end], delim) {
                     depth = (depth + bracket_depth(tail)).max(0);
                     open = scan_multiline(tail, None);
                 }
@@ -12453,6 +12472,55 @@ port = 8787
             None,
             "the `[tools]` line is the string's text, not a section"
         );
+    }
+
+    /// `#2386`: `value_end` ended a `"""` block at the escaped `\"""` on a content line, so a
+    /// write replaced only the lines above the real closer and left it — with the keys after it —
+    /// dangling. It asks `scan_multiline` where the block really closes now.
+    #[test]
+    fn an_escaped_triple_quote_does_not_end_the_value() {
+        let text = r#"[agent]
+system_prompt = """
+a \""" b
+"""
+model = "main"
+"#;
+        let edited = place_line(text, "agent", "system_prompt", "system_prompt = \"short\"");
+        assert_eq!(
+            edited, "[agent]\nsystem_prompt = \"short\"\nmodel = \"main\"\n",
+            "the whole block went, its closing quotes included:\n{edited}"
+        );
+        edited
+            .parse::<toml::Value>()
+            .expect("the replaced file is valid TOML");
+
+        // Unsetting comments the block out line by line, and the file still loads.
+        let gone = toml_comment_out(text, "agent", "system_prompt");
+        assert!(gone.contains("# a \\\"\"\" b"), "{gone}");
+        assert!(gone.contains("\nmodel = \"main\""), "{gone}");
+        gone.parse::<toml::Value>()
+            .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2387`: `array_spans` cleared `block_string` at an escaped `\"""`, so the `]` on the real
+    /// closing line was never counted, `depth` stayed above zero and the span ran to EOF — the next
+    /// `[[mcp]]` block was read as part of the first one.
+    #[test]
+    fn an_escaped_triple_quote_does_not_merge_the_next_block_into_the_span() {
+        let text = r#"[[mcp]]
+name = "first"
+command = "run"
+args = ["""
+a \""" b
+"""]
+[[mcp]]
+name = "second"
+command = "run"
+"#;
+        let out = mcp_remove(text, "second").expect("the second entry is a block of its own");
+        assert!(out.contains("name = \"first\""), "{out}");
+        assert!(!out.contains("second"), "the entry went alone:\n{out}");
+        assert!(parse_text(&out).is_ok(), "the rest loads:\n{out}");
     }
 
     /// `#2259`: `stop = ["""` opens a list that closes on the block's own last line. Read as
