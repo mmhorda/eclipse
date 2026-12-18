@@ -6022,8 +6022,19 @@
       try {
         const r = await post('/api/questions/' + encodeURIComponent(d.id), payload);
         if (r.status === 401) location.reload();
-        else if (!r.ok) note.textContent = 'The answer could not be delivered (already answered or the run ended).';
-      } catch (e) { note.textContent = String(e); }
+        else if (!r.ok) {
+          // `#2389`: the same stop `decide` takes on an approval card (`#2369`). Left ticking, the
+          // fuse overwrote the sentence naming the failure with `expires in Ns` and then with the
+          // expiry line — a card that never delivered its answer said the run had declined it.
+          pending.stop();
+          clock.textContent = '';
+          note.textContent = 'The answer could not be delivered (already answered or the run ended).';
+        }
+      } catch (e) {
+        pending.stop();
+        clock.textContent = '';
+        note.textContent = String(e);
+      }
     };
     for (const [n, option] of d.options.entries()) {
       const b = document.createElement('button');
@@ -6458,6 +6469,19 @@
     return out;
   }
 
+  // `#2392`: words held for a run that never named itself go back into the box with their chips.
+  // `typed` carries `[Pasted #N: …]` placeholders, and `expandPastes` can only resolve one while the
+  // chip it names is still in `pastes` — put back without them, the next Send mailed the placeholder
+  // itself, a message about a block of text the model never saw. `#2233`'s refusal path restores the
+  // same snapshot for the same reason.
+  function restoreHeld(words) {
+    input.value = words.typed;
+    pastes.length = 0;
+    pastes.push(...words.pastes);
+    renderPastes();
+    sizeComposer();
+  }
+
   input.addEventListener('paste', e => {
     const data = e.clipboardData || window.clipboardData;
     // A screenshot is not text: `getData('text')` is empty for one, which is exactly what a plain
@@ -6837,9 +6861,16 @@
       // `#2368`: the box is emptied here, as a real steer empties it, and a second press joins what
       // is already held. Left in place the words were stored again by the next press — losing the
       // first message — and the `session` event's steer then wiped whatever was typed after it.
+      // `#2392`: the chips travel with the words. `typed` keeps its `[Pasted #N: …]` line, and that
+      // line is unresolvable unless the chip it names is still in `pastes` when the words come back.
+      const heldPastes = fromBox ? pastes.slice() : [];
       held = held
-        ? { typed: held.typed + '\n\n' + typed, said: held.said + '\n\n' + said }
-        : { typed, said };
+        ? {
+            typed: held.typed + '\n\n' + typed,
+            said: held.said + '\n\n' + said,
+            pastes: held.pastes.concat(heldPastes),
+          }
+        : { typed, said, pastes: heldPastes };
       if (fromBox) {
         input.value = '';
         pastes.length = 0;
@@ -7137,8 +7168,7 @@
       // `#646`: words held for a run that never named itself — a turn that failed before its
       // `session` event — go back into the composer. Nothing was queued, so nothing is lost.
       if (held) {
-        input.value = held.typed;
-        sizeComposer();
+        restoreHeld(held);
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
@@ -8749,7 +8779,7 @@
       steerQueue = [];
       runStopped = false;
       retainLine = false;
-      if (held) { input.value = held.typed; sizeComposer(); held = null; }
+      if (held) { restoreHeld(held); held = null; }
       // The pane was drawn from the run's frames, which cover only this turn. The store has the
       // whole session now that the run has written it, so the transcript is read back once.
       if (sessionId) await loadSession(sessionId);
