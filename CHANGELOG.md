@@ -6,6 +6,26 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.10] — 2026-12-18
+
+A bug-fix release: the Telegram approval gate is drawn as a card in the shape of the progress
+block's tool cards. Nothing here is a config key, so the config shape does not move, and this build
+ships **33**.
+
+### Telegram approval card (`#2413`)
+
+The gate was a plain Markdown message — a header line, the summary as prose, the arguments as
+inline code. It is now an HTML card: a bold `🔐 <tool> wants to run` title, the arguments in a
+`<pre>` block (one `key: value` line per JSON field, string escapes resolved) that the client draws
+with its copy-code bar, and beneath it a `<blockquote>` carrying only the summary lines neither of
+those already says — a line naming the tool is the title over again and a line contained in the
+arguments is the code block over again, so `execute_code` keeps its policy lines (`may call
+without another card: …`, `shell: yes — …`) and a card whose summary adds nothing renders no quote
+panel. Backticked words in a summary line become `<code>`, and every interpolated value is escaped
+for HTML, so a command carrying `<`, `>` or `&` renders instead of muting the card to plain text.
+The question card and `/new` card stay Markdown; a press still redraws with the Markdown `done`
+sentence.
+
 ## [0.37.9] — 2026-12-18
 
 A bug-fix release: three defects raised on the tracker, plus the audit findings on the fix. Nothing
