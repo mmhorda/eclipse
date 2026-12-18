@@ -17,11 +17,10 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.9**, dated **2026-12-18** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release: a masked password prompt
-  for `shell` sudo commands (`#2407`), the automatic sweep of stale session locks (`#2408`), and
-  richer restart/upgrade back lines (`#2409`), plus the audit findings on those fixes. The config
-  shape does not move: it stays **33**.
+- **0.37.10**, dated **2026-12-18** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release: the Telegram approval gate
+  is drawn as an HTML card in the shape of the progress block's tool cards (`#2413`, `#2414`). The
+  config shape does not move: it stays **33**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -68,6 +67,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.10** | The Telegram approval gate is drawn as an HTML card: a bold title, the arguments in a `<pre>` block with the client's copy bar, and a quote panel carrying only the summary lines neither already says (`#2413`) |
 | **0.37.9** | Masked password prompts for `shell` sudo commands, stale session lock sweep on start, and restart/upgrade back lines naming version change, timing, turns affected, sessions intact, config shape, stale locks cleared and gateway pid (`#2407`–`#2409`) |
 | **0.37.8** | All 22 findings of the audit-0377 delta sweep, repaired: background-job cgroup containment, bounded process table, escaped triple quotes in config walkers, redaction of JSON-escaped breaks, cassette `tool_choice`, dashboard cards/roles, tool byte caps, cron monitor netguard, verify teardown, setup profile names and plugin overrides (`#2382`–`#2403`) |
 | **0.37.7** | Per-call `shell`/`script`/`execute_code` timeouts capped by `shell_timeout_secs`, `shell` background jobs with a `process` tool, and a steered message interrupting a running shell command (`#2378`) |
@@ -87,10 +87,10 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.9 is released**, a bug-fix release: the masked password prompt for `shell` sudo commands,
-the automatic sweep of stale session locks, and richer restart/upgrade back lines
-(`#2407`–`#2409`), with the audit findings on those fixes. The config shape does not move: it stays
-**33**.
+**0.37.10 is released**, a bug-fix release: the Telegram approval gate is drawn as an HTML card in
+the shape of the progress block's tool cards — a bold title, the arguments in a `<pre>` block,
+and a quote panel carrying only the summary lines neither already says (`#2413`). The config shape
+does not move: it stays **33**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
