@@ -87,6 +87,7 @@ pub mod tools_image;
 pub mod tools_memory;
 pub mod tools_patch;
 pub mod tools_plan;
+pub mod tools_process;
 pub mod tools_script;
 pub mod tools_search;
 pub mod tools_session;

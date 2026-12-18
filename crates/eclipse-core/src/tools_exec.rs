@@ -17,7 +17,7 @@
 //! any other. A hundred edits can be a shell loop instead of a hundred round trips, each of which
 //! would re-send the conversation.
 
-use crate::tools::{opt_str_arg, str_arg, CallScope, Tool, ToolError};
+use crate::tools::{call_timeout, opt_str_arg, str_arg, CallScope, Tool, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -398,14 +398,17 @@ impl Tool for ExecuteCode {
          — the tools `[tools] compose` grants, which the approval card names, and those run \
          without asking again because the card already did. A tool outside that grant is refused \
          and the script carries on; writes that outlive the run (skills, cron, memory writes) are \
-         never granted. Use `script` instead when the program should exist again next time."
+         never granted. Use `script` instead when the program should exist again next time. \
+         Each run is bounded by `[tools] shell_timeout_secs`: pass `timeout` (whole seconds, \
+         capped at that) to ask for less."
     }
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
             "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code. Without a shebang and without `language` the code runs under `sh`, so anything that is not shell says so: \"language\": \"python3\" — or \"node\" for JavaScript."},
             "language":{"type":"string","description":"sh (default), bash, python, python3 or node."},
-            "args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}
+            "args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."},
+            "timeout":{"type":"number","description":"Seconds this run may take before it is stopped (whole seconds, capped by `[tools] shell_timeout_secs`)."}
         },"required":["code"]})
     }
 
@@ -447,6 +450,7 @@ impl Tool for ExecuteCode {
 
     async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
         let code = str_arg(&args, "code")?;
+        let timeout = call_timeout(&args, self.timeout)?;
         if code.trim().is_empty() {
             return Err(ToolError::InvalidArgs("`code` is empty".into()));
         }
@@ -560,7 +564,7 @@ impl Tool for ExecuteCode {
             },
             &bridge,
             self.max_bytes,
-            self.timeout,
+            timeout,
             self.kill_grace,
             &self.sandbox,
             &inner,

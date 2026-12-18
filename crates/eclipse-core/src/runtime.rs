@@ -4258,7 +4258,9 @@ Rules, and an answer that breaks them is thrown away whole:
         };
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
-        let scope = crate::tools::RunScope::new(&session_id).cancellable(cancel);
+        let scope = crate::tools::RunScope::new(&session_id)
+            .cancellable(cancel)
+            .steered(opts.steer.clone());
         let route_name = run_provider
             .router
             .as_ref()

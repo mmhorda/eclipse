@@ -37,7 +37,8 @@ repository; where something is approximate or missing, it says so.
   endpoint, model or key;
 - an agent loop with a built-in tool set you do not install: the file tools (`read_file`,
   `search_files`, `write_file`, `patch`), `view_image`, the shell and what it runs (`shell`,
-  `script`, `execute_code`, `diagnostics`), the network (`fetch`, `web_search`, the five
+  `script`, `execute_code`, `diagnostics`, and `process` for background jobs), the network
+  (`fetch`, `web_search`, the five
   `browser_*` tools), `delegate` and `flares`, durable state (`memory`, `skill_manage`,
   `cronjob_manage`), the readers (`skill_view`, `skill_search`, `session_search`, `docs`, `plan`,
   `question`, `transcribe`), the writers `speak` and `generate_image`, and the deferral trio
@@ -4473,6 +4474,25 @@ vae = "qwen_image_2.1_vae_bf16.safetensors"
   the `model` template exists and parses, and whether each `aspect_buckets` value is `"WxH->WxH"`. For the music lane it also checks that the
   template offers a saver for the configured `format` and that `quality` is one the mp3/opus node
   lists — both are otherwise a refusal after the model was evicted.
+
+### Bounded shell calls, background jobs and steering
+
+Every `shell`, `script` and `execute_code` call is bounded by `[tools] shell_timeout_secs`
+(default 30 s). A call may ask for less with `timeout` (whole seconds); a larger number is capped
+at the ceiling rather than refused, and the `shell` description names the ceiling in force so the
+model has a cost signal before it scans a whole host.
+
+A command that should outlive the call is started with `background: true`: `shell` returns a job
+id immediately, and the `process` tool follows it — `action: "list"` lists jobs, `"status"` shows
+one job's state and output, `"wait"` blocks up to `timeout` seconds (capped by the same ceiling)
+for it to exit, and `"kill"` stops it and its process group. Jobs live as long as the Eclipse
+process does; a gateway restart loses them.
+
+A message steered into a run while a foreground `shell` command is blocked is a soft interrupt:
+the command is stopped, what it printed so far is returned to the model, and the message joins
+the conversation at the next iteration boundary. `/stop` (or Esc) still cancels the run itself.
+`script` and `execute_code` runs are bounded by their `timeout` field but are not interrupted by a
+steer; only `/stop` stops them mid-call.
 
 ### What a shell command may reach
 
