@@ -11401,12 +11401,12 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            22,
+            23,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
-             question answer, the task kill, the panel row's stop, the three route writes (add, \
-             edit, test), the pane's upload and remove, and the one write that acts on a \
-             confirmation (`#1612`, `#1613`)"
+             question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
+             the three route writes (add, edit, test), the pane's upload and remove, and the \
+             one write that acts on a confirmation (`#1612`, `#1613`)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -14828,8 +14828,8 @@ mod tests {
         );
         assert_eq!(
             INDEX_HTML.matches("countdown(").count(),
-            3,
-            "the helper and the two cards that use it"
+            4,
+            "the helper and the three cards that use it (approval, question, secret `#2407`)"
         );
         assert!(
             INDEX_HTML.contains("note.textContent = 'expires in ' + left + 's'"),
