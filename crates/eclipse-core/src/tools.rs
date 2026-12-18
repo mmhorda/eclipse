@@ -3336,19 +3336,23 @@ impl Shell {
             };
             return Ok(out);
         }
-        // `#2407`: a command that wants a password gets ONE masked prompt, then one retry with
-        // the secret written to the child's stdin — never to the transcript, the store or a log.
-        // A password the person typed for this session is reused on later sudo calls.
+        // `#2407` (audit): the secret flow is for `sudo` only. A non-sudo program that merely
+        // prints the words would get a second run with the password on stdin, and anything that
+        // echoes stdin would then put it in the result. A piped sudo (whose stdin is the pipe) is
+        // left alone too — `rewrite_sudo` does not touch it, so `uses_sudo` is false.
         let session_key = session.to_string();
-        let cached = self
-            .secrets
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&session_key).cloned());
+        let cache_key = (!session_key.is_empty()).then_some(session_key.as_str());
+        let cached = cache_key.and_then(|key| {
+            self.secrets
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).cloned())
+        });
+        let uses_sudo = command_uses_sudo(command);
         let mut attempt = command.to_string();
         let mut feed: Option<String> = None;
         if let Some(secret) = &cached {
-            if command_uses_sudo(command) {
+            if uses_sudo {
                 attempt = rewrite_sudo(command);
                 feed = Some(secret.clone());
             }
@@ -3358,7 +3362,7 @@ impl Shell {
         // one it was told to `--chdir` to.
         cmd.current_dir(&dir);
         let (mut out, cgroup_unavailable) = self.exec_foreground(cmd, timeout, steer, feed).await?;
-        if wants_password(&out) {
+        if uses_sudo && wants_password(&out) {
             if let Some(approver) = approver {
                 let asked = crate::question::SecretAsked::new(
                     format!("a command needs a password: `{}`", clip_command(command)),
@@ -3376,19 +3380,26 @@ impl Shell {
                         out = format!("{out}\n[{reason}]");
                     }
                     crate::question::SecretAnswer::Answered(secret) => {
-                        if let Ok(mut map) = self.secrets.lock() {
-                            map.insert(session_key, secret.clone());
+                        if let Some(key) = cache_key {
+                            if let Ok(mut map) = self.secrets.lock() {
+                                map.insert(key.to_string(), secret.clone());
+                            }
                         }
-                        let retry = if command_uses_sudo(command) {
-                            rewrite_sudo(command)
-                        } else {
-                            command.to_string()
-                        };
+                        let retry = rewrite_sudo(command);
                         let mut c = self.build_command(&retry, &dir)?;
                         c.current_dir(&dir);
                         let (again, _) = self
                             .exec_foreground(c, timeout, steer, Some(secret))
                             .await?;
+                        // A wrong cached password must not be replayed for the rest of the
+                        // session: forget it so the next call asks again.
+                        if wants_password(&again) {
+                            if let Some(key) = cache_key {
+                                if let Ok(mut map) = self.secrets.lock() {
+                                    map.remove(key);
+                                }
+                            }
+                        }
                         out = again;
                     }
                 }
@@ -3461,9 +3472,29 @@ fn clip_command(command: &str) -> String {
     }
 }
 
-/// `#2407`: output that means the program wanted a password on a terminal it did not have.
+/// `#2407`: the exit status a `shell` result starts with (`exit code: N`).
+fn exit_code_of(out: &str) -> Option<i32> {
+    out.lines()
+        .next()?
+        .trim()
+        .strip_prefix("exit code:")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `#2407`: output that means the program wanted a password on a terminal it did not have. Only a
+/// **failed** command's **stderr** is read: `grep -r "password is required" .` exits 0, and a
+/// result's stdout is the program's own words.
 fn wants_password(out: &str) -> bool {
-    let lower = out.to_ascii_lowercase();
+    if exit_code_of(out).is_some_and(|code| code == 0) {
+        return false;
+    }
+    let hay = out
+        .split_once("\nstderr:\n")
+        .map(|(_, err)| err)
+        .unwrap_or(out);
+    let lower = hay.to_ascii_lowercase();
     [
         "a password is required",
         "a terminal is required",
@@ -3476,41 +3507,102 @@ fn wants_password(out: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// `#2407`: whether the command line runs `sudo` at a command position.
+/// `#2407`: whether the command line has a `sudo` that [`rewrite_sudo`] can safely turn into a
+/// stdin-reading one at a command position (not inside quotes, not downstream of a pipe).
 fn command_uses_sudo(command: &str) -> bool {
     rewrite_sudo(command) != command
 }
 
-/// `#2407`: rewrite every `sudo` at a command position to `sudo -S -p ''` so it reads the
-/// password from stdin instead of a terminal, dropping `-n`/`--non-interactive` which would
-/// refuse to read it at all. Only command-position words are touched, so `echo sudo` and
-/// `sudoers` are left alone.
+/// `#2407`: rewrite a `sudo` at a command position to `sudo -S -p ''` so it reads the password
+/// from stdin, and drop `-n`/`--non-interactive` right after it so it will. Quoted text is copied
+/// untouched, a `\n` starts a new command, and a `sudo` downstream of a pipe (whose stdin is the
+/// pipe) is left alone — feeding the password there would replace the piped data.
 fn rewrite_sudo(command: &str) -> String {
     let mut out = String::new();
     let mut chars = command.chars().peekable();
     let mut at_start = true;
+    let mut after_pipe = false;
+    let mut after_sudo_opts = false;
+    let mut quote: Option<char> = None;
     while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\n' {
+            out.push(c);
+            at_start = true;
+            after_pipe = false;
+            after_sudo_opts = false;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            out.push(c);
+            continue;
+        }
         if c.is_whitespace() {
             out.push(c);
             continue;
         }
-        if ";|&()\n".contains(c) {
+        if c == '|' {
+            // `||` is a separator, not a pipe.
+            if chars.peek() == Some(&'|') {
+                out.push('|');
+                out.push(chars.next().unwrap_or('|'));
+                at_start = true;
+                after_pipe = false;
+                after_sudo_opts = false;
+            } else {
+                out.push(c);
+                at_start = true;
+                after_pipe = true;
+                after_sudo_opts = false;
+            }
+            continue;
+        }
+        if ";&()".contains(c) {
             out.push(c);
             at_start = true;
+            after_pipe = false;
+            after_sudo_opts = false;
             continue;
         }
         let mut word = String::new();
         word.push(c);
         while let Some(&next) = chars.peek() {
-            if next.is_whitespace() || ";|&()".contains(next) {
+            if next.is_whitespace() || ";|&()'".contains(next) || next == '"' {
                 break;
             }
             word.push(next);
             chars.next();
         }
-        if at_start && word == "sudo" {
+        if after_sudo_opts && word.starts_with('-') {
+            // Sudo's own options: drop the ones that refuse stdin, transform a short cluster
+            // containing `n`, and keep scanning until the first non-option word.
+            if word == "-n" || word == "--non-interactive" {
+                continue;
+            }
+            if word.starts_with("--") {
+                out.push_str(&word);
+                continue;
+            }
+            let trimmed: String = word.chars().filter(|ch| *ch != 'n').collect();
+            if trimmed.len() > 1 {
+                out.push_str(&trimmed);
+            }
+            continue;
+        }
+        if after_sudo_opts {
+            after_sudo_opts = false;
+        }
+        if at_start && word == "sudo" && !after_pipe {
             out.push_str("sudo -S -p ''");
             at_start = false;
+            after_sudo_opts = true;
             continue;
         }
         if at_start && matches!(word.as_str(), "then" | "do" | "else" | "if" | "while" | "!") {
@@ -3525,8 +3617,7 @@ fn rewrite_sudo(command: &str) -> String {
         at_start = false;
         out.push_str(&word);
     }
-    out.replace("sudo -S -p '' -n ", "sudo -S -p '' ")
-        .replace("sudo -S -p '' --non-interactive ", "sudo -S -p '' ")
+    out
 }
 
 /// Start `cmd` with no stdin and piped output, in its own process group, and wait for it.
@@ -7838,8 +7929,19 @@ time.sleep(300)
             Policy::Allow,
         );
         let approver = Ask(AtomicUsize::new(0));
-        let command =
-            r#"if ! read -r pw; then echo "sudo: a password is required" >&2; exit 1; fi; echo ok"#;
+        let fake = dir.path().join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let sudo = fake.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\nif ! read -r pw; then echo 'sudo: a password is required' >&2; exit 1; fi; echo ok\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = format!("PATH={}:$PATH sudo true", fake.display());
         let out = r
             .dispatch("shell", &json!({"command": command}).to_string(), &approver)
             .await;
@@ -7858,7 +7960,7 @@ time.sleep(300)
     fn sudo_is_rewritten_only_at_a_command_position() {
         assert_eq!(
             rewrite_sudo("sudo -n systemctl restart x"),
-            "sudo -S -p '' systemctl restart x"
+            "sudo -S -p ''  systemctl restart x"
         );
         assert_eq!(
             rewrite_sudo("cd /tmp && sudo apt update"),
@@ -7866,5 +7968,24 @@ time.sleep(300)
         );
         assert_eq!(rewrite_sudo("echo sudo is a word"), "echo sudo is a word");
         assert_eq!(rewrite_sudo("cat /etc/sudoers"), "cat /etc/sudoers");
+        assert_eq!(
+            rewrite_sudo("echo \"x; sudo y\""),
+            "echo \"x; sudo y\"",
+            "quoted text is untouched"
+        );
+        assert_eq!(
+            rewrite_sudo("echo x | sudo tee f"),
+            "echo x | sudo tee f",
+            "piped sudo reads the pipe, not stdin"
+        );
+        assert_eq!(
+            rewrite_sudo("echo a\nsudo apt update"),
+            "echo a\nsudo -S -p '' apt update",
+            "a newline starts a new command"
+        );
+        assert_eq!(
+            rewrite_sudo("sudo -u root -n id"),
+            "sudo -S -p '' -u root id"
+        );
     }
 }

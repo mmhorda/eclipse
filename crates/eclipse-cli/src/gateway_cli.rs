@@ -249,22 +249,25 @@ pub fn restart(style: &Style) -> Result<()> {
     // `systemctl restart` on a stopped unit starts it. That is not what "restart" means when
     // someone stopped the gateway on purpose, so the verb says which of the two it did.
     let was_active = is_active();
-    // `#2408`: clear stale locks before the restart — the old unit is going away and whatever it
-    // leaves behind is a leftover this restart owns.
+    // `#2409`: the restart line reports the real config shape on disk (not this binary's
+    // constant) and the number of sessions that survive. The stale-lock sweep happens on the
+    // gateway's own startup after this restart.
     let cfg = eclipse_core::config::Config::load(None).ok();
-    let (sessions_dir, sessions, shape) = match &cfg {
+    let (sessions_dir, sessions) = match &cfg {
         Some(cfg) => match cfg.sessions_dir(&eclipse_core::config::process_env) {
             Ok(dir) => {
                 let count = eclipse_core::session::SessionStore::new(dir.clone())
                     .list()
                     .map(|rows| rows.len())
                     .unwrap_or(0);
-                (Some(dir), count, eclipse_core::config::CONFIG_VERSION)
+                (Some(dir), count)
             }
-            Err(_) => (None, 0, eclipse_core::config::CONFIG_VERSION),
+            Err(_) => (None, 0),
         },
-        None => (None, 0, eclipse_core::config::CONFIG_VERSION),
+        None => (None, 0),
     };
+    let shape = eclipse_core::maintenance::config_shape(&eclipse_core::config::process_env)
+        .unwrap_or(eclipse_core::config::CONFIG_VERSION);
     let turns = sessions_dir
         .as_deref()
         .map(|d| eclipse_core::session::held_locks(d).len())

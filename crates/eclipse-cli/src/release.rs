@@ -185,13 +185,23 @@ pub fn run(
     if matches!(done, Ok(Verdict::Upgraded)) {
         // `#2409`: migrate before the restart so the gateway comes up on the new config shape and
         // the back line can name the move.
+        let from_shape =
+            eclipse_core::maintenance::config_shape(&eclipse_core::config::process_env)
+                .unwrap_or(0);
+        let turns: usize = setup
+            .session_dirs
+            .iter()
+            .map(|d| eclipse_core::session::held_locks(d).len())
+            .sum();
         let _moved = crate::upgrade::migrate_config(term, &marker.prefix)?;
+        let to_shape = eclipse_core::maintenance::config_shape(&eclipse_core::config::process_env)
+            .unwrap_or(0);
         let facts = eclipse_core::maintenance::Facts {
             from: marker.version.clone().unwrap_or_default(),
-            from_shape: 0,
-            to_shape: 0,
-            turns: 0,
-            started: 0,
+            from_shape,
+            to_shape,
+            turns,
+            started: eclipse_core::maintenance::now(),
         };
         // A restart that cannot be run says so and stops nothing: the binaries are in place and
         // the marker is written, so `?` here reported a failed upgrade for a completed one and

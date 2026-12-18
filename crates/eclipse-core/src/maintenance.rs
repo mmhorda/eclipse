@@ -794,6 +794,24 @@ pub fn take_sweep(state: &Path) -> Option<usize> {
     Some(sweep.cleared)
 }
 
+/// `#2409`: the `config_version` line currently in the config file, or `None` when it cannot be
+/// read. Reads the file `config_path` names (so `ECLIPSE_CONFIG` is honoured) and tolerates a
+/// trailing `#` comment.
+pub fn config_shape(env: crate::config::EnvFn) -> Option<u32> {
+    let path = crate::config::config_path(&env)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config_version") {
+            if let Some(value) = rest.trim().strip_prefix('=') {
+                let value = value.split('#').next().unwrap_or("").trim();
+                return value.parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
 /// The `eclipse` binary a detached unit should run: the install record's, else the sibling of
 /// whatever is running now.
 ///

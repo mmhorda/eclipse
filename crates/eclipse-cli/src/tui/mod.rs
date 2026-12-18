@@ -1917,10 +1917,12 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 ));
             }
             KeyCode::Enter => {
+                // The password is taken exactly as typed — trimming it would break a password
+                // that starts or ends with a space.
                 let text = app
                     .secret
                     .as_ref()
-                    .map(|s| s.text.trim().to_string())
+                    .map(|s| s.text.clone())
                     .unwrap_or_default();
                 if text.is_empty() {
                     app.answer_secret(eclipse_core::question::SecretAnswer::Declined(

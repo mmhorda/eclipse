@@ -223,12 +223,14 @@ fn secret_line(
                 KeyCode::Enter => {
                     let _ = writeln!(err);
                     let _ = err.flush();
-                    if text.trim().is_empty() {
+                    if text.is_empty() {
                         return SecretAnswer::Declined(
                             "nothing was typed at the password prompt".to_string(),
                         );
                     }
-                    return SecretAnswer::Answered(text.trim().to_string());
+                    // The password is taken exactly as typed — trimming would break one with
+                    // leading or trailing spaces.
+                    return SecretAnswer::Answered(text);
                 }
                 KeyCode::Esc => {
                     let _ = writeln!(err);

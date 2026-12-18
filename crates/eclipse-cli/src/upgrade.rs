@@ -747,11 +747,14 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     //
     // `#2409`: migration runs before the restart so the gateway comes up on the new shape and the
     // back line can name the move.
-    let _moved = migrate_config(term, &marker.prefix)?;
+    let moved = migrate_config(term, &marker.prefix)?;
     let to_shape = config_shape();
-    let shape_line = match (from_shape, to_shape) {
-        (Some(a), Some(b)) if a != b => format!("config shape {a} \u{2192} {b} (migrated)"),
-        (_, Some(b)) => format!("config shape unchanged ({b})"),
+    let shape_line = match (from_shape, to_shape, moved) {
+        (Some(a), Some(b), true) if a != b => {
+            format!("config shape {a} \u{2192} {b} (migrated)")
+        }
+        (None, Some(b), true) => format!("config shape \u{2192} {b} (migrated)"),
+        (_, Some(b), false) => format!("config shape unchanged ({b})"),
         _ => "config shape unchanged".to_string(),
     };
     writeln!(term.out, "  {shape_line}")?;
@@ -924,20 +927,9 @@ fn note_maintenance(facts: &eclipse_core::maintenance::Facts) {
     );
 }
 
-/// The `config_version` line currently in the config file (`#2409`), or `None` when it cannot be
-/// read — the upgrade reports the move only when both sides are known.
+/// The `config_version` line currently in the config file (`#2409`).
 fn config_shape() -> Option<u32> {
-    let path = eclipse_core::config::config_path(&eclipse_core::config::process_env)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("config_version") {
-            if let Some(value) = rest.trim().strip_prefix('=') {
-                return value.trim().parse::<u32>().ok();
-            }
-        }
-    }
-    None
+    eclipse_core::maintenance::config_shape(&eclipse_core::config::process_env)
 }
 
 /// How many stored sessions the upgrade leaves intact (`#2409`).

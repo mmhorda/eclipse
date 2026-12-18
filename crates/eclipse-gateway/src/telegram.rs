@@ -7230,9 +7230,7 @@ impl Approver for TelegramApprover {
             lane: self.lane.clone(),
         };
         let outcome = match tokio::time::timeout(self.lane.gate, rx).await {
-            Ok(Ok(secret)) if !secret.trim().is_empty() => {
-                SecretAnswer::Answered(secret.trim().to_string())
-            }
+            Ok(Ok(secret)) if !secret.is_empty() => SecretAnswer::Answered(secret),
             Ok(Ok(_)) => SecretAnswer::Declined("the reply was empty".to_string()),
             Ok(Err(_)) => SecretAnswer::Deferred,
             Err(_) => SecretAnswer::Declined(format!(

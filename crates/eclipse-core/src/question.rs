@@ -263,8 +263,7 @@ impl SecretAsked {
 ///
 /// The value lives only in memory for as long as the call needs it: it is never serialised to a
 /// session, never put in a tool result, and the only thing that reads it is the child's stdin.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SecretAnswer {
     /// The secret the person typed, non-empty and unmasked in memory only.
     Answered(String),
@@ -272,6 +271,17 @@ pub enum SecretAnswer {
     Declined(String),
     /// Nobody has answered yet: the loop stops instead of guessing.
     Deferred,
+}
+
+/// The secret is never printed by a `{:?}` log line, a panic message or a test failure.
+impl std::fmt::Debug for SecretAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecretAnswer::Answered(_) => write!(f, "Answered(<redacted>)"),
+            SecretAnswer::Declined(reason) => write!(f, "Declined({reason:?})"),
+            SecretAnswer::Deferred => write!(f, "Deferred"),
+        }
+    }
 }
 
 impl SecretAnswer {
