@@ -22,7 +22,7 @@
 //! script for its description and no more, so a directory holding a large file costs what a
 //! small one does.
 
-use crate::tools::{str_arg, Tool, ToolError, SHELL_KILL_GRACE};
+use crate::tools::{call_timeout, str_arg, Tool, ToolError, SHELL_KILL_GRACE};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -509,7 +509,12 @@ pub struct ScriptTool {
 impl ScriptTool {
     /// A tool over `dir`. The directory is read once, here, for the names in the description.
     pub fn new(dir: PathBuf, timeout: Duration, max_bytes: usize) -> Self {
-        let description = describe_directory(&dir);
+        let mut description = describe_directory(&dir);
+        description.push_str(&format!(
+            " Each run is bounded by {secs} s (`[tools] shell_timeout_secs`): pass `timeout` \
+             (whole seconds, capped at that) to ask for less.",
+            secs = timeout.as_secs()
+        ));
         Self {
             dir,
             timeout,
@@ -618,6 +623,10 @@ impl Tool for ScriptTool {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Arguments passed to the script, one string each."
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Seconds this run may take before it is stopped (whole seconds, capped by `[tools] shell_timeout_secs`)."
                 }
             }
         })
@@ -666,11 +675,12 @@ impl Tool for ScriptTool {
             Action::List => return self.render_list(),
             Action::Run { name, args } => (name, args),
         };
+        let timeout = call_timeout(&args, self.timeout)?;
         let run = prepare(&self.dir, &name, &script_args)?;
         let plan = run.plan(&self.sandbox, &[])?;
         crate::tools::run_built(
             || run.command(&plan),
-            self.timeout,
+            timeout,
             self.max_bytes,
             self.kill_grace,
             &self.sandbox,
@@ -690,6 +700,7 @@ impl Tool for ScriptTool {
             Action::List => return self.render_list(),
             Action::Run { name, args } => (name, args),
         };
+        let timeout = call_timeout(&args, self.timeout)?;
         let run = prepare(&self.dir, &name, &script_args)?;
         // Bound before the plan, so the run can mount the socket's directory: under
         // `shell_isolate = "fs"` the child gets a fresh `/tmp`, and a socket it cannot see is a
@@ -700,7 +711,7 @@ impl Tool for ScriptTool {
             || run.command(&plan),
             &bridge,
             self.max_bytes,
-            self.timeout,
+            timeout,
             self.kill_grace,
             &self.sandbox,
             scope,
