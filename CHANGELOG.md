@@ -6,6 +6,53 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.8] — 2026-12-18
+
+A bug-fix release: every finding of the audit-0377 delta sweep, repaired. Nothing here is a config
+key, so the config shape does not move, and this build ships **33**.
+
+### Shell background jobs and containment (`#2382`–`#2385`)
+
+A background job's exit is now reported only after both readers have drained its output to EOF; the
+child is reaped and its process group signalled under the process-table lock, so a group id the
+kernel has taken back is never signalled; `shell` with `background: true` enters the per-call
+cgroup like a foreground call (`memory.max`, `pids.max`, `cgroup.kill` on kill or exit); and the
+table is capped at 32 jobs, dropping the oldest finished ones first, with `list`, `status` and
+`wait` bounded by `max_output_bytes`.
+
+### Config parsing, redaction and cassettes (`#2386`–`#2387`, `#2397`–`#2398`)
+
+An escaped triple quote inside a `"""` block no longer ends a multiline value or merges the next
+array span; a JSON-escaped newline, carriage return or tab now counts as a word edge so a secret
+behind one is still redacted; and a recorded cassette's settings name `tool_choice` and whether the
+backend takes tools.
+
+### Dashboard (`#2389`–`#2392`)
+
+The question card stops its expiry clock on a failed delivery instead of overwriting the error;
+`reload_runtime` reads the configured model before adopting a runtime pick, so "back to the
+configured model" stays available; a cleared role list is reported as unset rather than as
+`(none)`; and a message held during the `starting` window keeps its `[Pasted #N]` chips.
+
+### Tools and cron (`#2393`–`#2396`)
+
+`memory` `reflect`, `skill_view` and `docs check` count their heading and cut notice inside
+`tools.max_output_bytes`, and `docs check`'s header counts only the rows it returns. A cron
+`monitor` URL is fetched under the `fetch` netguard policy — public hosts only, no redirect, at
+most 8 MiB of body — and a reading past the cap fails the check rather than being stored.
+
+### CLI, setup and plugins (`#2399`–`#2401`)
+
+A `verify` `start` shell that exits non-zero now tears down the group it started; `eclipse setup
+--profile` validates the profile name before writing anything; and `eclipse plugins test` honours a
+trusted `override = true` entry the way the registry does.
+
+### Telegram, skill and docs (`#2388`, `#2402`, `#2403`)
+
+A follow-up turn that re-runs an unconsumed steer is answered under the steer's own message without
+re-ingesting the first turn's attachment; the orientation skill and `docs/USER.md` describe
+background jobs and the `process` tool, including that `process` has no `[tools]` policy key.
+
 ## [0.37.7] — 2026-12-18
 
 A bug-fix release: a foreground `shell` call no longer blocks a turn for the whole timeout ceiling —
