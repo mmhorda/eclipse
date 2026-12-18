@@ -1273,10 +1273,29 @@ impl ChatProvider for OpenAiProvider {
     ///
     /// Built through `request_body` rather than copied out of the fields, so a knob added there is
     /// covered here without anyone remembering to.
+    ///
+    /// `#2398`: `request_body` writes `tools` and `tool_choice` only when the turn carries tools,
+    /// and a settings body never does — so a recording made under `tool_choice = "auto"` compared
+    /// equal to a replay under `"required"`, and `same_settings` (`cassette`) answered with the old
+    /// reply instead of reporting a divergence. Whether this backend takes tools at all, and which
+    /// choice it would send, are part of what makes a request the same request, so both are written
+    /// here whatever the tool list is. A profile body or extra body that already names them is the
+    /// later word on a real request too, so a key that exists is left alone.
     fn request_settings(&self) -> Option<Value> {
         let mut body = self.request_body(&[], &[]);
         if let Some(object) = body.as_object_mut() {
             object.remove("messages");
+            object
+                .entry("supports_tools")
+                .or_insert_with(|| json!(self.profile.supports_tools));
+            let choice = match &self.options.tool_choice {
+                Some(choice) => Some(choice.to_json()),
+                None if self.profile.tool_choice => Some(json!("auto")),
+                None => None,
+            };
+            if let Some(choice) = choice {
+                object.entry("tool_choice").or_insert(choice);
+            }
         }
         Some(body)
     }
@@ -1995,6 +2014,39 @@ mod tests {
             other.request_settings().unwrap(),
             settings,
             "another model is another request"
+        );
+    }
+
+    /// `#2398`: the settings a cassette compares left the tool half of the request out, because
+    /// `request_body` writes `tools`/`tool_choice` only when the turn carries tools — and this body
+    /// never does. A recording made under `auto` then matched a replay under `required`, and the
+    /// old reply came back instead of the divergence.
+    #[test]
+    fn a_cassettes_settings_name_the_tool_choice_and_whether_tools_are_taken() {
+        let mut auto = cfg("http://h/v1");
+        auto.tool_choice = Some(crate::hooks::ToolChoice::Auto);
+        let auto = OpenAiProvider::new(&auto).unwrap();
+        let settings = auto.request_settings().unwrap();
+        assert_eq!(settings["tool_choice"], json!("auto"));
+
+        let mut required = cfg("http://h/v1");
+        required.tool_choice = Some(crate::hooks::ToolChoice::Required);
+        let required = OpenAiProvider::new(&required).unwrap();
+        assert_ne!(
+            settings,
+            required.request_settings().unwrap(),
+            "another tool_choice is another request"
+        );
+
+        // A backend that takes no `tools` array at all is a different request with the same choice.
+        let mut plain = ProviderProfile::builtin("openai").unwrap();
+        plain.supports_tools = false;
+        let plain = OpenAiProvider::with_profiles(&cfg("http://h/v1"), &[plain]).unwrap();
+        let plain = plain.request_settings().unwrap();
+        assert_eq!(plain["supports_tools"], json!(false));
+        assert_ne!(
+            plain, settings,
+            "whether the backend takes tools is part of the request"
         );
     }
 

@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 /// Where jobs live: `<root>/cron/jobs.toml`.
 pub fn jobs_path(root: &Path) -> PathBuf {
@@ -943,55 +944,120 @@ pub fn crop(text: &str, max: usize) -> String {
     format!("{}\n[cut at {max} bytes]", &text[..cut])
 }
 
+/// The most bytes one monitor reading may hold (`#2395`).
+///
+/// A reading is kept whole to be fingerprinted (`#1291`), and the endpoint or command chooses how
+/// big it is, so a monitor is the one place an unbounded body would sit in memory and in the
+/// state file. The figure is the ceiling `stream::MAX_STREAM_BYTES` puts on a reply, for the same
+/// reason; past it the reading is an error the job's note carries, not a body.
+pub const MONITOR_CAP_BYTES: usize = 8 * 1024 * 1024;
+
 /// Read the thing a monitor watches: a URL's body, or a command's stdout.
 ///
 /// Whole, not cropped (`#1291`): the fingerprint that decides whether the job runs is one pass
 /// over these bytes, and cropping to 256 KiB first meant a change past that point hashed the same
 /// and the job was recorded `skipped, unchanged` for ever. The 8 KiB a run is *shown* is
 /// `cron_cli`'s crop of this, which is a window on the reading and not the thing compared.
+///
+/// `#2395`: the target is a URL a job block names, and `cronjob_manage` is an `ask` tool, so a
+/// monitor reaches the network under the policy `fetch` and `browser` use — public hosts only,
+/// no redirect followed — and reads no more than [`MONITOR_CAP_BYTES`] from either arm.
 pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<String> {
+    monitor_text_capped(monitor, cwd, MONITOR_CAP_BYTES).await
+}
+
+/// [`monitor_text`] with a caller-chosen ceiling, so a test can prove the refusal without
+/// sending 8 MiB through a pipe.
+async fn monitor_text_capped(
+    monitor: &Monitor,
+    cwd: &std::path::Path,
+    cap: usize,
+) -> Result<String> {
     match monitor {
         Monitor::Url(url) => {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
-            let response = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|e| Error::Monitor(format!("`{url}` is not a URL: {e}")))?;
+            // `#2395`: one GET, through the function the `fetch` tool uses, so the SSRF policy is
+            // the same one and a `Location` header is not followed either.
+            let mut response = crate::http::get(
+                &parsed,
+                std::time::Duration::from_secs(20),
+                crate::http::Reach::Public,
+                &[],
+            )
+            .await
+            .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
             let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
             if !status.is_success() {
                 return Err(Error::Monitor(format!("`{url}` answered {status}")));
             }
-            Ok(body)
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?
+            {
+                if body.len() + chunk.len() > cap {
+                    return Err(Error::Monitor(format!(
+                        "`{url}` sent more than the {cap} bytes a monitor reading may hold"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(String::from_utf8_lossy(&body).into_owned())
         }
         Monitor::Script(argv) => {
             let (program, args) = argv
                 .split_first()
                 .ok_or_else(|| Error::Monitor("an empty `monitor` command".to_string()))?;
-            let out = tokio::process::Command::new(program)
+            let mut child = tokio::process::Command::new(program)
                 .args(args)
                 .current_dir(cwd)
-                .output()
-                .await
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
+            let mut stdout = child.stdout.take().expect("stdout is piped");
+            let mut stderr = child.stderr.take().expect("stderr is piped");
+            // Both pipes are drained at once: a child that fills stderr while stdout is being
+            // read would block on the write, and the wait below would never return.
+            let read_stdout = async {
+                let mut out = Vec::new();
+                (&mut stdout)
+                    .take(cap.saturating_add(1) as u64)
+                    .read_to_end(&mut out)
+                    .await
+                    .map(|_| out)
+            };
+            let read_stderr = async {
+                let mut err = Vec::new();
+                stderr.read_to_end(&mut err).await.map(|_| err)
+            };
+            let (out, err) = tokio::join!(read_stdout, read_stderr);
+            let out = out.map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            let err = err.map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            if out.len() > cap {
+                // The rest of the output is never read, so the child is still writing into a pipe
+                // nobody drains: leaving it there would hold the tick.
+                let _ = child.kill().await;
                 return Err(Error::Monitor(format!(
-                    "`{program}` exited {}: {}",
-                    out.status
-                        .code()
-                        .map_or("by a signal".to_string(), |c| format!("{c}")),
-                    err.trim()
+                    "`{program}` printed more than the {cap} bytes a monitor reading may hold"
                 )));
             }
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            if !status.success() {
+                return Err(Error::Monitor(format!(
+                    "`{program}` exited {}: {}",
+                    status
+                        .code()
+                        .map_or("by a signal".to_string(), |c| format!("{c}")),
+                    String::from_utf8_lossy(&err).trim()
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out).into_owned())
         }
     }
 }
@@ -3105,5 +3171,47 @@ mod tests {
             fingerprint(&second),
             "a change at 300 KiB must start a run"
         );
+    }
+
+    /// `#2395`: a monitor is a URL a job block names, and `cronjob_manage` is an `ask` tool, so
+    /// the target was reachable by a model writing a job. It is vetted like a `fetch` target now:
+    /// an IP literal is refused before a connection is made.
+    #[tokio::test]
+    async fn a_monitor_url_that_names_an_internal_address_is_refused() {
+        let root = temp_root();
+        let monitor = Monitor::Url("http://127.0.0.1:9/status".to_string());
+        let err = monitor_text(&monitor, &root).await.unwrap_err().to_string();
+        assert!(err.contains("blocked"), "{err}");
+        assert!(err.contains("127.0.0.1"), "{err}");
+
+        let localhost = Monitor::Url("http://localhost:9/status".to_string());
+        let err = monitor_text(&localhost, &root)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("localhost"), "{err}");
+    }
+
+    /// `#2395`: the endpoint or command chooses how many bytes arrive, and the reading is held
+    /// whole to be fingerprinted — so a reading past the cap is a failure the note carries, not a
+    /// body that grows until the tick dies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reading_past_the_cap_is_an_error_rather_than_a_body() {
+        let root = temp_root();
+        let path = root.join("big.txt");
+        std::fs::write(&path, "x".repeat(64)).unwrap();
+        let monitor = Monitor::Script(vec!["/bin/cat".to_string(), path.display().to_string()]);
+
+        // Under the cap it is the body as it arrived.
+        let exact = monitor_text_capped(&monitor, &root, 64).await.unwrap();
+        assert_eq!(exact.len(), 64);
+
+        let err = monitor_text_capped(&monitor, &root, 63)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("63 bytes"), "{err}");
+        assert!(err.contains("/bin/cat"), "{err}");
     }
 }
