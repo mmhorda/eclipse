@@ -913,6 +913,7 @@ impl ToolRegistry {
             Arc::new(crate::tools_process::ProcessTool::new(
                 processes,
                 shell_timeout,
+                cfg.max_output_bytes,
             )),
             Policy::Allow,
         );
@@ -2886,6 +2887,9 @@ pub(crate) struct Drain {
     /// Set when the pipe was abandoned with more behind it, so the text says it is short.
     cut: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+    /// Flipped when the reader stops. Held here so [`Drain::eof`] can hand out a copy without
+    /// touching the task, which cannot be borrowed while the `Drain` sits behind a lock.
+    done: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Drain {
@@ -2895,13 +2899,33 @@ impl Drain {
     ) -> Self {
         let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let task = tokio::spawn(drain_into(pipe, cap, buf.clone(), cut.clone()));
+        let (done, done_rx) = tokio::sync::watch::channel(false);
+        let task = {
+            let buf = buf.clone();
+            let cut = cut.clone();
+            tokio::spawn(async move {
+                drain_into(pipe, cap, buf, cut).await;
+                // Last thing the reader does: whoever holds a [`DrainEof`] can now take the
+                // buffer knowing nothing more will be appended to it (`#2382`).
+                let _ = done.send(true);
+            })
+        };
         Self {
             buf,
             cap,
             cut,
             task,
+            done: done_rx,
         }
+    }
+
+    /// A handle that resolves when this reader has stopped — end of pipe, its cap, or an error.
+    ///
+    /// The `JoinHandle` cannot be handed out: it needs `&mut Drain`, and a `Drain` inside the
+    /// process table (`#2382`) can only be reached through that table's lock, which must not be
+    /// held across an `.await`.
+    pub(crate) fn eof(&self) -> DrainEof {
+        DrainEof(self.done.clone())
     }
 
     /// What has been read so far, and whether that is all of it.
@@ -2921,6 +2945,18 @@ impl Drop for Drain {
     /// pipe open would be the one thing `#368` is about.
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Resolves when the reader behind a [`Drain`] has stopped reading (`#2382`).
+#[derive(Clone)]
+pub(crate) struct DrainEof(tokio::sync::watch::Receiver<bool>);
+
+impl DrainEof {
+    pub(crate) async fn eof(&mut self) {
+        // A closed channel is a reader task that is gone, which is also "nothing more will
+        // arrive"; an aborted one, likewise.
+        let _ = self.0.wait_for(|done| *done).await;
     }
 }
 
@@ -3248,12 +3284,30 @@ impl Shell {
                     "background processes are not available in this registry".into(),
                 ));
             };
-            let id = table.spawn(cmd, command.to_string(), self.max_bytes)?;
-            return Ok(format!(
+            // `#2384`: a background job gets the same per-call cgroup a foreground call does.
+            // Without it, `memory.max`/`pids.max` never bound the job and `cgroup.kill` cannot
+            // reach a `setsid` + double-forked descendant that `process` `kill` misses.
+            let (cgroup, cgroup_unavailable) = match self.sandbox.enter_cgroup() {
+                crate::sandbox::CgroupAttachment::Disabled => (None, None),
+                crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
+                crate::sandbox::CgroupAttachment::Unavailable(why) => (None, Some(why)),
+            };
+            let id = table.spawn(cmd, command.to_string(), self.max_bytes, cgroup)?;
+            let out = format!(
                 "started background process {id}: `{command}`\n\
                  Use the `process` tool to check, wait on or stop it: \
                  {{\"action\": \"status\"|\"wait\"|\"kill\", \"id\": \"{id}\"}}"
-            ));
+            );
+            // No `looks_backgrounded`: this job is tracked and keeps running, so the sentence
+            // about a backgrounded command being stopped on return would be a lie.
+            let out = match self
+                .sandbox
+                .afterwards_note(false, cgroup_unavailable.as_deref())
+            {
+                Some(note) => format!("{out}\n\n{note}"),
+                None => out,
+            };
+            return Ok(out);
         }
         let (cgroup, cgroup_unavailable) = match self.sandbox.enter_cgroup() {
             crate::sandbox::CgroupAttachment::Disabled => (None, None),
@@ -3387,7 +3441,7 @@ pub(crate) async fn run_to_completion(
 
 /// How long a finished child's pipes get to reach EOF before the drain is abandoned. A real drain
 /// has nothing left to read once the child is reaped; only an inherited write end keeps it open.
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// A child that has been started, with its output being drained.
 ///
@@ -7050,6 +7104,126 @@ time.sleep(300)
             !process_alive(pid),
             "double-forked daemon pid {pid} survived shell return; stat = {:?}",
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        );
+    }
+
+    /// `#2384`: `shell` with `background: true` returned before the foreground path reached
+    /// `enter_cgroup`, so a background job ran outside the per-call cgroup — no `memory.max`, no
+    /// `pids.max`, and no `cgroup.kill` for a descendant that `process` `kill` cannot see.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_job_runs_inside_the_per_call_cgroup_and_takes_it_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            shell_isolate: ShellIsolate::Process,
+            shell_timeout_secs: 15,
+            ..ToolsConfig::default()
+        };
+        // Real cgroups v2, no bubblewrap: what the job gets is the cgroup or nothing.
+        let sandbox =
+            crate::sandbox::Sandbox::without_bwrap_with_probed_cgroup(ShellIsolate::Process, &cfg);
+        let Some(crate::cgroup::CgroupProbe::Available(root)) = sandbox.cgroup_probe() else {
+            eprintln!("skipping background cgroup test: no writable cgroup v2 hierarchy");
+            return;
+        };
+        let parent = root.parent().to_path_buf();
+        let processes = std::sync::Arc::new(crate::tools_process::ProcessTable::new());
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox,
+                ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: Some(processes.clone()),
+            }),
+            Policy::Allow,
+        );
+        r.register(
+            Arc::new(crate::tools_process::ProcessTool::new(
+                processes.clone(),
+                Duration::from_secs(10),
+                4096,
+            )),
+            Policy::Allow,
+        );
+        let out = r
+            .dispatch(
+                "shell",
+                r#"{"command":"echo $$ > job.pid; sleep 5","background":true}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        let id = out
+            .output
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(':'))
+            .find(|w| {
+                w.starts_with('p') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit())
+            })
+            .expect(&out.output)
+            .to_string();
+        let mut pid_text = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(dir.path().join("job.pid")) {
+                if !text.trim().is_empty() {
+                    pid_text = Some(text);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid: i32 = pid_text
+            .expect("the background job wrote its pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let _cleanup = KillPidOnDrop(Some(pid));
+        // `/proc/<pid>/cgroup` names the leaf the child itself was in before `execve`, so this is
+        // the containment the job actually had rather than one this test made up.
+        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let leaf = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .unwrap_or_default();
+        let name = leaf.rsplit('/').next().unwrap_or_default().to_string();
+        assert!(
+            name.starts_with("eclipse-call-"),
+            "the background job is not in a per-call cgroup: {membership}"
+        );
+        let cgroup_dir = parent.join(&name);
+        assert!(
+            cgroup_dir.exists(),
+            "{} was named by /proc but never created",
+            cgroup_dir.display()
+        );
+        let killed = r
+            .dispatch(
+                "process",
+                &json!({"action": "kill", "id": id}).to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(!killed.is_error, "{}", killed.output);
+        // `CallCgroup::drop` writes `cgroup.kill` and removes the leaf: the cgroup ends with the
+        // job instead of being left behind for the life of the gateway.
+        for _ in 0..100 {
+            if !cgroup_dir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !cgroup_dir.exists(),
+            "the per-call cgroup {} outlived the job",
+            cgroup_dir.display()
         );
     }
 
