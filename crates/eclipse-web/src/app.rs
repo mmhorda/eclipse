@@ -12880,8 +12880,12 @@ mod tests {
     fn a_press_while_the_run_is_starting_empties_the_box_and_keeps_what_it_held() {
         let steer = function_body(INDEX_HTML, "steer").expect("steer");
         assert!(
-            steer.contains("? { typed: held.typed + '\\n\\n' + typed"),
+            steer.contains("typed: held.typed + '\\n\\n' + typed"),
             "a second press replaced the message the first one held: {steer}"
+        );
+        assert!(
+            steer.contains("pastes: held.pastes.concat(heldPastes)"),
+            "the chips of the first message are not carried into the joined hold: {steer}"
         );
         assert!(
             steer.contains("input.value = '';\n        pastes.length = 0;"),
