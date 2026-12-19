@@ -28,10 +28,15 @@ pub fn parse(text: &str) -> Result<Vec<Assignment>> {
 
 fn parse_inner(text: &str) -> std::result::Result<Vec<Assignment>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // `#2418`: `str::lines` splits on `\n` and `\r\n` and never on a lone `\r`, so a CR-only file
+    // was parsed as ONE line — silently dropped whole if it opened with a comment, or read as a
+    // single key holding two concatenated values. Fold every terminator here, before the split,
+    // so CRLF still counts once and `idx + 1` stays exact for all three endings.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
-        let raw = raw.trim_end_matches('\r').trim();
+        let raw = raw.trim();
         if raw.is_empty() || raw.starts_with('#') {
             continue;
         }
@@ -253,6 +258,66 @@ mod tests {
                 ("C".into(), "3".into())
             ]
         );
+    }
+
+    #[test]
+    fn a_cr_only_file_parses_every_key_and_no_value_keeps_a_carry_return() {
+        // `#2418`: `str::lines` splits on `\n` and `\r\n` only, so a CR-only `.env` used to be ONE
+        // line — silently dropped whole when it opened with a comment, or read as one key whose
+        // value was two values glued together. Normalising before the split fixes both.
+        let got = kv("# prod keys\rAPI_KEY=aaa\rOTHER=2\r");
+        assert_eq!(
+            got,
+            vec![
+                ("API_KEY".into(), "aaa".into()),
+                ("OTHER".into(), "2".into())
+            ],
+            "every key on a CR-only file is defined, and the comment stays a comment"
+        );
+        for text in [
+            "# c\rA=1\rB=2\r",
+            "A=\"x\ry\"\r",
+            "A=x\r\nB=y\r\n",
+            "A=1\nB=2\n",
+        ] {
+            if let Ok(list) = parse(text) {
+                assert!(
+                    list.iter().all(|a| !a.value.contains('\r')),
+                    "a value kept a raw CR from {text:?}: {list:?}"
+                );
+            }
+        }
+        // A lone CR inside a quoted value is the sharp edge: it used to reach the caller intact.
+        // Folding terminators makes it a line break, so the quote never closes and the error names
+        // the line instead of handing over `x\ry`.
+        assert!(
+            err("A=\"x\ry\"\r").contains("line 1"),
+            "a raw CR must not reach a value"
+        );
+    }
+
+    #[test]
+    fn line_numbers_stay_exact_for_crlf_cr_and_lf() {
+        // `#2418`: the normalisation has to keep CRLF as ONE terminator, or every Windows line
+        // drifts a number. Same file, three endings, one answer.
+        let expect = vec![("B", "1", 2), ("A", "2", 4), ("B", "3", 5)];
+        for text in [
+            "# c\nB=1\n\nA=2\nB=3\n",
+            "# c\r\nB=1\r\n\r\nA=2\r\nB=3\r\n",
+            "# c\rB=1\r\rA=2\rB=3\r",
+        ] {
+            let got = parse(text).unwrap();
+            let summary: Vec<_> = got
+                .iter()
+                .map(|a| (a.key.as_str(), a.value.as_str(), a.line))
+                .collect();
+            assert_eq!(summary, expect, "line numbers for {text:?}");
+        }
+        // And a malformed line reports the same number whichever ending it uses.
+        for text in ["A=1\n9=2\n", "A=1\r\n9=2\r\n", "A=1\r9=2\r"] {
+            let e = err(text);
+            assert!(e.contains("line 2"), "{text:?} named the wrong line: {e}");
+        }
     }
 
     #[test]

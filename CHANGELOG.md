@@ -6,6 +6,47 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.11] — 2026-12-19
+
+A bug-fix release: four audit findings on the core, repaired. Nothing here is a config key — the config shape does not move, and this build ships **33**.
+
+### Netguard and the IPv4-translated prefix (`#2417`)
+
+`v6_block_reason` promised to refuse "anything that embeds an IPv4 address" and did not refuse
+`::ffff:0:0:0/96` — the RFC 2765 IPv4-*translated* prefix, one of the three embedded-IPv4 forms.
+`to_ipv4_mapped()` matches only `::ffff:0:0/96`, the `::/96` arm requires segment 4 to be zero, and
+every remaining arm tests segment 0, so the address fell through to `_` and `blocked_reason` answered
+`None`. It is refused now, and the test list carries `::ffff:0:127.0.0.1`, `::ffff:0:7f00:1` and
+`::ffff:0:8.8.8.8` beside the mapped ones.
+
+### A CR-only `.env` (`#2418`)
+
+`str::lines` splits on `\n` and `\r\n` and never on a lone `\r`, so a CR-only `.env` was parsed as
+one line: silently dropped whole when it opened with a comment, or read as a single key whose value
+was two values glued together — the failure mode being "no credentials, no error". Every terminator
+is folded to `\n` before the split now, so CRLF still counts once and the line numbers in an error
+stay exact for all three endings. (Not `split(['\n','\r'])`: that treats a CRLF as two separators
+and drifts a number per line.) A lone CR inside a quoted value is now an `unbalanced double quote`
+error rather than a value handed to the caller — a raw CR must never reach a value.
+
+### A symlinked config is written through (`#2419`)
+
+`rename(2)` does not follow the destination's final symlink component, so a `~/.eclipse/config.toml`
+symlinked into a stow tree or an encrypted volume was replaced by a regular file: the link destroyed,
+the real file stale, and the secrets written in the clear beside it. The chain is resolved first and
+the rename lands on the resolved path, so the link survives and the file it names is the one updated
+— which is what the truncating write before it did. A rename across filesystems cannot be atomic; it
+fails and leaves the link alone.
+
+### A cgroup teardown that cannot finish says so (`#2420`)
+
+`leave_to_reaper` retried `remove_dir` alone, and `rmdir` on a populated cgroup is always `EBUSY` —
+only the kill makes it removable. So a first `cgroup.kill` write that failed (`EPERM` on a remounted
+or delegated parent, `EIO`, a leaf systemd reaped under us) meant ten seconds of retries that could
+not succeed and a process tree that outlived the cancelled call, with nothing said. The reaper
+re-issues the kill as it retries, warns once if the write fails, and reports a leaf still standing
+after its budget. A `Builder::spawn` failure no longer discards the retry either: it runs inline.
+
 ## [0.37.10] — 2026-12-18
 
 A bug-fix release: the Telegram approval gate is drawn as a card in the shape of the progress
