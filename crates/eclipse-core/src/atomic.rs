@@ -22,6 +22,14 @@
 //!   decoration: this writer carries `config.toml`, `.env`, `MEMORY.md`, `jobs.toml` and the cron
 //!   state.
 //!
+//! `#2419`: a symlinked target is written **through**, not replaced. `rename(2)` does not follow
+//! the destination's final symlink component, so writing the scratch file beside the *link* and
+//! renaming over it used to destroy the link and leave the real file stale — the old truncating
+//! write followed the link, so this is the behaviour it kept. The chain is resolved first
+//! (`resolve_symlinks`) and both the scratch file and the rename live beside the resolved file,
+//! which is also what keeps the rename atomic when the link points into another directory (a
+//! rename across filesystems cannot be atomic; it fails instead, and the link is left alone).
+//!
 //! `sync_all` before the rename is what makes the promise survive a power cut rather than only a
 //! killed process, and the **directory** is synced after it (`#1429`): the file's data being on
 //! disk says nothing about the rename that publishes it, because a directory entry is metadata and
@@ -51,6 +59,39 @@ fn scratch(path: &Path, pid: u32, seq: u64) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The path `write_file_atomically` should actually write, following any symlink chain at `path`.
+///
+/// `rename(2)` replaces the destination's final symlink component rather than following it, so a
+/// `~/.eclipse/config.toml` symlinked into a stow tree lost the link and left the real file stale
+/// (`#2419`). Resolving the chain first keeps the old truncating write's behaviour: the link
+/// survives and the file it names is the one updated. A relative link target is resolved against
+/// the link's own directory, as the kernel does. A cycle, an over-long chain or an unreadable link
+/// leaves the path as given (the rename then fails or overwrites the link as before — never a
+/// silent wrong file).
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..32 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let Ok(target) = std::fs::read_link(&current) else {
+                    return path.to_path_buf();
+                };
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            // Nothing there yet, or a plain file: this is where the rename belongs.
+            _ => return current,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Write `text` to `path` atomically, `0600`.
 ///
 /// Kept infallible about the temporary file: a failure removes the scratch file and returns the
@@ -66,6 +107,8 @@ fn write_file_atomically_with<F>(path: &Path, text: &str, sync: &F) -> std::io::
 where
     F: Fn(&Path) -> std::io::Result<()>,
 {
+    // `#2419`: write through a symlink instead of over it.
+    let path = &resolve_symlinks(path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -259,6 +302,80 @@ mod tests {
     /// The real sync asks the platform and reports what it gets: on a directory this build can
     /// open, it succeeds (`EINVAL`/`EOPNOTSUPP` are the filesystems that cannot answer at all, and
     /// they are tolerated rather than treated as a failed write).
+    /// `#2419`: a symlinked target is written through, not replaced. `rename(2)` does not follow the
+    /// destination's final symlink component, so the link used to be destroyed and the real file
+    /// left stale — the old truncating write followed the link, and this is the behaviour it kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_target_is_written_through_and_the_link_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-config.toml");
+        std::fs::write(&target, "provider = 'old'\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_file_atomically(&link, "provider = 'new'\n").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is still a link"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            target,
+            "and it still points where it did"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "provider = 'new'\n",
+            "the file the link names is the one that was written"
+        );
+        // No scratch file in either directory.
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers.len(), 2, "target + link only: {leftovers:?}");
+    }
+
+    /// The same through a relative link and a two-hop chain, and a link whose target does not exist
+    /// yet (the rename creates the real file, the link stays).
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_and_a_chained_link_are_followed_to_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mid = dir.path().join("mid.toml");
+        let real = dir.path().join("real.toml");
+        std::os::unix::fs::symlink("real.toml", &mid).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&mid, &link).unwrap();
+        assert_eq!(
+            resolve_symlinks(&link),
+            real,
+            "the chain ends at the real file"
+        );
+
+        write_file_atomically(&link, "a = 1\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&mid)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "a = 1\n");
+
+        // A self-referential link has no end: leave the path alone rather than loop forever.
+        let loop_link = dir.path().join("loop.toml");
+        std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+        assert_eq!(resolve_symlinks(&loop_link), loop_link);
+    }
+
     #[test]
     fn syncing_a_directory_succeeds_or_says_why() {
         let dir = tempfile::tempdir().unwrap();
