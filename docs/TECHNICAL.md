@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.10`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.11`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -88,7 +88,7 @@ never learns exists.
 | `childenv` | The environment a child process gets: an allow-list rather than the parent's whole environment, so one approved `shell` call cannot print the provider key with `printenv`. |
 | `loginpath` | The `PATH` the person has rather than the one a systemd unit starts with — `~/.local/bin`, `~/.cargo/bin` and the rest — discovered once and handed to every child. |
 | `checkpoints` | The bytes an edit replaced, kept so the edit can be undone: `replace_file` renames over the target, so this is the only copy of a config, a skill or an uncommitted workspace write. `eclipse checkpoints` lists, diffs and rolls back. |
-| `atomic` | A file written without ever being half-written — temp file, `fsync`, rename — because a truncating write has a window where a reader opens a zero-byte `config.toml`. |
+| `atomic` | A file written without ever being half-written — temp file, `fsync`, rename — because a truncating write has a window where a reader opens a zero-byte `config.toml`. A symlinked target is written **through**, not replaced: the chain is resolved first, because `rename(2)` does not follow the destination's last symlink component and would destroy the link and leave the real file stale (`#2419`). |
 | `format` | `#1619`: what formats a project's files, and what the formatter did. `Mode` (`auto`/`off`, the `[tools] format` key), `candidates` / `resolve` (the project's own `format` argv first, then the built-in extension table, each built-in gated by a *requirement* the project has to show), `run` (spawn, 10 s bound, restore-on-failure) and `Step`, the formatter as `write_file` and `patch` hold it, with the `Ledger` that stands in for the runtime's `wrote`. |
 | `diagnostics` | `#1620`: what the project's own `build` command says about the files this run wrote. `parse` (rustc's long form and the short form gcc/`--message-format=short`/tsc print, from **both** streams, locations only), `sanitize` (collapse, drop control characters, escape `<`/`>`/`&`, cap — shared with `#1621`), `only_written` (canonical or component-suffix match against the run's ledger), `render` (errors first, 20 per file, a 12 KB block, `…and N more`) and `check`, which runs `verify::run` with `only: Some(vec![Build])`. Public also as the `diagnostics` tool. |
 | `verify` | `eclipse verify`: does the artifact in this tree do what it claims? The recipe the project declares is run — bootstrap, build, test, start, each with its own deadline — rather than a model asked to be careful, and `.eclipse/environment.json` keeps a saved recipe. |
