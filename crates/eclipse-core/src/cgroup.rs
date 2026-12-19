@@ -321,19 +321,72 @@ impl CallCgroup {
 /// A cancelled call's processes can take longer than any budget `drop` may spend: it runs on a
 /// tokio worker, and forty synchronous sleeps there cost 200 ms of other people's runtime. So
 /// `drop` gives the kernel a moment, and anything still standing goes here.
+///
+/// `#2420`: retrying `remove_dir` alone cannot clear a cgroup that still holds tasks — `rmdir` on a
+/// populated cgroup is always `EBUSY`, and only the kill makes it removable. So the reaper
+/// re-issues `cgroup.kill` as it retries (the first write can fail with `EPERM` on a remounted or
+/// delegated parent, `EIO`, or because systemd reaped the leaf under us), and if the leaf is still
+/// standing after the whole budget it says so instead of returning silently — a process tree that
+/// outlived a cancelled call is the thing this file exists to prevent.
 fn leave_to_reaper(dir: &std::path::Path) {
     let dir = dir.to_path_buf();
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("cgroup-reap".into())
-        .spawn(move || {
-            for _ in 0..200 {
-                match std::fs::remove_dir(&dir) {
-                    Ok(()) => return,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        .spawn({
+            let dir = dir.clone();
+            move || reap(&dir)
+        });
+    if let Err(e) = spawned {
+        // `#2420`: `EAGAIN` at the process/thread ceiling was discarded, so the leaf leaked for the
+        // lifetime of the hierarchy with nothing retrying it. Do the bounded retry inline instead —
+        // a busy worker's thread is a smaller cost than a surviving process tree.
+        tracing::warn!(
+            cgroup = %dir.display(),
+            error = %e,
+            "could not spawn the cgroup reaper; retrying the teardown inline"
+        );
+        reap(&dir);
+    }
+}
+
+/// The reaper's retry loop, shared by the thread and the inline fallback.
+///
+/// 200 × 50 ms ≈ 10 s. The kill is re-issued every 20th round (1 s) rather than on every one: the
+/// write is a cgroupfs operation under the cgroup lock, and a task that is already dying needs the
+/// milliseconds to finish tearing down, not another signal.
+fn reap(dir: &Path) {
+    use std::io::Write as _;
+    let kill = dir.join("cgroup.kill");
+    for i in 0..200 {
+        if i % 20 == 0 {
+            // No `create`: in a real leaf `cgroup.kill` is always there, and creating one in a
+            // directory that is not a cgroup would only make the leaf harder to remove. `ENOENT`
+            // is the good case (systemd or the kernel already took the leaf); the `remove_dir`
+            // below sees `NotFound` and returns.
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&kill)
+                .and_then(|mut f| f.write_all(b"1"));
+            if let Err(e) = wrote {
+                if i == 0 && e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(cgroup = %dir.display(), error = %e, "cgroup.kill failed");
                 }
             }
-        });
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    // Still standing after ~10 s of kills and rmdirs: the processes outlived the call, which is the
+    // failure this file exists to prevent. Say it out loud; the old code returned silently.
+    let populated = is_populated(dir);
+    tracing::warn!(
+        cgroup = %dir.display(),
+        populated,
+        "cgroup teardown did not complete: the leaf is still there after 10 s of retries"
+    );
 }
 
 impl Drop for CallCgroup {
@@ -675,6 +728,66 @@ mod tests {
         );
         // The reaper is still retrying, so the record is honest: the directory is still there.
         assert!(dir.exists(), "a directory it could not remove is not gone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#2420`: the reaper retried `remove_dir` alone, which can never clear a cgroup that still
+    /// holds a task (`rmdir` on a populated cgroup is always `EBUSY` — only the kill makes it
+    /// removable). So a failed first `cgroup.kill` write meant ten seconds of retries that could
+    /// not succeed and a process tree that outlived the cancelled call, with no word about it.
+    #[test]
+    fn the_reaper_re_issues_the_kill_it_needs_to_clear_a_populated_cgroup() {
+        let root = std::env::temp_dir().join(format!("eclipse-cgroup-reap-{}", std::process::id()));
+        let dir = root.join("call-1");
+        std::fs::create_dir_all(dir.join("task")).expect("a leaf that cannot be removed yet");
+        let kill = dir.join("cgroup.kill");
+        std::fs::write(&kill, "").unwrap();
+
+        let reaper = std::thread::spawn({
+            let dir = dir.clone();
+            move || reap(&dir)
+        });
+        // The first round writes the kill before it ever sleeps, and the child keeps `remove_dir`
+        // failing `EBUSY`-style — exactly the shape a surviving process tree has.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            std::fs::read_to_string(&kill).unwrap_or_default(),
+            "1",
+            "the reaper has to re-issue cgroup.kill; retrying remove_dir alone cannot clear a \
+             populated cgroup"
+        );
+        // Now let the leaf go the way the kernel does after a kill: empty it, and the next
+        // `remove_dir` in the retry succeeds and the reaper returns.
+        std::fs::remove_dir(dir.join("task")).unwrap();
+        std::fs::remove_file(&kill).unwrap();
+        reaper.join().expect("the reaper does not panic");
+        assert!(!dir.exists(), "the reaper removed the leaf and stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A leaf that cannot be cleared must not take the caller with it, and the inline fallback
+    /// (`Builder::spawn` failing at the thread ceiling — the old code discarded that error with
+    /// `let _ =`, so nothing retried at all) has to be a bounded, non-panicking retry.
+    #[test]
+    fn a_reaper_with_no_kill_file_and_no_way_to_remove_the_leaf_gives_up_quietly() {
+        let root = std::env::temp_dir().join(format!("eclipse-cgroup-keep-{}", std::process::id()));
+        let dir = root.join("call-2");
+        std::fs::create_dir_all(dir.join("task")).unwrap();
+        // No `cgroup.kill` in the directory: the write fails ENOENT, which is the good case and
+        // must not stop the loop or panic — the removal retry is what is left.
+        let started = std::time::Instant::now();
+        let reaper = std::thread::spawn({
+            let dir = dir.clone();
+            move || reap(&dir)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(dir.exists(), "a directory it could not remove is not gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+        reaper.join().expect("a missing cgroup.kill is not fatal");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the reaper returned as soon as the leaf was gone"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -44,6 +44,11 @@ fn v6_block_reason(ip: Ipv6Addr) -> Option<&'static str> {
     }
     Some(match s {
         [0, 0, 0, 0, 0, 0, ..] => "IPv4-compatible IPv6 address (::/96)",
+        // `#2417`: `::ffff:0:a.b.c.d` is the RFC 2765 IPv4-*translated* prefix, one of the three
+        // forms that embed an IPv4 address. `to_ipv4_mapped()` and the `::/96` arm above both miss
+        // it (segment 4 is `0xffff`, not 0 or matched), so without this arm the address fell
+        // through to `_` and the function contradicted the rule stated above it.
+        [0, 0, 0, 0, 0xffff, 0, ..] => "IPv4-translated IPv6 address (::ffff:0:0:0/96)",
         [0x64, 0xff9b, 0, 0, 0, 0, ..] => "NAT64 address (64:ff9b::/96)",
         [0x64, 0xff9b, 1, ..] => "local-use NAT64 address (64:ff9b:1::/48)",
         [0x2002, ..] => "6to4 address (2002::/16)",
@@ -167,6 +172,11 @@ mod tests {
             "64:ff9b:1::1",
             "::ffff:127.0.0.1",
             "::ffff:8.8.8.8",
+            // `#2417`: the IPv4-translated prefix. Refused whole, whatever it embeds, the way the
+            // IPv4-mapped one above is.
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:7f00:1",
+            "::ffff:0:8.8.8.8",
             "2002:7f00:1::1",
             "ff02::1",
             "224.0.0.1",
