@@ -32,14 +32,86 @@ pub fn install(binary: &str) {
 mod tests {
     use super::*;
 
+    /// A writer that keeps what the subscriber formats, so a test can read it.
+    struct Writer(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// The default names the level the four records of `#2425` are written at, so a later edit
     /// cannot quietly drop them to a level nobody has switched on.
+    ///
+    /// `#2425` audit: this used to parse `DEFAULT_FILTER` and assert the parsed string contains
+    /// `info` — a tautology that could not fail and proved nothing. It now installs the default
+    /// filter on a capturing writer and emits the records the issue asks for at `info`, from the
+    /// runtime's target and from this crate's: a bare `info` directive keeps both, and a directive
+    /// scoped to one target would not.
     #[test]
     fn the_default_filter_keeps_the_records_2425_asks_for() {
-        let filter: tracing_subscriber::EnvFilter = DEFAULT_FILTER.parse().expect("a valid filter");
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(DEFAULT_FILTER))
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        tracing::info!(
+            target: "eclipse_core::runtime",
+            "route hop: this turn was served by a fallback route"
+        );
+        tracing::info!(target: "eclipse_web", "the record this crate writes");
+
+        let out = capture.lock().unwrap().clone();
         assert!(
-            filter.to_string().contains("info"),
-            "the default must carry `info`: {filter}"
+            out.contains("route hop"),
+            "the default filter keeps the runtime's info record: {out:?}"
+        );
+        assert!(
+            out.contains("the record this crate writes"),
+            "and the web crate's own: {out:?}"
+        );
+    }
+
+    /// `RUST_LOG=eclipse_core=debug` is the advice the `eclipse-operations` skill gives, and it is
+    /// only half true: with a target directive and nothing else, `EnvFilter` falls back to `ERROR`
+    /// for every other target, so the `eclipse_web` records — a `route pick:` among them — would be
+    /// dropped. The skill says so now; this pins the behaviour so the sentence stays true.
+    #[test]
+    fn a_target_only_rust_log_drops_the_other_targets_info_records() {
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::builder()
+                    .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+                    .parse("eclipse_core=debug")
+                    .expect("a valid filter"),
+            )
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        tracing::info!(target: "eclipse_core::runtime", "kept by the target directive");
+        tracing::info!(target: "eclipse_web", "dropped: no directive names this target");
+
+        let out = capture.lock().unwrap().clone();
+        assert!(out.contains("kept by the target directive"), "{out:?}");
+        assert!(
+            !out.contains("dropped: no directive names this target"),
+            "a target-only RUST_LOG loses the other crate's info records: {out:?}"
         );
     }
 }

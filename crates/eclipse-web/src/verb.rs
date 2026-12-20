@@ -173,44 +173,68 @@ pub async fn pick_model(
         return Err("model is empty".to_string());
     }
     let route = route.filter(|n| !n.trim().is_empty());
-    let from_route = agent.pinned_route().unwrap_or_else(|| "(default)".into());
-    let from_model = agent.model().unwrap_or_else(|| "(none)".into());
     match session.filter(|s| !s.trim().is_empty()) {
         Some(id) => {
+            // `#2425` audit: the one `route pick:` line comes from `pin_session_from`, which every
+            // front shares — the old line lived in this function and only the telegram path
+            // reached it, and its "from" was the lane's default rather than the row's.
             agent
-                .pin_session(id, route, Some(model))
+                .pin_session_from(front, id, route, Some(model))
                 .map_err(|e| e.to_string())?;
         }
         None => {
+            let from_route = agent.pinned_route().unwrap_or_else(|| "(default)".into());
+            let from_model = agent.model().unwrap_or_else(|| "(none)".into());
             if let Some(name) = route {
                 agent.set_route(Some(name)).map_err(|e| e.to_string())?;
             }
             agent
                 .set_model(Some(model.to_string()))
                 .map_err(|e| e.to_string())?;
+            tracing::info!(
+                front = %front,
+                session = "-",
+                from_route = %from_route,
+                from_model = %from_model,
+                to_route = %route.unwrap_or("(kept)"),
+                to_model = %model,
+                "route pick: {} {}/{} -> {}/{} (lane default)",
+                front,
+                from_route,
+                from_model,
+                route.unwrap_or("(kept)"),
+                model,
+            );
         }
     }
-    let to_route = route.unwrap_or("(kept)");
-    tracing::info!(
-        front = %front,
-        session = session.unwrap_or("-"),
-        from_route = %from_route,
-        from_model = %from_model,
-        to_route = %to_route,
-        to_model = %model,
-        "route pick: {front} {from_route}/{from_model} -> {to_route}/{model}"
-    );
     // `#2425`: a window belongs to the model, not to the process. The dashboard has always
     // re-probed it after a pick (`app.rs` `apply_model_for`), and this path did not — so a telegram
     // pick to ollama, which serves no window (it answers `/props` with nothing), left the previous
     // model's 327,680 in force and later cost rows kept quoting it. Same probe, both fronts.
-    if let Some(window) = agent
-        .advertised_context_window(std::time::Duration::from_secs(2))
-        .await
-    {
-        agent.set_advertised_window(window);
+    //
+    // `#2425` audit: the probe asks about the *pinned* route and model, not the lane's — the pin is
+    // a store row outside a run, so `model()` here named the lane and the pinned model kept the
+    // lane's window.
+    let session_id = session.filter(|s| !s.trim().is_empty());
+    let probed = match session_id {
+        Some(id) => {
+            agent
+                .advertised_context_window_for(id, std::time::Duration::from_secs(2))
+                .await
+        }
+        None => {
+            agent
+                .advertised_context_window(std::time::Duration::from_secs(2))
+                .await
+        }
+    };
+    if let Some(window) = probed {
+        match session_id {
+            Some(id) => agent.set_advertised_window_for(id, window),
+            None => agent.set_advertised_window(window),
+        }
     }
-    Ok(match session.filter(|s| !s.trim().is_empty()) {
+    Ok(match session_id {
         Some(_) => model_sentence_for_session(model),
         None => model_sentence(model),
     })
@@ -909,6 +933,13 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
+        // `#2425` audit: the line's "from" is the session's previous pin, not the lane default, so
+        // the test has to make a first pick for the move to have two honest ends.
+        pick_model(&agent, "old-model", None, Some(&id), "telegram")
+            .await
+            .expect("the first pick lands");
+        captured.lock().unwrap().clear();
+
         pick_model(&agent, "new-model", None, Some(&id), "telegram")
             .await
             .expect("the pick lands");
@@ -985,13 +1016,28 @@ mod tests {
             lines.contains("[changed]"),
             "the secret key reports that it changed, not what it holds: {lines:?}"
         );
-        // And the write is recoverable: the file as it was is beside it.
-        let backup = path.with_extension("toml.bak-config-write");
-        assert!(
-            backup.exists(),
-            "a backup was written: {}",
-            backup.display()
-        );
+        // And the write is recoverable: the file as it was is beside it. `#2425` audit — the backup
+        // is stamped, so every changing write keeps its own and a secret rotation does not erase
+        // the last one; the test looks for the stamp rather than one fixed name.
+        let dir_path = dir.path();
+        let backup = std::fs::read_dir(dir_path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.toml.bak-config-write"))
+            });
+        let backup = backup.unwrap_or_else(|| {
+            panic!(
+                "a backup was written beside the config: {:?}",
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect::<Vec<_>>()
+            )
+        });
         let kept = std::fs::read_to_string(&backup).unwrap();
         assert!(kept.contains("model = \"old\""), "{kept}");
     }

@@ -4196,20 +4196,40 @@ pub(crate) async fn apply_model_for(
         None => None,
     };
     let session = session.map(str::trim).filter(|s| !s.is_empty());
+    // `#2426` audit: a pin could be written and never cleared. `{"model": null}` with no route is
+    // the dashboard's "back to the configured model" row, and for a session that means *no pin*:
+    // the session answers on the configured default again, which is the only thing the row can
+    // honestly promise — a pin that kept the route and dropped the model would answer on that
+    // route's configured model instead, and the row does not say which route.
+    if let (Some(id), None, None) = (session, picked.as_ref(), route.as_deref()) {
+        agent
+            .unpin_session(id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(json!({
+            "model": st.current_model(),
+            "configured": st.configured_model(),
+            "route": agent.pinned_route(),
+            "session": id,
+            "pinned": false,
+        }));
+    }
     if let Some(id) = session {
         // `#2426`: a session pin. `pin_session` proves the route and the model before writing, and
         // writes `None` for either field, which is exactly the shape a `null` model means here.
         // The window is re-probed for the pinned model the same way.
         let pin = agent
-            .pin_session(id, route.as_deref(), picked.as_deref())
+            .pin_session_from("dashboard", id, route.as_deref(), picked.as_deref())
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let probe = agent.clone();
+        let pinned = id.to_string();
         tokio::spawn(async move {
+            // `#2425` audit: the pin is a store row outside a run, so the probe has to name the
+            // pinned route and model rather than the lane's.
             if let Some(window) = probe
-                .advertised_context_window(Duration::from_secs(2))
+                .advertised_context_window_for(&pinned, Duration::from_secs(2))
                 .await
             {
-                probe.set_advertised_window(window);
+                probe.set_advertised_window_for(&pinned, window);
             }
         });
         return Ok(json!({
@@ -9271,6 +9291,10 @@ impl RenderCtx {
             Out::Event(AgentEvent::Recalled { facts }) => {
                 Frame::new("recall", json!({ "facts": facts }))
             }
+            // `#2426` audit: a sentence the run says about itself, as its own frame. Not a `Delta`
+            // — the dashboard replaces the streamed text with the settled `Message`, which erased
+            // the notice — and not the answer: the page draws it beside the reply.
+            Out::Event(AgentEvent::Notice(text)) => Frame::new("notice", json!({ "text": text })),
             // `#1485`: the settled memory write, as a status and then a line. It can arrive
             // after the run has returned, which is why it is its own event and not a field on
             // `done` — the page has already painted the answer by the time the bank answers.
@@ -16942,6 +16966,75 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
         assert_eq!(v[0]["title"], "Trip <plan>");
         assert_eq!(v[0]["preview"], "first words");
+    }
+
+    /// `#2426` audit: a pin can now be *cleared* — the header's "back to the configured model" row
+    /// is `{"model": null}` with the session, and for a session that has to mean no pin at all.
+    /// A pin that kept its route would answer on that route's configured model, which is not what
+    /// the row promises.
+    #[tokio::test]
+    async fn a_null_model_clears_the_sessions_pin_and_it_answers_on_the_configured_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("s1", &Message::user("hello")).unwrap();
+        let base = "http://127.0.0.1:9/v1".to_string();
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        agent
+            .pin_session("s1", Some("pc1"), Some("default-model"))
+            .expect("the pin lands");
+        assert!(
+            store.session_pin("s1").unwrap().is_some(),
+            "the pick wrote a row"
+        );
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store.clone(),
+            "small",
+            None,
+        )));
+
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": null, "session": "s1" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["pinned"], json!(false), "{v}");
+        assert!(
+            store.session_pin("s1").unwrap().is_none(),
+            "the row is gone, not kept with an empty model"
+        );
+        assert_eq!(
+            agent.pinned_route(),
+            None,
+            "the lane default was not touched by a session's pin"
+        );
     }
 
     /// `#2426`: the sessions list is a read-out surface, so it says which sessions are pinned and
