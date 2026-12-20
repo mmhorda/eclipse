@@ -65,6 +65,62 @@ pub struct TurnCost {
     pub window_tokens: Option<u64>,
 }
 
+/// Which route and model actually served one turn (`#2425`).
+///
+/// The answer to "which model served session X turn N" as a row rather than an inference. One row
+/// per turn that reached a provider; `served_by` is `primary` when the route in force answered,
+/// else the name of the route a fallback hop landed on — the record a mid-conversation hop used
+/// to leave nowhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRoute {
+    /// The run's turn number, 1-based, as `turns` counts it.
+    pub turn: usize,
+    /// Unix milliseconds when the row was written.
+    pub at_ms: u64,
+    /// The route in force when the turn started.
+    pub route: String,
+    /// The model the request named.
+    pub model: String,
+    /// `primary` when the route in force answered, else the name of the route that did.
+    pub served_by: String,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub window_tokens: Option<u64>,
+}
+
+/// The route and model one *session* chose (`#2426`).
+///
+/// A `/model` pick used to live in a `Mutex` on the shared bot agent: it applied to every chat on
+/// the lane, was inherited by `/new`, and died at the next gateway restart. Now it is a row beside
+/// the transcript — a route *name* and a model *name*, never a credential — so a turn resolves
+/// `session pin > lane setting > config.toml` and the pin outlives the process that wrote it.
+///
+/// Not to be confused with the `pinned` column on `sessions`, which is a *retention* pin ("never
+/// prune this row"): that one is about keeping a session, this one is about which route answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPin {
+    /// The route the session pinned, or `None` for the lane's own.
+    #[serde(default)]
+    pub route: Option<String>,
+    /// The model the session pinned, or `None` for the route's configured one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Unix milliseconds when the pin was last written.
+    pub at_ms: u64,
+}
+
+impl SessionPin {
+    /// Whether the pin names neither route nor model: no row, no pin.
+    pub fn is_empty(&self) -> bool {
+        self.route.is_none() && self.model.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2629,6 +2685,159 @@ impl SessionStore {
         })
     }
 
+    /// Record which route and model actually served one turn (`#2425`), append-only.
+    ///
+    /// `set_last_cost` keeps the last turn's numbers in one column and overwrites them, so
+    /// "which model served turn N" was an inference from `window_tokens` and a tok/s identity.
+    /// This is the answer as a row. `served_by` is `primary` when the route in force answered,
+    /// else the name of the route a fallback hop landed on.
+    ///
+    /// Best effort at the call site, never fatal: a store that cannot take this must not fail a
+    /// turn that already happened.
+    pub fn record_turn_route(&self, id: &str, row: &TurnRoute) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO turn_routes (session_id, turn, at_ms, route, model, served_by,
+                    prompt_tokens, completion_tokens, cached_tokens, window_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    row.turn as i64,
+                    row.at_ms as i64,
+                    &row.route,
+                    &row.model,
+                    &row.served_by,
+                    row.prompt_tokens.map(|n| n as i64),
+                    row.completion_tokens.map(|n| n as i64),
+                    row.cached_tokens.map(|n| n as i64),
+                    row.window_tokens.map(|n| n as i64),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded turn, oldest first: `which model served session X turn N` as a query rather
+    /// than an inference (`#2425`).
+    ///
+    /// Ordered by `at_ms`, not by the `turn` column: `turn` is the attempt number *within one run*
+    /// and restarts at 1 for every user message, so ordering by it interleaved a session's runs
+    /// and made "turn N" match one row per run. The Nth row of this read is the session's Nth
+    /// turn, in the order they were served.
+    pub fn turn_routes(&self, id: &str) -> Result<Vec<TurnRoute>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT turn, at_ms, route, model, served_by, prompt_tokens, completion_tokens,
+                        cached_tokens, window_tokens
+                 FROM turn_routes WHERE session_id = ?1 ORDER BY at_ms, turn",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(TurnRoute {
+                        turn: r.get::<_, i64>(0)? as usize,
+                        at_ms: r.get::<_, i64>(1)? as u64,
+                        route: r.get(2)?,
+                        model: r.get(3)?,
+                        served_by: r.get(4)?,
+                        prompt_tokens: r.get::<_, Option<i64>>(5)?.map(|n| n as u64),
+                        completion_tokens: r.get::<_, Option<i64>>(6)?.map(|n| n as u64),
+                        cached_tokens: r.get::<_, Option<i64>>(7)?.map(|n| n as u64),
+                        window_tokens: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// The route and model this session pinned, or `None` when it answered on the configured
+    /// default (`#2426`).
+    pub fn session_pin(&self, id: &str) -> Result<Option<SessionPin>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let pin = db
+                .conn
+                .query_row(
+                    "SELECT route, model, at_ms FROM session_pins WHERE session_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(SessionPin {
+                            route: r.get(0)?,
+                            model: r.get(1)?,
+                            at_ms: r.get::<_, i64>(2)? as u64,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(pin)
+        })
+    }
+
+    /// Write the pin a `/model` (or a route pick) chose for this session (`#2426`).
+    ///
+    /// A route *name* and a model *name*, never a credential. `None` for either field clears it,
+    /// and a pin with neither is deleted rather than kept as an empty row — "unpinned" is the
+    /// absence of a row, which is what a fresh session has.
+    pub fn save_session_pin(&self, id: &str, pin: &SessionPin) -> Result<()> {
+        validate_id(id)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        if pin.route.is_none() && pin.model.is_none() {
+            return self.clear_session_pin(id);
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO session_pins (session_id, route, model, at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   route = ?2, model = ?3, at_ms = ?4",
+                params![id, &pin.route, &pin.model, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop this session's pin, so the next turn answers on the configured default (`#2426`).
+    pub fn clear_session_pin(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "DELETE FROM session_pins WHERE session_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every session that has a pin, and what it pinned (`#2426`).
+    ///
+    /// The read-out side of the same row: "which sessions are pinned and to what" is a question a
+    /// list of sessions can answer in one query, rather than one `session_pin` per row. A session
+    /// with no entry here answers on the lane default — the distinction the issue asks the
+    /// read-outs to draw.
+    pub fn all_session_pins(&self) -> Result<std::collections::BTreeMap<String, SessionPin>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT session_id, route, model, at_ms FROM session_pins")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        SessionPin {
+                            route: r.get(1)?,
+                            model: r.get(2)?,
+                            at_ms: r.get::<_, i64>(3)? as u64,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Record what a model that can see said about one picture on a stored message (`#346`).
     ///
     /// Written once, on the turn that attached the picture, and read back by every later request.
@@ -4080,6 +4289,40 @@ CREATE TABLE IF NOT EXISTS lane_pointers (
   at_ms   INTEGER NOT NULL,
   PRIMARY KEY (bot, chat)
 );
+
+-- `#2426`: the route and model a *session* chose, which is where a `/model` pick belongs. A
+-- session setting rather than a lane one: a pick follows the conversation that made it, a fresh
+-- session has no row and so starts on the configuration's default, and the row outlives the
+-- process that wrote it — which is the whole point, because the pick used to live in a `Mutex`
+-- on a shared agent and vanished at the next gateway restart. No secret is ever written here:
+-- a route *name* and a model *name* only, never `api_key`.
+CREATE TABLE IF NOT EXISTS session_pins (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  route      TEXT,
+  model      TEXT,
+  at_ms      INTEGER NOT NULL
+);
+
+-- `#2425`: which route and model actually served each turn, append-only.
+--
+-- `sessions.last_cost` keeps the *last* turn's numbers and nothing else, so which model served
+-- turn N was an inference from `window_tokens` and a wall-clock tok/s identity. This is the
+-- answer as a row: the route in force when the turn started, the model that answered, who served
+-- it (`primary`, or the fallback route a hop landed on), and the turn's own token counts.
+CREATE TABLE IF NOT EXISTS turn_routes (
+  session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn              INTEGER NOT NULL,
+  at_ms             INTEGER NOT NULL,
+  route             TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  served_by         TEXT NOT NULL,
+  prompt_tokens     INTEGER,
+  completion_tokens INTEGER,
+  cached_tokens     INTEGER,
+  window_tokens     INTEGER,
+  PRIMARY KEY (session_id, turn, at_ms)
+);
+CREATE INDEX IF NOT EXISTS turn_routes_by_session ON turn_routes(session_id, turn);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -7551,5 +7794,209 @@ mod tests {
         assert!(sessions.join("held.lock").exists());
         drop(held);
         assert!(!sessions.join("held.lock").exists());
+    }
+
+    /// `#2426`: a pin is a row beside the transcript, so a fresh store opened on the same directory
+    /// — the gateway after a restart — reads the same pin back. This is the restart survival the
+    /// issue asks for, proved at the store: nothing about it lives in a process's memory.
+    #[test]
+    fn a_session_pin_survives_a_reopened_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "1796939987426-1677740-6";
+        {
+            let store = store(dir.path());
+            transcript(&store, id);
+            store
+                .save_session_pin(
+                    id,
+                    &SessionPin {
+                        route: Some("ollama-cloud".into()),
+                        model: Some("deepseek-v4.1-flash:1214".into()),
+                        at_ms: 0,
+                    },
+                )
+                .unwrap();
+        }
+        // A second store on the same directory: what a restarted gateway has.
+        let reopened = store(dir.path());
+        let pin = reopened.session_pin(id).unwrap().expect("the pin");
+        assert_eq!(pin.route.as_deref(), Some("ollama-cloud"));
+        assert_eq!(pin.model.as_deref(), Some("deepseek-v4.1-flash:1214"));
+        // `save_session_pin` stamps the write, so the row says when the pick happened.
+        assert!(pin.at_ms > 0, "the write is stamped: {}", pin.at_ms);
+    }
+
+    /// `#2426`: a fresh session has no row and therefore no pin — the reset `/new` relies on. And
+    /// one session's pin is invisible to another, which is the isolation the issue asks for.
+    #[test]
+    fn a_pin_is_per_session_and_a_new_one_starts_unpinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let picked = "1796939987426-1677740-6";
+        let fresh = "1796939987427-1677740-7";
+        transcript(&store, picked);
+        transcript(&store, fresh);
+
+        store
+            .save_session_pin(
+                picked,
+                &SessionPin {
+                    route: Some("pc1".into()),
+                    model: Some("qwen-3.8-125b".into()),
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let other = store.session_pin(fresh).unwrap();
+        assert!(other.is_none(), "a new session inherits nothing: {other:?}");
+        assert_eq!(
+            store.session_pin(picked).unwrap().unwrap().route.as_deref(),
+            Some("pc1")
+        );
+    }
+
+    /// `#2426`: a pin that names neither a route nor a model is the absence of a pin — the row is
+    /// deleted rather than kept empty, so "unpinned" is one state and not two.
+    #[test]
+    fn an_empty_pin_deletes_the_row_and_clears_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = "1796939987426-1677740-6";
+        transcript(&store, id);
+        store
+            .save_session_pin(
+                id,
+                &SessionPin {
+                    route: Some("pc1".into()),
+                    model: None,
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+        assert!(store.session_pin(id).unwrap().is_some());
+
+        store
+            .save_session_pin(
+                id,
+                &SessionPin {
+                    route: None,
+                    model: None,
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+        assert!(store.session_pin(id).unwrap().is_none());
+        // Clearing again is not an error: `/new` and a lane reset both clear a pin that may be gone.
+        store.clear_session_pin(id).unwrap();
+    }
+
+    /// `#2426`: a pin holds a route *name* and a model *name* and never a credential. The row is
+    /// read straight out of SQLite here — if a secret ever reached it, this is what would see it.
+    #[test]
+    fn a_pin_row_holds_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = "1796939987426-1677740-6";
+        transcript(&store, id);
+        store
+            .save_session_pin(
+                id,
+                &SessionPin {
+                    route: Some("default".into()),
+                    model: Some("mmnuc/qwen4-35b-a3b".into()),
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let db = dir.path().join("sessions").join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT route, model FROM session_pins WHERE session_id = ?1")
+            .unwrap();
+        let (route, model): (Option<String>, Option<String>) = stmt
+            .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        // The schema has no column that could hold a key, and these are the only two values in it.
+        assert_eq!(route.as_deref(), Some("default"));
+        assert_eq!(model.as_deref(), Some("mmnuc/qwen4-35b-a3b"));
+        let mut cols = conn
+            .prepare("SELECT name FROM pragma_table_info('session_pins')")
+            .unwrap();
+        let names: Vec<String> = cols
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            names,
+            vec!["session_id", "route", "model", "at_ms"],
+            "a pin row has no column a credential could hide in"
+        );
+    }
+
+    /// `#2425`: which model served session X turn N is a query on an append-only table, not an
+    /// inference from `window_tokens`. The rows accumulate — the last one does not overwrite the
+    /// turn before it the way `last_cost` does.
+    #[test]
+    fn every_turn_route_is_a_row_and_they_accumulate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = "1796939987426-1677740-6";
+        transcript(&store, id);
+
+        let row = |turn: usize, route: &str, served_by: &str, at_ms: u64| TurnRoute {
+            turn,
+            at_ms,
+            route: route.into(),
+            model: "mmnuc/qwen4-35b-a3b".into(),
+            served_by: served_by.into(),
+            prompt_tokens: Some(1000 + turn as u64),
+            completion_tokens: Some(50),
+            cached_tokens: Some(200),
+            window_tokens: Some(327_680),
+        };
+        store
+            .record_turn_route(id, &row(1, "default", "primary", 100))
+            .unwrap();
+        // Turn 2 started on `default` and was served by a fallback hop to `pc1`.
+        store
+            .record_turn_route(id, &row(2, "default", "pc1", 200))
+            .unwrap();
+
+        let rows = store.turn_routes(id).unwrap();
+        assert_eq!(rows.len(), 2, "the history keeps every turn: {rows:?}");
+        assert_eq!(rows[0].served_by, "primary");
+        assert_eq!(rows[1].served_by, "pc1", "a hop is named, not inferred");
+        assert_eq!(rows[1].route, "default", "the route in force is kept too");
+        assert_eq!(rows[1].prompt_tokens, Some(1002));
+        assert_eq!(rows[0].at_ms, 100);
+    }
+
+    /// `#2425`: the turn history of one session says nothing about another's.
+    #[test]
+    fn turn_routes_are_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let a = "1796939987426-1677740-6";
+        let b = "1796939987427-1677740-7";
+        transcript(&store, a);
+        transcript(&store, b);
+        store
+            .record_turn_route(
+                a,
+                &TurnRoute {
+                    turn: 1,
+                    at_ms: 1,
+                    route: "default".into(),
+                    model: "m".into(),
+                    served_by: "primary".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.turn_routes(a).unwrap().len(), 1);
+        assert!(store.turn_routes(b).unwrap().is_empty());
     }
 }

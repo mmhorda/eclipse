@@ -2861,11 +2861,15 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
     let store = st.store.clone();
     let all = list.archived.unwrap_or(0) != 0;
     let Some(listed) = blocking(move || {
-        if all {
+        let rows = if all {
             store.list_all_with_archived()
         } else {
             store.list_all()
-        }
+        };
+        // `#2426`: which sessions are pinned and to what, so the sidebar can say "this session
+        // answers on <model>" and distinguish a session pin from the lane default. One query for
+        // the whole list, not one per row.
+        rows.map(|list| (list, store.all_session_pins().unwrap_or_default()))
     })
     .await
     else {
@@ -2876,9 +2880,13 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok(list) => Json(
+        Ok((list, pins)) => Json(
             list.into_iter()
                 .map(|s| {
+                    // `#2426`: `None` here means the session answers on the lane default — the
+                    // distinction the issue asks the read-outs to draw, drawn in the data the
+                    // sidebar already fetches.
+                    let pin = pins.get(&s.id);
                     json!({
                         "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
                         "preview": s.preview, "title": s.title, "pinned": s.pinned,
@@ -2891,6 +2899,9 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         // conversation instead of filtering it out. `native` needs no badge.
                         "origin": s.origin,
                         "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
+                        "pin": pin.map(|p| json!({
+                            "route": p.route, "model": p.model, "at_ms": p.at_ms,
+                        })),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -3710,6 +3721,10 @@ struct ModelChoice {
     /// before the model, because a model name is validated against the endpoint that will serve it.
     #[serde(default)]
     route: Option<String>,
+    /// `#2426`: the session the pick belongs to. Present: the pick is written to that session's
+    /// row in `sessions.db` and follows it; absent: the dashboard's lane default, in memory.
+    #[serde(default)]
+    session: Option<String>,
 }
 
 /// `Option<String>` in, `Some(Option<String>)` out: a null that is present becomes `Some(None)`,
@@ -4134,7 +4149,11 @@ async fn write_context(State(st): State<Shared>, Json(body): Json<ContextWrite>)
 /// goes back to the configured one. Nothing is written to the config file, and a run already in
 /// flight keeps the provider it started with — the same rule `/model` follows in the terminal.
 async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>) -> Response {
-    let ModelChoice { model, route } = choice;
+    let ModelChoice {
+        model,
+        route,
+        session,
+    } = choice;
     let Some(choice) = model else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -4142,7 +4161,7 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
         )
         .into_response();
     };
-    match apply_model(&st, choice, route).await {
+    match apply_model_for(&st, choice, route, session.as_deref()).await {
         Ok(answer) => Json(answer).into_response(),
         Err((code, why)) => error(code, why).into_response(),
     }
@@ -4153,10 +4172,15 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
 ///
 /// `None` goes back to the configured model. The window is re-probed in the background because it
 /// belongs to the model rather than to the process; a slow endpoint costs the pick nothing.
-pub(crate) async fn apply_model(
+///
+/// `#2426`: with `session`, the pick is that session's own pin — a row beside the transcript, so it
+/// survives a gateway restart and is not inherited by a fresh conversation. Without one, the pick
+/// is the lane default in memory, which is what a session with no pin answers on.
+pub(crate) async fn apply_model_for(
     st: &AppState,
     picked: Option<String>,
     route: Option<String>,
+    session: Option<&str>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(agent) = st.agent() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
@@ -4171,6 +4195,51 @@ pub(crate) async fn apply_model(
         }
         None => None,
     };
+    let session = session.map(str::trim).filter(|s| !s.is_empty());
+    // `#2426` audit: a pin could be written and never cleared. `{"model": null}` with no route is
+    // the dashboard's "back to the configured model" row, and for a session that means *no pin*:
+    // the session answers on the configured default again, which is the only thing the row can
+    // honestly promise — a pin that kept the route and dropped the model would answer on that
+    // route's configured model instead, and the row does not say which route.
+    if let (Some(id), None, None) = (session, picked.as_ref(), route.as_deref()) {
+        agent
+            .unpin_session(id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(json!({
+            "model": st.current_model(),
+            "configured": st.configured_model(),
+            "route": agent.pinned_route(),
+            "session": id,
+            "pinned": false,
+        }));
+    }
+    if let Some(id) = session {
+        // `#2426`: a session pin. `pin_session` proves the route and the model before writing, and
+        // writes `None` for either field, which is exactly the shape a `null` model means here.
+        // The window is re-probed for the pinned model the same way.
+        let pin = agent
+            .pin_session_from("dashboard", id, route.as_deref(), picked.as_deref())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let probe = agent.clone();
+        let pinned = id.to_string();
+        tokio::spawn(async move {
+            // `#2425` audit: the pin is a store row outside a run, so the probe has to name the
+            // pinned route and model rather than the lane's.
+            if let Some(window) = probe
+                .advertised_context_window_for(&pinned, Duration::from_secs(2))
+                .await
+            {
+                probe.set_advertised_window_for(&pinned, window);
+            }
+        });
+        return Ok(json!({
+            "model": pin.model.clone().unwrap_or_else(|| "(route default)".into()),
+            "configured": st.configured_model(),
+            "route": pin.route,
+            "session": id,
+            "pinned": true,
+        }));
+    }
     // The route first: a model name is validated against the endpoint that will serve it, and
     // setting it the other way round would check the name against the route being left (#641).
     // `#2142`: the pin the agent came in with is kept, because a model the endpoint refuses must
@@ -9222,6 +9291,10 @@ impl RenderCtx {
             Out::Event(AgentEvent::Recalled { facts }) => {
                 Frame::new("recall", json!({ "facts": facts }))
             }
+            // `#2426` audit: a sentence the run says about itself, as its own frame. Not a `Delta`
+            // — the dashboard replaces the streamed text with the settled `Message`, which erased
+            // the notice — and not the answer: the page draws it beside the reply.
+            Out::Event(AgentEvent::Notice(text)) => Frame::new("notice", json!({ "text": text })),
             // `#1485`: the settled memory write, as a status and then a line. It can arrive
             // after the run has returned, which is why it is its own event and not a field on
             // `done` — the page has already painted the answer by the time the bank answers.
@@ -16895,6 +16968,125 @@ mod tests {
         assert_eq!(v[0]["preview"], "first words");
     }
 
+    /// `#2426` audit: a pin can now be *cleared* — the header's "back to the configured model" row
+    /// is `{"model": null}` with the session, and for a session that has to mean no pin at all.
+    /// A pin that kept its route would answer on that route's configured model, which is not what
+    /// the row promises.
+    #[tokio::test]
+    async fn a_null_model_clears_the_sessions_pin_and_it_answers_on_the_configured_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("s1", &Message::user("hello")).unwrap();
+        let base = "http://127.0.0.1:9/v1".to_string();
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        agent
+            .pin_session("s1", Some("pc1"), Some("default-model"))
+            .expect("the pin lands");
+        assert!(
+            store.session_pin("s1").unwrap().is_some(),
+            "the pick wrote a row"
+        );
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store.clone(),
+            "small",
+            None,
+        )));
+
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": null, "session": "s1" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["pinned"], json!(false), "{v}");
+        assert!(
+            store.session_pin("s1").unwrap().is_none(),
+            "the row is gone, not kept with an empty model"
+        );
+        assert_eq!(
+            agent.pinned_route(),
+            None,
+            "the lane default was not touched by a session's pin"
+        );
+    }
+
+    /// `#2426`: the sessions list is a read-out surface, so it says which sessions are pinned and
+    /// to what — and a session with no pin answers `null`, which is how the sidebar tells a
+    /// session pin apart from the lane default.
+    #[tokio::test]
+    async fn the_sessions_list_says_which_sessions_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.store
+            .append("s1", &Message::user("first words"))
+            .unwrap();
+        st.store
+            .append("s2", &Message::user("nothing here"))
+            .unwrap();
+        st.store
+            .save_session_pin(
+                "s1",
+                &eclipse_core::session::SessionPin {
+                    route: Some("ollama-cloud".into()),
+                    model: Some("deepseek-v4.1-flash:1214".into()),
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/sessions", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let by_id = |id: &str| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("no row for {id}: {v}"))
+        };
+        assert_eq!(
+            by_id("s1")["pin"]["model"],
+            "deepseek-v4.1-flash:1214",
+            "the pinned session says what it answers on: {v}"
+        );
+        assert_eq!(by_id("s1")["pin"]["route"], "ollama-cloud");
+        assert!(
+            by_id("s2")["pin"].is_null(),
+            "an unpinned session answers on the lane default, and the read-out says so: {v}"
+        );
+    }
+
     #[tokio::test]
     async fn search_finds_the_message_and_names_its_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -19219,6 +19411,21 @@ mod tests {
         assert!(
             INDEX_HTML.contains("body.route = route"),
             "the pick names the route it came from"
+        );
+        // `#2426`: a pick belongs to the conversation on screen, so it travels with the session
+        // row the page is holding rather than moving the lane default every other tab shares.
+        assert!(
+            INDEX_HTML.contains("if (sessionId) body.session = sessionId"),
+            "the pick names its session"
+        );
+        // And the sidebar says which sessions pinned a model, so only one of them is the default.
+        assert!(
+            INDEX_HTML.contains("li.dataset.pin = pinned"),
+            "a pinned session says what it pinned"
+        );
+        assert!(
+            INDEX_HTML.contains("this session answers on "),
+            "and says it in the row's own words"
         );
         assert!(
             INDEX_HTML.contains("'/api/model'"),

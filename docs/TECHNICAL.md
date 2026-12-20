@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.11`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.12`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -5958,10 +5958,12 @@ asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather t
 block: the question worth answering is "what is my model being told", and a list of booleans answers
 it badly. The gate is a case-insensitive substring of the model name because that is all a request
 knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
-`contains("ollama")` matched `ollama.com`; a model name is not a URL. Four blocks carry an empty
-gate — `task-completion`, `parallel-tool-calls`, `tool-use-enforcement` and `code-style` — because
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Seven blocks carry an empty
+gate — `task-completion`, `parallel-tool-calls`, `tool-use-enforcement`, `file-delivery`,
+`reply-language`, `code-style` and `verification` — because
 they are rules about being an agent rather than about being a particular model, and a name no
-family matches is exactly the model nobody wrote a gate for (#904); the style block keeps
+family matches is exactly the model nobody wrote a gate for (#904); the language block names the
+answer's language and keeps a conversation in it (#2424), the style block keeps
 decorative emoji out of the code a reader copies while leaving prose alone (#917), and the
 enforcement block's own scope names the agent itself next to the machine and the repository, and
 forbids handing back a lookup it could perform.

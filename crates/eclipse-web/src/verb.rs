@@ -11,7 +11,7 @@
 //! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
 //! `/resume` in the browser says where it lives rather than becoming a question about resuming.
 
-use crate::app::{apply_model, apply_reasoning_on, apply_setting, AppState, Stopped};
+use crate::app::{apply_model_for, apply_reasoning_on, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
 use eclipse_core::maintenance;
 
@@ -154,24 +154,90 @@ pub async fn models_on(
 /// Choose `model` (and, before it, the route that will serve it) on `agent` (`#1095`).
 ///
 /// The route goes first because a model name is validated against the endpoint that will
-/// serve it — `apply_model`'s order (`#641`), stated here for a front that draws the two
+/// serve it — `apply_model_for`'s order (`#641`), stated here for a front that draws the two
 /// steps itself.
+///
+/// `#2426`: `session` makes the pick *that session's* pin — the row in `sessions.db` that
+/// survives a restart and is not inherited by `/new` — instead of the lane's in-memory default.
+/// `#2425`: one journal line per pick, naming the front, the session and from→to, so "when did
+/// this lane last change routes" is a grep.
 pub async fn pick_model(
     agent: &eclipse_core::runtime::Agent,
     model: &str,
     route: Option<&str>,
+    session: Option<&str>,
+    front: &str,
 ) -> Result<String, String> {
     let model = model.trim();
     if model.is_empty() {
         return Err("model is empty".to_string());
     }
-    if let Some(name) = route.filter(|n| !n.trim().is_empty()) {
-        agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+    let route = route.filter(|n| !n.trim().is_empty());
+    match session.filter(|s| !s.trim().is_empty()) {
+        Some(id) => {
+            // `#2425` audit: the one `route pick:` line comes from `pin_session_from`, which every
+            // front shares — the old line lived in this function and only the telegram path
+            // reached it, and its "from" was the lane's default rather than the row's.
+            agent
+                .pin_session_from(front, id, route, Some(model))
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            let from_route = agent.pinned_route().unwrap_or_else(|| "(default)".into());
+            let from_model = agent.model().unwrap_or_else(|| "(none)".into());
+            if let Some(name) = route {
+                agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+            }
+            agent
+                .set_model(Some(model.to_string()))
+                .map_err(|e| e.to_string())?;
+            tracing::info!(
+                front = %front,
+                session = "-",
+                from_route = %from_route,
+                from_model = %from_model,
+                to_route = %route.unwrap_or("(kept)"),
+                to_model = %model,
+                "route pick: {} {}/{} -> {}/{} (lane default)",
+                front,
+                from_route,
+                from_model,
+                route.unwrap_or("(kept)"),
+                model,
+            );
+        }
     }
-    agent
-        .set_model(Some(model.to_string()))
-        .map_err(|e| e.to_string())?;
-    Ok(model_sentence(model))
+    // `#2425`: a window belongs to the model, not to the process. The dashboard has always
+    // re-probed it after a pick (`app.rs` `apply_model_for`), and this path did not — so a telegram
+    // pick to ollama, which serves no window (it answers `/props` with nothing), left the previous
+    // model's 327,680 in force and later cost rows kept quoting it. Same probe, both fronts.
+    //
+    // `#2425` audit: the probe asks about the *pinned* route and model, not the lane's — the pin is
+    // a store row outside a run, so `model()` here named the lane and the pinned model kept the
+    // lane's window.
+    let session_id = session.filter(|s| !s.trim().is_empty());
+    let probed = match session_id {
+        Some(id) => {
+            agent
+                .advertised_context_window_for(id, std::time::Duration::from_secs(2))
+                .await
+        }
+        None => {
+            agent
+                .advertised_context_window(std::time::Duration::from_secs(2))
+                .await
+        }
+    };
+    if let Some(window) = probed {
+        match session_id {
+            Some(id) => agent.set_advertised_window_for(id, window),
+            None => agent.set_advertised_window(window),
+        }
+    }
+    Ok(match session_id {
+        Some(_) => model_sentence_for_session(model),
+        None => model_sentence(model),
+    })
 }
 
 /// What the chat says when a model is picked (`#1770`).
@@ -181,6 +247,16 @@ pub async fn pick_model(
 /// text in the lane is a second copy that drifts.
 pub fn model_sentence(model: &str) -> String {
     format!("model: {model} — the next turn uses it; config.toml is not touched")
+}
+
+/// The same sentence for a pick that belongs to a session (`#2426`): it says where the pick lives,
+/// because that is the difference a person needs to know — this conversation keeps it, a fresh one
+/// does not inherit it, and it survives a restart.
+pub fn model_sentence_for_session(model: &str) -> String {
+    format!(
+        "model: {model} — this session uses it from the next turn, and keeps it across a restart; \
+         a new session starts on the configured default. config.toml is not touched"
+    )
 }
 
 /// The agent a command acts on: the front's own (`#1494`).
@@ -237,20 +313,25 @@ pub async fn serve(
         // `/reasoning` does — a dashboard started without a config is exactly when someone is
         // looking for what is missing.
         "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
-        "/model" => match arg.is_empty() {
-            true => Answer::said(model_readout(st)),
+        // `#2426`: the read-out names the pin when the session has one — an unpinned session
+        // answers on the lane default, and the two must not read alike.
+        "/model" if arg.is_empty() => Answer::said(model_readout(st, session)),
+        "/model" => {
             // `#1494`: the front decides whose model this moves, so there is one answer — the
             // dashboard's own. `#1437`'s bot-tab branch is gone with the flip: a `bot:` row opened
             // in the dashboard is answered by the dashboard's agent, so its model is the one this
             // moves, and the lane does `/model` itself (`lane_command`).
-            false => match apply_model(st, Some(arg.to_string()), None).await {
-                Ok(answer) => Answer::said(format!(
-                    "model: {} (the next turn uses it; config.toml is not touched)",
-                    answer["model"].as_str().unwrap_or("?")
-                )),
+            // `#2426`: a pick in a conversation is that session's pin, the same row the lane and
+            // the terminal write — a pick that only moved the lane default would be inherited by
+            // every other conversation on the dashboard and lost at the next restart.
+            match apply_model_for(st, Some(arg.to_string()), None, session).await {
+                Ok(answer) => Answer::said(match session.filter(|s| !s.trim().is_empty()) {
+                    Some(_) => model_sentence_for_session(answer["model"].as_str().unwrap_or("?")),
+                    None => model_sentence(answer["model"].as_str().unwrap_or("?")),
+                }),
                 Err((_, why)) => Answer::refused(why),
-            },
-        },
+            }
+        }
         // `#1613`: the gateway serving this page. The answer *is* the card — the cost, then what it
         // means here — and nothing is queued by the request that asks: the press is what acts, so
         // the turn that typed the word has already ended by the time the unit starts.
@@ -497,13 +578,31 @@ fn split_set(arg: &str) -> Option<(&str, &str)> {
     (!key.is_empty() && !value.is_empty()).then_some((key, value))
 }
 
-fn model_readout(st: &AppState) -> String {
+fn model_readout(st: &AppState, session: Option<&str>) -> String {
     let current = st.current_model().unwrap_or_else(|| "(none)".into());
     let configured = st.configured_model().unwrap_or_else(|| "(none)".into());
-    format!(
-        "model: {current} (configured: {configured}) — the picker in the stats row lists what the \
-         endpoint serves"
-    )
+    // `#2426`: a session that pinned a model answers on that pin, and the line says so; an
+    // unpinned session answers on the lane default. Two different facts, two different sentences.
+    let pin = session
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| st.store.session_pin(id).ok().flatten())
+        .filter(|p| !p.is_empty());
+    match pin {
+        Some(pin) => format!(
+            "model: {} (this session — pinned{pin_route}; a new session starts on the configured \
+             default, which is {configured})",
+            pin.model.as_deref().unwrap_or(&current),
+            pin_route = pin
+                .route
+                .as_deref()
+                .map(|r| format!(" on route `{r}`"))
+                .unwrap_or_default()
+        ),
+        None => format!(
+            "model: {current} (lane default — no pin on this session; configured: {configured}) — \
+             the picker in the stats row lists what the endpoint serves"
+        ),
+    }
 }
 
 /// One line for the dial, in the words the submenu and `/reasoning` in a terminal already use.
@@ -812,9 +911,143 @@ mod tests {
         )
     }
 
+    /// `#2425`: a `/model` pick leaves one journal line naming the front, the session and both
+    /// ends of the move — the line whose absence meant "when did this lane last change routes"
+    /// could not be answered at all. A capturing subscriber pins its shape.
+    #[tokio::test]
+    async fn a_pick_leaves_one_journal_line_with_from_and_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("old-model", &store);
+        let id = store.new_id();
+        store
+            .append(&id, &eclipse_core::message::Message::user("hi"))
+            .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // `#2425` audit: the line's "from" is the session's previous pin, not the lane default, so
+        // the test has to make a first pick for the move to have two honest ends.
+        pick_model(&agent, "old-model", None, Some(&id), "telegram")
+            .await
+            .expect("the first pick lands");
+        captured.lock().unwrap().clear();
+
+        pick_model(&agent, "new-model", None, Some(&id), "telegram")
+            .await
+            .expect("the pick lands");
+
+        let lines = captured.lock().unwrap().join("");
+        assert!(
+            lines.contains("route pick: telegram") && lines.contains("new-model"),
+            "the pick is in the journal: {lines:?}"
+        );
+        assert!(
+            lines.contains("old-model"),
+            "from→to, so the move is the sentence: {lines:?}"
+        );
+        assert!(
+            lines.contains(&id),
+            "and which session it belongs to: {lines:?}"
+        );
+    }
+
+    /// A `std::io::Write` that appends to a shared buffer, so a test can read what the subscriber
+    /// was handed.
+    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `#2425`: the config-write log names the changed key from→to, and a secret key's value is
+    /// never printed — the journal keeps a line forever, so a key in it is a rotation.
+    #[test]
+    fn a_config_write_leaves_a_line_and_never_prints_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        eclipse_core::config::save_config_text(
+            &path,
+            "[provider]\nmodel = \"old\"\napi_key = \"sk-old\"\n",
+        )
+        .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        eclipse_core::config::save_config_text(
+            &path,
+            "[provider]\nmodel = \"new\"\napi_key = \"sk-new\"\n",
+        )
+        .unwrap();
+
+        let lines = captured.lock().unwrap().join("");
+        assert!(
+            lines.contains("old") && lines.contains("new"),
+            "the change is the sentence: {lines:?}"
+        );
+        assert!(
+            !lines.contains("sk-old") && !lines.contains("sk-new"),
+            "a secret is never printed: {lines:?}"
+        );
+        assert!(
+            lines.contains("[changed]"),
+            "the secret key reports that it changed, not what it holds: {lines:?}"
+        );
+        // And the write is recoverable: the file as it was is beside it. `#2425` audit — the backup
+        // is stamped, so every changing write keeps its own and a secret rotation does not erase
+        // the last one; the test looks for the stamp rather than one fixed name.
+        let dir_path = dir.path();
+        let backup = std::fs::read_dir(dir_path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.toml.bak-config-write"))
+            });
+        let backup = backup.unwrap_or_else(|| {
+            panic!(
+                "a backup was written beside the config: {:?}",
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect::<Vec<_>>()
+            )
+        });
+        let kept = std::fs::read_to_string(&backup).unwrap();
+        assert!(kept.contains("model = \"old\""), "{kept}");
+    }
+
     /// `#1494`, reversing `#1437`: the front decides whose agent a verb acts on. `/model` here moves
     /// the dashboard's own — even when the conversation in hand is one a lane wrote — because the
     /// dashboard is what will answer in it; the lane's `/model` is its own arm.
+    ///
+    /// `#2426`: the pick is the *session's* pin, so the row that moves is `bot-conv-1`'s pin on the
+    /// dashboard's agent — not the bot's agent, and not the lane default either.
     #[tokio::test]
     async fn model_moves_the_fronts_agent_not_the_rows_origin() {
         use std::time::Duration;
@@ -853,10 +1086,18 @@ mod tests {
         .await;
         assert!(!answer.refused, "{}", answer.text);
         assert_eq!(
-            mine.model().as_deref(),
-            Some("picked-model"),
-            "the dashboard's next turn uses it: {}",
+            store
+                .session_pin("bot-conv-1")
+                .unwrap()
+                .and_then(|p| p.model),
+            Some("picked-model".to_string()),
+            "the pick is the session's pin: {}",
             answer.text
+        );
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("my-model"),
+            "the lane default is not what a conversation's pick moves"
         );
         assert_eq!(
             bot.model().as_deref(),

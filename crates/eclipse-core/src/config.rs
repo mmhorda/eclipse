@@ -6969,8 +6969,190 @@ fn join_lines(lines: Vec<String>) -> String {
 /// Write config text back with the same permissions as the starter (`0600`) — the file can
 /// carry `api_key`, and a config people paste into bug reports should still be readable only
 /// by them.
+///
+/// `#2425`: every config write in the product goes through here, and it used to leave nothing
+/// behind — the `ollama-cloud` route's model changed with no log line and no `.bak`. This is the
+/// one place that can say what changed, so it does: one `info` line per changed key, `old -> new`,
+/// with **secrets never printed** (a key whose name says secret reports only that it changed). A
+/// `.bak` is written beside the file the first time a write changes anything, so a change made by
+/// `config set`, a migration or the app itself is recoverable rather than forensically invisible.
+///
+/// The backup is best effort and never fails the write: a config that will not save because a
+/// backup could not be made is the wrong trade.
 pub fn save_config_text(path: &Path, text: &str) -> Result<()> {
-    write_private(path, text)
+    let before = std::fs::read_to_string(path).unwrap_or_default();
+    let changes = config_changes(&before, text);
+    if !changes.is_empty() {
+        // Keep the file as it was on *every* changing write, stamped so a rotation does not erase
+        // the previous one. `#2425` asked for a backup per write and this used to keep only the
+        // first divergence — a later write was unrecoverable, and after an api_key rotation the
+        // stale backup still held the old secret (audit of `#2425`). A migration's own deliberate
+        // `<config>.bak` (`#408`) lives beside these and is untouched.
+        if path.exists() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let backup = path.with_extension(format!("toml.bak-config-write.{stamp}"));
+            let _ = std::fs::copy(path, &backup);
+        }
+    }
+    let written = write_private(path, text);
+    match &written {
+        Ok(()) => {
+            for (key, old, new) in &changes {
+                tracing::info!(
+                    path = %path.display(),
+                    key = %key,
+                    from = %old,
+                    to = %new,
+                    "config write: {key}: {old} -> {new}"
+                );
+            }
+            if changes.is_empty() {
+                tracing::debug!(path = %path.display(), "config write: no key changed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "config write failed");
+        }
+    }
+    written
+}
+
+/// Whether a config key's name says its value is a secret (`#2425`): the one thing a config-write
+/// log line must never print. [`is_secret_key`] is the module's one answer to that question —
+/// `_env` names, counts and `[generation.music] key` are not secrets, and this must not disagree.
+fn secret_to_log(key: &str) -> bool {
+    is_secret_key(key.rsplit('.').next().unwrap_or(key))
+}
+
+/// The keys whose value differs between `before` and `after` (`#2425`), as `(key, old, new)`.
+///
+/// Parsed as TOML, not diffed line by line: `[[provider.route]]` is an *array* of tables, so a
+/// line-based map turned every route's `model` into the same key `[provider.route].model` and only
+/// the last one survived — the very change `#2425` was filed about (ollama-cloud `:1017` → `:1214`)
+/// was invisible unless that route happened to be last, and the line could never name the route
+/// (audit of `#2425`). An array of tables is keyed by its `name`, so each route is its own path.
+///
+/// A text that does not parse — a half-written file mid-migration — falls back to the line map, so
+/// a broken write still reports what it can instead of reporting nothing.
+///
+/// A value that is itself a table or array reports `[changed]`: an inline table such as
+/// `extra_body = { headers = { Authorization = "Bearer …" } }` is not a secret *by name* and used
+/// to print its first eighty characters into the journal. A secret by name reports `[changed]`
+/// too, and every remaining value is passed through [`redact_url`] so a query-string key or
+/// `user:pass@` in a `base_url` is never journaled.
+fn config_changes(before: &str, after: &str) -> Vec<(String, String, String)> {
+    fn flatten(
+        value: &toml::Value,
+        path: String,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        match value {
+            toml::Value::Table(table) => {
+                for (key, value) in table {
+                    let path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    flatten(value, path, out);
+                }
+            }
+            // An array of tables is keyed by its `name` when it has one (`[[provider.route]]`),
+            // else by index, so two routes never collide.
+            toml::Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let slot = match item.get("name").and_then(|n| n.as_str()) {
+                        Some(name) => format!("{path}[{name}]"),
+                        None => format!("{path}[{i}]"),
+                    };
+                    flatten(item, slot, out);
+                }
+            }
+            other => {
+                out.insert(path, scalar_text(other));
+            }
+        }
+    }
+    fn scalar_text(value: &toml::Value) -> String {
+        match value {
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    }
+    fn map(text: &str) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        if let Ok(value) = toml::from_str::<toml::Value>(text) {
+            flatten(&value, String::new(), &mut out);
+            return out;
+        }
+        // Not valid TOML: a line map is all that can be read out of it.
+        let mut section = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                section = name.to_string();
+                continue;
+            }
+            let Some((key, value)) = key_value(trimmed) else {
+                continue;
+            };
+            let path = if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{section}.{key}")
+            };
+            out.insert(path, value);
+        }
+        out
+    }
+    let old = map(before);
+    let new = map(after);
+    let mut changes = Vec::new();
+    for (key, value) in &new {
+        match old.get(key) {
+            Some(was) if was == value => {}
+            Some(was) => {
+                changes.push((key.clone(), shown_value(key, was), shown_value(key, value)))
+            }
+            None => changes.push((key.clone(), "(unset)".to_string(), shown_value(key, value))),
+        }
+    }
+    for (key, was) in &old {
+        if !new.contains_key(key) {
+            changes.push((key.clone(), shown_value(key, was), "(unset)".to_string()));
+        }
+    }
+    changes.sort();
+    changes
+}
+
+/// One value as a log line may show it (`#2425`): a secret is `[changed]`, a URL is passed through
+/// [`redact_url`], and a long value is clipped.
+///
+/// Redaction by key name alone was not enough (audit of `#2425`): `base_url = "https://gw/v1?apikey=…"`
+/// is not a secret by name, and `user:pass@host` in an endpoint had nowhere to hide.
+fn shown_value(key: &str, value: &str) -> String {
+    if secret_to_log(key) {
+        return "[changed]".to_string();
+    }
+    // A table or array value is a whole structure; its shape is what changed, not its spelling.
+    if value.starts_with('{') || value.starts_with('[') {
+        return "[changed]".to_string();
+    }
+    let value = redact_url(value).unwrap_or_else(|| value.to_string());
+    if value.chars().count() > 80 {
+        return format!("{}…", value.chars().take(77).collect::<String>());
+    }
+    value
 }
 
 /// Set (or, with `None`, comment out) one key in this config text, and prove the result loads —

@@ -3806,6 +3806,31 @@ fn routes_card(
     (head, picker_keyboard(&buttons, token))
 }
 
+/// `#2426`: the model a session pin puts in force, or `None` when the pin names only a route (the
+/// route's own configured model answers then).
+fn row_model(
+    agent: &eclipse_core::runtime::Agent,
+    pin: &eclipse_core::session::SessionPin,
+) -> Option<String> {
+    pin.model.clone().or_else(|| {
+        let route = pin.route.as_deref()?;
+        agent
+            .route_infos_all()
+            .into_iter()
+            .find(|r| r.name == route)
+            .map(|r| r.model)
+    })
+}
+
+/// `#2426`: swap the head line of a picker card for the scope line, so every `/model` card says the
+/// same thing about *which* conversation the pick is on.
+fn with_scope(text: String, scope: &str) -> String {
+    match text.split_once('\n') {
+        Some((_, rest)) if text.starts_with("model: ") => format!("{scope}\n{rest}"),
+        _ => format!("{scope}\n{text}"),
+    }
+}
+
 /// The lane a run would start on (`#2246`): the `/route` pin, or the first route while nothing is
 /// pinned. A pin outside the chain is already first in `route_infos_all` (`#920`), so the fallback
 /// cannot name a second, different lane.
@@ -4046,7 +4071,27 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
         }
         None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
     };
-    let current = agent.model().unwrap_or_else(|| "(none)".to_string());
+    // `#2426`: a `/model` pick belongs to the conversation, so the card reads that session's pin
+    // first — `model: X (this session)` — and says so plainly rather than presenting the lane
+    // default as if it were the pick in force. A chat with no row yet answers on the lane default.
+    let pinned = lane_row(state, bot_name, chat)
+        .and_then(|row| agent.session_pin(&row.id))
+        .map(|pin| (row_model(agent, &pin), pin));
+    let current = match &pinned {
+        Some((Some(model), _)) => model.clone(),
+        Some((None, _)) => agent.model().unwrap_or_else(|| "(none)".to_string()),
+        None => agent.model().unwrap_or_else(|| "(none)".to_string()),
+    };
+    let scope = match &pinned {
+        Some((_, pin)) => format!(
+            "model: {current} (this session — {}; a new session starts on the configured default)",
+            pin.route
+                .as_deref()
+                .map(|r| format!("route `{r}`"))
+                .unwrap_or_else(|| "lane route".to_string())
+        ),
+        None => format!("model: {current} (lane default — no pin on this session yet)"),
+    };
     // One row per endpoint, with the lanes that share it named in the row (`#718`, `#959`) —
     // `aux` and `pc1` sit on the endpoint `default` already serves, so they are a detail of
     // that row, not two more providers with the same model list under each.
@@ -4070,7 +4115,7 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
             provider_in_force(agent).as_deref(),
         );
         return LaneAnswer::Card {
-            text,
+            text: with_scope(text, &scope),
             markup,
             slot: Some(CardSlot {
                 key: (bot_name.to_string(), chat.to_string()),
@@ -4102,7 +4147,7 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                 },
             );
             LaneAnswer::Card {
-                text: format!("model: {current}\npick the model for `{label}`:"),
+                text: format!("{scope}\npick the model for `{label}`:"),
                 // One endpoint, and it is the one in force: the model this agent answers with is
                 // the model this card would keep, so the marker is honest here (`#2246`).
                 markup: picker_keyboard(
@@ -4695,12 +4740,30 @@ async fn press(
             // changed under a picker that still offered the old one. The card draws the sentence the
             // switch produces, and the switch itself waits for the card to take it; a switch that
             // fails corrects the card it sits on.
-            let said = eclipse_web::verb::model_sentence(&model);
+            // `#2426`: the pick belongs to the conversation the chat is on, so the session's row is
+            // what it writes. `#2425`: the journal line comes from `pick_model`'s one path.
+            //
+            // A chat with no row yet mints the one its next turn will use (`lane_session`), so a
+            // pick from the card is a pin too and not the lane default every other chat shares.
+            let pin_to = match lane_row(&state, &card.bot, chat).map(|row| row.id) {
+                Some(id) => Some(id),
+                None => state.store.lane_session(&card.bot, chat).ok(),
+            };
+            let said = match pin_to {
+                Some(_) => eclipse_web::verb::model_sentence_for_session(&model),
+                None => eclipse_web::verb::model_sentence(&model),
+            };
             let spot = transport.as_ref().and_then(|t| t.message_id);
             let after: After = Box::new(move || {
                 Box::pin(async move {
-                    if let Err(why) =
-                        eclipse_web::verb::pick_model(&agent, &model, route.as_deref()).await
+                    if let Err(why) = eclipse_web::verb::pick_model(
+                        &agent,
+                        &model,
+                        route.as_deref(),
+                        pin_to.as_deref(),
+                        "telegram",
+                    )
+                    .await
                     {
                         let said = format!("could not switch: {why}");
                         match (transport, spot) {
@@ -5085,7 +5148,30 @@ async fn lane_command(
                     )))
                 }
             };
-            let said = match eclipse_web::verb::pick_model(agent, arg, None).await {
+            // `#2426`: the pick is the *conversation's* pin, so a chat with no row yet must get the
+            // row the next turn will use — `lane_session` is that lookup, and it is deliberate
+            // here: a pick before the first message is the natural flow, and without a row it fell
+            // to the lane default, which every other chat shares and a restart drops.
+            let session = match session {
+                Some(id) => Some(id),
+                None => match state.store.lane_session(bot_name, chat) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        return Some(LaneAnswer::Text(format!(
+                            "could not open this conversation: {e}"
+                        )))
+                    }
+                },
+            };
+            let said = match eclipse_web::verb::pick_model(
+                agent,
+                arg,
+                None,
+                session.as_deref(),
+                "telegram",
+            )
+            .await
+            {
                 Ok(said) => said,
                 Err(why) => format!("could not switch: {why}"),
             };
@@ -5777,6 +5863,10 @@ enum Piece {
     /// because it belongs at the *top*: it is the first thing the turn did, and a block that read
     /// the recall last would say the archive was consulted after the answer.
     Recall(String),
+    /// `#2426`: a sentence the run said about itself — today the notice that the session's pinned
+    /// route is gone and this turn answers on the configured default. Italic, like the recall
+    /// line, and never the answer: `pending` is what the caller sends, and this must not be in it.
+    Notice(String),
     /// `#1611`: a call being written — the arguments are still arriving and there is no tool name
     /// yet. One line, in the *call's* slot: the `ToolCall` that follows replaces it, so a call is
     /// never two lines. The payload itself never reaches a phone (`#166`); the count and the clock
@@ -6045,6 +6135,13 @@ impl Progress {
                 }
                 true
             }
+            // `#2426`: a sentence about the run itself that no surface may swallow. Its own row in
+            // the block, above the answer, so the notice that a pin no longer resolves is read
+            // rather than lost behind the reply (audit of `#2426`).
+            AgentEvent::Notice(text) => {
+                self.pieces.push(Piece::Notice(text));
+                true
+            }
             // Reasoning is the model's own thinking; everything else (`TurnStats`, `ContextTrimmed`,
             // `Steered`, `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a
             // phone.
@@ -6142,6 +6239,17 @@ impl Progress {
                 out.push_str("</i>\n");
             }
             (Piece::Recall(text), Flavour::Plain) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            // `#2426`: italic, like the recall line, and its own row — a notice is about the turn,
+            // not about what the model said.
+            (Piece::Notice(text), Flavour::Html) => {
+                out.push_str("<i>");
+                out.push_str(&escape(text));
+                out.push_str("</i>\n");
+            }
+            (Piece::Notice(text), Flavour::Plain) => {
                 out.push_str(text);
                 out.push('\n');
             }
@@ -8282,12 +8390,16 @@ mod tests {
                 },
             },
         );
-        // The lane's own agent, which is the one a press on its card acts on (`#1494`).
+        // The conversation's pin, which is what a press on its card writes (`#2426`) — not the
+        // lane's model slot, which stays the configured default so a `/new` cannot inherit a pick
+        // (`#2426` retires the lane-wide design of `#1095`).
         let model = |st: &Shared| {
-            st.bots()
-                .agent("nox")
-                .and_then(|agent| agent.as_ref().ok())
-                .and_then(|agent| agent.model())
+            let row = lane_row(st, "nox", 42)?;
+            st.store
+                .session_pin(&row.id)
+                .ok()
+                .flatten()
+                .and_then(|pin| pin.model)
         };
         let before = model(&st);
 
@@ -10417,8 +10529,10 @@ mod tests {
         );
     }
 
-    /// `#1095`: the press is what makes the card a picker rather than a picture — it switches the
-    /// *bot's* model, answers the client, and rewrites the card into what happened.
+    /// `#1095`, re-scoped by `#2426`: the press is what makes the card a picker rather than a
+    /// picture — it switches the model of the *conversation* that pressed it, answers the client,
+    /// and rewrites the card into what happened. The pick lives on the session row, so the bot's
+    /// lane default stays the configured model and `/new` starts clean.
     #[tokio::test]
     async fn a_pressed_model_choice_switches_the_bots_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -10455,13 +10569,26 @@ mod tests {
             "the card that was pressed is the one rewritten"
         );
         assert!(edits[0].1.contains("model: big"), "{}", edits[0].1);
+        // `#2426`: the pick is the *conversation's* pin, so the row this chat is on carries it and
+        // the lane default the next `/new` starts from is untouched.
+        let row = lane_row(&st, "nox", 42).expect("the chat is on a conversation row");
+        let pin = st
+            .store
+            .session_pin(&row.id)
+            .expect("the store answers")
+            .expect("the press wrote the session's pin");
+        assert_eq!(
+            pin.model.as_deref(),
+            Some("big"),
+            "the model the conversation answers on changed"
+        );
         let bots = st.bots();
         let agent = bots.agent("nox").expect("declared");
         let agent = agent.as_ref().expect("built");
         assert_eq!(
             agent.model().as_deref(),
-            Some("big"),
-            "the *bot's* model changed, not the dashboard's"
+            Some("small"),
+            "the lane default is still the configured model, so `/new` cannot inherit the pick"
         );
         assert_eq!(
             st.current_model().as_deref(),
@@ -15316,5 +15443,59 @@ allowed_chats = [42]
         assert!(line.contains("1 session intact"), "{line}");
         assert!(line.contains("0 stale locks cleared"), "{line}");
         assert!(!line.contains("(was "), "{line}");
+    }
+
+    /// `#2426` audit: the natural flow — `/new`, then `/model <name>` — used to fall through to the
+    /// lane-wide slot (`pick_model(agent, arg, None, None, …)`), so the pick applied to every chat
+    /// on the bot, was inherited by the next `/new`, and was lost at the next restart. It now binds
+    /// the conversation row first and writes that session's pin, so a fresh agent on the same store
+    /// answers on it after a restart.
+    #[tokio::test]
+    async fn a_model_pick_after_new_is_that_sessions_pin_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+
+        // `/new` in a chat that never spoke: no pointer, no row.
+        let said = lane_command(st.clone(), "nox", 42, "/new")
+            .await
+            .expect("a command");
+        let LaneAnswer::Text(_) = &said else {
+            panic!("`/new` in an empty chat answers with text");
+        };
+
+        // The pick: an argument, not the picker card, so it writes a pin rather than drawing one.
+        let said = lane_command(st.clone(), "nox", 42, "/model picked-elsewhere")
+            .await
+            .expect("a command");
+        let text = match &said {
+            LaneAnswer::Text(text) => text.clone(),
+            LaneAnswer::Card { text, .. } => text.clone(),
+        };
+
+        let row = lane_row(&st, "nox", 42).expect("the pick bound a conversation row");
+        let pin = st.store.session_pin(&row.id).unwrap();
+        assert!(
+            pin.is_some(),
+            "the pick is the conversation's pin, not the lane default: {text}"
+        );
+        let lane_model = match st.bots().agent("nox") {
+            Some(Ok(agent)) => agent.model(),
+            _ => panic!("the bot has no agent"),
+        };
+        assert_eq!(
+            lane_model.as_deref(),
+            Some("small"),
+            "the lane default is still the configured model, so the next `/new` cannot inherit \
+             the pick"
+        );
+
+        // A fresh process on the same state is what a restarted gateway builds.
+        let restarted = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let pin = restarted
+            .store
+            .session_pin(&row.id)
+            .unwrap()
+            .expect("the pin outlived the process");
+        assert_eq!(pin.model.as_deref(), Some("picked-elsewhere"));
     }
 }

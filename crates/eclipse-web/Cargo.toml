@@ -13,7 +13,7 @@ name = "eclipse-web"
 path = "src/main.rs"
 
 [dependencies]
-eclipse-core = { version = "0.37.11", path = "../eclipse-core" }
+eclipse-core = { version = "0.37.12", path = "../eclipse-core" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
@@ -25,6 +25,11 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# `#2425`: a pick, a hop and a compaction each leave one `info` line, emitted from the one path the
+# fronts share (`verb::pick_model`, the runtime). The gateway installs the subscriber that lands
+# them in the journal.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
