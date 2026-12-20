@@ -2062,10 +2062,11 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             app::tokens_per_sec_text(last),
             Style::default().fg(DIM),
         ));
-        if let Some(share) = app::cache_share(last) {
+        if let Some(share) = app::cache_share_text(last) {
             right.push(Span::styled(" · ", Style::default().fg(FAINT)));
             right.push(Span::styled(
-                format!("⚡{:.0}%", share * 100.0),
+                // `#2439`: a share, not a speed — and `100%` only when the cache really was full.
+                format!("⚡{share}"),
                 Style::default().fg(OK),
             ));
         }

@@ -105,6 +105,12 @@ impl TurnUsage {
         }
     }
 
+    /// What a surface prints for `⚡`: the share of the prompt the server served from its
+    /// KV/prefix cache.
+    pub fn cache_share_text(&self) -> Option<String> {
+        cache_share_text(self.cached_tokens?, self.prompt_tokens?)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prompt_tokens.is_none() && self.completion_tokens.is_none()
     }
@@ -139,6 +145,40 @@ impl UsageTotals {
     pub fn cache_ratio(&self) -> Option<f64> {
         (self.prompt_tokens > 0).then(|| self.cached_tokens as f64 / self.prompt_tokens as f64)
     }
+
+    /// What a surface prints for `⚡` over the whole process, for the panel's `this process` row.
+    pub fn cache_share_text(&self) -> Option<String> {
+        cache_share_text(self.cached_tokens, self.prompt_tokens)
+    }
+}
+
+/// The cache share as a surface prints it: `95%`, `99.5%` — and `100%` **only** when every
+/// prompt token came from the cache (`#2439`).
+///
+/// The number is not cosmetic: it is the one figure that says whether the prefix is stable, and
+/// `100%` is the answer that says "nothing was prefilled". Rounding to whole percent turned
+/// `128128/128674` (99.58 %, 546 tokens prefilled fresh) into `100%`, and 497 of 1038 recorded
+/// turns on the reporting install printed a full hit they had not had.
+///
+/// So below the whole thing the figure never rounds up to it: a share that would print `100%`
+/// prints one decimal instead, and a share that would print `100.0%` (99.999 %, still not full)
+/// is capped at `99.9%`. Above 1 % a fraction of a point is not worth the width, which is why the
+/// ordinary case is still the whole number it always was.
+pub fn cache_share_text(cached: u64, prompt: u64) -> Option<String> {
+    if prompt == 0 {
+        return None;
+    }
+    if cached >= prompt {
+        return Some("100%".to_string());
+    }
+    let share = (cached as f64 / prompt as f64 * 100.0).clamp(0.0, 100.0);
+    let whole = format!("{share:.0}%");
+    if whole != "100%" {
+        return Some(whole);
+    }
+    // `99.5%` cached rounds to `100%` and did not fill the cache: one decimal, capped so the
+    // next rounding step cannot lie either.
+    Some(format!("{:.1}%", share.min(99.9)))
 }
 
 #[cfg(test)]
@@ -222,6 +262,67 @@ mod tests {
         assert_eq!(t.prompt_tokens, 2000);
         assert_eq!(t.cached_tokens, 1700);
         assert_eq!(t.cache_ratio().unwrap(), 0.85);
+    }
+
+    /// `#2439`: `(100%)` was printed for 497 of 1038 recorded turns, because the share was rounded
+    /// to whole percent. `100%` is the one answer that says "nothing was prefilled", so it is kept
+    /// for the turn that really prefilled nothing.
+    #[test]
+    fn a_cache_share_never_rounds_up_to_a_full_hit() {
+        // The row the report was written from: 128128/128674 = 99.58 %, 546 tokens fresh.
+        assert_eq!(cache_share_text(128_128, 128_674).as_deref(), Some("99.6%"));
+        // The worst row in the table: 234112/235163 = 99.55 %, 1051 tokens fresh.
+        assert_eq!(cache_share_text(234_112, 235_163).as_deref(), Some("99.6%"));
+        // Exactly 99.5 % is the boundary the rounding happens at, and it is not a full hit.
+        assert_eq!(cache_share_text(995, 1000).as_deref(), Some("99.5%"));
+        // Just below, and one token short of the whole thing. The cap is the point: 0.0001 % of the
+        // prompt prefilled fresh is still not a full hit, and one decimal would have printed
+        // `100.0%` for it.
+        assert_eq!(cache_share_text(994, 1000).as_deref(), Some("99%"));
+        assert_eq!(
+            cache_share_text(999_999, 1_000_000).as_deref(),
+            Some("99.9%")
+        );
+        assert_eq!(
+            cache_share_text(999_999_999_999, 1_000_000_000_000).as_deref(),
+            Some("99.9%")
+        );
+        // `cached == prompt` is the only full hit, and it prints as the whole number.
+        assert_eq!(cache_share_text(1000, 1000).as_deref(), Some("100%"));
+        assert_eq!(cache_share_text(128_674, 128_674).as_deref(), Some("100%"));
+        // A server that cached more than it sent (a reused count) is still not over 100%.
+        assert_eq!(cache_share_text(2000, 1000).as_deref(), Some("100%"));
+        // Nothing to divide by: no claim at all.
+        assert_eq!(cache_share_text(500, 0), None);
+        // The ordinary case is unchanged, one whole number wide.
+        assert_eq!(cache_share_text(19_000, 23_100).as_deref(), Some("82%"));
+        assert_eq!(cache_share_text(0, 1000).as_deref(), Some("0%"));
+    }
+
+    #[test]
+    fn the_cache_share_is_read_off_a_turn_and_its_totals() {
+        let u = TurnUsage {
+            prompt_tokens: Some(128_674),
+            cached_tokens: Some(128_128),
+            ..Default::default()
+        };
+        assert_eq!(u.cache_share_text().as_deref(), Some("99.6%"));
+        assert_eq!(TurnUsage::default().cache_share_text(), None);
+        assert_eq!(
+            TurnUsage {
+                prompt_tokens: Some(0),
+                cached_tokens: Some(5),
+                ..Default::default()
+            }
+            .cache_share_text(),
+            None,
+            "no prompt tokens sent is not a 100% hit"
+        );
+
+        let mut t = UsageTotals::default();
+        t.add(&u);
+        assert_eq!(t.cache_share_text().as_deref(), Some("99.6%"));
+        assert_eq!(UsageTotals::default().cache_share_text(), None);
     }
 
     #[test]

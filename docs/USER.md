@@ -6734,7 +6734,7 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `first 0.4s` | time to the first streamed character (what a user actually waits for) |
 | `0.6s` | wall time of the whole request |
 | `↑131 t/s` | decode speed — from the server's own decode timing when it reports one, else the wall time |
-| `⚡724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was |
+| `⚡724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was — `100%` only when nothing was prefilled, else the share that would round up prints one decimal (`99.6%`) |
 | `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
@@ -6918,11 +6918,24 @@ that went to somebody's API cannot be un-sent by reading a log.
 
 ### The row above the composer
 
-`ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (100%)` is what the last
+`ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (99.6%)` is what the last
 turn in this session cost, and every field in it is a measurement: nothing is printed before it has
 been measured, and the context field is the string the terminal prints above its prompt, character
 for character. A turn in flight owns the row — each of its own `stats` events repaints it, and the
 `… ago` suffix is absent while it runs, because there is no finished turn to disclaim.
+
+**Each field names itself, and `⚡` is the one that needed it.** `↑63 t/s` says what it is in its
+own suffix; `⚡121K (99.6%)` sat right beside it in the same styling with nothing on screen saying
+what the glyph meant, and read as a second speed. Every field after the context cell is now its own
+span with its own `title` (and `aria-label`), so hovering `⚡` answers "prompt tokens served from
+the server's KV/prefix cache, and what share of the prompt that was". In the full-screen terminal
+the same sentences are the `legend` row `/status` prints and the last line of `/help`.
+
+**`100%` there means nothing was prefilled.** The share is rounded to a whole percent, and
+`99.58%` used to round to `100%` — which is the one number that says the prefix was fully reused.
+Below a full hit the figure that would round up therefore prints one decimal (`99.6%`) and is
+capped at `99.9%`; `cached == prompt` is the only case that prints `100%`. All three surfaces
+(terminal, full-screen read-out, dashboard) use one function for it.
 
 It is written down with the session when the turn ends, so it is still there after you navigate
 away, open something else and come back — and after a restart. A row that is showing a turn nobody

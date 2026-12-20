@@ -14710,6 +14710,62 @@ mod tests {
         );
     }
 
+    /// `#2439`: the row printed `(100%)` for a cache 546 tokens short, and gave `⚡` no name.
+    ///
+    /// The share is one arithmetic now (`cacheShare`, the same rule `usage::cache_share_text`
+    /// keeps: `100%` only when the whole prompt came from the cache), and each field is its own
+    /// span with its own `title`, so hovering `⚡128K (99.6%)` says what the cache share is.
+    #[test]
+    fn the_cache_share_never_rounds_to_a_full_hit_and_each_field_names_itself() {
+        assert!(
+            !INDEX_HTML.contains("Math.round(d.cached_tokens / d.prompt_tokens * 100)"),
+            "whole-percent rounding is what printed (100%) for a 99.58 % hit"
+        );
+        assert!(
+            INDEX_HTML.contains("function cacheShare(cached, prompt)"),
+            "one place decides the share, as the terminal's `cache_share_text` does"
+        );
+        assert!(
+            INDEX_HTML.contains("if (cached >= prompt) return '100%';"),
+            "the full hit is `cached >= prompt`, not a rounded share"
+        );
+        assert!(
+            INDEX_HTML.contains("return Math.min(99.9, share).toFixed(1) + '%';"),
+            "below a full hit the figure that would round up takes one decimal instead"
+        );
+        assert!(
+            INDEX_HTML.contains("' (' + cacheShare(d.cached_tokens, d.prompt_tokens) + ')'"),
+            "the field prints that share and nothing of its own"
+        );
+        // A per-field title needs a span per field; everything after the context cell was one
+        // text node, which is why `⚡` could only share the row's single sentence.
+        assert!(
+            !INDEX_HTML.contains("const rest = parts.slice(1).join(' · ')"),
+            "the row is one text node again, so a field cannot carry its own name"
+        );
+        assert!(
+            INDEX_HTML.contains("span.title = f.title;") && INDEX_HTML.contains("f.text"),
+            "every field after the context cell is its own span with a title"
+        );
+        for (key, needle) in [
+            (
+                "cache",
+                "prompt tokens served from the server’s KV/prefix cache",
+            ),
+            ("speed", "decode speed, tokens per second"),
+            ("ctx", "where compaction begins"),
+        ] {
+            assert!(
+                INDEX_HTML.contains(needle),
+                "the {key} field has no sentence in STATS_TITLES: {needle}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("⚡ prompt tokens served from the server’s KV/prefix cache"),
+            "the ⚡ field has to name itself: it sat beside `↑95 t/s` in the same styling"
+        );
+    }
+
     /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
     #[tokio::test]
     async fn the_model_picker_lives_in_the_stats_row() {
