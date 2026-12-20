@@ -31,6 +31,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `#2425`: a pick, a hop, a compaction and a session pin are `tracing::info!` records; without
+    // a subscriber they exist and the journal holds none of them.
+    eclipse_web::logging::install("eclipse-web");
     let args = Args::parse();
     let opts = Options {
         config: args.config,

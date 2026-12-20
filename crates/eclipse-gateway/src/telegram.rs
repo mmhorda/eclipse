@@ -3806,6 +3806,31 @@ fn routes_card(
     (head, picker_keyboard(&buttons, token))
 }
 
+/// `#2426`: the model a session pin puts in force, or `None` when the pin names only a route (the
+/// route's own configured model answers then).
+fn row_model(
+    agent: &eclipse_core::runtime::Agent,
+    pin: &eclipse_core::session::SessionPin,
+) -> Option<String> {
+    pin.model.clone().or_else(|| {
+        let route = pin.route.as_deref()?;
+        agent
+            .route_infos_all()
+            .into_iter()
+            .find(|r| r.name == route)
+            .map(|r| r.model)
+    })
+}
+
+/// `#2426`: swap the head line of a picker card for the scope line, so every `/model` card says the
+/// same thing about *which* conversation the pick is on.
+fn with_scope(text: String, scope: &str) -> String {
+    match text.split_once('\n') {
+        Some((_, rest)) if text.starts_with("model: ") => format!("{scope}\n{rest}"),
+        _ => format!("{scope}\n{text}"),
+    }
+}
+
 /// The lane a run would start on (`#2246`): the `/route` pin, or the first route while nothing is
 /// pinned. A pin outside the chain is already first in `route_infos_all` (`#920`), so the fallback
 /// cannot name a second, different lane.
@@ -4046,7 +4071,27 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
         }
         None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
     };
-    let current = agent.model().unwrap_or_else(|| "(none)".to_string());
+    // `#2426`: a `/model` pick belongs to the conversation, so the card reads that session's pin
+    // first — `model: X (this session)` — and says so plainly rather than presenting the lane
+    // default as if it were the pick in force. A chat with no row yet answers on the lane default.
+    let pinned = lane_row(state, bot_name, chat)
+        .and_then(|row| agent.session_pin(&row.id))
+        .map(|pin| (row_model(agent, &pin), pin));
+    let current = match &pinned {
+        Some((Some(model), _)) => model.clone(),
+        Some((None, _)) => agent.model().unwrap_or_else(|| "(none)".to_string()),
+        None => agent.model().unwrap_or_else(|| "(none)".to_string()),
+    };
+    let scope = match &pinned {
+        Some((_, pin)) => format!(
+            "model: {current} (this session — {}; a new session starts on the configured default)",
+            pin.route
+                .as_deref()
+                .map(|r| format!("route `{r}`"))
+                .unwrap_or_else(|| "lane route".to_string())
+        ),
+        None => format!("model: {current} (lane default — no pin on this session yet)"),
+    };
     // One row per endpoint, with the lanes that share it named in the row (`#718`, `#959`) —
     // `aux` and `pc1` sit on the endpoint `default` already serves, so they are a detail of
     // that row, not two more providers with the same model list under each.
@@ -4070,7 +4115,7 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
             provider_in_force(agent).as_deref(),
         );
         return LaneAnswer::Card {
-            text,
+            text: with_scope(text, &scope),
             markup,
             slot: Some(CardSlot {
                 key: (bot_name.to_string(), chat.to_string()),
@@ -4102,7 +4147,7 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                 },
             );
             LaneAnswer::Card {
-                text: format!("model: {current}\npick the model for `{label}`:"),
+                text: format!("{scope}\npick the model for `{label}`:"),
                 // One endpoint, and it is the one in force: the model this agent answers with is
                 // the model this card would keep, so the marker is honest here (`#2246`).
                 markup: picker_keyboard(
@@ -4695,12 +4740,24 @@ async fn press(
             // changed under a picker that still offered the old one. The card draws the sentence the
             // switch produces, and the switch itself waits for the card to take it; a switch that
             // fails corrects the card it sits on.
-            let said = eclipse_web::verb::model_sentence(&model);
+            let said = match lane_row(&state, &card.bot, chat).map(|row| row.id) {
+                Some(_) => eclipse_web::verb::model_sentence_for_session(&model),
+                None => eclipse_web::verb::model_sentence(&model),
+            };
+            // `#2426`: the pick belongs to the conversation the chat is on, so the session's row is
+            // what it writes. `#2425`: the journal line comes from `pick_model`'s one path.
+            let pin_to = lane_row(&state, &card.bot, chat).map(|row| row.id);
             let spot = transport.as_ref().and_then(|t| t.message_id);
             let after: After = Box::new(move || {
                 Box::pin(async move {
-                    if let Err(why) =
-                        eclipse_web::verb::pick_model(&agent, &model, route.as_deref()).await
+                    if let Err(why) = eclipse_web::verb::pick_model(
+                        &agent,
+                        &model,
+                        route.as_deref(),
+                        pin_to.as_deref(),
+                        "telegram",
+                    )
+                    .await
                     {
                         let said = format!("could not switch: {why}");
                         match (transport, spot) {
@@ -5085,7 +5142,15 @@ async fn lane_command(
                     )))
                 }
             };
-            let said = match eclipse_web::verb::pick_model(agent, arg, None).await {
+            let said = match eclipse_web::verb::pick_model(
+                agent,
+                arg,
+                None,
+                session.as_deref(),
+                "telegram",
+            )
+            .await
+            {
                 Ok(said) => said,
                 Err(why) => format!("could not switch: {why}"),
             };

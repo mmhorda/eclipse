@@ -381,6 +381,9 @@
      faint until the row is hovered, focused, or the menu is open. */
   #sessions li.session { display:flex; align-items:flex-start; gap:6px; position:relative; }
   #sessions li.session .name { flex:1; min-width:0; }
+  /* `#2426`: the model a session pinned, beside its name — dim, one line, and cut by the row's
+     own overflow rather than wrapping it to two. */
+  #sessions .pinmodel { color:var(--dim); font-size:11px; white-space:nowrap; }
   #sessions .dots { flex:none; background:transparent; border:0; color:var(--dim);
     font:14px/1 inherit; padding:0 2px; cursor:pointer; opacity:.35; }
   #sessions li.session:hover .dots, #sessions li.session:focus-within .dots,
@@ -2997,6 +3000,18 @@
     const label = (s.pinned ? '★ ' : '') + labelOf(s);
     name.textContent = label;
     name.title = label;
+    // `#2426`: a session that pinned its own route or model says so, so the sidebar answers "why
+    // is this one answering on another model" without opening it. No pin: the row answers on the
+    // lane default, and says nothing rather than naming it.
+    const pinned = s.pin ? (s.pin.model || s.pin.route || '') : '';
+    if (pinned) {
+      const tag = document.createElement('span');
+      tag.className = 'pinmodel';
+      tag.textContent = pinned;
+      tag.title = 'this session answers on ' + pinned + ' — a /model pick, not the lane default';
+      li.dataset.pin = pinned;
+      name.append(' ', tag);
+    }
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
     // built on hover is a control the keyboard cannot reach; `data-act` is what the click handler
@@ -3783,6 +3798,9 @@
     try {
       const body = { model: name };
       if (route) body.route = route;
+      // `#2426`: the pick belongs to the conversation on screen, so it travels with the row the
+      // page is holding rather than moving the lane default every other tab shares.
+      if (sessionId) body.session = sessionId;
       const r = await post('/api/model', body);
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));

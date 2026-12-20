@@ -1626,6 +1626,11 @@ fn adopt_route(
 
 /// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
 /// two cannot disagree about what a switch does or what it says.
+///
+/// `#2426`: the pick belongs to the conversation the interface is on, so it is written as that
+/// session's pin — a row in `sessions.db` that survives a restart and that a `/new` conversation
+/// does not inherit. Before a session exists (the welcome pane) there is nothing to pin, and the
+/// pick is the agent's own, which is the lane default.
 fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model: &mut String) {
     // The route first: setting the model before the route would validate the name against the
     // endpoint that is about to be left.
@@ -1648,18 +1653,35 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
         );
         return;
     }
-    match l.agent.set_model(Some(name.clone())) {
-        Ok(()) => {
+    // `#2426`: with a session in hand the pick is that session's pin; `pin_session` proves the
+    // route and the model exactly as `set_model` does, so a name the endpoint refuses fails here.
+    let pinned = match app.session.as_deref() {
+        Some(id) => l.agent.pin_session(id, route, Some(&name)),
+        None => l
+            .agent
+            .set_model(Some(name.clone()))
+            .map(|()| eclipse_core::session::SessionPin {
+                route: route.map(str::to_string),
+                model: Some(name.clone()),
+                at_ms: 0,
+            }),
+    };
+    match pinned {
+        Ok(_) => {
             *model = name.clone();
             app.set_model_name(&name);
             let where_ = match route {
                 Some(route) => format!("provider: {route}, model: {name}"),
                 None => format!("model: {name}"),
             };
-            app.note(
-                NoteKind::Info,
-                format!("{where_} — this session only; the configuration file is unchanged"),
-            );
+            let scope = match app.session.as_deref() {
+                Some(_) => {
+                    "this session only — it survives a restart, and a new session starts on \
+                            the configured default; the configuration file is unchanged"
+                }
+                None => "this session only; the configuration file is unchanged",
+            };
+            app.note(NoteKind::Info, format!("{where_} — {scope}"));
         }
         Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
     }
@@ -1695,10 +1717,20 @@ fn route_to_pin(
 /// The verb that owns the decision `/model` used to make by accident. With no argument it answers
 /// with the lane in force and what depends on it; with one it moves there, drops the model
 /// override that belonged to the old endpoint, and says the same thing about the new one.
+///
+/// `#2426`: the move is this conversation's pin, the same row `/model` writes — a lane-wide slot
+/// would be inherited by whatever session the interface opened next and lost at the next restart.
 fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     let arg = arg.trim();
     if !arg.is_empty() {
-        if let Err(e) = l.agent.set_route(Some(arg)) {
+        // `pin_session` proves the route and clears the model that belonged to the old endpoint,
+        // exactly as `set_route` does; before a session exists there is nothing to pin and the
+        // agent's own slot is the lane default.
+        let moved = match app.session.as_deref() {
+            Some(id) => l.agent.pin_session(id, Some(arg), None).map(|_| ()),
+            None => l.agent.set_route(Some(arg)),
+        };
+        if let Err(e) = moved {
             app.note(NoteKind::Warn, format!("{e:#}"));
             return;
         }
@@ -1706,12 +1738,22 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
         // and this is the second way of moving lanes.
         adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
         // The model chosen for the old endpoint went with the route: say which one answers now.
-        if let Some(now) = l.agent.model() {
+        // `#2426`: read it off the route that was pinned, not `model()` — a pin lives in the store
+        // and is not in force outside a run, so `model()` here would name the lane default the
+        // pin just replaced.
+        let now = l
+            .agent
+            .route_infos_all()
+            .into_iter()
+            .find(|r| r.name == arg)
+            .map(|r| r.model)
+            .or_else(|| l.agent.model());
+        if let Some(now) = now {
             *model = now.clone();
             app.set_model_name(&now);
         }
     }
-    let Some(line) = route_line(&l.agent) else {
+    let Some(line) = route_line(&l.agent, app.session.as_deref()) else {
         app.note(
             NoteKind::Warn,
             "this agent has no route chain: there is no lane to pin".to_string(),
@@ -1730,9 +1772,22 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
 
 /// One readout for `/route`, built from the same role table `/status` and `config show` print, so
 /// the three cannot disagree about which lane a job goes to.
-fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
+fn route_line(agent: &eclipse_core::runtime::Agent, session: Option<&str>) -> Option<String> {
     let infos = agent.route_infos_all();
-    let first = infos.first()?;
+    // `#2426`: a session's route pin is a row in the store, not the agent's slot — reading the slot
+    // here reported "the first hop of the chain" for a session that pinned a lane.
+    let pin = session
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| agent.session_pin(id))
+        .and_then(|p| p.route);
+    let pinned = pin.or_else(|| agent.pinned_route());
+    let first = match pinned
+        .as_deref()
+        .and_then(|name| infos.iter().find(|i| i.name == name))
+    {
+        Some(named) => named,
+        None => infos.first()?,
+    };
     let mut line = format!(
         "route: {} — {} · model {}",
         first.label_line(),
@@ -1745,7 +1800,7 @@ fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
         .filter(|r| r.route == first.name)
         .map(|r| r.role)
         .collect();
-    match (agent.pinned_route().is_some(), users.is_empty()) {
+    match (pinned.is_some(), users.is_empty()) {
         (true, _) => line.push_str(" · pinned: every role and the next turn go through it"),
         (false, false) => line.push_str(&format!(" · used by: {}", users.join(", "))),
         (false, true) => line.push_str(" · the first hop of the chain; no role of its own"),
