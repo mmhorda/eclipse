@@ -17,12 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.11**, dated **2026-12-19** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release: four audit findings on the
-  core, repaired — netguard's missing IPv4-translated `::ffff:0:0:0/96` arm (`#2417`), a CR-only
-  `.env` parsed as one line (`#2418`), a symlinked config replaced instead of written through
-  (`#2419`), and a cgroup teardown that retried only `remove_dir` and failed silently (`#2420`). The
-  config shape does not move: it stays **33**.
+- **0.37.12**, dated **2026-12-20** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). The audit of `0.37.11`'s fixes, landed: a
+  `/model` pick belongs to the session and survives a restart (`#2426`), a pick, a hop and a served
+  route each leave a record (`#2425`), a reply-language prompt block (`#2424`), and an
+  `eclipse-operations` skill describing the runtime (`#2428`). The config shape does not move: it
+  stays **33**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v33** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -69,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.12** | The audit of `0.37.11`'s fixes, landed: a `/model` pick belongs to the session and survives a restart (`#2426`), a pick, a hop and a served route each leave a record (`#2425`), a reply-language prompt block for every model (`#2424`), and a shipped `eclipse-operations` skill (`#2428`) |
 | **0.37.11** | Four audit findings on the core, repaired: netguard refuses the RFC 2765 IPv4-translated prefix, a CR-only `.env` parses every key, a symlinked config is written through instead of replaced, and a cgroup teardown that cannot complete re-issues the kill and says so (`#2417`–`#2420`) |
 | **0.37.10** | The Telegram approval gate is drawn as an HTML card: a bold title, the arguments in a `<pre>` block with the client's copy bar, and a quote panel carrying only the summary lines neither already says (`#2413`) |
 | **0.37.9** | Masked password prompts for `shell` sudo commands, stale session lock sweep on start, and restart/upgrade back lines naming version change, timing, turns affected, sessions intact, config shape, stale locks cleared and gateway pid (`#2407`–`#2409`) |
@@ -90,10 +91,10 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.11 is released**, a bug-fix release: four audit findings on the core, repaired — netguard's
-missing IPv4-translated `::ffff:0:0:0/96` arm (`#2417`), a CR-only `.env` parsed as one line
-(`#2418`), a symlinked config replaced instead of written through (`#2419`), and a cgroup teardown
-that retried only `remove_dir` and failed silently (`#2420`). The config shape does not move: it
+**0.37.12 is released**, the audit of `0.37.11`'s fixes, landed: a `/model` pick belongs to the
+session and survives a restart (`#2426`), a pick, a hop and a served route each leave a record
+(`#2425`), a reply-language prompt block for every model (`#2424`), and a shipped
+`eclipse-operations` skill describing the runtime (`#2428`). The config shape does not move: it
 stays **33**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
