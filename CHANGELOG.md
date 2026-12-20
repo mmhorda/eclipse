@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.15] — 2026-12-21
+
+A bug-fix release: `tool_search` ranks a deferred tool by the words that mean something instead of by how many query words its description happens to contain. Nothing here is a config key — the config shape does not move, and this build ships **34**.
+
+### `tool_search` ranks by the words that mean something (`#2444`)
+
+`ranked()` matched a query word as a **substring** anywhere in the name or description and ranked a
+candidate by how many matched, with ties broken on the tool's name. A long description therefore beat
+the tool the query was asking about: "cut out the background of a photo" answered `check_affected`
+first — five of five on "cut", "out", "the", "of", "a" — and `pdf_text` was buried under five CVE
+tools for "read a pdf and pull out the text". Substring matching also let `cut` match `executed` and
+`a` match `same`.
+
+Three changes inside `ranked()`, no new dependency and no config key. A query word is matched as a
+whole word. Stop words are dropped from the query unless a tool *name* uses the word — "off" is
+grammar in "turn off the lights" and the whole verb in `intent__HassTurnOff`. Within a tier a match
+is weighted by inverse document frequency with a name match counting three times, so the tool named
+after the question outranks one that merely mentions the words. A camelCase name is read as its
+words, so `llm__GetDateTime` answers "time". The four tiers are unchanged: a query that matched
+before still matches, only the order inside a tier moved.
+
 ## [0.37.14] — 2026-12-21
 
 A bug-fix release: a window stated for one route no longer answers for every model, and the probe learns the one dialect Ollama Cloud publishes. The config shape goes to **34** — `provider.window_tokens` is new.
