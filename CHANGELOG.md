@@ -6,6 +6,34 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.13] — 2026-12-20
+
+A bug-fix release: a turn that spends its iteration budget answers with a summary instead of a bare count. Nothing here is a config key — the config shape does not move, and this build ships **33**.
+
+### A turn that spends its budget answers with a summary (`#2431`)
+
+When a box sets `[agent] max_iterations` and a turn spends it, the run used to end on
+`Error::MaxIterations(budget)` — a count where the work done, the stopping point and the way to
+carry on should have been, and every surface that treats an error as a dead turn (cron delivery, the
+goal judge, delegation) dropped it. The loop now makes one final, **tool-less** request carrying
+`BUDGET_SUMMARY_NUDGE` — a `pub const`, so a session or compaction projection recognises the row it
+was stored as, with `is_scaffolding` matching `BUDGET_NUDGE_PREFIX` and a test pinning the two
+together — and the reply is that summary: what was done, where it stopped, what is left. An empty
+summary is retried once, a `think` span is stripped from what is delivered, and a summary call that
+cannot answer at all lands on `budget_fallback`, whose sentences are built from the command registry
+and name only the `/retry` and `/resume` the fronts actually serve, plus `/set agent.max_iterations
+<n>`. An interrupt during that call is `Error::Cancelled`, never the fallback.
+
+The ending is its own thing: `RunResult.ended` is `RunEnd::Completed` or `RunEnd::BudgetReached`, and
+`Ending::BudgetReached` says the same to a `run_settled` hook — so cron delivery and a goal judge
+deliver the summary instead of dropping the turn as dead. A `delegate` child that runs out of budget
+returns its summary as a partial result: `ChildRun.partial` (a new column of `child_runs`, default
+`0`, so every row written before reads as a child that finished), `failed` left false, the readout
+counting `; K at its budget`, the panel's delegates section marking the row and its header, and
+`GET /api/sessions/:id/children` serving the flag. On a lane with cards, the budget-exhausted reply
+carries a ▶ Continue button that queues `BUDGET_CONTINUE_PROMPT` as the next turn of the same
+conversation, on a fresh budget.
+
 ## [0.37.12] — 2026-12-20
 
 A bug-fix release: the audit of `0.37.11`'s fixes, landed. Nothing here is a config key — the config shape does not move, and this build ships **33**.
