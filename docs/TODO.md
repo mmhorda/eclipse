@@ -17,12 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.14**, dated **2026-12-21** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release: a window stated for one
-  route no longer answers for every model (`provider.window_tokens`, `#2438`), the probe learns
-  Ollama's native `POST /api/show` for the window and the `capabilities` that say a model can see,
-  and a cache share of `99.58%` is no longer printed as `100%` (`#2439`). The config shape goes to
-  **34**: `provider.window_tokens` is new.
+- **0.37.15**, dated **2026-12-21** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release: `tool_search` ranks a
+  deferred tool by the words that mean something — whole-word matching, stop words dropped unless a
+  tool name uses them, and inverse-document-frequency weighting with a name match counting three
+  times — instead of by how many query words a description happens to contain (`#2444`). The config
+  shape does not move: it stays **34**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v34** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -69,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.15** | `tool_search` ranks a deferred tool by the words that mean something — whole-word matching, stop words dropped unless a tool name uses them, and inverse-document-frequency weighting — instead of by how many query words its description happens to contain (`#2444`) |
 | **0.37.14** | A window stated for one route no longer answers for every model (`provider.window_tokens`), the probe learns Ollama's native `POST /api/show` for the window and the `capabilities` that say a model can see, and a cache share of `99.58%` is no longer printed as `100%` (`#2438`, `#2439`) |
 | **0.37.13** | A turn that spends its iteration budget answers with a summary of the work done, where it stopped and what is left instead of a bare count (`#2431`), with its own exit reason, a partial result for a delegated child, and a Continue button on the Telegram lane |
 | **0.37.12** | The audit of `0.37.11`'s fixes, landed: a `/model` pick belongs to the session and survives a restart (`#2426`), a pick, a hop and a served route each leave a record (`#2425`), a reply-language prompt block for every model (`#2424`), and a shipped `eclipse-operations` skill (`#2428`) |
@@ -93,11 +94,11 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.14 is released**, a bug-fix release: a window stated for one route no longer answers for
-every model (`provider.window_tokens`, `#2438`), the probe learns Ollama's native `POST /api/show`
-for the window and the `capabilities` that say a model can see, and a cache share of `99.58%` is no
-longer printed as `100%` (`#2439`). The config shape goes to **34**: `provider.window_tokens` is
-new.
+**0.37.15 is released**, a bug-fix release: `tool_search` ranks a deferred tool by the words that
+mean something — whole-word matching, stop words dropped unless a tool name uses them, and
+inverse-document-frequency weighting with a name match counting three times — instead of by how many
+query words a description happens to contain (`#2444`). The config shape does not move: it stays
+**34**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
