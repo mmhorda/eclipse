@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 33;
+pub const CONFIG_VERSION: u32 = 34;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -508,6 +508,17 @@ pub struct ProviderConfig {
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
     /// by a marker note. 0 = disabled.
     pub context_budget_tokens: usize,
+    /// This route's model window, in tokens (`#2438`). `0` = this route states none, and the
+    /// window is whatever the endpoint advertises for the model that answers.
+    ///
+    /// It lives on the route and not on `[context]` because a window belongs to a model: one box
+    /// with a 327K local model and a 1M cloud model cannot state both in one number, and a stated
+    /// number that answered for every route is how a session on the cloud route read
+    /// `ctx 139K/328K` and compacted at 22 % of what the model could hold.
+    ///
+    /// A route that states one is not probed — the person said what it is, for exactly this
+    /// model — and no other route inherits it.
+    pub window_tokens: usize,
     /// Cap on the reply, in tokens. Sent under the field name the profile asks for.
     /// `None` = do not send a cap.
     pub max_tokens: Option<u32>,
@@ -876,6 +887,7 @@ impl Default for ProviderConfig {
             retry_after_send: false,
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
+            window_tokens: 0,
             max_tokens: None,
             profile: None,
             top_p: None,
@@ -916,6 +928,7 @@ impl fmt::Debug for ProviderConfig {
             .field("retry_after_send", &self.retry_after_send)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
+            .field("window_tokens", &self.window_tokens)
             .field("vision", &self.vision)
             .field("fallback", &self.fallback)
             .field("aux", &self.aux)
@@ -4151,6 +4164,61 @@ impl Config {
         (p.approver.is_some() && p.title.is_some() && p.judge.is_some()).then_some(aux)
     }
 
+    /// The settings of the route a run will start on (`#2438`): the pinned route when `--route`
+    /// (or `ECLIPSE_ROUTE`) named one, else `[provider]`.
+    ///
+    /// For the read-outs that hold a `Config` and no agent — `context show`, `doctor` — and so
+    /// must name the same route the run would use. `None` when the pin names a route the file does
+    /// not declare: `pin_route` already refused that before a command ran.
+    pub fn route_in_force(&self) -> Option<crate::config::ProviderConfig> {
+        match self.route_pin.as_deref() {
+            Some(name) => {
+                let all = self.declared_routes();
+                find_route(&all, name).map(|r| r.config.clone())
+            }
+            None => Some(self.provider.clone()),
+        }
+    }
+
+    /// The window a person **stated** for the route a run will start on (`#2438`): that route's
+    /// own `provider.window_tokens`, else `[context] window_tokens` when the route in force is
+    /// `[provider]` itself.
+    ///
+    /// The same precedence [`Agent::context_window`] keeps, for the read-outs that hold a `Config`
+    /// and no agent — `context show`, `doctor`, the pre-turn plan. `None` means nobody stated one
+    /// for this route and the endpoint is the only place a figure can come from.
+    ///
+    /// `#2438`: `[context] window_tokens` answers for `[provider]`'s model and nothing else. A route
+    /// that states no window of its own is asked about rather than told a number that belongs to
+    /// another model — which is the whole bug, and the reason `--route ollama-cloud context show`
+    /// printed `327680` for a 1,048,576-token model.
+    ///
+    /// [`Agent::context_window`]: ../runtime/struct.Agent.html#method.context_window
+    pub fn stated_window(&self) -> Option<usize> {
+        match self.route_pin.as_deref() {
+            // A pinned route answers for itself and nothing else: `[provider]`'s window is a
+            // claim about `[provider]`'s model, and `--route cloud` is another model elsewhere.
+            Some(name) => {
+                let all = self.declared_routes();
+                let route = find_route(&all, name)
+                    .map(|r| r.config.window_tokens)
+                    .unwrap_or(0);
+                if route > 0 {
+                    return Some(route);
+                }
+                (self.context.window_tokens > 0 && name == DEFAULT_ROUTE)
+                    .then_some(self.context.window_tokens)
+            }
+            // Unpinned, `[provider]` is the route a run starts on.
+            None => {
+                if self.provider.window_tokens > 0 {
+                    return Some(self.provider.window_tokens);
+                }
+                (self.context.window_tokens > 0).then_some(self.context.window_tokens)
+            }
+        }
+    }
+
     /// The routes a run will use, in order, checked.
     ///
     /// A pinned run gets exactly one route and [`ChainSource::Pinned`]: pinning means pinned,
@@ -6450,6 +6518,9 @@ fn render_route_entry(route: &RouteConfig) -> String {
             "context_budget_tokens = {}\n",
             c.context_budget_tokens
         ));
+    }
+    if c.window_tokens != defaults.window_tokens {
+        out.push_str(&format!("window_tokens = {}\n", c.window_tokens));
     }
     if let Some(value) = c
         .extra_body

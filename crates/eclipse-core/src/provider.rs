@@ -1588,6 +1588,21 @@ pub async fn list_models(
     Ok(out)
 }
 
+/// What an endpoint publishes about one model: its window, where it says one, and whether it says
+/// the model can see pictures (`#2438`).
+///
+/// Two halves of one answer rather than two probes: `POST /api/show` on an Ollama host is the one
+/// place a model's window *and* its `capabilities` are published, and asking twice about the same
+/// model would be two round trips for one fact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Advertised {
+    /// The window the endpoint states for this model, or `None` where it states none.
+    pub window: Option<usize>,
+    /// `Some(true)`/`Some(false)` when the endpoint said, `None` when it said nothing — "can this
+    /// model see a picture" is a claim from the config or the manifest for every other dialect.
+    pub vision: Option<bool>,
+}
+
 /// Read the context window the endpoint advertises **for one model**, in one of the dialects
 /// it may speak. Returns `None` on any failure and never fabricates a number: callers fall
 /// back to their own budget, then to "no budget".
@@ -1597,7 +1612,7 @@ pub async fn list_models(
 /// to carry a figure would report someone else's window — the one bug this signature exists
 /// to prevent.
 ///
-/// Three dialects, tried in order:
+/// Four dialects, tried in order:
 /// 1. `/props` at the root — llama.cpp's own `default_generation_settings.n_ctx`. A bare
 ///    `/props` describes the one model that server loaded, so when a single-model server
 ///    answers, its id is the one we asked about.
@@ -1611,21 +1626,28 @@ pub async fn list_models(
 ///    A multi-row list with no match yields `None` (shown as "no budget"), because a wrong
 ///    window is worse than a missing one: a too-small figure would trim real conversation if
 ///    this ever feeds the loop's budget, and mislead the reader even while it does not.
-pub async fn advertised_context_window(
+/// 4. Ollama's native `/api/show` (`#2438`) — `POST` with `{"model": "<id>"}` answers
+///    `model_info.<arch>.context_length` and a `capabilities` array. It is the only place an
+///    Ollama host publishes a window: on `https://ollama.com` measured 2026-12-20, `/props`,
+///    `/props?model=` and `/v1/props` all answer 404 and `/v1/models` answers rows with no
+///    figure at all. Tried last, because every other dialect's answer is cheaper and this one
+///    sends a body.
+pub async fn advertised_model(
     base_url: &str,
     api_key: Option<&str>,
     model: &str,
     timeout: std::time::Duration,
-) -> Option<usize> {
+) -> Advertised {
     let base = base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
-    // No redirects (`#1069`): this one carries the key to `/props` and `/models`, and a
-    // `Location` naming another host is not a place `netguard` agreed to talk to.
+    // No redirects (`#1069`): this one carries the key to `/props`, `/models` and `/api/show`, and
+    // a `Location` naming another host is not a place `netguard` agreed to talk to.
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?;
+        .ok()
+        .unwrap_or_default();
 
     // 1 & 2: llama.cpp's props, bare and per-model.
     for url in [
@@ -1648,11 +1670,32 @@ pub async fn advertised_context_window(
             .and_then(serde_json::Value::as_u64)
             .filter(|n| *n > 0)
         {
-            return Some(n as usize);
+            return Advertised {
+                window: Some(n as usize),
+                vision: None,
+            };
         }
     }
 
     // 3: the model list, matched by id.
+    if let Some(n) = window_from_model_list(&client, base, api_key, model).await {
+        return Advertised {
+            window: Some(n),
+            vision: None,
+        };
+    }
+
+    // 4: Ollama's native `/api/show` (`#2438`).
+    ollama_show(&client, root, api_key, model).await
+}
+
+/// Dialect 3: the OpenAI-style `/models` list, matched by id.
+async fn window_from_model_list(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> Option<usize> {
     let mut req = client.get(format!("{base}/models"));
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
@@ -1706,6 +1749,108 @@ pub async fn advertised_context_window(
         [only] => figure_of(only),
         _ => None,
     }
+}
+
+/// Dialect 4: Ollama's native `POST /api/show` (`#2438`).
+///
+/// The one place an Ollama host publishes a model's window and its capabilities: the OpenAI-ish
+/// `/props` and `/v1/models` dialects answer nothing for these models (`https://ollama.com`
+/// measured 2026-12-20: `/props`, `/props?model=` and `/v1/props` all 404, `/v1/models` lists 29
+/// rows with no context figure). The answer carries the window under `model_info.<arch>.context_length`
+/// — the arch key is the model family (`deepseek_v41`, `llama`, …) and so is not known here, which
+/// is why the walk looks for any key that ends in `context_length` — and a `capabilities` array
+/// whose `vision` entry is the only place "can this model see a picture" is published rather than
+/// guessed from a manifest.
+///
+/// Any failure — no such route, a 404, a body without the field, a host that is not an Ollama one
+/// — is an empty [`Advertised`], never a guessed number.
+async fn ollama_show(
+    client: &reqwest::Client,
+    root: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> Advertised {
+    let mut req = client
+        .post(format!("{root}/api/show"))
+        .json(&serde_json::json!({ "model": model }));
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let Ok(resp) = req.send().await else {
+        return Advertised::default();
+    };
+    if !resp.status().is_success() {
+        return Advertised::default();
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return Advertised::default();
+    };
+    Advertised {
+        window: window_from_ollama_show(&body),
+        vision: vision_from_ollama_show(&body),
+    }
+}
+
+/// `model_info.<arch>.context_length` for whichever arch the answer names (`#2438`).
+///
+/// The arch key is the model family and is not ours to know, so every key is tried. Two shapes
+/// reach us and both are read: a **dotted** key at one level (`"deepseek_v41.context_length":
+/// 1048576`, which is what `ollama.com` answers — `/api/show`'s `model_info` is one flat map of
+/// `"<arch>.<field>"` names) and a nested object (`{"deepseek_v41": {"context_length": …}}`,
+/// which a proxy may hand back). `context_length` is the field Ollama publishes; `n_ctx_train` is
+/// the same model's training context and is deliberately not accepted — it is not the window the
+/// server will serve, and quoting it would overstate what fits.
+pub fn window_from_ollama_show(body: &serde_json::Value) -> Option<usize> {
+    let positive = |v: &serde_json::Value| v.as_u64().filter(|n| *n > 0).map(|n| n as usize);
+    if let Some(info) = body
+        .get("model_info")
+        .and_then(serde_json::Value::as_object)
+    {
+        // Flat: `"<arch>.context_length"`.
+        if let Some(n) = info
+            .iter()
+            .filter(|(k, _)| k.ends_with(".context_length") || k.as_str() == "context_length")
+            .find_map(|(_, v)| positive(v))
+        {
+            return Some(n);
+        }
+        // Nested: `{"<arch>": {"context_length": …}}`.
+        if let Some(n) = info
+            .values()
+            .filter_map(|v| v.get("context_length"))
+            .find_map(positive)
+        {
+            return Some(n);
+        }
+    }
+    // A flat `context_length` on the body itself is what a newer Ollama answers.
+    body.get("context_length").and_then(positive)
+}
+
+/// Whether the endpoint says this model can see a picture (`#2438`).
+///
+/// `capabilities` is a list of words — `completion`, `thinking`, `tools`, `vision` — and only the
+/// last of those answers this question. A body with no `capabilities` at all returns `None`: the
+/// capability is then whatever the config or the manifest claims, which is every other dialect.
+pub fn vision_from_ollama_show(body: &serde_json::Value) -> Option<bool> {
+    let caps = body.get("capabilities")?.as_array()?;
+    Some(
+        caps.iter()
+            .any(|c| c.as_str().is_some_and(|w| w.eq_ignore_ascii_case("vision"))),
+    )
+}
+
+/// The window alone, for the callers that only ask about that (`#2438` keeps this signature: the
+/// capability is a second question and its answer is a different field on a different struct).
+pub async fn advertised_context_window(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    timeout: std::time::Duration,
+) -> Option<usize> {
+    advertised_model(base_url, api_key, model, timeout)
+        .await
+        .window
 }
 
 /// `mmnuc/inkling-2-mini` against `inkling-2-mini` (and the reverse): the last path segment is
@@ -3982,13 +4127,150 @@ mod tests {
     #[tokio::test]
     async fn context_window_is_none_when_nothing_answers() {
         let rows = r#"{"data":[{"id":"m"}]}"#;
-        let (base, h) = serve_script(props_then_models(rows)).await;
+        // `#2438`: four answers now — `/props`, `/props?model=`, `/models`, and the native
+        // `/api/show` that is tried when the first three state nothing.
+        let mut script = props_then_models(rows);
+        script.push(("404 Not Found", "", r#"{"error":"not found"}"#));
+        let (base, h) = serve_script(script).await;
         let got = advertised_context_window(&base, None, "m", Duration::from_millis(400)).await;
         assert_eq!(
             got, None,
             "no figure anywhere: no budget, never an invented one"
         );
         h.await.unwrap();
+    }
+
+    /// `#2438`: the dialect Ollama Cloud publishes its window on, and the only one that answers
+    /// there.
+    ///
+    /// Measured against `https://ollama.com` 2026-12-20: `/props`, `/props?model=<id>` and
+    /// `/v1/props` all answer 404, and `/v1/models` lists 29 rows with no context figure at all.
+    /// `POST /api/show` answers `model_info.deepseek_v41.context_length = 1048576` and a
+    /// `capabilities` array. Without this dialect a route pinned to that model found *nothing*.
+    #[tokio::test]
+    async fn the_ollama_show_dialect_pins_the_window_for_a_deepseek_v41_model() {
+        let body = r#"{"model_info":{"general.architecture":"deepseek_v41",
+                       "deepseek_v41.context_length":1048576,
+                       "deepseek_v41.embedding_length":4096},
+                       "capabilities":["completion","thinking","tools","vision"]}"#;
+        let script = vec![
+            PROPS_404,
+            PROPS_404,
+            (
+                "200 OK",
+                "",
+                r#"{"data":[{"id":"deepseek-v4.1-flash:1214"}]}"#,
+            ),
+            ("200 OK", "", body),
+        ];
+        let (base, h) = serve_script(script).await;
+        let got = advertised_model(
+            &base,
+            None,
+            "deepseek-v4.1-flash:1214",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(
+            got.window,
+            Some(1_048_576),
+            "the window the endpoint published, not a guessed one"
+        );
+        assert_eq!(
+            got.vision,
+            Some(true),
+            "`capabilities` said this model can see"
+        );
+        h.await.unwrap();
+    }
+
+    /// The arch key under `model_info` is the model family and is not ours to know: every dialect
+    /// of it — `deepseek_v41`, `llama`, `qwen35` — has to be read out.
+    #[test]
+    fn the_context_length_is_found_under_whichever_arch_the_body_names() {
+        for arch in ["deepseek_v41", "llama", "qwen35", "gemma4"] {
+            // The shape `ollama.com` actually answers: one flat map of `"<arch>.<field>"` names.
+            let body = serde_json::json!({
+                "model_info": {
+                    "general.architecture": arch,
+                    format!("{arch}.context_length"): 1_048_576_u64,
+                    format!("{arch}.n_ctx_train"): 8192_u64,
+                }
+            });
+            assert_eq!(
+                window_from_ollama_show(&body),
+                Some(1_048_576),
+                "{arch}: the served window, not the training one"
+            );
+        }
+        // A nested `model_info` — what a proxy may hand back — is read too.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {"deepseek_v41": {"context_length": 131_072_u64}}
+            })),
+            Some(131_072)
+        );
+        // A body that states the window at the top level is what a newer Ollama answers.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({"context_length": 131_072})),
+            Some(131_072)
+        );
+        // Nothing stated is nothing invented, and `n_ctx_train` alone is not the served window.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {"llama.n_ctx_train": 8192}
+            })),
+            None
+        );
+        assert_eq!(window_from_ollama_show(&serde_json::json!({})), None);
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({"model_info": 7})),
+            None
+        );
+        // A zero window would say "no window" to every surface that reads it as a denominator.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {"llama.context_length": 0}
+            })),
+            None
+        );
+    }
+
+    /// `#2438`: whether a model can see a picture is published here — and only here.
+    #[test]
+    fn capabilities_name_the_vision_claim_and_nothing_else_does() {
+        let vision =
+            serde_json::json!({"capabilities": ["completion", "thinking", "tools", "vision"]});
+        assert_eq!(vision_from_ollama_show(&vision), Some(true));
+        let blind = serde_json::json!({"capabilities": ["completion", "tools"]});
+        assert_eq!(
+            vision_from_ollama_show(&blind),
+            Some(false),
+            "a list that does not name vision is the endpoint saying no"
+        );
+        // No list at all is the endpoint saying nothing: the config or the manifest decides.
+        assert_eq!(vision_from_ollama_show(&serde_json::json!({})), None);
+        assert_eq!(
+            vision_from_ollama_show(&serde_json::json!({"capabilities": "vision"})),
+            None,
+            "a field of the wrong shape is not an answer"
+        );
+    }
+
+    /// The native dialect is tried **last**: a server that answers the cheaper dialects is not
+    /// asked for a body it did not need to send.
+    #[tokio::test]
+    async fn the_ollama_show_dialect_is_not_asked_when_a_cheaper_one_answered() {
+        let rows = r#"{"data":[{"id":"m","context_length":131072}]}"#;
+        // `serve_script` prints `seen` as what it accepted: three requests and no fourth.
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got = advertised_model(&base, None, "m", Duration::from_millis(200)).await;
+        assert_eq!(got.window, Some(131_072));
+        assert_eq!(
+            got.vision, None,
+            "this dialect says nothing about capability"
+        );
+        assert_eq!(h.await.unwrap(), 3, "no `/api/show` request was sent");
     }
 
     #[tokio::test]

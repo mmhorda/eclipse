@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.13`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.14`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -2352,8 +2352,9 @@ never fill the queue they were given.
 ## Context management
 
 **On by default, at 70% of the window.** `provider.context_budget_tokens` wins when it is set;
-otherwise the rail is `[context] compact_at` (**0.70**) times the model's window — `[context]
-window_tokens` when a person stated one, else what the endpoint advertised. Only two things turn
+otherwise the rail is `[context] compact_at` (**0.70**) times the model's window — the route's own
+`provider.window_tokens` when that route stated one (`#2438`), else `[context] window_tokens`, else
+what the endpoint advertised. Only two things turn
 compaction off: `compact_at = 0`, or a window nobody stated — a request is never shortened on a
 guess. The 30% the default leaves absorbs the estimator's error: `used` is the server's own count
 while the budget is `ceil(chars / 4)`, and tool output tokenizes nearer 3.0–3.1 characters per token,
@@ -4753,8 +4754,9 @@ line owns it) and folds it into a `Status`.
 `short_tokens`, `bar`, `bar_marked` and a `Reading { used, denominator, marker }` with
 `pieces(width)` / `text(width)` produce `ctx 12.3K/328K ██░░░░░░│░░ 4%`. `Reading::new` is the only
 place that decides what the denominator is, so the three surfaces cannot drift: `Agent::
-context_reading(used)` builds one from `context_window()` — `[context] window_tokens` when a person
-stated one, else the model's advertised window (`#2171`) — and `context_budget()` (the *tripwire*,
+context_reading(used)` builds one from `context_window()` — the route's own
+`provider.window_tokens`, else `[context] window_tokens`, when a person stated one, else the model's
+advertised window (`#2171`, `#2438`) — and `context_budget()` (the *tripwire*,
 which is a mark inside the bar and never its end). The dashboard used to divide by the rail — the
 only number its `stats` event carried — so it drew `30.0K/279K` beside a terminal drawing
 `30.0K/328K`, and the rail's own share of the window was drawn nowhere. `Reading::pieces` exists for

@@ -6,6 +6,43 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.14] — 2026-12-21
+
+A bug-fix release: a window stated for one route no longer answers for every model, and the probe learns the one dialect Ollama Cloud publishes. The config shape goes to **34** — `provider.window_tokens` is new.
+
+### A window belongs to a route, and the probe learns Ollama's `/api/show` (`#2438`, `#2439`)
+
+A session pinned to `deepseek-v4.1-flash:1214` on route `ollama-cloud` — a model that says its
+window is 1,048,576 — read `ctx 140K/328K` and compacted at 21.9 % of what it could hold, because
+327,680 is `mmnuc/qwen4-35b-a3b`'s window and that route happens to be `[provider]`.
+`[context] window_tokens` was one number for the whole process and short-circuited every probe, and
+there was nowhere else to put it: `ProviderConfig` carried a rail and no window. So
+`provider.window_tokens` states this route's own, `[context] window_tokens` keeps its old meaning
+for `[provider]`'s own route and answers for nothing else, and a named route that states no window
+is asked about instead of being told another model's number. A `[[provider.route]]` table and
+`--route NAME` on `eclipse context show` now name the window that will answer — one box states a
+327K local model and a 1M cloud model at once. Config shape goes to **34**.
+
+`advertised_context_window` learns the native dialect it was missing: `POST /api/show`, reading
+`model_info.<arch>.context_length`. Measured against `ollama.com`, `/props`, `/props?model=` and
+`/v1/props` all answer 404 and `/v1/models` carries no context figure at all, so a route pinned
+there found nothing at all — the cheapest dialect that answers still wins, and `/api/show` is asked
+only when the other three said nothing. The same answer's `capabilities` array is where a model
+says it can see: a vision-capable endpoint model is no longer refused a picture just because
+neither the route nor its profile declared one (`vision = false` in the config is a person's claim
+and a server's capability list does not overrule it), recorded per model and per session pin like
+the window. `eclipse context show` asks the endpoint when nothing is stated and says where the
+number came from — a stated window and a published one are both "the window" and only one of them
+is a promise — while `doctor` and the pre-turn plan read the same precedence.
+
+And a cache share of `99.58%` is no longer printed as `100%`: all three surfaces rounded to whole
+percent, so 497 of 1038 recorded turns on the reporting install claimed a full prefix hit they had
+not had. `eclipse_core::usage::cache_share_text` is the one arithmetic now, `100%` prints only when
+`cached >= prompt`, and below a full hit a share that would round up takes one decimal capped at
+`99.9%`. The `⚡` field had no name on any surface — the dashboard concatenated every field after
+the context cell into one text node — so each field is its own span with its own `title` now, and
+`/status` prints the legend.
+
 ## [0.37.13] — 2026-12-20
 
 A bug-fix release: a turn that spends its iteration budget answers with a summary instead of a bare count. Nothing here is a config key — the config shape does not move, and this build ships **33**.
