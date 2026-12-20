@@ -98,10 +98,12 @@ reader explicitly asks for inside a program's output are content, and stay.",
     Block {
         name: UNIVERSAL_LANGUAGE,
         families: &[],
-        body: "Answer in the language the person writes in, and stay in it. A tool result, a path \
-or a document that is in another language does not change the language of the reply: quote it as \
-it stands, then answer in the language of the conversation. A conversation that has been in \
-English stays in English. If the person asks for a language, that is the language from then on.",
+        body: "Reply in the language of the person's latest message unless they ask for another \
+one. A tool result, a path or a document in another language does not change the language of the \
+reply: quote it as it stands, then answer in the language the person is using. Stay in the language \
+of the conversation the moment they write in it again — an English conversation that gets a German \
+message answers in German, and a German one that gets an English message answers in English. If \
+the person asks for a language, that is the language from then on.",
     },
     Block {
         name: UNIVERSAL_VERIFY,
@@ -447,12 +449,17 @@ mod tests {
     /// model's sampling, and every model can do it — and it pins the three rules that make it
     /// useful: answer in the person's language, a foreign tool result does not move it, and an
     /// English conversation stays English.
+    ///
+    /// `#2424` audit: the first draft said "answer in the language the person writes in" and "a
+    /// conversation that has been in English stays in English", which contradict each other when an
+    /// English conversation gets a German message — only an explicit request was exempted. The rule
+    /// is the *latest* message, and the block says so now; the test pins that wording.
     #[test]
     fn the_language_block_names_the_persons_language_and_gates_no_model() {
         let body = text(&["reply-language"]);
         assert!(body.contains("## reply-language"), "{body}");
         assert!(
-            body.contains("Answer in the language the person writes in"),
+            body.contains("Reply in the language of the person's latest message"),
             "{body}"
         );
         assert!(
@@ -460,7 +467,7 @@ mod tests {
             "a foreign tool result must not move the language: {body}"
         );
         assert!(
-            body.contains("A conversation that has been in English stays in English"),
+            body.contains("an English conversation that gets a German message answers in German"),
             "{body}"
         );
         let auto = Choice::Auto;
