@@ -11,7 +11,7 @@
 //! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
 //! `/resume` in the browser says where it lives rather than becoming a question about resuming.
 
-use crate::app::{apply_model, apply_reasoning_on, apply_setting, AppState, Stopped};
+use crate::app::{apply_model_for, apply_reasoning_on, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
 use eclipse_core::maintenance;
 
@@ -154,7 +154,7 @@ pub async fn models_on(
 /// Choose `model` (and, before it, the route that will serve it) on `agent` (`#1095`).
 ///
 /// The route goes first because a model name is validated against the endpoint that will
-/// serve it — `apply_model`'s order (`#641`), stated here for a front that draws the two
+/// serve it — `apply_model_for`'s order (`#641`), stated here for a front that draws the two
 /// steps itself.
 ///
 /// `#2426`: `session` makes the pick *that session's* pin — the row in `sessions.db` that
@@ -201,7 +201,7 @@ pub async fn pick_model(
         "route pick: {front} {from_route}/{from_model} -> {to_route}/{model}"
     );
     // `#2425`: a window belongs to the model, not to the process. The dashboard has always
-    // re-probed it after a pick (`app.rs` `apply_model`), and this path did not — so a telegram
+    // re-probed it after a pick (`app.rs` `apply_model_for`), and this path did not — so a telegram
     // pick to ollama, which serves no window (it answers `/props` with nothing), left the previous
     // model's 327,680 in force and later cost rows kept quoting it. Same probe, both fronts.
     if let Some(window) = agent
@@ -289,20 +289,25 @@ pub async fn serve(
         // `/reasoning` does — a dashboard started without a config is exactly when someone is
         // looking for what is missing.
         "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
-        "/model" => match arg.is_empty() {
-            true => Answer::said(model_readout(st)),
+        // `#2426`: the read-out names the pin when the session has one — an unpinned session
+        // answers on the lane default, and the two must not read alike.
+        "/model" if arg.is_empty() => Answer::said(model_readout(st, session)),
+        "/model" => {
             // `#1494`: the front decides whose model this moves, so there is one answer — the
             // dashboard's own. `#1437`'s bot-tab branch is gone with the flip: a `bot:` row opened
             // in the dashboard is answered by the dashboard's agent, so its model is the one this
             // moves, and the lane does `/model` itself (`lane_command`).
-            false => match apply_model(st, Some(arg.to_string()), None).await {
-                Ok(answer) => Answer::said(format!(
-                    "model: {} (the next turn uses it; config.toml is not touched)",
-                    answer["model"].as_str().unwrap_or("?")
-                )),
+            // `#2426`: a pick in a conversation is that session's pin, the same row the lane and
+            // the terminal write — a pick that only moved the lane default would be inherited by
+            // every other conversation on the dashboard and lost at the next restart.
+            match apply_model_for(st, Some(arg.to_string()), None, session).await {
+                Ok(answer) => Answer::said(match session.filter(|s| !s.trim().is_empty()) {
+                    Some(_) => model_sentence_for_session(answer["model"].as_str().unwrap_or("?")),
+                    None => model_sentence(answer["model"].as_str().unwrap_or("?")),
+                }),
                 Err((_, why)) => Answer::refused(why),
-            },
-        },
+            }
+        }
         // `#1613`: the gateway serving this page. The answer *is* the card — the cost, then what it
         // means here — and nothing is queued by the request that asks: the press is what acts, so
         // the turn that typed the word has already ended by the time the unit starts.
@@ -549,13 +554,31 @@ fn split_set(arg: &str) -> Option<(&str, &str)> {
     (!key.is_empty() && !value.is_empty()).then_some((key, value))
 }
 
-fn model_readout(st: &AppState) -> String {
+fn model_readout(st: &AppState, session: Option<&str>) -> String {
     let current = st.current_model().unwrap_or_else(|| "(none)".into());
     let configured = st.configured_model().unwrap_or_else(|| "(none)".into());
-    format!(
-        "model: {current} (configured: {configured}) — the picker in the stats row lists what the \
-         endpoint serves"
-    )
+    // `#2426`: a session that pinned a model answers on that pin, and the line says so; an
+    // unpinned session answers on the lane default. Two different facts, two different sentences.
+    let pin = session
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| st.store.session_pin(id).ok().flatten())
+        .filter(|p| !p.is_empty());
+    match pin {
+        Some(pin) => format!(
+            "model: {} (this session — pinned{pin_route}; a new session starts on the configured \
+             default, which is {configured})",
+            pin.model.as_deref().unwrap_or(&current),
+            pin_route = pin
+                .route
+                .as_deref()
+                .map(|r| format!(" on route `{r}`"))
+                .unwrap_or_default()
+        ),
+        None => format!(
+            "model: {current} (lane default — no pin on this session; configured: {configured}) — \
+             the picker in the stats row lists what the endpoint serves"
+        ),
+    }
 }
 
 /// One line for the dial, in the words the submenu and `/reasoning` in a terminal already use.
@@ -976,6 +999,9 @@ mod tests {
     /// `#1494`, reversing `#1437`: the front decides whose agent a verb acts on. `/model` here moves
     /// the dashboard's own — even when the conversation in hand is one a lane wrote — because the
     /// dashboard is what will answer in it; the lane's `/model` is its own arm.
+    ///
+    /// `#2426`: the pick is the *session's* pin, so the row that moves is `bot-conv-1`'s pin on the
+    /// dashboard's agent — not the bot's agent, and not the lane default either.
     #[tokio::test]
     async fn model_moves_the_fronts_agent_not_the_rows_origin() {
         use std::time::Duration;
@@ -1014,10 +1040,18 @@ mod tests {
         .await;
         assert!(!answer.refused, "{}", answer.text);
         assert_eq!(
-            mine.model().as_deref(),
-            Some("picked-model"),
-            "the dashboard's next turn uses it: {}",
+            store
+                .session_pin("bot-conv-1")
+                .unwrap()
+                .and_then(|p| p.model),
+            Some("picked-model".to_string()),
+            "the pick is the session's pin: {}",
             answer.text
+        );
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("my-model"),
+            "the lane default is not what a conversation's pick moves"
         );
         assert_eq!(
             bot.model().as_deref(),

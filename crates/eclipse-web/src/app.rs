@@ -4173,21 +4173,9 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
 /// `None` goes back to the configured model. The window is re-probed in the background because it
 /// belongs to the model rather than to the process; a slow endpoint costs the pick nothing.
 ///
-/// `#2426`: this is the *lane default* — the dashboard's own in-memory pick, which a session with
-/// no pin answers on. A pick that names a session goes through [`apply_model_for`].
-pub(crate) async fn apply_model(
-    st: &AppState,
-    picked: Option<String>,
-    route: Option<String>,
-) -> Result<serde_json::Value, (StatusCode, String)> {
-    apply_model_for(st, picked, route, None).await
-}
-
-/// [`apply_model`] for one named session (`#2426`).
-///
-/// With `session`, the pick is the session's own pin: a row beside the transcript, so it survives a
-/// gateway restart and is not inherited by a fresh conversation. Without it, the pick is the lane
-/// default in memory, which is what a session with no pin answers on.
+/// `#2426`: with `session`, the pick is that session's own pin — a row beside the transcript, so it
+/// survives a gateway restart and is not inherited by a fresh conversation. Without one, the pick
+/// is the lane default in memory, which is what a session with no pin answers on.
 pub(crate) async fn apply_model_for(
     st: &AppState,
     picked: Option<String>,
@@ -19330,6 +19318,21 @@ mod tests {
         assert!(
             INDEX_HTML.contains("body.route = route"),
             "the pick names the route it came from"
+        );
+        // `#2426`: a pick belongs to the conversation on screen, so it travels with the session
+        // row the page is holding rather than moving the lane default every other tab shares.
+        assert!(
+            INDEX_HTML.contains("if (sessionId) body.session = sessionId"),
+            "the pick names its session"
+        );
+        // And the sidebar says which sessions pinned a model, so only one of them is the default.
+        assert!(
+            INDEX_HTML.contains("li.dataset.pin = pinned"),
+            "a pinned session says what it pinned"
+        );
+        assert!(
+            INDEX_HTML.contains("this session answers on "),
+            "and says it in the row's own words"
         );
         assert!(
             INDEX_HTML.contains("'/api/model'"),
