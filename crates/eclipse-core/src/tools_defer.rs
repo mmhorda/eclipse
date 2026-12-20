@@ -51,14 +51,75 @@ fn headline(description: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// Words that carry grammar rather than meaning, dropped from a query before it is matched.
+///
+/// They are what made `check_affected` the top answer for "cut out the background of a photo":
+/// its long description contains every one of them, so a long description beat the tool that
+/// actually does the job. Dropping them is what lets the two words that do mean something
+/// (`photo`, `background`) decide the ranking.
+const STOP_WORDS: &[&str] = &[
+    "a", "about", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been",
+    "being", "both", "but", "by", "can", "could", "did", "do", "does", "each", "few", "for",
+    "from", "further", "had", "has", "have", "here", "how", "i", "if", "in", "into", "is", "it",
+    "its", "just", "may", "me", "might", "more", "most", "must", "my", "no", "nor", "not", "of",
+    "on", "once", "only", "or", "other", "our", "out", "own", "same", "shall", "should", "so",
+    "some", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+    "this", "those", "through", "to", "too", "under", "up", "very", "was", "we", "were", "what",
+    "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+];
+
+/// Whether `word` is one of `STOP_WORDS`.
+fn is_stop_word(word: &str) -> bool {
+    STOP_WORDS.binary_search(&word).is_ok()
+}
+
+/// The words of `text`: split on everything that is not alphanumeric, then camelCase split so a
+/// name like `intent__HassTurnOff` offers "turn" and "off" as words of their own, lowercased.
+fn words_of(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, out: &mut Vec<String>| {
+        if !current.is_empty() {
+            out.push(current.to_lowercase());
+            current.clear();
+        }
+    };
+    for ch in text.chars() {
+        if !ch.is_alphanumeric() {
+            flush(&mut current, &mut out);
+            continue;
+        }
+        // `HassTurn` → "hass" + "turn": a lowercase-or-digit run ending at an uppercase letter
+        // starts a new word, unless the run was uppercase (an acronym, which stays whole).
+        let starts_new = ch.is_uppercase()
+            && current
+                .chars()
+                .last()
+                .is_some_and(|prev| prev.is_lowercase() || prev.is_numeric());
+        if starts_new {
+            flush(&mut current, &mut out);
+        }
+        current.push(ch);
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
 /// Tools matching `query`, best first.
 ///
 /// Four tiers, because a model asks in its own words rather than the tool's: the name contains
 /// the whole query; the name contains every word; the description contains every word; and — the
-/// tier that earns its keep — some of the words, ranked by how many. "edit file" does not occur in
-/// `patch`'s description, but "file" does, and returning `patch` with the ranking stated is far
-/// more use than returning nothing because one word missed. Nothing at all matches only when no
-/// word appears anywhere, and then the caller is told what there is.
+/// tier that earns its keep — some of the words. "edit file" does not occur in `patch`'s
+/// description, but "file" does, and returning `patch` with the ranking stated is far more use
+/// than returning nothing because one word missed. Nothing at all matches only when no word
+/// appears anywhere, and then the caller is told what there is.
+///
+/// Within a tier the ranking is the sum of each matched word's inverse document frequency,
+/// counted three times when the word is part of the tool's name. A word almost every tool carries
+/// says nothing about which one the asker wants, and a word only one tool carries says almost
+/// everything; a name is the tool's own statement of what it is, so it outweighs a mention in the
+/// description. Without this, "generate image" ranked `comfy_billing_status` above
+/// `generate_image`: both contain both words, and the alphabet decided.
 ///
 /// Ties break on name order, which is stable and therefore reviewable.
 fn ranked<'a, I>(candidates: I, query: &str) -> Vec<&'a crate::tools::ToolDescriptor>
@@ -66,18 +127,59 @@ where
     I: IntoIterator<Item = &'a crate::tools::ToolDescriptor>,
 {
     let query = query.trim().to_lowercase();
-    let words: Vec<&str> = query.split_whitespace().collect();
-    let mut scored: Vec<(u8, usize, &crate::tools::ToolDescriptor)> = Vec::new();
-    for d in candidates {
-        let name = d.name.to_lowercase();
-        let text = format!("{} {}", name, d.description.to_lowercase());
-        if words.is_empty() {
-            scored.push((3, 0, d));
-            continue;
-        }
-        let in_name = words.iter().filter(|w| name.contains(**w)).count();
-        let in_text = words.iter().filter(|w| text.contains(**w)).count();
-        let tier = if name.contains(&query) {
+    let docs: Vec<(&crate::tools::ToolDescriptor, Vec<String>, Vec<String>)> = candidates
+        .into_iter()
+        .map(|d| {
+            let name_words = words_of(&d.name);
+            let text_words = words_of(&format!("{} {}", d.name, d.description));
+            (d, name_words, text_words)
+        })
+        .collect();
+
+    // A stop word is dropped from the query only when no tool name needs it: "off" is grammar in
+    // a sentence and the whole verb in `intent__HassTurnOff`.
+    let raw = words_of(&query);
+    let name_vocabulary: std::collections::HashSet<String> = docs
+        .iter()
+        .flat_map(|(_, name_words, _)| name_words.iter().cloned())
+        .collect();
+    let mut words: Vec<String> = raw
+        .iter()
+        .filter(|w| !is_stop_word(w) || name_vocabulary.contains(w.as_str()))
+        .cloned()
+        .collect();
+    if words.is_empty() {
+        words = raw;
+    }
+    // One copy of each word: a repeat is emphasis, not a second piece of evidence.
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|w| seen.insert(w.clone()));
+
+    if words.is_empty() {
+        // An empty query lists everything, in name order.
+        let mut all: Vec<&crate::tools::ToolDescriptor> = docs.iter().map(|(d, _, _)| *d).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        return all;
+    }
+
+    // How many tools carry each word — the document frequency the weight is from.
+    let total = docs.len() as f64;
+    let weights: std::collections::HashMap<&str, f64> = words
+        .iter()
+        .map(|word| {
+            let df = docs
+                .iter()
+                .filter(|(_, _, text_words)| text_words.contains(word))
+                .count() as f64;
+            (word.as_str(), ((total + 1.0) / (df + 1.0)).ln() + 1.0)
+        })
+        .collect();
+
+    let mut scored: Vec<(u8, f64, &crate::tools::ToolDescriptor)> = Vec::new();
+    for (d, name_words, text_words) in &docs {
+        let in_name = words.iter().filter(|w| name_words.contains(w)).count();
+        let in_text = words.iter().filter(|w| text_words.contains(w)).count();
+        let tier = if d.name.to_lowercase().contains(&query) {
             0
         } else if in_name == words.len() {
             1
@@ -88,12 +190,23 @@ where
         } else {
             continue;
         };
-        scored.push((tier, in_text.max(in_name), d));
+        let score: f64 = words
+            .iter()
+            .filter(|w| text_words.contains(w))
+            .map(|w| {
+                let weight = weights.get(w.as_str()).copied().unwrap_or(1.0);
+                weight * if name_words.contains(w) { 3.0 } else { 1.0 }
+            })
+            .sum();
+        scored.push((tier, score, d));
     }
-    // Most words matched first within a tier; the name is the tie-break so the order is fixed.
+    // Best tier first, then the highest weight; the name is the tie-break so the order is fixed.
+    // `total_cmp` rather than `partial_cmp`: the score is a sum of finite log weights, but sorting
+    // on a comparison that can answer "incomparable" would leave the order to whatever the sort
+    // happened to do.
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.2.name.cmp(&b.2.name))
     });
     scored.into_iter().map(|(_, _, d)| d).collect()
@@ -730,6 +843,174 @@ mod tests {
         // reachable with a narrower word rather than being invisible.
         assert!(text.contains("1 of 2 deferred"), "{text}");
         assert!(!text.contains("No deferred tool matches"), "{text}");
+    }
+
+    /// The words a description carries for grammar only must not decide the ranking.
+    ///
+    /// Recorded from a real session: the model asked `tool_search` for "generate image" and got
+    /// `comfy_billing_status`, `comfy_nodes` and `comfy_search_templates` back — none of which is
+    /// the tool that generates an image — because each description happens to contain both words.
+    /// Every tool that matched all the words tied, and the tie broke on the alphabet.
+    #[tokio::test]
+    async fn the_tool_named_after_the_question_outranks_one_that_merely_mentions_the_words() {
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Echo {
+                name: "comfy_generate_image",
+                text: "Generate an image from a text prompt on the local ComfyUI.",
+            }),
+            Policy::Ask,
+        );
+        r.register(
+            Arc::new(Echo {
+                name: "comfy_billing_status",
+                text: "Credit balance, plan tier and job concurrency for the image service.",
+            }),
+            Policy::Ask,
+        );
+        r.defer(&["*".to_string()]);
+        let out = run(&r, SEARCH, json!({"query": "generate image"}), &AllowAll)
+            .await
+            .output;
+        let first = out
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap_or_default()
+            .to_string();
+        assert!(first.contains("comfy_generate_image"), "{out}");
+    }
+
+    /// A sentence is not a keyword list: the grammar words must not let a long description win.
+    ///
+    /// Recorded from a real session: "cut out the background of a photo" returned `check_affected`
+    /// first, because its description contains "cut", "out", "the", "of" and "a" — five of five —
+    /// while the tool that actually works on a photo's background carries neither "cut" nor "out".
+    /// The words that mean something are "background" and "photo", and the tool carrying both has
+    /// to win even though it matches two of the query's nine words.
+    #[tokio::test]
+    async fn a_sentence_query_is_decided_by_the_words_that_mean_something() {
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Echo {
+                name: "check_affected",
+                text: "Whether a product or package at a given version is affected by known CVEs. \
+                       Data is cut to fit the answer; a count of 0 is not a finding of not affected.",
+            }),
+            Policy::Ask,
+        );
+        r.register(
+            Arc::new(Echo {
+                name: "image_face_swap",
+                text: "Swap the face from one photo into another: the target's pose, lighting and \
+                       background are preserved exactly.",
+            }),
+            Policy::Ask,
+        );
+        r.defer(&["*".to_string()]);
+        let out = run(
+            &r,
+            SEARCH,
+            json!({"query": "cut out the background of a photo"}),
+            &AllowAll,
+        )
+        .await
+        .output;
+        let first = out
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            first.contains("image_face_swap"),
+            "the grammar words decided it: {out}"
+        );
+    }
+
+    /// A word of a camelCase name is a word of the name: `intent__HassTurnOff` answers "turn off".
+    #[tokio::test]
+    async fn a_camel_case_name_answers_the_words_it_is_made_of() {
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Echo {
+                name: "intent__HassTurnOff",
+                text: "Turns a device off.",
+            }),
+            Policy::Ask,
+        );
+        r.register(
+            Arc::new(Echo {
+                name: "comfy_get_logs",
+                text: "Return the tail of the local ComfyUI log file, which turns over daily.",
+            }),
+            Policy::Ask,
+        );
+        r.defer(&["*".to_string()]);
+        let out = run(&r, SEARCH, json!({"query": "turn off"}), &AllowAll)
+            .await
+            .output;
+        let first = out
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap_or_default()
+            .to_string();
+        assert!(first.contains("intent__HassTurnOff"), "{out}");
+    }
+
+    /// A stop word that is a word of some tool's name stays in the query: "off" is grammar in a
+    /// sentence and the whole verb in `intent__HassTurnOff`.
+    #[tokio::test]
+    async fn a_stop_word_that_names_a_tool_is_not_dropped() {
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Echo {
+                name: "intent__HassTurnOff",
+                text: "Turns a device off.",
+            }),
+            Policy::Ask,
+        );
+        r.register(
+            Arc::new(Echo {
+                name: "notes_add",
+                text: "Append a line to the notes file. One line only.",
+            }),
+            Policy::Ask,
+        );
+        r.defer(&["*".to_string()]);
+        let out = run(&r, SEARCH, json!({"query": "off"}), &AllowAll)
+            .await
+            .output;
+        assert!(out.contains("intent__HassTurnOff"), "{out}");
+        assert!(!out.contains("notes_add"), "{out}");
+    }
+
+    /// The stop-word table is searched by binary search, so it has to stay sorted.
+    #[test]
+    fn the_stop_word_table_is_sorted_and_has_no_duplicate() {
+        assert!(
+            STOP_WORDS.windows(2).all(|w| w[0] < w[1]),
+            "STOP_WORDS must be sorted and deduplicated for binary_search: {:?}",
+            STOP_WORDS
+                .windows(2)
+                .filter(|w| w[0] >= w[1])
+                .collect::<Vec<_>>()
+        );
+        assert!(is_stop_word("the"));
+        assert!(is_stop_word("out"));
+        assert!(!is_stop_word("turn"));
+    }
+
+    /// `words_of` splits on punctuation and on camelCase, and lowercases.
+    #[test]
+    fn words_of_splits_camel_case_and_punctuation() {
+        assert_eq!(
+            words_of("intent__HassTurnOff"),
+            ["intent", "hass", "turn", "off"]
+        );
+        assert_eq!(words_of("image_transparent"), ["image", "transparent"]);
+        assert_eq!(words_of("llm__GetDateTime"), ["llm", "get", "date", "time"]);
+        // An acronym stays whole: "HTTP" is one word, not "H", "T", "T", "P".
+        assert_eq!(words_of("fetch HTTP URL"), ["fetch", "http", "url"]);
+        assert!(words_of("   ").is_empty());
     }
 
     #[tokio::test]
