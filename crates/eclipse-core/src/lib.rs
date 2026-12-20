@@ -103,4 +103,7 @@ pub mod worktree;
 pub mod yolo;
 
 pub use error::{Error, Result};
-pub use runtime::{Agent, AgentEvent, JudgementStatus, MemoryStatus, RunResult, Typed, Validator};
+pub use runtime::{
+    budget_fallback, Agent, AgentEvent, JudgementStatus, MemoryStatus, RunEnd, RunResult, Typed,
+    Validator, BUDGET_CONTINUE_PROMPT, BUDGET_SUMMARY_NUDGE,
+};

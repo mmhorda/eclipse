@@ -2077,14 +2077,15 @@ impl SessionStore {
             db.conn.execute(
                 "INSERT INTO child_runs
                      (parent, n, route, session_id, prompt_tokens, completion_tokens,
-                      iterations, failed, at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                      iterations, failed, partial, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(parent, session_id) DO UPDATE SET
                      route = excluded.route,
                      prompt_tokens = excluded.prompt_tokens,
                      completion_tokens = excluded.completion_tokens,
                      iterations = excluded.iterations,
-                     failed = excluded.failed",
+                     failed = excluded.failed,
+                     partial = excluded.partial",
                 params![
                     parent,
                     n + 1,
@@ -2094,6 +2095,7 @@ impl SessionStore {
                     child.completion_tokens.map(|v| v as i64),
                     child.iterations as i64,
                     i64::from(child.failed),
+                    i64::from(child.partial),
                     now_ms() as i64,
                 ],
             )?;
@@ -2108,7 +2110,8 @@ impl SessionStore {
         validate_id(parent)?;
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT route, session_id, prompt_tokens, completion_tokens, iterations, failed
+                "SELECT route, session_id, prompt_tokens, completion_tokens, iterations, failed,
+                        partial
                    FROM child_runs WHERE parent = ?1 ORDER BY n",
             )?;
             let rows = stmt.query_map(params![parent], |r| {
@@ -2119,6 +2122,7 @@ impl SessionStore {
                     completion_tokens: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                     iterations: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as usize,
                     failed: r.get::<_, i64>(5)? != 0,
+                    partial: r.get::<_, i64>(6)? != 0,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -3955,6 +3959,15 @@ impl Db {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN title_note TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#2431`: a child that stopped on its iteration budget answered with a summary. The
+            // default keeps every row written before this column `0` — a child that really
+            // finished.
+            if !has_column(&tx, "child_runs", "partial").map_err(db_err(&path))? {
+                tx.execute_batch(
+                    "ALTER TABLE child_runs ADD COLUMN partial INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -4271,6 +4284,9 @@ CREATE TABLE IF NOT EXISTS child_runs (
   completion_tokens INTEGER,
   iterations INTEGER NOT NULL DEFAULT 0,
   failed     INTEGER NOT NULL DEFAULT 0,
+  -- `#2431`: the child stopped on its iteration budget with a summary rather than on a final
+  -- answer. Neither done nor failed, so it is its own flag.
+  partial    INTEGER NOT NULL DEFAULT 0,
   at_ms      INTEGER NOT NULL,
   PRIMARY KEY (parent, session_id)
 );
@@ -7658,9 +7674,15 @@ mod tests {
             .unwrap();
         let first = store.new_id();
         let second = store.new_id();
+        let third = store.new_id();
         store.begin_subagent(&first, &parent, "fast").unwrap();
         store.begin_subagent(&second, &parent, "big").unwrap();
-        for (id, route, failed) in [(&first, "fast", false), (&second, "big", true)] {
+        store.begin_subagent(&third, &parent, "slow").unwrap();
+        for (id, route, failed, partial) in [
+            (&first, "fast", false, false),
+            (&second, "big", true, false),
+            (&third, "slow", false, true),
+        ] {
             store
                 .record_child(
                     &parent,
@@ -7671,17 +7693,23 @@ mod tests {
                         completion_tokens: Some(10),
                         iterations: 2,
                         failed,
+                        partial,
                     },
                 )
                 .unwrap();
         }
 
         let rows = store.children(&parent).unwrap();
-        assert_eq!(rows.len(), 2, "both children, in the order they finished");
+        assert_eq!(rows.len(), 3, "every child, in the order they finished");
         assert_eq!(rows[0].session_id, first);
         assert_eq!(rows[1].route, "big");
         assert!(rows[1].failed, "the failure is part of the record");
+        assert!(!rows[1].partial, "a failed child did not stop on a budget");
         assert_eq!(rows[1].prompt_tokens, Some(100));
+        // `#2431`: a child that stopped on its budget is recorded as partial, and is neither done
+        // nor failed — the row says which it was after the process that ran it is gone.
+        assert!(rows[2].partial, "the budget ending survives the process");
+        assert!(!rows[2].failed, "a partial child is not a failed one");
 
         // A child is not a footnote: the listing `sessions` reads already shows it.
         let listed: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();

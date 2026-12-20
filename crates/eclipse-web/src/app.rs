@@ -4945,6 +4945,9 @@ async fn get_children(State(st): State<Shared>, Path(id): Path<String>) -> Respo
                 "completion_tokens": c.completion_tokens,
                 "iterations": c.iterations,
                 "failed": c.failed,
+                // `#2431`: a child that stopped on its iteration budget answered with a summary —
+                // neither done nor failed, so the page needs the flag to say which it was.
+                "partial": c.partial,
             })).collect::<Vec<_>>(),
         }))
         .into_response(),
@@ -23926,6 +23929,7 @@ adapter = "telegram"
                     completion_tokens: Some(10),
                     iterations: 2,
                     failed: true,
+                    partial: false,
                 },
             )
             .unwrap();

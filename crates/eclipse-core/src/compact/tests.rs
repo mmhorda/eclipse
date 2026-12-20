@@ -1685,3 +1685,41 @@ fn commands_cut_by_the_cap_say_how_many_went() {
         "the three commands the cap dropped went uncounted:\n{text}"
     );
 }
+
+/// `#2431`: the nudge a run at its iteration cap is given before its final summary call is
+/// machinery, so a projection drops the row instead of showing it as the person's newest message —
+/// while the summary it produced is kept. The two constants are pinned to each other here: a
+/// prefix that drifted from the sentence it matches would let the row through silently.
+#[test]
+fn the_budget_nudge_is_scaffolding_and_the_summary_is_not() {
+    let nudge = crate::runtime::BUDGET_SUMMARY_NUDGE;
+    assert!(
+        nudge
+            .to_ascii_lowercase()
+            .starts_with(crate::runtime::BUDGET_NUDGE_PREFIX),
+        "the matched prefix is the sentence's own head: {}",
+        crate::runtime::BUDGET_NUDGE_PREFIX
+    );
+    assert!(is_scaffolding(nudge), "the nudge is not a user turn");
+    assert!(
+        !is_scaffolding("I read notes.md; next is the patch."),
+        "the summary it asked for is the answer, and it is kept"
+    );
+
+    // And the projection really drops it: the task a digest names is the person's opening ask,
+    // not the machinery row that arrived at the cap.
+    let mut history = transcript();
+    history.push(Message::user(nudge));
+    history.push(Message::assistant(
+        "The fix is half done; next is the patch.",
+    ));
+    let digest = compile_digest(&history, &Limits::default(), 4_000);
+    assert!(
+        digest.contains("half done"),
+        "the summary it asked for is in the digest: {digest}"
+    );
+    assert!(
+        !digest.contains(crate::runtime::BUDGET_NUDGE_PREFIX),
+        "the nudge was projected as a user row: {digest}"
+    );
+}

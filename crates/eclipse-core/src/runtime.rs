@@ -142,6 +142,109 @@ pub enum JudgementStatus {
 /// characters, never the transcript.
 pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 
+/// `#2431`: what a run that spent its whole iteration budget is told, in one final tool-less call.
+///
+/// The run stops at the cap with the work half done, and ending on a bare count threw away
+/// everything it had found. This sentence asks for the one thing the transcript does not have: the
+/// account of what was done, where it stopped and what is left — and it is a constant because a
+/// session projection has to recognise the row it was delivered as later.
+pub const BUDGET_SUMMARY_NUDGE: &str = "You've reached the maximum number of tool-calling \
+iterations allowed. Provide a final response summarizing what you've found and accomplished so \
+far, where you stopped, and what remains — without calling any more tools.";
+
+/// `#2431`: the lowercase head [`crate::compact::is_scaffolding`] matches the nudge on, so a
+/// session projection drops the row rather than showing it as the person's newest message. Kept
+/// beside the constant and pinned to it by a test, because the two drifting apart is exactly how a
+/// machinery row turns into a user turn in the digest.
+pub const BUDGET_NUDGE_PREFIX: &str = "you've reached the maximum number of too";
+
+/// `#2431`: what a press on the Continue button of a budget-exhausted reply sends as the next
+/// turn's prompt. A fresh turn with a fresh budget in the same conversation: the summary it
+/// answers is the row just above it in the history, so this says where to pick up and nothing else.
+pub const BUDGET_CONTINUE_PROMPT: &str =
+    "Continue from where you stopped, and finish what is left.";
+
+/// `#2431`: what a budget-exhausted turn says when the summary call itself produced nothing. The
+/// number and the ways forward are named here, not left to the reader to look up: this sentence
+/// lands in the chat when the model could not say anything, and a bare count is what the issue is
+/// about.
+pub fn budget_fallback(budget: usize, why: Option<&str>) -> String {
+    let requests = if budget == 1 { "request" } else { "requests" };
+    let mut out = format!(
+        "I used all {budget} model {requests} this turn without finishing, and the summary call \
+did not answer"
+    );
+    match why {
+        Some(why) if !why.trim().is_empty() => out.push_str(&format!(" ({why})")),
+        _ => out.push_str(" (it came back empty)"),
+    }
+    out.push_str(
+        ". The work so far is in this session — nothing is lost. To carry on: ask again here \
+(fresh budget, same conversation)",
+    );
+    // Named from the registry, so this can never point at a command that does not exist
+    // (`#2431`): the words below are the table's own, and only a front that serves them shows them.
+    for word in ["/retry", "/resume"] {
+        if let Some(command) = crate::commands::lookup(word) {
+            out.push_str(&format!(", `{word}` in {}", places(command)));
+        }
+    }
+    out.push_str(
+        ", or raise the cap: `/set agent.max_iterations <n>` (or `[agent] max_iterations` in \
+config.toml, `unlimited` for no cap).",
+    );
+    out
+}
+
+/// Where a command is served, in words: `the interface, the plain REPL`.
+///
+/// `Front::place` already writes each front's sentence ("the Telegram lane"); this joins them so a
+/// sentence can say where a word works without naming a front the command is not in.
+fn places(command: &crate::commands::Command) -> String {
+    let named: Vec<&str> = command.fronts.iter().map(|f| f.place()).collect();
+    match named.as_slice() {
+        [] => "no front".to_string(),
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [first, rest @ ..] => {
+            let last = rest[rest.len() - 1];
+            let middle = &rest[..rest.len() - 1];
+            let mut out = (*first).to_string();
+            for p in middle {
+                out.push_str(", ");
+                out.push_str(p);
+            }
+            out.push_str(" and ");
+            out.push_str(last);
+            out
+        }
+    }
+}
+
+/// `#2431`: which of the two endings a run had, in a word.
+///
+/// A run that spends its budget is neither finished nor failed: the model stopped at the cap on
+/// work that is still open. Nothing in the tree could say so — a budget ending was an `Err`, so
+/// every surface that treats an error as a dead turn (cron delivery, the goal judge, delegation)
+/// dropped the partial work. This carries the distinction instead: `Completed` is an answer,
+/// `BudgetReached` is a summary of the work at the cap, and the error arm is everything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunEnd {
+    /// The model produced a final answer.
+    #[default]
+    Completed,
+    /// The iteration budget ran out; `RunResult.reply` is the summary of what was done, where it
+    /// stopped, and what is left (`#2431`).
+    BudgetReached,
+}
+
+impl RunEnd {
+    /// Whether this run ended at the iteration cap rather than on a final answer.
+    pub fn budget_reached(self) -> bool {
+        matches!(self, RunEnd::BudgetReached)
+    }
+}
+
 /// What a typed run produced: the parsed value, and the reply it came from. The reply is kept
 /// because "what did it actually say" is the first question when a parse surprises you, and
 /// re-running the prompt to find out costs a request.
@@ -163,6 +266,9 @@ pub struct RunResult {
     /// what each cost. Kept apart from the run's own usage on purpose: a child's tokens are not
     /// the parent's. Empty when nothing was delegated.
     pub children: Vec<crate::tools_delegate::ChildRun>,
+    /// `#2431`: how the run ended — on a final answer, or on the iteration cap with a summary of
+    /// the work done rather than a dead turn.
+    pub ended: RunEnd,
 }
 
 /// One route as the agent holds it: the name it answers to, the settings it was built from and
@@ -4803,6 +4909,9 @@ Rules, and an answer that breaks them is thrown away whole:
         // cleans up should not have to be called from five return points.
         let failure = result.as_ref().err().map(|e| e.to_string());
         let ending = match &result {
+            // `#2431`: a run that spent its budget is neither an answer nor a failure — what the
+            // run actually hit is the count, and the reply beside it is the summary of the work.
+            Ok(run) if run.ended == RunEnd::BudgetReached => crate::hooks::Ending::BudgetReached,
             Ok(_) => crate::hooks::Ending::Answered,
             Err(Error::Cancelled) => crate::hooks::Ending::Cancelled,
             Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
@@ -6003,6 +6112,7 @@ impl Agent {
                     reply: text,
                     hops: Vec::new(),
                     children: Vec::new(),
+                    ended: RunEnd::Completed,
                 });
             }
 
@@ -6569,7 +6679,115 @@ impl Agent {
         if let Some(sentence) = gate_miss {
             return Err(Error::Stopped(sentence));
         }
-        Err(Error::MaxIterations(budget))
+        // `#2431`: the budget ran out on work that is still open. That is a boundary a person can
+        // carry on from, not a dead end — so the model gets one last tool-less call to say what it
+        // did, where it stopped and what is left, and that answer is the turn's reply. The same
+        // principle `#1277` set for a failing gate: name what the run actually hit, not the count.
+        self.budget_summary(session_id, budget, &mut history, provider, cancel, on_event)
+            .await
+    }
+
+    /// `#2431`: one final tool-less call after the iteration budget runs out, so the turn ends on
+    /// the work done rather than on a count.
+    ///
+    /// The nudge is [`BUDGET_SUMMARY_NUDGE`], stored as an ordinary `user` row before the request
+    /// so a session projection can recognise the row it was delivered as, and so the summary has
+    /// a prompt to answer that stays in the transcript. An empty answer is retried once (a model
+    /// that returns an empty completion after a long run is not making a statement); reasoning
+    /// blocks are stripped from what is delivered, because a `think` span is not the answer; and a
+    /// summary call that fails — provider down, cancelled, still empty on the retry — falls back to
+    /// [`budget_fallback`], which names the budget and the real ways forward.
+    ///
+    /// An interrupt during this call is the interrupted path (`Error::Cancelled`), never the
+    /// fallback: a stopped turn must not be reported as a provider failure, and the pending steer
+    /// the surfaces requeue on a cancel stays theirs.
+    async fn budget_summary(
+        &self,
+        session_id: &str,
+        budget: usize,
+        history: &mut Vec<Message>,
+        provider: &dyn ChatProvider,
+        cancel: &crate::cancel::Cancel,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+    ) -> Result<RunResult> {
+        // The nudge is a `user` row like a steer: stored under its own seq, in the history the
+        // request is built from, so the transcript holds the sentence the summary answers.
+        let nudge = Message::user(BUDGET_SUMMARY_NUDGE);
+        let seq = self.store.append_seq(session_id, &nudge)?;
+        let mut nudge = nudge;
+        nudge.seq = Some(seq as u64);
+        history.push(nudge);
+        let mut last_failure: Option<String> = None;
+        for attempt in 0..2 {
+            let system = Message::system(&self.system_prompt);
+            let windows = crate::context::plan_windows(
+                &system,
+                history,
+                self.context_budget(),
+                // No tool specs ride in this request, so none are charged for (`#2107`).
+                0,
+                self.protect_last_n,
+                self.tail_budget(),
+            );
+            let messages = crate::context::assemble(&system, history, windows, None);
+            // No tools: the cap is on tool-calling iterations, so the way out is to say what
+            // happened rather than to spend one more call (`#2431`).
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                reply = provider.chat(&messages, &[]) => reply,
+            };
+            match reply {
+                Ok(message) => {
+                    // Reasoning blocks are not the answer: a `think` span stripped, then trimmed.
+                    let text =
+                        crate::compact::strip_think(message.content.as_deref().unwrap_or(""))
+                            .trim()
+                            .to_string();
+                    if !text.is_empty() {
+                        let answer = Message::assistant(text.clone());
+                        self.store.append(session_id, &answer)?;
+                        history.push(answer);
+                        on_event(AgentEvent::Message(text.clone()));
+                        return Ok(budget_run_result(session_id, text));
+                    }
+                    // Empty: a second chance, and only one — a request spent twice on an empty
+                    // completion is a request that is not coming back with anything.
+                    if attempt == 0 {
+                        last_failure = Some("it came back empty".to_string());
+                        continue;
+                    }
+                    last_failure = Some("it came back empty twice".to_string());
+                }
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    last_failure = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        // Nothing the model said survives: the honest copy names the budget and the way forward,
+        // and it is stored as the answer so the session reads as the chat does.
+        let text = budget_fallback(budget, last_failure.as_deref());
+        let answer = Message::assistant(text.clone());
+        self.store.append(session_id, &answer)?;
+        history.push(answer);
+        on_event(AgentEvent::Message(text.clone()));
+        Ok(budget_run_result(session_id, text))
+    }
+}
+
+/// `#2431`: the result a run that hit its iteration budget returns — the summary as the reply, and
+/// the ending that says the turn stopped at the cap rather than on a final answer.
+fn budget_run_result(session_id: &str, reply: String) -> RunResult {
+    RunResult {
+        session_id: session_id.to_string(),
+        reply,
+        hops: Vec::new(),
+        children: Vec::new(),
+        ended: RunEnd::BudgetReached,
     }
 }
 
@@ -6876,6 +7094,9 @@ mod tests {
     struct Scripted {
         replies: Mutex<Vec<Message>>,
         seen: Mutex<Vec<Vec<Message>>>,
+        /// `#2431`: the names of the tools each request offered, so a test can say a request was
+        /// tool-less — the summary call at the iteration cap has to be.
+        offered: Mutex<Vec<Vec<String>>>,
         patches: Mutex<Vec<crate::hooks::RequestPatch>>,
         /// `#346`: a scripted double cannot read a picture unless a test says it can. `sight` asks
         /// the provider this before a turn carrying one, and refuses rather than send bytes into a
@@ -6890,6 +7111,7 @@ mod tests {
                 replies: Mutex::new(replies),
                 patches: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
+                offered: Mutex::default(),
                 sees: false,
             })
         }
@@ -6902,6 +7124,7 @@ mod tests {
                 replies: Mutex::new(replies),
                 patches: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
+                offered: Mutex::default(),
                 sees: true,
             })
         }
@@ -6912,8 +7135,12 @@ mod tests {
         fn can_see(&self) -> bool {
             self.sees
         }
-        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+        async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
             self.seen.lock().unwrap().push(messages.to_vec());
+            self.offered
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|t| t.function.name.clone()).collect());
             self.replies
                 .lock()
                 .unwrap()
@@ -10342,15 +10569,189 @@ mod tests {
         assert_eq!(budget_note(0, 1), budget_note(0, 1));
     }
 
+    /// `#2431`: a turn that spends its whole iteration budget replies with a summary of the work
+    /// done, where it stopped and what is left — not a bare count.
+    ///
+    /// Budget of two, a scripted model that never stops calling tools, and the third scripted
+    /// reply is what the final, tool-less summary call gets back. The assertions are the issue's:
+    /// the reply carries the summary, the run says how it ended, the summary call carried no tool
+    /// specs and the nudge as its last message, and the reasoning block came off the delivered text.
     #[tokio::test]
-    async fn stops_after_max_iterations() {
+    async fn a_turn_that_spends_its_budget_answers_with_a_summary() {
         let dir = tempfile::tempdir().unwrap();
-        let looping = (0..3)
-            .map(|i| tool_call(&format!("c{i}"), "nope", "{}"))
-            .collect();
-        let a = agent(Scripted::new(looping), dir.path(), 3);
-        let err = a.run(None, "x", &DenyAll, &|_| {}).await.unwrap_err();
-        assert!(matches!(err, Error::MaxIterations(3)));
+        let summary = "Read `notes.md`; wrote nothing yet. Next: patch `src/lib.rs`.";
+        let p = Scripted::new(vec![
+            tool_call("c1", "nope", "{}"),
+            tool_call("c2", "nope", "{}"),
+            // The summary call: reasoning first, then the account the person actually reads.
+            Message::assistant(format!(
+                "\u{3c}think\u{3e}I should say where I stopped.\u{3c}/think\u{3e}{summary}"
+            )),
+        ]);
+        let a = agent(Arc::clone(&p), dir.path(), 2);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a summary, not an error");
+
+        assert_eq!(
+            run.reply, summary,
+            "the summary is the reply, minus the reasoning block"
+        );
+        assert_eq!(
+            run.ended,
+            RunEnd::BudgetReached,
+            "and the run says how it ended"
+        );
+        assert!(run.ended.budget_reached());
+
+        let seen = p.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "two tool turns and the summary call");
+        let last = seen.last().expect("the summary request");
+        assert_eq!(
+            last.last().and_then(|m| m.content.as_deref()),
+            Some(BUDGET_SUMMARY_NUDGE),
+            "the summary request carries the stable nudge as its last message"
+        );
+        // Nothing in that request may offer a tool: the cap is on tool-calling iterations, and a
+        // model offered a tool has a reason to spend the last call on one.
+        assert!(
+            p.offered
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|t| t.is_empty()),
+            "the summary call is tool-less: {:?}",
+            p.offered.lock().unwrap().last()
+        );
+
+        // The nudge is in the transcript, under its own seq, so a projection can find the row the
+        // summary answered — and the summary is the session's newest assistant row.
+        let history = a.store().load(&run.session_id).unwrap();
+        let nudged = history
+            .iter()
+            .position(|m| m.content.as_deref() == Some(BUDGET_SUMMARY_NUDGE))
+            .expect("the nudge is stored, not only sent");
+        assert!(nudged + 1 < history.len(), "the summary follows it");
+        assert_eq!(
+            history.last().and_then(|m| m.content.as_deref()),
+            Some(summary),
+            "and the answer is on disk as the chat reads it"
+        );
+    }
+
+    /// `#2431`: an empty summary is worth one more request, and the second one is the answer.
+    #[tokio::test]
+    async fn an_empty_summary_is_tried_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "nope", "{}"),
+            Message::assistant(""),
+            Message::assistant("Here is what I got done."),
+        ]);
+        let a = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 1);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("the second summary call answered");
+        assert_eq!(run.reply, "Here is what I got done.");
+        assert_eq!(run.ended, RunEnd::BudgetReached);
+        assert_eq!(
+            p.seen.lock().unwrap().len(),
+            3,
+            "one tool turn, one empty summary, one that answered"
+        );
+    }
+
+    /// `#2431`: when the summary call itself fails, the turn still ends on an honest sentence
+    /// naming the budget and the real ways forward — a command is named only if the registry has it.
+    #[tokio::test]
+    async fn a_summary_call_that_fails_names_the_budget_and_the_way_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        // One reply for a budget of one: the summary call finds the script spent and fails.
+        let p = Scripted::new(vec![tool_call("c1", "nope", "{}")]);
+        let a = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 1);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("the budget is not reported as a dead run");
+        assert_eq!(run.ended, RunEnd::BudgetReached);
+        assert!(
+            run.reply.contains("all 1 model request"),
+            "the budget is named, with the number that applied: {}",
+            run.reply
+        );
+        for command in ["/retry", "/resume"] {
+            assert!(
+                crate::commands::lookup(command).is_some(),
+                "this test names a command the registry dropped: {command}"
+            );
+            assert!(
+                run.reply.contains(command),
+                "the way forward names `{command}`: {}",
+                run.reply
+            );
+        }
+        assert!(
+            run.reply.contains("max_iterations"),
+            "and how to raise the cap: {}",
+            run.reply
+        );
+        // The fallback is the turn's answer, stored like any other: the session reads as the chat
+        // does, and a reopened conversation shows what happened instead of a gap.
+        let history = a.store().load(&run.session_id).unwrap();
+        assert_eq!(
+            history.last().and_then(|m| m.content.as_deref()),
+            Some(run.reply.as_str())
+        );
+    }
+
+    /// `#2431`: a stop during the summary call is the interrupted path, not a failed summary. The
+    /// turn returns `Cancelled` and nothing is stored as its answer.
+    #[tokio::test]
+    async fn an_interrupt_during_the_summary_call_cancels_the_run() {
+        struct Silent;
+        #[async_trait]
+        impl ChatProvider for Silent {
+            async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                // The summary call is the one carrying the nudge: hang on it, as a provider that
+                // stopped answering does.
+                let nudge = messages
+                    .iter()
+                    .any(|m| m.content.as_deref() == Some(BUDGET_SUMMARY_NUDGE));
+                if nudge {
+                    std::future::pending::<()>().await;
+                }
+                Ok(tool_call("c1", "nope", "{}"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_with(Arc::new(Silent), dir.path(), 1);
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let outcome = a
+            .run_cancellable(Some("s"), "do it", &DenyAll, &|_| {}, &cancel)
+            .await;
+        match outcome {
+            Err(Error::Cancelled) => {}
+            Err(other) => panic!("a stop is a cancel, not a failed summary: {other:?}"),
+            Ok(run) => {
+                panic!("the summary never arrived, so the turn cannot be an answer: {run:?}")
+            }
+        }
+        assert!(
+            !a.store()
+                .load("s")
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.role == Role::Assistant && m.content.is_some()),
+            "no fallback sentence was written as the answer to a stop"
+        );
     }
 
     #[tokio::test]
@@ -15017,10 +15418,11 @@ memory = {memory:?}
         );
     }
 
-    /// The other half: no gate sentence pending, no change. A run that never reached the gate still
-    /// reports the budget, because the budget is all there is to report.
+    /// The other half: no gate sentence pending, no change — and since `#2431` the budget is a
+    /// summary call rather than a bare count, so a run that never reached the gate ends on the
+    /// honest copy naming the budget it ran out of (`#1277` kept the gate's sentence first).
     #[tokio::test]
-    async fn a_run_with_no_gate_sentence_still_reports_the_budget() {
+    async fn a_run_with_no_gate_sentence_still_names_the_budget_it_ran_out_of() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -15036,13 +15438,20 @@ memory = {memory:?}
             },
         )
         .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
-        let err = a
+        let run = a
             .run(None, "build it", &DenyAll, &|_| {})
             .await
-            .unwrap_err();
+            .expect("a spent budget is a summary, not a dead run");
+        assert_eq!(run.ended, RunEnd::BudgetReached);
         assert!(
-            matches!(err, Error::MaxIterations(1)),
-            "a run that never reached the gate still ran out of turns: {err:?}"
+            run.reply.contains("all 1 model request"),
+            "a run that never reached the gate still names the budget: {}",
+            run.reply
+        );
+        assert!(
+            !run.reply.contains("does not pass"),
+            "and nothing claims a gate it never reached: {}",
+            run.reply
         );
     }
 

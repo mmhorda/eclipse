@@ -664,6 +664,13 @@ fn run_lane_thread(
         let steers: ChatSteers = ChatSteers::default();
         // `#2388`: the message each queued steer was sent as, so a leftover turn answers it.
         let steer_origins: ChatSteerOrigins = ChatSteerOrigins::default();
+        // `#2431`: what a turn needs to queue its continuation — the same map, runtime and counter
+        // this loop hands every turn.
+        let queue = TurnQueue {
+            queues: Arc::clone(&chats),
+            handle: main_handle.clone(),
+            turns: turns.clone(),
+        };
 
         loop {
             if *shutdown_rx.borrow() {
@@ -984,8 +991,10 @@ fn run_lane_thread(
                     // `#1487`: whether *this* bot marks the message, decided here because the lane
                     // spec is what knows — two bots can share the token, and the switch is per bot.
                     reacts: lane.reacts(&bot_name),
+                    // `#2431`: the queue a continuation of this turn goes to.
+                    queue: queue.clone(),
                 };
-                enqueue_turn(&chats, &main_handle, &turns, job);
+                queue.send(job);
             }
         }
     });
@@ -1034,6 +1043,9 @@ struct TurnJob {
     answered: Option<LaneAnswer>,
     /// Whether this bot marks the message it answers (`#1487`).
     reacts: bool,
+    /// `#2431`: where a continuation of this turn is queued — the Continue button a
+    /// budget-exhausted reply carries presses into the same conversation's FIFO.
+    queue: TurnQueue,
 }
 
 impl TurnJob {
@@ -1204,12 +1216,33 @@ fn push_steer(
 /// One sender and one task per conversation, kept for the life of the lane: the set of keys is
 /// what `allowed_chats` names, so it is a handful of entries, and a worker that ended would be a
 /// turn with nowhere to go.
+/// Where a turn goes to be run: the conversation's FIFO, the runtime that owns the worker, and the
+/// counter a shutdown waits on (`#2028`).
+///
+/// `#2431`: bundled and carried on the turn itself, so a press can hand the *next* turn to the same
+/// queue — the Continue button on a budget-exhausted reply runs in the chat's own order instead of
+/// being spawned beside a turn already queued for it.
+#[derive(Clone)]
+struct TurnQueue {
+    queues: ChatQueues,
+    handle: tokio::runtime::Handle,
+    turns: LiveTurns,
+}
+
+impl TurnQueue {
+    /// Hand `job` to its conversation's worker, starting the worker on first use. `false` when the
+    /// worker is gone, which only a shutdown makes possible.
+    fn send(&self, job: TurnJob) -> bool {
+        enqueue_turn(&self.queues, &self.handle, &self.turns, job)
+    }
+}
+
 fn enqueue_turn(
     queues: &ChatQueues,
     handle: &tokio::runtime::Handle,
     turns: &LiveTurns,
     job: TurnJob,
-) {
+) -> bool {
     let mut queues = queues.lock().unwrap_or_else(|e| e.into_inner());
     let key = (job.bot.clone(), job.chat_id);
     let sender = queues.entry(key.clone()).or_insert_with(|| {
@@ -1244,7 +1277,9 @@ fn enqueue_turn(
             "[telegram] lane ({}): chat {} has no worker left; the turn was not answered",
             key.0, key.1
         );
+        return false;
     }
+    true
 }
 
 /// Run one queued turn: everything the poll loop used to do inside its `spawn`.
@@ -1252,6 +1287,9 @@ fn enqueue_turn(
 /// Answers the words a steer left in the queue when the run returned (`#2374`) — they arrived
 /// after the run's last model request, so the worker runs them as the next turn.
 async fn run_turn(job: TurnJob) -> Vec<String> {
+    // `#2431`: the turn as it arrived, kept whole so the Continue card a budget-exhausted reply
+    // draws carries a template that can build this conversation's next turn.
+    let template = job.clone();
     let TurnJob {
         state: turn_state,
         bot: turn_bot,
@@ -1271,6 +1309,9 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
         prompt,
         answered: turn_answered,
         reacts: turn_reacts,
+        // `#2431`: not read here — the card a budget-exhausted reply draws carries the turn, and
+        // with it this queue, so the press that continues the work lands in the same FIFO.
+        queue: _,
     } = job;
     // `#2141`: a turn that was already queued when a shutdown was signalled is dropped where it
     // stands. The lane thread that owns the poll loop is gone, so nothing this turn says can be
@@ -1376,7 +1417,17 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
                 leftover = steer.drain();
                 turn = Some(reactor);
                 stopped = was_stopped;
-                (outcome.map(LaneAnswer::Text), None)
+                // `#2431`: a turn that spent its iteration budget says what it did and offers a way
+                // to carry on — a card with a Continue button, in the same machinery `/model` and a
+                // gate already use, so the person does not have to know which word resumes it.
+                let answer = outcome.map(|reply| {
+                    if reply.budget_reached {
+                        budget_card(&turn_bot, reply.text, template)
+                    } else {
+                        LaneAnswer::Text(reply.text)
+                    }
+                });
+                (answer, None)
             }
         },
     };
@@ -3610,6 +3661,43 @@ fn card_slots() -> &'static Slots {
     SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// `#2431`: what a model turn came back with — its words, and whether it stopped on the iteration
+/// budget rather than on a final answer. The lane needs the second fact to attach a way forward; a
+/// `Result<String, String>` had nowhere to keep it.
+struct TurnReply {
+    text: String,
+    budget_reached: bool,
+}
+
+/// `#2431`: the answer a budget-exhausted turn gets — its summary, one line naming what happened,
+/// and a Continue button (`CardKind::Continue`) that carries the work on in this conversation.
+fn budget_card(bot_name: &str, summary: String, template: TurnJob) -> LaneAnswer {
+    let Some(token) = card_token() else {
+        // No token is no button: the summary still goes out as a message rather than being lost
+        // to a refusal to draw a card.
+        return LaneAnswer::Text(summary);
+    };
+    remember(
+        &token,
+        PendingCard {
+            bot: bot_name.to_string(),
+            kind: CardKind::Continue {
+                template: Box::new(template),
+            },
+        },
+    );
+    LaneAnswer::Card {
+        text: format!(
+            "{summary}\n\n⏸ the iteration budget ran out — this is what got done, not the whole \
+job. Press Continue to carry on in this conversation, or ask for something else."
+        ),
+        markup: keyboard(&[("▶ Continue".to_string(), format!("{token}:0"))]),
+        // No slot: a budget card is not a picker, and taking the conversation's slot would let it
+        // replace a `/model` prompt the person is still looking at.
+        slot: None,
+    }
+}
+
 /// A card whose buttons are still live (`#1095`).
 ///
 /// A press arrives as its own update on the same lane, so a card has to remember what its
@@ -3648,6 +3736,11 @@ enum CardKind {
     /// `/restart` and `/upgrade` (`#1612`, `#1613`): the press is the consent, and the verb is what
     /// the queued unit will run. Nothing has been queued when this card is on screen.
     Maintenance { verb: String },
+    /// `#2431`: a turn that spent its iteration budget answered with a summary and offered the one
+    /// thing the person needs — a press that carries the work on. The template is the turn that
+    /// just ended, so the continuation is a new turn in the same conversation with a fresh budget,
+    /// under the message that asked.
+    Continue { template: Box<TurnJob> },
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -4438,6 +4531,30 @@ async fn press(
             _ => stale_press(),
         };
     };
+    // `#2431`: a Continue card needs no agent looked up either — its template already carries the
+    // conversation, the timings and the queue, so the press is a send and nothing else. Answered
+    // here, before the agent lookup, so a budget-exhausted turn in a chat whose bot has just been
+    // reconfigured still has its button.
+    if let CardKind::Continue { ref template } = card.kind {
+        let Some(0) = choice.parse::<usize>().ok() else {
+            return stale_press();
+        };
+        // `#2374`, `#2388`: the template is the turn that ended, so `follow_up` builds the next one
+        // in the same conversation, under the message that asked — with the budget fresh, because a
+        // budget is per run (`RunOptions::budget`).
+        let next = template.follow_up(eclipse_core::BUDGET_CONTINUE_PROMPT.to_string());
+        if !template.queue.send(next) {
+            return stale_press();
+        }
+        return Pressed {
+            toast: "continuing".to_string(),
+            redraw: Some((
+                "▶ continuing — the next answer lands here".to_string(),
+                no_keyboard(),
+            )),
+            after: None,
+        };
+    }
     // `#1612`, `#1613`: a maintenance card needs no model — a gateway whose provider is unreachable
     // still has to be restartable — so it is answered before the agent is looked for.
     if let CardKind::Maintenance { ref verb } = card.kind {
@@ -4528,6 +4645,8 @@ async fn press(
         // Answered above, before the agent was looked for: a maintenance card needs no model. The
         // arm exists so a new variant cannot be added without deciding what a press does.
         CardKind::Maintenance { .. } => stale_press(),
+        // The same, for `#2431`: a Continue card's press was handled above, with no agent needed.
+        CardKind::Continue { .. } => stale_press(),
         CardKind::Gate { done, reply } => {
             let Some(i) = picked(done.len()) else {
                 return stale_press();
@@ -5617,7 +5736,7 @@ async fn run_bot_turn(
     reactor: Reactor,
     steer: Steer,
     shutdown_rx: watch::Receiver<bool>,
-) -> (Result<String, String>, bool) {
+) -> (Result<TurnReply, String>, bool) {
     bot_turn(
         state,
         bot_name,
@@ -5643,7 +5762,7 @@ async fn bot_turn(
     reactor: Reactor,
     steer: Steer,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> (Result<String, String>, bool) {
+) -> (Result<TurnReply, String>, bool) {
     let bots = state.bots();
     let agent = match bots.agent(&bot_name) {
         Some(Ok(agent)) => Arc::clone(agent),
@@ -5764,7 +5883,14 @@ async fn bot_turn(
     drop(progress_tx);
     settle_progress(progress, drew, retain_started.load(Ordering::Relaxed)).await;
     (
-        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
+        result
+            // `#2431`: the ending travels with the words, so the lane can attach a way to carry on
+            // when the turn stopped at its iteration budget instead of dropping the flag.
+            .map(|run| TurnReply {
+                text: run.reply,
+                budget_reached: run.ended.budget_reached(),
+            })
+            .map_err(|e| format!("{e:#}")),
         // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
         // message keeps whatever stage it had.
         cancel.is_cancelled(),
@@ -8250,6 +8376,75 @@ mod tests {
         Arc::new(st)
     }
 
+    /// A provider whose model never stops calling tools (`#2431`): every tool-calling turn spends
+    /// one of the bot's iterations, and the tool-less summary call is the one that answers
+    /// `summary`. That is the shape a real install hit with `max_iterations = 200`.
+    struct Looping {
+        summary: String,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Looping {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            if messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some(eclipse_core::BUDGET_SUMMARY_NUDGE))
+            {
+                return Ok(Message::assistant(self.summary.clone()));
+            }
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Message::assistant_tool_calls(
+                None,
+                vec![eclipse_core::message::ToolCall {
+                    id: format!("c{n}"),
+                    kind: "function".to_string(),
+                    function: eclipse_core::message::FunctionCall {
+                        name: "nope".to_string(),
+                        arguments: format!("{{\"probe\":{n}}}"),
+                    },
+                }],
+            ))
+        }
+    }
+
+    /// `#2431`: a state whose one bot spends its whole iteration budget on tool calls, so its turn
+    /// ends on the summary `Looping` answers — the reply the Continue card carries.
+    fn test_state_exhausting_budget(dir: &std::path::Path, bot: &str, summary: &str) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let main_agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let st = AppState::new(
+            Some(main_agent),
+            store.clone(),
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        let bot_agent = Arc::new(Agent::new(
+            Arc::new(Looping {
+                summary: summary.to_string(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            format!("you are {bot}"),
+            // Two tool turns and the budget is gone, so the summary call is the third request.
+            2,
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot(bot, bot_cfg, Ok(bot_agent));
+        Arc::new(st)
+    }
+
     /// The same state, with the one bot's model answering with exactly `reply` (`#2274`).
     fn test_state_saying(dir: &std::path::Path, bot: &str, reply: &str) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
@@ -8719,10 +8914,20 @@ mod tests {
         );
     }
 
+    /// `#2431`: the queue a `TurnJob` built by hand carries — the tests below never press Continue,
+    /// so an empty map and the current runtime are all a template needs.
+    fn test_queue() -> TurnQueue {
+        TurnQueue {
+            queues: ChatQueues::default(),
+            handle: tokio::runtime::Handle::current(),
+            turns: LiveTurns::default(),
+        }
+    }
+
     /// `#2374`: the words a steer left in the queue when its run returned become the next turn
     /// from the same template — the answer is not appended to the run that already ended.
-    #[test]
-    fn a_leftover_steer_becomes_the_next_turn() {
+    #[tokio::test]
+    async fn a_leftover_steer_becomes_the_next_turn() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state_with_bots(dir.path(), vec![]);
         let tg_base = "http://127.0.0.1:9".to_string();
@@ -8752,6 +8957,7 @@ mod tests {
             prompt: "first".into(),
             answered: None,
             reacts: true,
+            queue: test_queue(),
         };
         let next = job.follow_up("check the tests first".into());
         assert_eq!(next.prompt, "check the tests first");
@@ -8766,8 +8972,8 @@ mod tests {
     /// `follow_up` used to clone the original `TelegramMessage`, so the re-run downloaded the first
     /// turn's attachment a second time, echoed its transcript again, and painted ⚡/🔥 and
     /// `reply_to` onto a message that was already finished.
-    #[test]
-    fn a_leftover_steer_is_answered_under_its_own_message() {
+    #[tokio::test]
+    async fn a_leftover_steer_is_answered_under_its_own_message() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state_with_bots(dir.path(), vec![]);
         let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -8806,6 +9012,7 @@ mod tests {
             prompt: "look at this".into(),
             answered: None,
             reacts: true,
+            queue: test_queue(),
         };
         // The steer arrives while the run works, as message 31 in topic 9.
         let sent: TelegramMessage = serde_json::from_value(serde_json::json!({
@@ -13206,6 +13413,78 @@ mod tests {
         );
     }
 
+    /// `#2431`: a turn that spends its iteration budget answers with a card, not a dead end — the
+    /// chat gets the summary, one line saying what happened, and a Continue button. Pressing it
+    /// queues the next turn in the same conversation, under the message that asked.
+    #[tokio::test]
+    async fn a_budget_exhausted_turn_carries_a_continue_button_that_resumes_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(810, "do it", None)])]).await;
+        let st = test_state_exhausting_budget(
+            dir.path(),
+            "nox",
+            "I read the notes and stopped before the patch.",
+        );
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+
+        // The progress block draws the tool call; the answer is the message with a button under it.
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown().await;
+        let card = sent
+            .iter()
+            .find(|send| send.markup.is_some())
+            .unwrap_or_else(|| panic!("no card was sent: {sent:?}"));
+        assert!(
+            card.text
+                .contains("I read the notes and stopped before the patch."),
+            "the summary is the answer: {}",
+            card.text
+        );
+        assert!(
+            card.text.contains("iteration budget ran out"),
+            "and the card says what happened: {}",
+            card.text
+        );
+        let label = button_label(card, 0, 0).expect("a button under the reply");
+        assert!(
+            label.contains("Continue"),
+            "the button is the way to carry on: {label}"
+        );
+        let data = button_at(card, 0).expect("its payload");
+
+        // A fresh lane for the press, as a chat would: the token is in `CARDS` and the card is live.
+        let tg2 = FakeTelegram::start(vec![]).await;
+        // The card the lane drew names a message; press it the way Telegram does.
+        tg.push(serde_json::json!([{
+            "update_id": 811,
+            "callback_query": {
+                "id": "press-continue",
+                "from": { "id": 7, "is_bot": false },
+                "data": data,
+                "message": { "message_id": 811, "chat": { "id": 42, "type": "private" } }
+            }
+        }]));
+        let _ = tg2;
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        assert_eq!(pressed.toast, "continuing", "the press is the continuation");
+        assert!(
+            pressed
+                .redraw
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("continuing")),
+            "and the card says so"
+        );
+        // The continuation is a press that queued a turn: the second press on the same card is
+        // stale, which proves the token was spent by the first.
+        let again = press(st, None, 42, &tg.base_url, &data).await;
+        assert!(
+            again.toast.contains("no longer live"),
+            "a card is one press: {}",
+            again.toast
+        );
+    }
+
     /// `#2141`: a turn that was already queued when a shutdown was signalled is dropped where it
     /// stands. Starting it would mark the message, fetch its attachment and answer a command for
     /// a lane thread that has already gone.
@@ -13242,6 +13521,7 @@ mod tests {
             prompt: "look at this".into(),
             answered: None,
             reacts: true,
+            queue: test_queue(),
         })
         .await;
 

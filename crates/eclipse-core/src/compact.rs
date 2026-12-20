@@ -1235,7 +1235,11 @@ pub fn is_scaffolding(text: &str) -> bool {
             return true;
         }
     }
-    false
+    // `#2431`: the nudge a run at its iteration cap is given before its final summary call is
+    // machinery, not something the person said — a projection that kept it would show the row as
+    // a user's newest message. Matched on a lowercase head that
+    // `budget_summary_nudge_opens_with_the_prefix_a_projection_matches_on` pins to the constant.
+    lower.starts_with(crate::runtime::BUDGET_NUDGE_PREFIX)
 }
 
 // Keywords, not regexes: these run on every line of a long transcript, and a substring scan
