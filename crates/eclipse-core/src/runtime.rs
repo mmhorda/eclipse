@@ -607,6 +607,11 @@ pub struct Agent {
     /// cost rows kept quoting it — the issue's own "one window per model, not one per process".
     /// `context_window()` consults this for the model in force first and falls back to the atomic.
     model_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// `#2438`: whether the endpoint said the model **can see a picture**, by the same
+    /// `endpoint|model` key. Only Ollama's native `/api/show` publishes it (`capabilities`), so a
+    /// map with no entry means "the endpoint said nothing" — the claim is then the config's or
+    /// the manifest's, as it has always been.
+    advertised_visions: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     lock_wait: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
@@ -1307,6 +1312,7 @@ impl Agent {
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
+            advertised_visions: std::sync::Mutex::new(std::collections::HashMap::new()),
             judge: true,
             judge_approvals: false,
             approval_timeout: None,
@@ -1614,21 +1620,62 @@ impl Agent {
         self.context_budget_tokens > 0
     }
 
-    /// True when `[context] window_tokens` states the window, which is the one number no probe
-    /// can improve on (`#1304`).
+    /// True when a window is stated for the route in force (`#2438`): the route's own
+    /// `provider.window_tokens`, else `[context] window_tokens` when it is set. Either way it is
+    /// the one number no probe can improve on (`#1304`).
     pub fn context_window_is_stated(&self) -> bool {
-        self.window_tokens > 0
+        self.stated_window().is_some()
     }
 
-    /// The model's window as this process understands it: what `[context] window_tokens` states,
-    /// else what the endpoint advertised, else 0 = unknown — a stated number is the one no probe
-    /// can improve on (`#1304`).
+    /// The window a person stated for the route in force (`#2438`): the route's own
+    /// `provider.window_tokens` first, else `[context] window_tokens` **only** when the route in
+    /// force is `[provider]` itself.
+    ///
+    /// `#2438`: the per-route key is the fix for a stated number answering for every model. One
+    /// box with a 327K local model and a 1M cloud model could state neither: `[context]
+    /// window_tokens` is one number for the whole process, so a session pinned to the cloud route
+    /// read `ctx 139K/328K` and its rail was 21.9 % of what the model could hold. So the
+    /// process-wide key now means what it always did for the config that has no routes —
+    /// `[provider]`'s own window — and a named route that states nothing is asked about instead of
+    /// being told a number that belongs to another model.
+    fn stated_window(&self) -> Option<usize> {
+        if let Some(cfg) = self.effective_cfg() {
+            if cfg.window_tokens > 0 {
+                return Some(cfg.window_tokens);
+            }
+        }
+        (self.window_tokens > 0 && self.route_in_force_is_default()).then_some(self.window_tokens)
+    }
+
+    /// Whether the route in force is `[provider]` itself (`#2438`).
+    ///
+    /// The one route `[context] window_tokens` still answers for: a config with no
+    /// `[[provider.route]]` tables has exactly this one, which is why the key keeps working for
+    /// everyone who wrote it before routes existed.
+    fn route_in_force_is_default(&self) -> bool {
+        match self.chosen() {
+            // No chain at all: `[provider]` is the only route there is.
+            Chosen::Chain(index) => self
+                .routes
+                .get(index)
+                .is_none_or(|r| r.name == crate::config::DEFAULT_ROUTE),
+            // A route declared beside the chain is never `[provider]`.
+            Chosen::OffChain(_) => false,
+        }
+    }
+
+    /// The model's window as this process understands it: what the route in force states
+    /// (`provider.window_tokens`), else what `[context] window_tokens` states, else what the
+    /// endpoint advertised, else 0 = unknown — a stated number is the one no probe can improve on
+    /// (`#1304`).
     ///
     /// `#2425` audit: what the endpoint advertised is kept **per model** (see `model_windows`), so
     /// a session pinned to a model with no stated window does not inherit the last model's.
+    /// `#2438`: a window stated for **another** route is not inherited either — only the route
+    /// that stated it, or the process-wide `[context] window_tokens`.
     pub fn context_window(&self) -> usize {
-        if self.window_tokens > 0 {
-            return self.window_tokens;
+        if let Some(stated) = self.stated_window() {
+            return stated;
         }
         if let Some(key) = self.window_key() {
             if let Ok(map) = self.model_windows.lock() {
@@ -1693,7 +1740,10 @@ impl Agent {
         cfg: &crate::config::Config,
         timeout: std::time::Duration,
     ) -> usize {
-        if self.window_tokens > 0 {
+        // `#2438`: the route in force states its own window — that is the answer for *this* model,
+        // and nothing is asked. A window stated for another route does not end the probe for this
+        // one, which is the whole point of the per-route key.
+        if self.stated_window().is_some() {
             return self.context_budget();
         }
         // The model whose window is asked about is the one this agent will send to: after
@@ -1706,12 +1756,36 @@ impl Agent {
         // route 0's key to it pairs a secret with a host the config never paired it with — or 401s,
         // leaving the window unknown so compaction never fires.
         let key = self.effective_cfg().and_then(|route| route.api_key);
-        let window =
-            crate::provider::advertised_context_window(&endpoint, key.as_deref(), &model, timeout)
-                .await
-                .unwrap_or(0);
+        let seen =
+            crate::provider::advertised_model(&endpoint, key.as_deref(), &model, timeout).await;
+        let window = seen.window.unwrap_or(0);
         self.set_advertised_window(window);
+        // `#2438`: the same answer said whether this model can see a picture, on the routes whose
+        // endpoint publishes that (`/api/show`). Recorded under this model's own key, so a claim
+        // about one model cannot answer for the next.
+        if let Some(sees) = seen.vision {
+            self.set_advertised_vision(sees);
+        }
         self.context_budget()
+    }
+
+    /// Record whether the endpoint says the model in force can see a picture (`#2438`).
+    ///
+    /// `vision = true` in the route's config still wins: a person's claim about their own model is
+    /// not overridden by a server's capability list. This is the answer for a route that stated
+    /// nothing, and it is kept per model so a `/model` pick to a blind one does not inherit it.
+    pub fn set_advertised_vision(&self, sees: bool) {
+        if let Some(key) = self.window_key() {
+            if let Ok(mut map) = self.advertised_visions.lock() {
+                map.insert(key, sees);
+            }
+        }
+    }
+
+    /// Whether the endpoint said this model can see, and `None` when it said nothing (`#2438`).
+    pub fn advertised_vision(&self) -> Option<bool> {
+        let key = self.window_key()?;
+        self.advertised_visions.lock().ok()?.get(&key).copied()
     }
 
     /// Record the plugin set this agent was built with (used by
@@ -1904,13 +1978,23 @@ impl Agent {
     /// says nothing usable, which is not an error: the caller keeps whatever budget it had.
     /// Asked after a model switch, because the window belongs to the model, not to the process.
     pub async fn advertised_context_window(&self, timeout: std::time::Duration) -> Option<usize> {
+        // `#2438`: a route that states its own window is answered from the statement and not
+        // asked — the person said what it is, for exactly this model. It still answers with the
+        // number so a caller painting a read-out shows the window in force rather than blanking it.
+        if let Some(stated) = self.stated_window() {
+            return Some(stated);
+        }
         // `#1944`: the route that will answer, not route 0. `selected_config` is `[provider]`,
         // which after `set_route` is neither the endpoint nor the credential a run will use —
         // sending its key to the switched route's host is the same bug `#1002` fixed in
         // `probe_advertised_window`.
         let (base_url, api_key, model) = self.window_probe_target()?;
-        crate::provider::advertised_context_window(&base_url, api_key.as_deref(), &model, timeout)
-            .await
+        let seen =
+            crate::provider::advertised_model(&base_url, api_key.as_deref(), &model, timeout).await;
+        if let Some(sees) = seen.vision {
+            self.set_advertised_vision(sees);
+        }
+        seen.window
     }
 
     /// The endpoint, credential and model a window probe must ask about: the route a run will
@@ -1929,6 +2013,34 @@ impl Agent {
         session_id: &str,
         timeout: std::time::Duration,
     ) -> Option<usize> {
+        let (cfg, model) = self.pin_probe_target(session_id)?;
+        // `#2438`: the pinned route states its own window — that is the answer, and the endpoint
+        // is not asked. A window stated for the *lane's* route says nothing about this one.
+        if cfg.window_tokens > 0 {
+            return Some(cfg.window_tokens);
+        }
+        let seen = crate::provider::advertised_model(
+            &cfg.base_url,
+            cfg.api_key.as_deref(),
+            &model,
+            timeout,
+        )
+        .await;
+        if let Some(sees) = seen.vision {
+            self.set_advertised_vision_for(session_id, sees);
+        }
+        seen.window
+    }
+
+    /// The route settings and model a probe on behalf of a session's pin must ask about, or
+    /// `None` when the session has no pin at all.
+    ///
+    /// One resolver for both the window probe and where its answer is filed (`#2425` audit,
+    /// `#2438`), so the model a probe names and the key the answer lands under cannot disagree.
+    fn pin_probe_target(
+        &self,
+        session_id: &str,
+    ) -> Option<(crate::config::ProviderConfig, String)> {
         let pin = self.store.session_pin(session_id).ok().flatten()?;
         let cfg = match pin.route.as_deref() {
             Some(name) => self
@@ -1946,13 +2058,7 @@ impl Agent {
             None => self.effective_cfg()?,
         };
         let model = pin.model.clone().unwrap_or_else(|| cfg.model.clone());
-        crate::provider::advertised_context_window(
-            &cfg.base_url,
-            cfg.api_key.as_deref(),
-            &model,
-            timeout,
-        )
-        .await
+        Some((cfg, model))
     }
 
     /// `#2425` audit: record a window probed for a session's pin under **that** pin's key. Outside
@@ -1960,35 +2066,27 @@ impl Agent {
     /// would file the number under the lane's model and the pinned model would still quote the
     /// lane's window.
     pub fn set_advertised_window_for(&self, session_id: &str, tokens: usize) {
-        let key = self
-            .store
-            .session_pin(session_id)
-            .ok()
-            .flatten()
-            .and_then(|pin| {
-                let cfg = match pin.route.as_deref() {
-                    Some(name) => self
-                        .routes
-                        .iter()
-                        .find(|r| r.name == name)
-                        .map(|r| r.config.clone())
-                        .or_else(|| {
-                            self.off_chain
-                                .iter()
-                                .find(|r| r.name == name)
-                                .map(|r| r.config.clone())
-                        })
-                        .or_else(|| self.effective_cfg()),
-                    None => self.effective_cfg(),
-                }?;
-                let model = pin.model.clone().unwrap_or_else(|| cfg.model.clone());
-                Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
-            });
-        if let (Some(key), Ok(mut map)) = (key, self.model_windows.lock()) {
+        if let (Some(key), Ok(mut map)) = (self.pin_key(session_id), self.model_windows.lock()) {
             map.insert(key, tokens);
         }
         self.advertised_window
             .store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `#2438`: whether the endpoint said the **pinned** model can see, filed under that pin's
+    /// own key — the same reasoning as the window above: outside a run the pin is a store row,
+    /// and filing under the lane's model would let one conversation's claim answer for another's.
+    pub fn set_advertised_vision_for(&self, session_id: &str, sees: bool) {
+        if let (Some(key), Ok(mut map)) = (self.pin_key(session_id), self.advertised_visions.lock())
+        {
+            map.insert(key, sees);
+        }
+    }
+
+    /// The `endpoint|model` key a session's pin files its probed answers under (`#2425`, `#2438`).
+    fn pin_key(&self, session_id: &str) -> Option<String> {
+        let (cfg, model) = self.pin_probe_target(session_id)?;
+        Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
     }
 
     /// Where the route chain came from.
@@ -2258,10 +2356,18 @@ impl Agent {
     /// Asked of the run's provider and not of the agent's own: `/model` and a route chain mean the
     /// provider answering this turn is not necessarily the one the agent was built with (`#361`).
     fn turn_sees(&self, provider: &dyn ChatProvider) -> bool {
-        provider.can_see()
-            && !self
-                .sight_refused
-                .load(std::sync::atomic::Ordering::Relaxed)
+        let declared = provider.can_see();
+        // `#2438`: neither the route nor its profile said this model can see, and some endpoints
+        // publish the answer anyway (`/api/show`'s `capabilities`). Take it there, and only there:
+        // `vision = false` in the config is a person's claim about their own model and a server's
+        // capability list does not overrule it.
+        let stated_blind = self
+            .effective_cfg()
+            .is_some_and(|cfg| cfg.vision == Some(false));
+        let sees = declared || (!stated_blind && self.advertised_vision().unwrap_or(false));
+        sees && !self
+            .sight_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Rewrite the turn's pictures as text, or refuse the turn (`#346`).
@@ -14905,6 +15011,142 @@ memory = {memory:?}
             )),
             "the pinned route's own endpoint and credential, not route 0's"
         );
+    }
+
+    /// `#2438`: a window stated for route A does not answer for route B.
+    ///
+    /// The bug was one `[context] window_tokens` for the whole process: a box with a 327K local
+    /// model and a 1M cloud model could state neither, so a session pinned to the cloud route read
+    /// `ctx 139K/328K` and its compaction rail was 21.9 % of what the model could hold. A route now
+    /// states its own, and a statement on one route is not inherited by another.
+    #[test]
+    fn a_stated_window_for_one_route_does_not_answer_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let route = |name: &str, model: &str, stated: usize| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: model.into(),
+                window_tokens: stated,
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let agent = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![
+                route("local", "local-model", 327_680),
+                route("cloud", "cloud-model", 0),
+            ],
+            crate::config::ChainSource::Fallback,
+        );
+
+        assert_eq!(
+            agent.context_window(),
+            327_680,
+            "the route in force states 327,680 and that is the answer"
+        );
+        assert!(agent.context_window_is_stated());
+
+        // The cloud route states nothing. It must read its own state, not the local route's
+        // 327,680 — no probe has answered for it yet, so the window is unknown (0), which is what
+        // every caller reads as "ask the endpoint" rather than a number nobody stated for it.
+        agent.set_route(Some("cloud")).expect("the route exists");
+        assert_eq!(
+            agent.context_window(),
+            0,
+            "a statement on `local` is not a statement about `cloud`'s model"
+        );
+        assert!(
+            !agent.context_window_is_stated(),
+            "and it does not silence the probe either"
+        );
+
+        // Back on the route that stated one, and it is still its own number.
+        agent.set_route(Some("local")).expect("the route exists");
+        assert_eq!(agent.context_window(), 327_680);
+    }
+
+    /// `#2438`: `[context] window_tokens` answers for `[provider]`'s own model and nothing else.
+    ///
+    /// This is the issue's own "done when": a session pinned to `deepseek-v4.1-flash:1214` reads
+    /// `ctx …/1M` **with `[context] window_tokens` still stated for the local route**. The key kept
+    /// its old meaning for a config with no routes — that is the route it describes — and a named
+    /// route that states nothing is asked about instead of being told another model's number.
+    #[test]
+    fn the_process_wide_window_answers_for_the_default_route_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let route = |name: &str, stated: usize| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: format!("{name}-model"),
+                window_tokens: stated,
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let mut agent = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![
+                route(crate::config::DEFAULT_ROUTE, 327_680),
+                route("cloud", 0),
+            ],
+            crate::config::ChainSource::Fallback,
+        );
+        agent.window_tokens = 131_072;
+
+        assert_eq!(
+            agent.context_window(),
+            327_680,
+            "`default`'s own `provider.window_tokens` beats the process-wide key"
+        );
+        // The cloud route states nothing and is not `[provider]`: no number is stated for it, so
+        // the window is unknown (0) — "ask the endpoint" — and not the 327,680 of another model.
+        agent.set_route(Some("cloud")).expect("the route exists");
+        assert_eq!(
+            agent.context_window(),
+            0,
+            "`[context] window_tokens` describes `default`, not `cloud`"
+        );
+        assert!(
+            !agent.context_window_is_stated(),
+            "so the probe still runs for it"
+        );
+    }
+
+    /// The same rule with no per-route key: `[context] window_tokens` is what a config written
+    /// before `provider.window_tokens` existed keeps meaning, and it means it for `[provider]`.
+    #[test]
+    fn the_process_wide_window_still_states_the_default_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let route = |name: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let mut agent = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![route(crate::config::DEFAULT_ROUTE), route("other")],
+            crate::config::ChainSource::Fallback,
+        );
+        agent.window_tokens = 131_072;
+
+        assert_eq!(
+            agent.context_window(),
+            131_072,
+            "`[context] window_tokens` is `default`'s window when that route states none"
+        );
+        assert!(agent.context_window_is_stated());
+        agent.set_route(Some("other")).expect("the route exists");
+        assert_eq!(agent.context_window(), 0, "and it is not `other`'s");
     }
 
     /// `#1272`: the model writes a recipe whose `build` touches a file, then ends the turn. The

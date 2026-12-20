@@ -603,7 +603,7 @@ fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
     if rail == 0 {
         return;
     }
-    let window = cfg.context.window_tokens;
+    let window = cfg.stated_window().unwrap_or(0);
     if window == 0 {
         found.push(Finding::new(
             Level::Note,

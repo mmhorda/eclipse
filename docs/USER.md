@@ -2562,6 +2562,18 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   when it is as large as the window it is named at the bar's end instead of drawn — `87%` with no
   `│` then says why (`compacts at 100% of the window`), so it cannot read as a tripwire that was
   missed.
+- **A window is stated per route, not per process.** `provider.window_tokens` on a route is that
+  route's own number, and it answers for that route alone: one box with a 327K local model and a
+  1M cloud model states both. `[context] window_tokens` still means what it always did — the
+  fallback for a route that states nothing of its own — and a route's own number wins over it.
+  Switching routes with `/model` or `--route` therefore changes the window in force, and a number
+  stated for one route is never inherited by another. Where nobody stated anything the endpoint is
+  asked, and the last dialect asked is Ollama's native `POST /api/show`, whose
+  `model_info.<arch>.context_length` is the window `ollama.com` publishes — the same answer's
+  `capabilities` array is where a model says it can see, so a vision-capable endpoint model is not
+  refused a picture just because neither the route nor its profile declared one. `vision = false`
+  in the config is a person's claim about their own model and is not overruled; `eclipse context
+  show` and `eclipse doctor` print the window of the route in force, from the same precedence.
 - **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
   ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 70% drawn in red.
   The denominator is never the threshold (a bar that filled at 70% would claim the model was
