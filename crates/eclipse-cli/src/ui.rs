@@ -210,6 +210,12 @@ impl EventPrinter {
             // the retain's line belongs to a front that is still open when the bank answers, and
             // this one has no status row to put it on. The store's record is `memory-retain.json`.
             AgentEvent::Retain { .. } => {}
+            // `#2426` audit: a sentence the run says about itself goes to the diagnostic stream,
+            // not into the answer — a piping caller captures stdout, and a notice about the route
+            // is not part of what the model said.
+            AgentEvent::Notice(text) => {
+                let _ = writeln!(err, "{}", style.dim(&format!("⚑ {text}")));
+            }
             // `#1486`: the recall happened before the first request, so it is drawn where the run
             // starts — a person watching a REPL should see the archive being consulted, and a
             // piping caller wants it on the diagnostic stream with the tool calls, not in the

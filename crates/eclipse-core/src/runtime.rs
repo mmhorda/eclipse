@@ -92,6 +92,17 @@ pub enum AgentEvent {
     Retain {
         report: Option<crate::memory_bank::RetainReport>,
     },
+    /// `#2426`: a sentence the run says about itself that is *not* the model's text and that no
+    /// surface may swallow — today the notice that a session's pinned route is gone and this turn
+    /// answers on the configured default.
+    ///
+    /// Its own event and not `Delta`: `Delta` is documented as assistant text a streaming provider
+    /// sent, and the Telegram block keeps it in `pending` where a non-streamed `Message` is
+    /// dropped behind it — the notice ate the answer (audit of `#2426`). A `Message` also
+    /// supersedes the deltas on the dashboard and the TUI, so the notice a `Delta` carried before
+    /// the answer was erased by the answer. A front draws this as its own note, beside the reply
+    /// and never inside it.
+    Notice(String),
 }
 
 /// How a run used the session's long-term memory sidecar when it had to trim.
@@ -172,8 +183,14 @@ pub struct AgentRoute {
 // two conversations on one bot run concurrently — so the pin cannot be a field read by both. It
 // is scoped to the run's own task instead, and the shared cells stay what they always were: the
 // lane's default, which a session with no pin answers on.
+// `#2426`: the pin the session of the run in flight chose, or `None` when it has none.
+//
+// The pin is a task-local, so a run with no pin still has to *enter* the scope: `task_local!` is
+// inherited down a task tree, and a `delegate` child awaited inside a pinned parent would otherwise
+// read the parent's pin — reporting the parent's route and model for a child that ran on its own.
+// Every run scopes it, and a run with no pin scopes `None`.
 tokio::task_local! {
-    static SESSION_PIN: crate::session::SessionPin;
+    static SESSION_PIN: Option<crate::session::SessionPin>;
 }
 
 /// What a run talks to: the provider, plus the router behind it when there is one, so the
@@ -478,6 +495,12 @@ pub struct Agent {
     /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
     /// the rail and the readout can never disagree.
     advertised_window: std::sync::atomic::AtomicUsize,
+    /// `#2425` audit: the window **per model**, by `endpoint|model`. `advertised_window` above is
+    /// one atomic for the whole process, so pinning a session to a model that serves no window
+    /// (ollama answers `/props` with nothing) left the previous model's 327,680 in force and later
+    /// cost rows kept quoting it — the issue's own "one window per model, not one per process".
+    /// `context_window()` consults this for the model in force first and falls back to the atomic.
+    model_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     lock_wait: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
@@ -1177,6 +1200,7 @@ impl Agent {
             window_tokens: 0,
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
+            model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             judge: true,
             judge_approvals: false,
             approval_timeout: None,
@@ -1493,12 +1517,33 @@ impl Agent {
     /// The model's window as this process understands it: what `[context] window_tokens` states,
     /// else what the endpoint advertised, else 0 = unknown — a stated number is the one no probe
     /// can improve on (`#1304`).
+    ///
+    /// `#2425` audit: what the endpoint advertised is kept **per model** (see `model_windows`), so
+    /// a session pinned to a model with no stated window does not inherit the last model's.
     pub fn context_window(&self) -> usize {
         if self.window_tokens > 0 {
             return self.window_tokens;
         }
+        if let Some(key) = self.window_key() {
+            if let Ok(map) = self.model_windows.lock() {
+                if let Some(&window) = map.get(&key) {
+                    if window > 0 {
+                        return window;
+                    }
+                }
+            }
+        }
         self.advertised_window
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The key a window belongs to under: the endpoint and the model that answers there. `None`
+    /// when neither is known, and then the process-wide atomic is all there is (a hand-built test
+    /// agent with no provider config still sets one).
+    fn window_key(&self) -> Option<String> {
+        let cfg = self.effective_cfg()?;
+        let model = self.model().unwrap_or_else(|| cfg.model.clone());
+        Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
     }
 
     /// Estimated tokens the tool definitions cost in every request. The loop charges this to
@@ -1511,9 +1556,17 @@ impl Agent {
 
     /// Record what the endpoint says it can hold. Called by whoever probes it — startup, and
     /// again after a model switch — so a rail derived from a window follows the model.
+    ///
+    /// `#2425` audit: recorded per model as well as process-wide, so a pick to a model that serves
+    /// no window does not leave the previous model's 327,680 quoted on every later cost row.
     pub fn set_advertised_window(&self, tokens: usize) {
         self.advertised_window
             .store(tokens, std::sync::atomic::Ordering::Relaxed);
+        if let Some(key) = self.window_key() {
+            if let Ok(mut map) = self.model_windows.lock() {
+                map.insert(key, tokens);
+            }
+        }
     }
 
     /// Ask the endpoint what this model can hold, once, and keep the answer.
@@ -1760,6 +1813,76 @@ impl Agent {
         let cfg = self.effective_cfg()?;
         let model = self.model().unwrap_or_else(|| cfg.model.clone());
         Some((cfg.base_url, cfg.api_key, model))
+    }
+
+    /// `#2425` audit: the same probe, but for a **session's** pin. The pin is a task-local, so
+    /// outside a run `model()`/`effective_cfg()` name the *lane* — pinning a session to ollama
+    /// re-probed the lane model and cost rows kept quoting its 327,680 (audit of `#2425`).
+    pub async fn advertised_context_window_for(
+        &self,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Option<usize> {
+        let pin = self.store.session_pin(session_id).ok().flatten()?;
+        let cfg = match pin.route.as_deref() {
+            Some(name) => self
+                .routes
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.config.clone())
+                .or_else(|| {
+                    self.off_chain
+                        .iter()
+                        .find(|r| r.name == name)
+                        .map(|r| r.config.clone())
+                })
+                .or_else(|| self.effective_cfg())?,
+            None => self.effective_cfg()?,
+        };
+        let model = pin.model.clone().unwrap_or_else(|| cfg.model.clone());
+        crate::provider::advertised_context_window(
+            &cfg.base_url,
+            cfg.api_key.as_deref(),
+            &model,
+            timeout,
+        )
+        .await
+    }
+
+    /// `#2425` audit: record a window probed for a session's pin under **that** pin's key. Outside
+    /// a run the pin is a store row rather than a task-local, so `set_advertised_window` alone
+    /// would file the number under the lane's model and the pinned model would still quote the
+    /// lane's window.
+    pub fn set_advertised_window_for(&self, session_id: &str, tokens: usize) {
+        let key = self
+            .store
+            .session_pin(session_id)
+            .ok()
+            .flatten()
+            .and_then(|pin| {
+                let cfg = match pin.route.as_deref() {
+                    Some(name) => self
+                        .routes
+                        .iter()
+                        .find(|r| r.name == name)
+                        .map(|r| r.config.clone())
+                        .or_else(|| {
+                            self.off_chain
+                                .iter()
+                                .find(|r| r.name == name)
+                                .map(|r| r.config.clone())
+                        })
+                        .or_else(|| self.effective_cfg()),
+                    None => self.effective_cfg(),
+                }?;
+                let model = pin.model.clone().unwrap_or_else(|| cfg.model.clone());
+                Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
+            });
+        if let (Some(key), Ok(mut map)) = (key, self.model_windows.lock()) {
+            map.insert(key, tokens);
+        }
+        self.advertised_window
+            .store(tokens, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where the route chain came from.
@@ -2168,7 +2291,7 @@ impl Agent {
     /// at once and a pick belongs to the one that made it. `None` outside a run, and for a session
     /// with no row: then the lane's cells and the configuration decide, exactly as before.
     fn run_pin() -> Option<crate::session::SessionPin> {
-        SESSION_PIN.try_with(|pin| pin.clone()).ok()
+        SESSION_PIN.try_with(|pin| pin.clone()).ok().flatten()
     }
 
     /// The route in force for this run: the session's pin, else the lane's pick, else nothing
@@ -2191,11 +2314,6 @@ impl Agent {
             return pin.model;
         }
         self.model_override.lock().ok().and_then(|m| m.clone())
-    }
-
-    /// Whether the run in flight is answering on a session pin rather than the lane default.
-    pub fn answering_on_a_pin(&self) -> bool {
-        Self::run_pin().is_some()
     }
 
     /// Which route a run starts from: the one `/route` or `/model` pinned, or the first.
@@ -2345,6 +2463,21 @@ impl Agent {
     ) -> Result<crate::session::SessionPin> {
         let route = route.map(str::trim).filter(|r| !r.is_empty());
         let model = model.map(str::trim).filter(|m| !m.is_empty());
+        // `#2426` audit: a `/model <name>` with no route is a pick *inside* the session's route
+        // pin, not a reset of it. Writing `route = NULL` dropped a session pinned to `pc1` back
+        // onto route 0 asking for a name only `pc1` serves — and the model was then proven
+        // against the wrong endpoint for the same reason. The existing row's route is the one the
+        // pick travels with.
+        let route = match route {
+            Some(name) => Some(name.to_string()),
+            None => self
+                .store
+                .session_pin(session_id)
+                .ok()
+                .flatten()
+                .and_then(|pin| pin.route),
+        };
+        let route = route.as_deref();
         if let Some(name) = route {
             let known = self.routes.iter().any(|r| r.name == name)
                 || self.off_chain.iter().any(|r| r.name == name);
@@ -2395,11 +2528,45 @@ impl Agent {
             at_ms: crate::session::now_ms(),
         };
         self.store.save_session_pin(session_id, &pin)?;
+        Ok(pin)
+    }
+
+    /// `#2425`: one `info` line per `/model` or `/route` pick, from the single path *every* front
+    /// shares — Telegram, the dashboard and the TUI all end in [`Agent::pin_session_from`], so the
+    /// line is written here rather than at whichever call site was easy. `front` names the surface
+    /// that made the pick; "from" is the row's previous pin, not the lane default, which is what a
+    /// second pick in the same session used to be logged against (audit of `#2425`).
+    ///
+    /// The shape is the one the issue asks to grep: `route pick: <front> <from-route>/<from-model>
+    /// -> <to-route>/<to-model>`, with the session beside it.
+    pub fn pin_session_from(
+        &self,
+        front: &str,
+        session_id: &str,
+        route: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<crate::session::SessionPin> {
+        let was = self
+            .store
+            .session_pin(session_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let pin = self.pin_session(session_id, route, model)?;
         tracing::info!(
+            front = %front,
             session = %session_id,
-            route = pin.route.as_deref().unwrap_or("-"),
-            model = pin.model.as_deref().unwrap_or("-"),
-            "session pin: a /model pick now belongs to this session"
+            from_route = %was.route.as_deref().unwrap_or("(default)"),
+            from_model = %was.model.as_deref().unwrap_or("(none)"),
+            to_route = %pin.route.as_deref().unwrap_or("(default)"),
+            to_model = %pin.model.as_deref().unwrap_or("(none)"),
+            "route pick: {} {}/{} -> {}/{} (session {})",
+            front,
+            was.route.as_deref().unwrap_or("(default)"),
+            was.model.as_deref().unwrap_or("(none)"),
+            pin.route.as_deref().unwrap_or("(default)"),
+            pin.model.as_deref().unwrap_or("(none)"),
+            session_id,
         );
         Ok(pin)
     }
@@ -4124,7 +4291,11 @@ Rules, and an answer that breaks them is thrown away whole:
             };
             // `#2425`: which rail fired, and when. A handoff carries `generated_at_ms`, but a
             // compaction nothing wrote a line for had to be reconstructed by content-matching.
-            tracing::info!(
+            //
+            // `#2425` audit: at `info` this fired on *every request* of a long session, because the
+            // reuse path returns early for as long as the handoff covers the drop. The once-per-
+            // compaction line is the write below; this one is a detail, so it is `debug`.
+            tracing::debug!(
                 session = session_id.unwrap_or("-"),
                 dropped_turns = trimmed.turns,
                 dropped_messages = trimmed.messages,
@@ -4206,7 +4377,9 @@ Rules, and an answer that breaks them is thrown away whole:
                 .save_handoff(id, trimmed, span, &handoff, kept, plan_revision)
             {
                 Ok(()) => {
-                    // `#2425`: one journal line per compaction, naming the rail that fired.
+                    // `#2425`: one journal line per compaction, naming the rail that fired, with the
+                    // time the handoff carries so "when did it compact" is the line itself.
+                    let at_ms = crate::session::now_ms();
                     tracing::info!(
                         session = %id,
                         dropped_turns = trimmed.turns,
@@ -4214,6 +4387,7 @@ Rules, and an answer that breaks them is thrown away whole:
                         covered_from = ?span.0,
                         covered_to = ?span.1,
                         rail = %self.rail_label(),
+                        generated_at_ms = at_ms,
                         "compaction: wrote a handoff for the dropped turns"
                     );
                     MemoryStatus::Saved
@@ -4392,39 +4566,21 @@ Rules, and an answer that breaks them is thrown away whole:
             None => self.store.new_id(),
         };
         // `#2426`: the session's own pin decides this run's route and model, ahead of the lane's
-        // pick and the configuration. Read here, once, and scoped to this run's task — a second
-        // conversation on the same bot has its own pin and neither can move the other.
-        let pin = self.resolved_pin(&session_id, on_event);
-        match pin {
-            None => {
-                self.run_scoped(
-                    &session_id,
-                    prompt,
-                    approver,
-                    on_event,
-                    cancel,
-                    opts,
-                    validate,
-                )
-                .await
-            }
-            Some(pin) => {
-                SESSION_PIN
-                    .scope(
-                        pin,
-                        self.run_scoped(
-                            &session_id,
-                            prompt,
-                            approver,
-                            on_event,
-                            cancel,
-                            opts,
-                            validate,
-                        ),
-                    )
-                    .await
-            }
-        }
+        // pick and the configuration. Scoped to the run's own task — a second conversation on the
+        // same bot has its own pin and neither can move the other — and always scoped, `None`
+        // included: `task_local!` is inherited down a task tree, so a `delegate` child awaited
+        // inside a pinned parent would otherwise read the parent's pin and report the parent's
+        // model for a child that ran on its own.
+        self.run_scoped(
+            &session_id,
+            prompt,
+            approver,
+            on_event,
+            cancel,
+            opts,
+            validate,
+        )
+        .await
     }
 
     /// The pin a run on `session_id` answers on (`#2426`), or `None` when the session has none.
@@ -4441,7 +4597,16 @@ Rules, and an answer that breaks them is thrown away whole:
             Ok(Some(pin)) => pin,
             Ok(None) => return None,
             Err(e) => {
-                tracing::debug!(session = %session_id, "could not read the session pin: {e}");
+                // `#2426` audit: a store error that silently drops the turn to the configured
+                // default is the silent-drop bug this issue is about, so it is said at a level the
+                // default filter shows rather than at `debug` where nobody sees it.
+                tracing::warn!(
+                    session = %session_id,
+                    "could not read the session pin, so this turn answers on the configured default: {e}"
+                );
+                on_event(AgentEvent::Notice(format!(
+                    "this session's pin could not be read, so this turn uses the configured default: {e}"
+                )));
                 return None;
             }
         };
@@ -4463,21 +4628,24 @@ Rules, and an answer that breaks them is thrown away whole:
             pinned_route = %route,
             "session pin no longer resolves; falling back to the configured default"
         );
-        on_event(AgentEvent::Delta(format!("\n\n{sentence}")));
-        // The stale route is dropped and what is left of the pin is kept, so the notice is said
-        // once rather than on every turn of a conversation that could never answer on it again.
-        let kept = crate::session::SessionPin {
-            route: None,
-            model: pin.model.clone(),
-            at_ms: pin.at_ms,
-        };
-        if let Err(e) = self.store.save_session_pin(session_id, &kept) {
-            tracing::debug!(session = %session_id, "could not rewrite the stale pin: {e}");
+        on_event(AgentEvent::Notice(sentence));
+        // The stale route is gone, and the model that was proven against it goes with it: a model
+        // name validated on one endpoint is a 404 on another, and the notice above promises this
+        // turn answers on the configured default — not on a model that route does not serve. The
+        // row is deleted outright, so the notice is said once rather than every turn of a
+        // conversation that could never answer on it again.
+        if let Err(e) = self.store.clear_session_pin(session_id) {
+            tracing::debug!(session = %session_id, "could not clear the stale pin: {e}");
         }
-        (!kept.is_empty()).then_some(kept)
+        None
     }
 
-    /// The run itself, with the session's pin already in scope (`#2426`).
+    /// The run itself, after its queue slot is held (`#2426`).
+    ///
+    /// Split in two because the pin has to be read *here*: a turn queued behind another used to
+    /// resolve its pin before it waited, so a `/model` landing while it sat in the queue was
+    /// ignored and the turn ran on the pin from before the wait — and two queued turns could each
+    /// say the stale-route notice.
     #[allow(clippy::too_many_arguments)]
     async fn run_scoped(
         &self,
@@ -4513,6 +4681,42 @@ Rules, and an answer that breaks them is thrown away whole:
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // `#2426`: the session's own pin decides this run's route and model, ahead of the lane's
+        // pick and the configuration. Scoped to the run's own task — a second conversation on the
+        // same bot has its own pin and neither can move the other — and always scoped, `None`
+        // included: `task_local!` is inherited down a task tree, so a `delegate` child awaited
+        // inside a pinned parent would otherwise read the parent's pin and report the parent's
+        // model for a child that ran on its own.
+        let pin = self.resolved_pin(&session_id, on_event);
+        SESSION_PIN
+            .scope(
+                pin,
+                self.run_pinned(
+                    &session_id,
+                    prompt,
+                    approver,
+                    on_event,
+                    cancel,
+                    opts,
+                    validate,
+                ),
+            )
+            .await
+    }
+
+    /// The run proper, with `SESSION_PIN` already in scope and both session locks held.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pinned(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
+        opts: &RunOptions,
+        validate: Option<&Validator>,
+    ) -> Result<RunResult> {
+        let session_id = session_id.to_string();
         // `#340`: `smart` is a mode of the run, not a property of whoever built the gate. The
         // judge wraps whatever approver the front passed, so every front gets the same behaviour
         // and an escalate lands on that front's own card. It lives here, and not in `tools.rs`,
@@ -4940,7 +5144,7 @@ impl Agent {
             cancel,
             opts,
             scope,
-            route_name: _,
+            route_name,
             router,
             validate,
         } = *ctx;
@@ -5491,8 +5695,34 @@ impl Agent {
                     .await?;
                     continue;
                 }
-                break reply?;
+                break reply;
             };
+            // `#2425` audit: the hop is logged here, as soon as the turn's request is settled —
+            // not in the `Proceed` arm, which is where it lived and where a turn that hopped and
+            // then repeated, retried, stopped or failed logged nothing even though the lane had
+            // moved. `hops_before` makes it once per hop either way.
+            let note_hops = || {
+                if let Some(router) = router {
+                    for hop in router.hops().iter().skip(hops_before) {
+                        tracing::info!(
+                            session = %session_id,
+                            turn = turn + 1,
+                            from = %hop.from,
+                            to = %hop.to,
+                            reason = %hop.reason,
+                            "route hop: this turn was served by a fallback route"
+                        );
+                    }
+                }
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(e) => {
+                    note_hops();
+                    return Err(e);
+                }
+            };
+            note_hops();
             let (reply, mut usage) = reply;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if usage.latency_ms == 0 {
@@ -5554,47 +5784,38 @@ impl Agent {
                     if let Err(e) = self.store.set_last_cost(session_id, &cost) {
                         tracing::debug!(error = %e, "a turn's cost was not recorded");
                     }
-                    // `#2425`: which route and model actually served this turn, as a row. The
-                    // cost row above keeps only the last turn's numbers and overwrites them, so
-                    // "which model served turn N" was an inference; this is the answer. `route` is
-                    // where the turn *started* (`primary` when that route answered); a hop moves
-                    // `served_by` to the route that did, which is the record a mid-conversation
-                    // hop left nowhere.
+                    // `#2425`: which route and model actually served this turn, as a row. The cost row
+                    // above keeps only the last turn's numbers and overwrites them, so "which model served
+                    // turn N" was an inference; this is the answer. `route` is where the turn *started*,
+                    // `served_by` is the route that answered (`primary` when the route the run opened on
+                    // is the one that did), and `model` is the answering route's own model — not the
+                    // primary's, which would name a model that never saw this request.
                     let answered = router
                         .map(|r| r.current().to_string())
                         .unwrap_or_else(|| route_at_start.clone());
-                    let served_by = if answered == route_at_start {
+                    let served_by = if answered == route_name {
                         "primary".to_string()
                     } else {
-                        answered
+                        answered.clone()
                     };
+                    let answered_model = self
+                        .route_infos_all()
+                        .into_iter()
+                        .find(|r| r.name == answered)
+                        .map(|r| r.model)
+                        .or_else(|| self.model())
+                        .unwrap_or_else(|| "unknown".into());
                     let record = crate::session::TurnRoute {
                         turn: turn + 1,
                         at_ms: cost.at_ms,
                         route: route_at_start.clone(),
-                        model: self.model().unwrap_or_else(|| "unknown".into()),
+                        model: answered_model,
                         served_by,
                         prompt_tokens: cost.prompt_tokens,
                         completion_tokens: cost.completion_tokens,
                         cached_tokens: cost.cached_tokens,
                         window_tokens: cost.window_tokens,
                     };
-                    if let Some(router) = router {
-                        let hops = router.hops();
-                        // Only the hops *this* turn made: `hops()` is the whole run's trail, and
-                        // re-announcing an old one every turn after it would be a lie about when
-                        // the lane moved.
-                        for hop in hops.iter().skip(hops_before) {
-                            tracing::info!(
-                                session = %session_id,
-                                turn = turn + 1,
-                                from = %hop.from,
-                                to = %hop.to,
-                                reason = %hop.reason,
-                                "route hop: this turn was served by a fallback route"
-                            );
-                        }
-                    }
                     if let Err(e) = self.store.record_turn_route(session_id, &record) {
                         tracing::debug!(error = %e, "a turn's route was not recorded");
                     }
@@ -15412,7 +15633,7 @@ memory = {memory:?}
 
         let notices = std::sync::Mutex::new(Vec::<String>::new());
         let say = |e: AgentEvent| {
-            if let AgentEvent::Delta(text) = e {
+            if let AgentEvent::Notice(text) = e {
                 notices.lock().unwrap().push(text);
             }
         };
@@ -15524,5 +15745,73 @@ memory = {memory:?}
         );
         assert_eq!(rows[0].model, "main-model");
         assert!(rows[0].at_ms > 0, "the row says when: {}", rows[0].at_ms);
+    }
+
+    /// `#2426`: a pin whose route is gone drops the *model* too. The model was proven against the
+    /// endpoint that no longer exists; keeping it would send that name to the default route, where
+    /// it is a 404 — while the notice promises this turn uses the configured default.
+    #[tokio::test]
+    async fn a_gone_route_takes_the_model_it_was_proven_against_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("on the default")]);
+        let a = two_route_agent(Arc::clone(&provider), Scripted::new(Vec::new()), dir.path());
+        let session = seeded(&a, "an earlier turn");
+        a.store()
+            .save_session_pin(
+                &session,
+                &crate::session::SessionPin {
+                    route: Some("retired-lane".into()),
+                    model: Some("a-model-only-that-lane-served".into()),
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+        a.run(Some(&session), "hi", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            a.store().session_pin(&session).unwrap(),
+            None,
+            "the whole pin goes, not just its route"
+        );
+        // And the turn ran on the configured default, not on the model the retired lane served.
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request");
+        assert!(
+            a.model().as_deref() == Some("main-model"),
+            "the run answered on the default route's own model"
+        );
+    }
+
+    /// `#2426`: a run with no pin still *enters* the pin scope. `task_local!` is inherited down a
+    /// task tree, so a `delegate` child awaited inside a pinned parent read the parent's pin and
+    /// reported the parent's route and model for a child that ran on its own. Nothing may be read
+    /// out of a scope the current run did not set.
+    #[tokio::test]
+    async fn a_run_without_a_pin_does_not_inherit_the_parents() {
+        let parent = crate::session::SessionPin {
+            route: Some("second".into()),
+            model: Some("parent-model".into()),
+            at_ms: 0,
+        };
+        // The shape `run_scoped` produces: the pin is scoped for the run's own task, and a run
+        // with no pin scopes `None` — so a nested run resolves its own pin, not its parent's.
+        let seen = SESSION_PIN
+            .scope(Some(parent), async {
+                let from_parent = Agent::run_pin();
+                let nested = SESSION_PIN.scope(None, async { Agent::run_pin() }).await;
+                (from_parent, nested)
+            })
+            .await;
+        assert!(
+            seen.0.is_some(),
+            "the scope is in force for the run that set it"
+        );
+        assert!(
+            seen.1.is_none(),
+            "and a run that scopes no pin reads none, not its parent's: {:?}",
+            seen.1
+        );
     }
 }

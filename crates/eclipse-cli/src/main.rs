@@ -6476,10 +6476,17 @@ async fn real_main() -> Result<()> {
 
 #[tokio::main]
 async fn main() {
-    // RUST_LOG drives the subscriber; an absent filter means silence. The dashboard does not
-    // install one: a web process does not spew logs on stderr.
+    // RUST_LOG drives the subscriber. `#2425` audit: an absent filter used to mean total silence,
+    // so `eclipse config set` — the very command that changed ollama-cloud's model with no trace —
+    // logged nothing even though the runtime had learned to log it. The default now keeps the
+    // records `#2425` asks for (a config write, a session pin / route pick) and still keeps
+    // everything else at `warn`, so an ordinary CLI run stays quiet. An explicit `RUST_LOG` wins.
+    let default_filter = "warn,eclipse_core::config=info,eclipse_core::runtime=info";
     let _tracing_guard = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
+        )
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .try_init()
