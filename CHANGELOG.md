@@ -6,6 +6,52 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.12] — 2026-12-20
+
+A bug-fix release: the audit of `0.37.11`'s fixes, landed. Nothing here is a config key — the config shape does not move, and this build ships **33**.
+
+### A /model pick belongs to the conversation (`#2426`)
+
+A pick was written to the bot agent's in-memory slot, so it applied to every chat on the lane, was
+inherited by the next `/new`, and died with the gateway process. The pin is now a row in
+`sessions.db` (`session_pins`): `/model`, `/route` and the dashboard's picker write the *session's*
+pin, a pick in a conversation with no row yet mints the row its next turn will use, a turn resolves
+it ahead of the lane default, and `/new` starts unpinned on the configured default. It survives a
+gateway restart because the store is the source of truth, and two conversations on one bot cannot
+move each other. A pin whose route is no longer configured falls back to the configured default
+with the pin's model dropped too, a notice in the reply, and a log line; a store that cannot be
+read is a `warn` and a notice rather than a silent drop. A pin can be cleared — `{"model": null}`
+with a session on `POST /api/model` — and the `SESSION_PIN` task-local is scoped on both arms so a
+delegated child does not inherit its parent's pin.
+
+### The record a finished turn leaves (`#2425`)
+
+A pick, a fallback hop and the route a turn served were invisible once the turn ended. `turn_routes`
+records one row per turn — the route in force, its model, `served_by` (the route that actually
+answered, not always the primary), and the token counts — so "which model served session X turn N"
+is a query. The hop is logged once per turn on every arm of a fallback, a `route pick:` line comes
+from the one path every front shares with the session's previous pin as its "from", a compaction
+names the rail that fired once per compaction, and `save_config_text` logs one line per changed key
+(old → new, a secret `[changed]`, a URL through `redact_url`, a table `[changed]`) while keeping a
+stamped backup per changing write. `config_changes` parses the TOML rather than diffing lines, so
+an array of tables (`[[provider.route]]`) is keyed by its name and two routes no longer collide.
+
+### A reply-language prompt block (`#2424`)
+
+A long Qwen run drifted into Chinese and stayed there: nothing in the prompt named the answer
+language. An ungated `reply-language` block now says to reply in the language of the person's latest
+message, that a tool result, path or document in another language does not change it, and that a
+request for a language is that language from then on. Its text and its empty gate are pinned by a
+test, so it reaches every model and not only the family the drift was seen on.
+
+### A shipped eclipse-operations skill (`#2428`)
+
+An install shipped no knowledge of its own runtime: what `/model`, `/new` and a restart do to
+state existed only in source an agent cannot read. The `eclipse-operations` skill states the
+precedence (session pin > lane default > config), the persistence map, which commands write what,
+the log lines worth grepping for, and a diagnostics ladder that names the `sqlite3` queries which
+actually show a pin.
+
 ## [0.37.11] — 2026-12-19
 
 A bug-fix release: four audit findings on the core, repaired. Nothing here is a config key — the config shape does not move, and this build ships **33**.
