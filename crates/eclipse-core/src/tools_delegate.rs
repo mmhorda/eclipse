@@ -290,6 +290,9 @@ pub struct ChildRun {
     /// Requests the child made to its model.
     pub iterations: usize,
     pub failed: bool,
+    /// `#2431`: whether the child stopped on its iteration budget with partial work rather than on
+    /// a final answer. A partial child is not a failed one — its answer is a summary to judge.
+    pub partial: bool,
 }
 
 /// The children one run has started: how many (the cap), and what each cost (the readout).
@@ -352,13 +355,16 @@ pub fn describe_children(children: &[ChildRun]) -> Option<String> {
     }
     let routes: Vec<&str> = children.iter().map(|c| c.route.as_str()).collect();
     let failed = children.iter().filter(|c| c.failed).count();
+    // `#2431`: a child that stopped on its budget is neither finished nor failed, and the count is
+    // what says so: it answered with its own summary of what is left.
+    let partial = children.iter().filter(|c| c.partial && !c.failed).count();
     let usage = usage_line(
         sum(children.iter().map(|c| c.prompt_tokens)),
         sum(children.iter().map(|c| c.completion_tokens)),
         children.iter().map(|c| c.iterations).sum(),
     );
     Some(format!(
-        "delegated: {} subagent{} ({}{}) \u{2014} {usage}",
+        "delegated: {} subagent{} ({}{}{}) \u{2014} {usage}",
         children.len(),
         if children.len() == 1 { "" } else { "s" },
         routes.join(", "),
@@ -366,6 +372,11 @@ pub fn describe_children(children: &[ChildRun]) -> Option<String> {
             String::new()
         } else {
             format!("; {failed} failed")
+        },
+        if partial == 0 {
+            String::new()
+        } else {
+            format!("; {partial} at its budget")
         }
     ))
 }
@@ -666,6 +677,10 @@ pub struct ChildOutcome {
     pub iterations: usize,
     /// `#1188`: how many calls a worker announced.
     pub calls: usize,
+    /// `#2431`: whether the child stopped on its iteration budget with a summary rather than on a
+    /// final answer. The parent then judges partial work instead of parsing an error string: the
+    /// answer is the child's own account of what it did, where it stopped and what is left.
+    pub partial: bool,
 }
 
 impl ChildOutcome {
@@ -833,6 +848,7 @@ impl Tool for DelegateTool {
             completion_tokens: outcome.completion_tokens,
             iterations: outcome.iterations,
             failed: outcome.failed(),
+            partial: outcome.partial,
         };
         // `#723`: the same row goes to the store, so the panel above the composer can list it
         // after the run has ended — and so the dashboard's children route answers with the same
@@ -851,13 +867,22 @@ impl Tool for DelegateTool {
         let what = outcome.what();
         match outcome.answer {
             Ok(reply) => {
+                // `#2431`: a child that stopped on its budget hands back partial work, and says so
+                // on its own line: a parent that read it as a finished answer would build on a
+                // half-done job, and the account of what is left is the child's to give.
+                let partial = if outcome.partial {
+                    "\n\nthe subagent ran out of its iteration budget — this is its summary of \
+what is done and what is left, not a finished answer"
+                } else {
+                    ""
+                };
                 // The answer is cut to leave room for the footer, which must survive.
                 let note = "\n[output truncated]".len();
                 let room = self
                     .settings
                     .max_output_bytes
-                    .saturating_sub(footer.len() + 2 + note);
-                Ok(format!("{}\n\n{footer}", truncate(reply, room)))
+                    .saturating_sub(footer.len() + 2 + note + partial.len());
+                Ok(format!("{}\n\n{footer}{partial}", truncate(reply, room)))
             }
             Err(reason) => Err(ToolError::Failed(format!(
                 "{what} failed: {reason}\n\n{footer}"
@@ -1084,6 +1109,7 @@ impl DelegateTool {
             completion_tokens: None,
             iterations: 0,
             calls: 0,
+            partial: false,
         };
         if let Some(name) = job.worker {
             return self
@@ -1170,6 +1196,10 @@ impl DelegateTool {
         outcome.prompt_tokens = usage.prompt;
         outcome.completion_tokens = usage.completion;
         outcome.iterations = usage.iterations;
+        // `#2431`: a child that spends its budget answers with a summary of the work rather than
+        // an error, and says so — the parent judges partial work instead of reading a count. The
+        // `MaxIterations` arm is kept for a cap reached with nothing to say.
+        outcome.partial = matches!(&run, Ok(done) if done.ended.budget_reached());
         outcome.answer = match run {
             Ok(done) if !done.reply.trim().is_empty() => Ok(done.reply),
             Ok(_) => Err("it finished without any text to return".to_string()),
@@ -2218,8 +2248,12 @@ for line in sys.stdin:
         .unwrap();
     }
 
+    /// `#2431` re-scoped this: a child that spends its budget is not a failure any more. It comes
+    /// back as a *partial* answer — its own summary of what it did and what is left — with the
+    /// cost beside it, and the parent judges the work instead of parsing an error string. A child
+    /// that really failed still comes back as an error.
     #[tokio::test]
-    async fn a_child_that_fails_comes_back_as_an_error_with_the_reason_and_its_cost() {
+    async fn a_child_that_spends_its_budget_answers_with_a_partial_result_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let big = Recording::new(
             vec![
@@ -2230,23 +2264,27 @@ for line in sys.stdin:
         );
         let tool = tool_with(vec![("big", big)], "big", dir.path());
         let run = crate::tools::RunScope::new("p");
-        let e = call(
+        let out = call(
             &tool,
             &run,
             &DenyAll,
             json!({"prompt": "x", "max_iterations": 2}),
         )
         .await
-        .unwrap_err();
-        let text = e.to_string();
+        .expect("a spent budget is partial work, not a failed child");
         assert!(
-            text.contains("failed")
-                && text.contains("used all 2 of its iterations")
-                && text.ends_with("child usage: 20 prompt / 2 completion tokens, 2 iterations"),
-            "{text}"
+            out.contains("child usage: 20 prompt / 2 completion tokens, 2 iterations"),
+            "{out}"
         );
-        assert!(run.children.runs()[0].failed);
+        assert!(
+            out.contains("ran out of its iteration budget"),
+            "the parent is told the result is partial: {out}"
+        );
+        let rows = run.children.runs();
+        assert!(!rows[0].failed, "a partial child did not fail");
+        assert!(rows[0].partial, "and its row says it stopped at its budget");
 
+        // The other half: a child that really failed is still an error carrying its reason.
         let broken = Recording::new(vec![Err(Error::Provider("HTTP 500".into()))], None);
         let tool = tool_with(vec![("big", broken)], "big", dir.path());
         let e = call(
@@ -2666,6 +2704,16 @@ for line in sys.stdin:
             completion_tokens: c,
             iterations: i,
             failed,
+            partial: false,
+        };
+        let spent = ChildRun {
+            route: "slow".into(),
+            session_id: "s2".into(),
+            prompt_tokens: Some(50),
+            completion_tokens: Some(5),
+            iterations: 4,
+            failed: false,
+            partial: true,
         };
         let one = describe_children(&[run("big", Some(100), Some(10), 2, false)]).unwrap();
         assert_eq!(
@@ -2683,6 +2731,13 @@ for line in sys.stdin:
         );
         let none = describe_children(&[run("big", None, None, 1, false)]).unwrap();
         assert!(none.contains("tokens not reported by the server"), "{none}");
+        // `#2431`: a child that stopped on its budget is said to be at its budget, not failed —
+        // the parent reads the count before it reads the answer.
+        let at_budget = describe_children(&[spent]).unwrap();
+        assert!(
+            at_budget.contains("1 at its budget") && !at_budget.contains("failed"),
+            "{at_budget}"
+        );
     }
 
     /// `#1534`: `dispatch_scoped` resolves what the filesystem says about the paths a call names

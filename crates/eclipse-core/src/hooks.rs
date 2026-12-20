@@ -288,6 +288,10 @@ pub struct Settled<'a> {
 pub enum Ending<'a> {
     /// The model answered.
     Answered,
+    /// `#2431`: the iteration budget ran out and the turn's reply is the model's summary of the
+    /// work done, where it stopped and what is left. Not an answer and not a failure: a hook that
+    /// audits a run can tell it apart from both.
+    BudgetReached,
     /// A hook said stop, or the loop gave up. The run's history is on disk either way.
     Stopped(&'a str),
     Cancelled,
@@ -561,6 +565,7 @@ fn ev_clone_settled<'a>(ev: &Settled<'a>) -> Settled<'a> {
         turns: ev.turns,
         ending: match ev.ending {
             Ending::Answered => Ending::Answered,
+            Ending::BudgetReached => Ending::BudgetReached,
             Ending::Stopped(r) => Ending::Stopped(r),
             Ending::Cancelled => Ending::Cancelled,
             Ending::Failed(r) => Ending::Failed(r),

@@ -307,7 +307,8 @@ pub fn queued_section(queued: &[String]) -> Option<Section> {
 }
 
 /// The children a run delegated, as a section: route, session and tokens, in `ChildRun`'s own
-/// words, with `failed` on the row that failed.
+/// words, with `failed` on the row that failed and `at budget` on the one that stopped at its
+/// iteration cap (`#2431`: a partial child is neither of those — it is a summary to judge).
 ///
 /// A row names its session, which is what `enter` in the children list opens and what
 /// `eclipse sessions` already lists — a child is a session, not a footnote.
@@ -316,9 +317,13 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
         return None;
     }
     let failed = children.iter().filter(|c| c.failed).count();
+    let partial = children.iter().filter(|c| c.partial && !c.failed).count();
     let mut header = format!("delegates · {}", children.len());
     if failed > 0 {
         header.push_str(&format!(" · {failed} failed"));
+    }
+    if partial > 0 {
+        header.push_str(&format!(" · {partial} at its budget"));
     }
     let rows: Vec<PanelRow> = children
         .iter()
@@ -330,6 +335,8 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
             let mut cells = vec![c.route.clone(), c.session_id.clone(), tokens];
             if c.failed {
                 cells.push("failed".to_string());
+            } else if c.partial {
+                cells.push("at budget".to_string());
             }
             PanelRow {
                 cells,
@@ -791,6 +798,7 @@ mod tests {
             completion_tokens: Some(10),
             iterations: 2,
             failed,
+            partial: false,
         }
     }
 
@@ -959,6 +967,45 @@ mod tests {
         assert_eq!(all[2].header, "flares · 2 · 1 running · 1 cancelled");
         assert_eq!(all[3].header, "queued · 2");
         assert_eq!(all[4].header, "delegates · 2 · 1 failed");
+    }
+
+    /// `#2431`: a child that spent its iteration budget is neither done nor failed, and the panel
+    /// says so — the header counts it beside the failures and the row carries `at budget` instead
+    /// of a bare token count. It is not `bad`: nothing about it wants attention, it is work to
+    /// judge.
+    #[test]
+    fn a_child_that_stopped_at_its_budget_is_counted_and_marked_in_the_panel() {
+        let spent = ChildRun {
+            route: "slow".into(),
+            session_id: "s-3".into(),
+            prompt_tokens: Some(80),
+            completion_tokens: Some(8),
+            iterations: 6,
+            failed: false,
+            partial: true,
+        };
+        let section =
+            delegates_section(&[child("fast", "s-1", false), spent]).expect("two children");
+        assert_eq!(section.header, "delegates · 2 · 1 at its budget");
+        assert!(
+            section.rows[1].cells.iter().any(|c| c == "at budget"),
+            "the row says which child stopped: {:?}",
+            section.rows[1].cells
+        );
+        assert!(!section.rows[1].bad, "a partial child is not a failure");
+        assert!(!section.news, "and it is not news the section opened for");
+        // A child that is both is a failure: the harder of the two facts is the one to say.
+        let both = ChildRun {
+            partial: true,
+            ..child("fast", "s-4", true)
+        };
+        let section = delegates_section(&[both]).expect("one child");
+        assert_eq!(section.header, "delegates · 1 · 1 failed");
+        assert!(
+            section.rows[0].cells.iter().any(|c| c == "failed"),
+            "the failure is what the row says: {:?}",
+            section.rows[0].cells
+        );
     }
 
     /// The rows carry the facts each section is for: a queued row is the message's own text (not

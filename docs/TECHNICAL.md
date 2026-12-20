@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.37.12`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.37.13`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -54,7 +54,8 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 ### `eclipse-core` modules
 
 `lib.rs` declares the modules below and re-exports `Error`, `Result`, `Agent`, `AgentEvent`,
-`JudgementStatus`, `MemoryStatus`, `RunResult`, `Typed` and `Validator`. Every `pub mod` in `lib.rs`
+`JudgementStatus`, `MemoryStatus`, `RunEnd`, `RunResult`, `Typed`, `Validator`, `budget_fallback`,
+`BUDGET_SUMMARY_NUDGE` and `BUDGET_CONTINUE_PROMPT`. Every `pub mod` in `lib.rs`
 has a row here (#2044): a module that is not in this table is one a contributor reading the guide
 never learns exists.
 
@@ -265,8 +266,16 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
   made in the run's ledger, and none of their results is stored beside them. The approval rows are
   the one thing that pass still writes, because a call nobody answered is the intent a later turn
   has to pick up (`#547`).
-- Exceeding the run's budget (minimum 1; `agent.max_iterations` unless the run overrides it)
-  raises `Error::MaxIterations(budget)`, carrying the number that actually applied.
+- Exceeding the run's budget (minimum 1; `agent.max_iterations` unless the run overrides it) does
+  **not** fail the run (`#2431`): the loop makes one final, tool-less request carrying
+  `BUDGET_SUMMARY_NUDGE` — a stable constant, so a session projection can recognise the row it was
+  stored as — and the reply is that summary of what was done, where it stopped and what is left,
+  with `RunResult.ended` set to `RunEnd::BudgetReached`. An empty summary is retried once, a
+  `think` span is stripped from what is delivered, and a summary call that itself fails (or comes
+  back empty twice) falls back to `budget_fallback(budget, why)`, which names the budget and only
+  the ways forward the registry actually serves (`/retry`, `/resume`, raise the cap). An interrupt
+  during the summary call is `Error::Cancelled`, never the fallback. `Error::MaxIterations(budget)`
+  stays for a cap reached with no summary to give — a delegation child that got nothing back.
   Messages are persisted as they happen, so a failed run leaves the transcript up to that
   point.
 - Per-session locks are in-process only: two runs on the same id in one process are
@@ -1223,9 +1232,17 @@ from the run's ledger and rendered by `describe_children` into the readout line 
 subagent(s) (routes; K failed) — child usage: …`. A parent run that *fails* loses the structured
 `children`; the usage is still in the tool-result text the transcript holds.
 
-**Failures.** A child that errors (a provider failure, or the iteration budget running out) comes back as `ToolError::Failed("the subagent on route `x` failed:
+**Failures.** A child that errors (a provider failure) comes back as `ToolError::Failed("the subagent on route `x` failed:
 <reason>")` plus its usage. The parent run does not fail. The parent's own cancellation drops the
 child's future; the child does not inherit the token.
+
+**A child that runs out of budget is a partial result, not a failure (`#2431`).** Its final
+tool-less request gets a summary and that summary is what the parent reads, with
+`ChildRun.partial` set and `failed` left false — the tool-result text says the child `ran out of
+its iteration budget` and carries the summary, so the parent judges the work instead of parsing a
+count. `describe_children` words it `; K at its budget` beside `; K failed`, the flag is a column
+of `child_runs` (default `0`, so every row written before this reads as a child that finished), and
+`GET /api/sessions/:id/children` serves it.
 
 **Budgets.** Default `DEFAULT_CHILD_ITERATIONS = 6`: each iteration is a request to a possibly
 large model, and a delegated job is supposed to be bounded and specific. The ceiling
@@ -2098,6 +2115,19 @@ where `0` is read as 1 rather than as no cap: a run allowed no request is not a 
 last turns gains a paragraph telling the model to deliver rather than start a new check. It is
 `None` for an uncapped run, so the default costs nothing per request, and it exists because a model
 that learns about the cap by dying mid-plan spends its last turns proving what it already built.
+
+**What happens at the cap (`#2431`).** The note is a hint the model may outvote; spending the last
+turn used to end the run on a bare count. Now the loop makes one more, **tool-less** request with
+`BUDGET_SUMMARY_NUDGE` in it — a `pub const` so a session or compaction projection can recognise the
+row it was stored as (`is_scaffolding` matches `BUDGET_NUDGE_PREFIX`, pinned to the constant by a
+test, so the nudge never reaches a digest as if the person had typed it). That reply is the turn's
+answer, its `think` spans stripped, an empty one retried once, and it comes back as
+`RunResult.ended = RunEnd::BudgetReached` — neither `Completed` nor an `Err`, so cron delivery and a
+goal judge deliver the summary instead of dropping the turn, and `Ending::BudgetReached` says the
+same thing to a `run_settled` hook. A summary call that cannot answer at all (provider down, or
+empty twice) lands on `budget_fallback`, whose sentences are built from the command registry, and an
+interrupt during that call is `Error::Cancelled` with the pending message requeued — never the
+fallback.
 
 ## The transcript reads as a document
 
@@ -4006,7 +4036,9 @@ stop control, in both fronts.
   invented**: `Plan::summary` (`plan 3/8 · next #550`), `tasks::State::word` counted by state
   (`background · 2 running · 1 died`), the queued count, `describe_children`'s `failed`
   (`delegates · 3 · 1 failed`), and the flare ledger's own states (`flares · 2 · 1 running ·
-  1 failed`). `news` is what opens a section without a keystroke: a `died` or `failed` task, a
+  1 failed`). `#2431` adds one more count in the same words — `· K at its budget` for a child that
+  stopped at its iteration cap, whose row reads `at budget` rather than `failed`. `news` is what
+  opens a section without a keystroke: a `died` or `failed` task, a
   failed or cancelled flare run, a failed child, a message still waiting.
 - `Scope` (`#1183`, `#1191`) is whose rows a panel may draw and whose failures are news. Both
   fronts draw one session's panel — the terminal's for the session on screen, the page's for the
@@ -4059,7 +4091,7 @@ session `sessions list` already shows, written by `begin_subagent` before the ch
 
 **The rows are stored, so a reload and a reopened session agree.** `delegate` writes each finished
 child to `child_runs` (`parent, n, route, session_id, prompt_tokens, completion_tokens, iterations,
-failed, at_ms`) at the same point it fills the run's in-memory ledger — `Store::children(parent)`
+failed, partial, at_ms`) at the same point it fills the run's in-memory ledger — `Store::children(parent)`
 reads them, `GET /api/sessions/:id/children` serves them, and the panel's fourth section draws them.
 A child that is still in flight has a session row but no row here: this is the record of how it
 *ended*.
@@ -6122,7 +6154,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one `{phrase, block, verdict, state, icon}` per tool call, by index; absent when the message made none) — the messages themselves are unchanged, plus `seq`, the store's row number (`#1595`: it is what the page asks the tail by, and `Message::seq` is `serde(skip)` because it is not wire payload from a provider's point of view); `?since=N` is the tail — the rows from row N on, read by the store's own `load_records_since` rather than by loading the transcript and slicing it; 400 invalid id, 404 missing |
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
 | `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, flares, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, run, stop, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. `#1166`: `stop` is the id a row can be cancelled by (`Section::stop_of`), `null` for a row that cannot be — plus `run` for the flare run itself. An empty session is `sections: []`, not an error |
-| `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed}]}`. A session that delegated nothing is an empty list |
+| `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed, partial}]}` (`partial` is `#2431`: the child stopped on its iteration budget and its reply is a summary). A session that delegated nothing is an empty list |
 | `GET /api/fs/list?path=.` | login | `#810`: one directory level of the workspace — `{path, entries:[{name, kind, size}], more, truncated}`, `kind` one of `dir`/`file`/`link`, directories first then names, capped at 500 with `more` counting what was left out. `.env` and its variants are absent, and so is every path under `[tools] shell_isolate_hide` |
 | `GET /api/fs/read-text?path=…` | login | a bounded preview: `{path, binary, bytes, text}`. Binary is answered as `binary: true` with no `text`, never as mojibake or a 500; a file over 256 KiB is refused naming its size |
 | `GET /api/fs/download?path=…` | login | the bytes as `Content-Disposition: attachment` with both `filename` (ASCII, punctuation neutralised) and `filename*=UTF-8''…` (RFC 5987), `text/plain; charset=utf-8` only for a known text extension and `application/octet-stream` otherwise, plus `X-Content-Type-Options: nosniff`. Over 64 MiB is refused naming the size |

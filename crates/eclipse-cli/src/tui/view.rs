@@ -5777,6 +5777,7 @@ mod tests {
             completion_tokens: Some(10),
             iterations: 2,
             failed,
+            partial: false,
         }
     }
 

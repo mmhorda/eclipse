@@ -27,6 +27,11 @@ pub enum Error {
     Provider(ProviderFailure),
     #[error("session error: {0}")]
     Session(String),
+    /// `#2431`: the loop no longer ends here — a run that spends its budget gets one final
+    /// tool-less call and answers with the model's summary of the work
+    /// ([`crate::runtime::RunResult::ended`] is then
+    /// [`crate::runtime::RunEnd::BudgetReached`]). The variant stays because a sentence naming the
+    /// count is still the honest report for anything that reaches a cap without a summary to give.
     #[error("agent stopped after {0} iterations without a final answer")]
     MaxIterations(usize),
     #[error("cancelled")]

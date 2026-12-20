@@ -4824,6 +4824,7 @@ mod tests {
             completion_tokens: None,
             iterations: 1,
             failed: false,
+            partial: false,
         };
         a.children.push(child);
         a.start_new_session();
@@ -5093,6 +5094,7 @@ mod tests {
             completion_tokens: Some(10),
             iterations: 2,
             failed: true,
+            partial: false,
         }];
 
         assert_eq!(command(&mut a, "/activity"), Command::Keep);
@@ -5163,6 +5165,7 @@ mod tests {
                     completion_tokens: Some(10),
                     iterations: 2,
                     failed: true,
+                    partial: false,
                 },
             )
             .unwrap();

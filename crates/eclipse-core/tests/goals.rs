@@ -366,3 +366,120 @@ async fn a_goal_turn_is_its_own_question_in_the_store() {
     );
     drop(fx.dir);
 }
+
+/// `#2431`: a goal turn that runs out of its iteration budget is judged on the *summary* the cap
+/// produced, not dropped as a dead turn. The stub answers every turn request with a tool call, so
+/// the turn can only end at the cap; the runtime's last, tool-less call gets the summary, and the
+/// judge is handed that sentence as the turn's reply.
+#[tokio::test]
+async fn a_goal_turn_that_spends_its_budget_is_judged_on_its_summary() {
+    // The stub: a judging body carries `GOAL:`, the summary call carries the nudge, and anything
+    // else is a turn asking for a tool call so the budget runs out.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 8192];
+                    let read = s.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                log.lock().unwrap().push(body.clone());
+                let reply = if body.contains("GOAL:") {
+                    answer("continue")
+                } else if body.contains(eclipse_core::BUDGET_SUMMARY_NUDGE) {
+                    answer("I fixed the build; the tests are next.")
+                } else {
+                    // A tool call to a tool the run does not have: it fails, and the model is
+                    // asked again until the iteration budget is gone.
+                    serde_json::json!({"choices": [{"message": {"role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "c1", "type": "function",
+                            "function": {"name": "nope", "arguments": "{}"}}]}}]})
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join(".eclipse")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        home.join(".eclipse/config.toml"),
+        format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
+             aux = \"aux\"\n[tools]\nworkspace_root = \"{}\"\npolicy = \"ask\"\n\
+             [agent]\nmax_iterations = 1\n[sessions]\nautotitle = false\n\
+             \n[[provider.route]]\nname = \"aux\"\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             max_retries = 0",
+            ws.display(),
+        ),
+    )
+    .unwrap();
+    let env = [("HOME".to_string(), home.display().to_string())];
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let cfg = Config::load_with_profile(None, None, &lookup).expect("config loads");
+    let agent = Agent::from_config_with_env(&cfg, &lookup).expect("agent builds");
+    goals::manage(agent.store(), "s1", "ship it", 0).unwrap();
+
+    let run = agent
+        .run(Some("s1"), "do the work", &AllowAll, &|_| {})
+        .await
+        .expect("the budget is a summary, not a dead turn");
+    assert_eq!(run.ended, eclipse_core::RunEnd::BudgetReached);
+    assert!(
+        run.reply.contains("the tests are next"),
+        "the summary is the turn's reply: {}",
+        run.reply
+    );
+
+    // The judge was handed the summary — not an error string about iterations.
+    let bodies = seen.lock().unwrap().clone();
+    let judged: Vec<&String> = bodies.iter().filter(|b| b.contains("GOAL:")).collect();
+    assert_eq!(judged.len(), 1, "one judgement for one turn");
+    assert!(
+        judged[0].contains("the tests are next"),
+        "the judge judges the summary: {}",
+        judged[0]
+    );
+    assert!(
+        !judged[0].contains("iterations without a final answer"),
+        "and not a bare count: {}",
+        judged[0]
+    );
+    // The goal moved on the verdict, so the record exists: the turn was not swallowed.
+    let goal = agent.store().goal("s1").unwrap().unwrap();
+    assert_eq!(goal.turns, 1, "the turn counted against the goal");
+}
