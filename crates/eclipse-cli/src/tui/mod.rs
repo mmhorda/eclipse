@@ -1626,6 +1626,11 @@ fn adopt_route(
 
 /// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
 /// two cannot disagree about what a switch does or what it says.
+///
+/// `#2426`: the pick belongs to the conversation the interface is on, so it is written as that
+/// session's pin — a row in `sessions.db` that survives a restart and that a `/new` conversation
+/// does not inherit. Before a session exists (the welcome pane) there is nothing to pin, and the
+/// pick is the agent's own, which is the lane default.
 fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model: &mut String) {
     // The route first: setting the model before the route would validate the name against the
     // endpoint that is about to be left.
@@ -1648,18 +1653,35 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
         );
         return;
     }
-    match l.agent.set_model(Some(name.clone())) {
-        Ok(()) => {
+    // `#2426`: with a session in hand the pick is that session's pin; `pin_session` proves the
+    // route and the model exactly as `set_model` does, so a name the endpoint refuses fails here.
+    let pinned = match app.session.as_deref() {
+        Some(id) => l.agent.pin_session(id, route, Some(&name)),
+        None => l
+            .agent
+            .set_model(Some(name.clone()))
+            .map(|()| eclipse_core::session::SessionPin {
+                route: route.map(str::to_string),
+                model: Some(name.clone()),
+                at_ms: 0,
+            }),
+    };
+    match pinned {
+        Ok(_) => {
             *model = name.clone();
             app.set_model_name(&name);
             let where_ = match route {
                 Some(route) => format!("provider: {route}, model: {name}"),
                 None => format!("model: {name}"),
             };
-            app.note(
-                NoteKind::Info,
-                format!("{where_} — this session only; the configuration file is unchanged"),
-            );
+            let scope = match app.session.as_deref() {
+                Some(_) => {
+                    "this session only — it survives a restart, and a new session starts on \
+                            the configured default; the configuration file is unchanged"
+                }
+                None => "this session only; the configuration file is unchanged",
+            };
+            app.note(NoteKind::Info, format!("{where_} — {scope}"));
         }
         Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
     }

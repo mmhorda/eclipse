@@ -6969,8 +6969,122 @@ fn join_lines(lines: Vec<String>) -> String {
 /// Write config text back with the same permissions as the starter (`0600`) — the file can
 /// carry `api_key`, and a config people paste into bug reports should still be readable only
 /// by them.
+///
+/// `#2425`: every config write in the product goes through here, and it used to leave nothing
+/// behind — the `ollama-cloud` route's model changed with no log line and no `.bak`. This is the
+/// one place that can say what changed, so it does: one `info` line per changed key, `old -> new`,
+/// with **secrets never printed** (a key whose name says secret reports only that it changed). A
+/// `.bak` is written beside the file the first time a write changes anything, so a change made by
+/// `config set`, a migration or the app itself is recoverable rather than forensically invisible.
+///
+/// The backup is best effort and never fails the write: a config that will not save because a
+/// backup could not be made is the wrong trade.
 pub fn save_config_text(path: &Path, text: &str) -> Result<()> {
-    write_private(path, text)
+    let before = std::fs::read_to_string(path).unwrap_or_default();
+    let changes = config_changes(&before, text);
+    if !changes.is_empty() {
+        // Keep the file as it was, once. Migrations already keep `<config>.bak` deliberately
+        // (`#408`), so this does not overwrite an existing one: the first divergence is the one
+        // worth keeping, and a later write is not allowed to erase it.
+        let backup = path.with_extension("toml.bak-config-write");
+        if !backup.exists() && path.exists() {
+            let _ = std::fs::copy(path, &backup);
+        }
+    }
+    let written = write_private(path, text);
+    match &written {
+        Ok(()) => {
+            for (key, old, new) in &changes {
+                tracing::info!(
+                    path = %path.display(),
+                    key = %key,
+                    from = %old,
+                    to = %new,
+                    "config write: {key}: {old} -> {new}"
+                );
+            }
+            if changes.is_empty() {
+                tracing::debug!(path = %path.display(), "config write: no key changed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "config write failed");
+        }
+    }
+    written
+}
+
+/// Whether a config key's name says its value is a secret (`#2425`): the one thing a config-write
+/// log line must never print. [`is_secret_key`] is the module's one answer to that question —
+/// `_env` names, counts and `[generation.music] key` are not secrets, and this must not disagree.
+fn secret_to_log(key: &str) -> bool {
+    is_secret_key(key.rsplit('.').next().unwrap_or(key))
+}
+
+/// The keys whose value differs between `before` and `after` (`#2425`), as `(key, old, new)`.
+///
+/// Line-based: both sides are the same file shape (one `key = value` per line under a `[section]`),
+/// so a diff of the flat `section.key` map is the honest answer, and it costs nothing. A key that
+/// is a secret reports `[changed]` rather than its value — the log line is in the journal forever
+/// and a config secret in the journal is a rotation.
+fn config_changes(before: &str, after: &str) -> Vec<(String, String, String)> {
+    fn map(text: &str) -> std::collections::BTreeMap<String, String> {
+        let mut section = String::new();
+        let mut out = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                section = name.to_string();
+                continue;
+            }
+            let Some((key, value)) = key_value(trimmed) else {
+                continue;
+            };
+            let path = if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{section}.{key}")
+            };
+            out.insert(path, value);
+        }
+        out
+    }
+    let old = map(before);
+    let new = map(after);
+    let mut changes = Vec::new();
+    for (key, value) in &new {
+        match old.get(key) {
+            Some(was) if was == value => {}
+            Some(was) => {
+                changes.push((key.clone(), shown_value(key, was), shown_value(key, value)))
+            }
+            None => changes.push((key.clone(), "(unset)".to_string(), shown_value(key, value))),
+        }
+    }
+    for (key, was) in &old {
+        if !new.contains_key(key) {
+            changes.push((key.clone(), shown_value(key, was), "(unset)".to_string()));
+        }
+    }
+    changes.sort();
+    changes
+}
+
+/// One value as a log line may show it (`#2425`): a secret is `[changed]`, a long value clipped.
+fn shown_value(key: &str, value: &str) -> String {
+    if secret_to_log(key) {
+        return "[changed]".to_string();
+    }
+    if value.chars().count() > 80 {
+        return format!("{}…", value.chars().take(77).collect::<String>());
+    }
+    value.to_string()
 }
 
 /// Set (or, with `None`, comment out) one key in this config text, and prove the result loads —

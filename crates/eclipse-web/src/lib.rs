@@ -9,6 +9,7 @@ pub mod app;
 pub mod bots;
 pub mod calls;
 pub mod fs;
+pub mod logging;
 pub mod loops_gateway;
 pub mod runhub;
 pub mod startup;

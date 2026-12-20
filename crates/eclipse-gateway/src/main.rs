@@ -66,6 +66,9 @@ fn gateway_router(state: Shared) -> Router {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `#2425`: the journal is where this process's records land — a pick, a hop, a compaction, a
+    // session pin. Without a subscriber they go nowhere, which is what they did before.
+    eclipse_web::logging::install("eclipse-gateway");
     let args = Args::parse();
     let opts = Options {
         config: args.config,

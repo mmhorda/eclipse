@@ -156,22 +156,64 @@ pub async fn models_on(
 /// The route goes first because a model name is validated against the endpoint that will
 /// serve it — `apply_model`'s order (`#641`), stated here for a front that draws the two
 /// steps itself.
+///
+/// `#2426`: `session` makes the pick *that session's* pin — the row in `sessions.db` that
+/// survives a restart and is not inherited by `/new` — instead of the lane's in-memory default.
+/// `#2425`: one journal line per pick, naming the front, the session and from→to, so "when did
+/// this lane last change routes" is a grep.
 pub async fn pick_model(
     agent: &eclipse_core::runtime::Agent,
     model: &str,
     route: Option<&str>,
+    session: Option<&str>,
+    front: &str,
 ) -> Result<String, String> {
     let model = model.trim();
     if model.is_empty() {
         return Err("model is empty".to_string());
     }
-    if let Some(name) = route.filter(|n| !n.trim().is_empty()) {
-        agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+    let route = route.filter(|n| !n.trim().is_empty());
+    let from_route = agent.pinned_route().unwrap_or_else(|| "(default)".into());
+    let from_model = agent.model().unwrap_or_else(|| "(none)".into());
+    match session.filter(|s| !s.trim().is_empty()) {
+        Some(id) => {
+            agent
+                .pin_session(id, route, Some(model))
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            if let Some(name) = route {
+                agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+            }
+            agent
+                .set_model(Some(model.to_string()))
+                .map_err(|e| e.to_string())?;
+        }
     }
-    agent
-        .set_model(Some(model.to_string()))
-        .map_err(|e| e.to_string())?;
-    Ok(model_sentence(model))
+    let to_route = route.unwrap_or("(kept)");
+    tracing::info!(
+        front = %front,
+        session = session.unwrap_or("-"),
+        from_route = %from_route,
+        from_model = %from_model,
+        to_route = %to_route,
+        to_model = %model,
+        "route pick: {front} {from_route}/{from_model} -> {to_route}/{model}"
+    );
+    // `#2425`: a window belongs to the model, not to the process. The dashboard has always
+    // re-probed it after a pick (`app.rs` `apply_model`), and this path did not — so a telegram
+    // pick to ollama, which serves no window (it answers `/props` with nothing), left the previous
+    // model's 327,680 in force and later cost rows kept quoting it. Same probe, both fronts.
+    if let Some(window) = agent
+        .advertised_context_window(std::time::Duration::from_secs(2))
+        .await
+    {
+        agent.set_advertised_window(window);
+    }
+    Ok(match session.filter(|s| !s.trim().is_empty()) {
+        Some(_) => model_sentence_for_session(model),
+        None => model_sentence(model),
+    })
 }
 
 /// What the chat says when a model is picked (`#1770`).
@@ -181,6 +223,16 @@ pub async fn pick_model(
 /// text in the lane is a second copy that drifts.
 pub fn model_sentence(model: &str) -> String {
     format!("model: {model} — the next turn uses it; config.toml is not touched")
+}
+
+/// The same sentence for a pick that belongs to a session (`#2426`): it says where the pick lives,
+/// because that is the difference a person needs to know — this conversation keeps it, a fresh one
+/// does not inherit it, and it survives a restart.
+pub fn model_sentence_for_session(model: &str) -> String {
+    format!(
+        "model: {model} — this session uses it from the next turn, and keeps it across a restart; \
+         a new session starts on the configured default. config.toml is not touched"
+    )
 }
 
 /// The agent a command acts on: the front's own (`#1494`).
@@ -810,6 +862,115 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    /// `#2425`: a `/model` pick leaves one journal line naming the front, the session and both
+    /// ends of the move — the line whose absence meant "when did this lane last change routes"
+    /// could not be answered at all. A capturing subscriber pins its shape.
+    #[tokio::test]
+    async fn a_pick_leaves_one_journal_line_with_from_and_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("old-model", &store);
+        let id = store.new_id();
+        store
+            .append(&id, &eclipse_core::message::Message::user("hi"))
+            .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        pick_model(&agent, "new-model", None, Some(&id), "telegram")
+            .await
+            .expect("the pick lands");
+
+        let lines = captured.lock().unwrap().join("");
+        assert!(
+            lines.contains("route pick: telegram") && lines.contains("new-model"),
+            "the pick is in the journal: {lines:?}"
+        );
+        assert!(
+            lines.contains("old-model"),
+            "from→to, so the move is the sentence: {lines:?}"
+        );
+        assert!(
+            lines.contains(&id),
+            "and which session it belongs to: {lines:?}"
+        );
+    }
+
+    /// A `std::io::Write` that appends to a shared buffer, so a test can read what the subscriber
+    /// was handed.
+    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `#2425`: the config-write log names the changed key from→to, and a secret key's value is
+    /// never printed — the journal keeps a line forever, so a key in it is a rotation.
+    #[test]
+    fn a_config_write_leaves_a_line_and_never_prints_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        eclipse_core::config::save_config_text(
+            &path,
+            "[provider]\nmodel = \"old\"\napi_key = \"sk-old\"\n",
+        )
+        .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        eclipse_core::config::save_config_text(
+            &path,
+            "[provider]\nmodel = \"new\"\napi_key = \"sk-new\"\n",
+        )
+        .unwrap();
+
+        let lines = captured.lock().unwrap().join("");
+        assert!(
+            lines.contains("old") && lines.contains("new"),
+            "the change is the sentence: {lines:?}"
+        );
+        assert!(
+            !lines.contains("sk-old") && !lines.contains("sk-new"),
+            "a secret is never printed: {lines:?}"
+        );
+        assert!(
+            lines.contains("[changed]"),
+            "the secret key reports that it changed, not what it holds: {lines:?}"
+        );
+        // And the write is recoverable: the file as it was is beside it.
+        let backup = path.with_extension("toml.bak-config-write");
+        assert!(
+            backup.exists(),
+            "a backup was written: {}",
+            backup.display()
+        );
+        let kept = std::fs::read_to_string(&backup).unwrap();
+        assert!(kept.contains("model = \"old\""), "{kept}");
     }
 
     /// `#1494`, reversing `#1437`: the front decides whose agent a verb acts on. `/model` here moves
