@@ -663,6 +663,7 @@ pub fn about(path: &str) -> &'static str {
         ("memory.bank_recall_indicator", "Draw `🧠 recalled N memories` when a turn opened with a recall; the facts arrive either way"),
         ("provider.base_url", "Base URL of an OpenAI-compatible API, up to the `/v1`"),
         ("provider.context_budget_tokens", "Hard compaction rail in estimated tokens (chars / 4); beats `context.compact_at` and `window_tokens`; 0 = off (use `compact_at` instead)"),
+        ("provider.window_tokens", "This route's model window in tokens (skips the endpoint probe for this route only); 0 = ask the endpoint for the model that answers"),
         ("provider.delegate", "Route for `delegate` child agents unless the call names one; unset falls back to the run's route; unknown name refused at load"),
         ("provider.fallback", "Ordered route chain on transient failures; unset = `default` alone; empty or unknown route refused at load; unlisted routes need `--route`"),
         ("provider.max_retries", "Extra attempts after a request fails with 408, 429 or 5xx, or could not be sent (0 = never)"),

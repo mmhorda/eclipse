@@ -2348,7 +2348,10 @@ fn windows_for(
         .map(|a| a.tool_spec_tokens())
         .unwrap_or(0);
     // `#1315`: what the tail may spend, from the same config the request will be planned with.
-    let tail_budget = cfg.context.tail_budget_for(cfg.context.window_tokens);
+    // `#2438`: the window the route in force states, which is what the agent plans against.
+    let tail_budget = cfg
+        .context
+        .tail_budget_for(cfg.stated_window().unwrap_or(cfg.context.window_tokens));
     let w = eclipse_core::context::plan_windows(
         &system,
         &history,
@@ -5205,9 +5208,32 @@ async fn real_main() -> Result<()> {
                     "# skills index budget: {} chars",
                     cfg.skills.index_budget_chars
                 );
-                // What a request over the window does. No probe here: `context show` reads the
-                // configuration, it does not talk to a server.
-                let window = cfg.context.window_tokens;
+                // What a request over the window does.
+                // `#2438`: the window the route in force states (`provider.window_tokens`), else
+                // `[context] window_tokens` for `[provider]` itself. Where nobody stated one for
+                // this route the endpoint is asked — `context show` used to say "unknown" for a
+                // model whose `/api/show` publishes 1,048,576, which was the bug this fixes.
+                let stated = cfg.stated_window();
+                let (window, source) = match stated {
+                    Some(w) => (w, None),
+                    None => match cfg.route_in_force() {
+                        Some(route) => {
+                            let model = cli.model.clone().unwrap_or_else(|| route.model.clone());
+                            let seen = eclipse_core::provider::advertised_model(
+                                &route.base_url,
+                                route.api_key.as_deref(),
+                                &model,
+                                std::time::Duration::from_secs(2),
+                            )
+                            .await;
+                            (
+                                seen.window.unwrap_or(0),
+                                Some((model, seen.window.is_some())),
+                            )
+                        }
+                        None => (0, None),
+                    },
+                };
                 let budget = if cfg.provider.context_budget_tokens > 0 {
                     cfg.provider.context_budget_tokens
                 } else {
@@ -5216,7 +5242,19 @@ async fn real_main() -> Result<()> {
                 // `#1304`: name what is in force, not what was typed. With a rail pinned,
                 // `compact_at` is not the threshold and the window is not the axis — the two lines
                 // said the opposite, and a person reading them concluded the tripwire had failed.
+                // `#2438`: and say **where the number came from** — a stated window and one the
+                // endpoint published are both "the window", and only one of them is a promise.
                 let pinned = cfg.provider.context_budget_tokens;
+                let origin = match (&source, stated) {
+                    (_, Some(_)) => format!(
+                        "stated for route `{}`",
+                        cfg.route_pin.as_deref().unwrap_or("default")
+                    ),
+                    (Some((model, true)), None) => {
+                        format!("advertised by the endpoint for `{model}`")
+                    }
+                    _ => "endpoint advertised none".to_string(),
+                };
                 println!(
                     "# window: {}",
                     match (window, cfg.context.compact_at > 0.0, pinned) {
@@ -5229,8 +5267,7 @@ async fn real_main() -> Result<()> {
                              and no percentage can be drawn from a window nobody stated"
                         ),
                         (w, _, 0) => format!(
-                            "{} ({})",
-                            w,
+                            "{w} ({origin}; {})",
                             if cfg.context.compact_at > 0.0 {
                                 format!("compact_at {}", cfg.context.compact_at)
                             } else {
@@ -5238,7 +5275,7 @@ async fn real_main() -> Result<()> {
                             }
                         ),
                         (w, _, _) => format!(
-                            "{w} (the model's window; `provider.context_budget_tokens` is the rail                              — a mark on this window, not its axis)"
+                            "{w} ({origin}; `provider.context_budget_tokens` is the rail                              — a mark on this window, not its axis)"
                         ),
                     }
                 );

@@ -6055,8 +6055,8 @@ fn context_show_names_the_window_policy_and_the_rail() {
     let text = stdout(&out);
     assert!(out.status.success(), "{out:?}");
     assert!(
-        text.contains("# window: 131072 (compact_at 0.5)"),
-        "the window and the share are named: {text}"
+        text.contains("# window: 131072 (stated for route `default`; compact_at 0.5)"),
+        "the window, where it came from and the share are named: {text}"
     );
     assert!(
         text.contains(
