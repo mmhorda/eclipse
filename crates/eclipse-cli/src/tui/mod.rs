@@ -1091,7 +1091,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         let before = app.model.clone();
                         apply_model(&l, &mut app, name, route.as_deref(), &mut model);
                         if app.model != before {
-                            reprobe_budget(&l);
+                            reprobe_budget(&l, app.session.as_deref());
                         }
                     }
                     Action::PickProvider(route) => {
@@ -1629,42 +1629,43 @@ fn adopt_route(
 ///
 /// `#2426`: the pick belongs to the conversation the interface is on, so it is written as that
 /// session's pin — a row in `sessions.db` that survives a restart and that a `/new` conversation
-/// does not inherit. Before a session exists (the welcome pane) there is nothing to pin, and the
-/// pick is the agent's own, which is the lane default.
+/// does not inherit. A pick before the first turn allocates the session id the run will use, so a
+/// pick in the welcome pane is that conversation's too rather than the lane default — which every
+/// conversation shared and a restart dropped (audit of `#2426`).
 fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model: &mut String) {
-    // The route first: setting the model before the route would validate the name against the
-    // endpoint that is about to be left.
+    // `#2426` audit: the route is pinned with the model, in the one `pin_session` call below. It
+    // used to be set on the *lane* first — so a TUI pick with a route moved the lane route and
+    // cleared the lane model, which the next `/new` inherited. `pin_session` proves the route and
+    // the model together, and the route is what the model is validated against.
     if let Some(route) = route {
-        if let Err(e) = l.agent.set_route(Some(route)) {
-            app.note(NoteKind::Warn, format!("{e:#}"));
+        if !l.agent.route_infos_all().iter().any(|r| r.name == route) {
+            app.note(
+                NoteKind::Warn,
+                format!("no route `{route}`: this agent has no such lane"),
+            );
             return;
         }
         adopt_route(app, &l.agent.route_infos(), l.agent.reasoning_control());
     }
-    if name == *model {
-        // The route may still have changed, which is a real change even when the model name is
-        // the same one the old endpoint served.
-        app.note(
-            NoteKind::Info,
-            match route {
-                Some(route) => format!("provider: {route}, model: {name} — already in use"),
-                None => format!("model: {name} — already in use"),
-            },
-        );
+    if name == *model && route.is_none() {
+        app.note(NoteKind::Info, format!("model: {name} — already in use"));
         return;
     }
     // `#2426`: with a session in hand the pick is that session's pin; `pin_session` proves the
     // route and the model exactly as `set_model` does, so a name the endpoint refuses fails here.
+    //
+    // A pick before the first turn is still a pick for *this conversation*: the run allocates the
+    // session id at submit time, so one that is allocated here is the same row the run will use
+    // (`#2426` audit). Without it the pick went to the lane default — lane-wide, in-memory, and
+    // inherited by the next `/new`, which is the bug this issue is.
+    if app.session.is_none() {
+        let id = l.agent.store().new_id();
+        app.session = Some(id.clone());
+        app.status.session = Some(id);
+    }
     let pinned = match app.session.as_deref() {
-        Some(id) => l.agent.pin_session(id, route, Some(&name)),
-        None => l
-            .agent
-            .set_model(Some(name.clone()))
-            .map(|()| eclipse_core::session::SessionPin {
-                route: route.map(str::to_string),
-                model: Some(name.clone()),
-                at_ms: 0,
-            }),
+        Some(id) => l.agent.pin_session_from("tui", id, route, Some(&name)),
+        None => unreachable!("the block above just made sure there is a session"),
     };
     match pinned {
         Ok(_) => {
@@ -1724,11 +1725,20 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     let arg = arg.trim();
     if !arg.is_empty() {
         // `pin_session` proves the route and clears the model that belonged to the old endpoint,
-        // exactly as `set_route` does; before a session exists there is nothing to pin and the
-        // agent's own slot is the lane default.
+        // exactly as `set_route` does. `#2426` audit: a `/route` before the first turn is this
+        // conversation's pin too, so the session row is minted here rather than falling back to
+        // the lane slot — which every conversation shared and a restart dropped.
+        if app.session.is_none() {
+            let id = l.agent.store().new_id();
+            app.session = Some(id.clone());
+            app.status.session = Some(id);
+        }
         let moved = match app.session.as_deref() {
-            Some(id) => l.agent.pin_session(id, Some(arg), None).map(|_| ()),
-            None => l.agent.set_route(Some(arg)),
+            Some(id) => l
+                .agent
+                .pin_session_from("tui", id, Some(arg), None)
+                .map(|_| ()),
+            None => unreachable!("the block above just made sure there is a session"),
         };
         if let Err(e) = moved {
             app.note(NoteKind::Warn, format!("{e:#}"));
@@ -1870,19 +1880,34 @@ fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
 /// skips it. A *pinned rail* does not skip it (`#1304`): the rail decides when compaction runs, and
 /// the window decides what the bar is a share of, so a rail at the window still needs the window
 /// to say `100% of it` rather than guessing.
-fn reprobe_budget(l: &Loop) {
+fn reprobe_budget(l: &Loop, session: Option<&str>) {
     if l.agent.context_window_is_stated() {
         return;
     }
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
+    let pinned = session.map(str::to_string);
     l.handle.spawn(async move {
-        let window = agent
-            .advertised_context_window(std::time::Duration::from_secs(2))
-            .await;
+        // `#2425` audit: the pin is a store row outside a run, so the probe has to name the pinned
+        // route and model, and record the answer under that model rather than the lane's.
+        let window = match pinned.as_deref() {
+            Some(id) => {
+                agent
+                    .advertised_context_window_for(id, std::time::Duration::from_secs(2))
+                    .await
+            }
+            None => {
+                agent
+                    .advertised_context_window(std::time::Duration::from_secs(2))
+                    .await
+            }
+        };
         // A failed probe leaves the readout alone rather than inventing a window.
         let seen = window.map(|w| {
-            agent.set_advertised_window(w);
+            match pinned.as_deref() {
+                Some(id) => agent.set_advertised_window_for(id, w),
+                None => agent.set_advertised_window(w),
+            }
             // `[context] window_tokens`, when it is set, is what this process will actually
             // use, so that is what the readout must show even when the endpoint said something
             // else.

@@ -6515,6 +6515,12 @@
         status.textContent = '🧠 recalled ' + data.facts +
           (data.facts === 1 ? ' memory' : ' memories');
         break;
+      // `#2426` audit: a sentence the run says about itself — the notice that a session's pinned
+      // route is gone and this turn answers on the configured default. A status line and not a
+      // token of the reply, so the settled answer cannot overwrite it.
+      case 'notice':
+        status.textContent = '⚑ ' + data.text;
+        break;
       // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
       // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
       // is the last thing the status line says about a turn.

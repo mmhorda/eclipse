@@ -1769,6 +1769,12 @@ impl App {
                 self.settle(BlockKind::Reply);
                 self.activity = Activity::Requesting;
             }
+            // `#2426` audit: a sentence the run says about itself. A note and not a reply, so the
+            // `Message` that follows cannot replace it — the notice that a pinned route is gone
+            // used to travel as a `Delta` and was erased by the answer.
+            AgentEvent::Notice(text) => {
+                self.note(NoteKind::Warn, text);
+            }
             AgentEvent::ToolCall {
                 call_id,
                 name,

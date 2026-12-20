@@ -2720,13 +2720,18 @@ impl SessionStore {
 
     /// Every recorded turn, oldest first: `which model served session X turn N` as a query rather
     /// than an inference (`#2425`).
+    ///
+    /// Ordered by `at_ms`, not by the `turn` column: `turn` is the attempt number *within one run*
+    /// and restarts at 1 for every user message, so ordering by it interleaved a session's runs
+    /// and made "turn N" match one row per run. The Nth row of this read is the session's Nth
+    /// turn, in the order they were served.
     pub fn turn_routes(&self, id: &str) -> Result<Vec<TurnRoute>> {
         validate_id(id)?;
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT turn, at_ms, route, model, served_by, prompt_tokens, completion_tokens,
                         cached_tokens, window_tokens
-                 FROM turn_routes WHERE session_id = ?1 ORDER BY turn, at_ms",
+                 FROM turn_routes WHERE session_id = ?1 ORDER BY at_ms, turn",
             )?;
             let rows = stmt
                 .query_map(params![id], |r| {
