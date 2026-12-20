@@ -47,6 +47,7 @@ const UNIVERSAL_BATCH: &str = "parallel-tool-calls";
 const UNIVERSAL_ENFORCE: &str = "tool-use-enforcement";
 const UNIVERSAL_VERIFY: &str = "verification";
 const UNIVERSAL_CODE_STYLE: &str = "code-style";
+const UNIVERSAL_LANGUAGE: &str = "reply-language";
 
 /// The library, in the order the blocks appear in the prompt.
 pub const BLOCKS: &[Block] = &[
@@ -93,6 +94,16 @@ after the sentence that says what it is — the line is the attachment, the sent
 voice and stay, but a fenced code block carries no decorative emoji — code is copied and run, \
 and an emoji inside a string is a character the reader must delete before pasting. Emoji the \
 reader explicitly asks for inside a program's output are content, and stay.",
+    },
+    Block {
+        name: UNIVERSAL_LANGUAGE,
+        families: &[],
+        body: "Reply in the language of the person's latest message unless they ask for another \
+one. A tool result, a path or a document in another language does not change the language of the \
+reply: quote it as it stands, then answer in the language the person is using. Stay in the language \
+of the conversation the moment they write in it again — an English conversation that gets a German \
+message answers in German, and a German one that gets an English message answers in English. If \
+the person asks for a language, that is the language from then on.",
     },
     Block {
         name: UNIVERSAL_VERIFY,
@@ -306,6 +317,7 @@ mod tests {
                 "tool-use-enforcement",
                 "file-delivery",
                 "code-style",
+                "reply-language",
                 "verification",
                 "execution-guidance"
             ]
@@ -318,6 +330,7 @@ mod tests {
                 "tool-use-enforcement",
                 "file-delivery",
                 "code-style",
+                "reply-language",
                 "verification",
                 "google-operational"
             ],
@@ -331,6 +344,7 @@ mod tests {
                 "tool-use-enforcement",
                 "file-delivery",
                 "code-style",
+                "reply-language",
                 "verification"
             ],
             "a family nothing claims still gets the rules that hold for every reader (#904)"
@@ -428,6 +442,46 @@ mod tests {
         let unique = all.len();
         all.dedup();
         assert_eq!(all.len(), unique, "every block name is unique");
+    }
+
+    /// `#2424`: a long run on one model drifted into Chinese and stayed there, because nothing in
+    /// the prompt ever named the answer's language. The block is ungated — the drift was one
+    /// model's sampling, and every model can do it — and it pins the three rules that make it
+    /// useful: answer in the person's language, a foreign tool result does not move it, and an
+    /// English conversation stays English.
+    ///
+    /// `#2424` audit: the first draft said "answer in the language the person writes in" and "a
+    /// conversation that has been in English stays in English", which contradict each other when an
+    /// English conversation gets a German message — only an explicit request was exempted. The rule
+    /// is the *latest* message, and the block says so now; the test pins that wording.
+    #[test]
+    fn the_language_block_names_the_persons_language_and_gates_no_model() {
+        let body = text(&["reply-language"]);
+        assert!(body.contains("## reply-language"), "{body}");
+        assert!(
+            body.contains("Reply in the language of the person's latest message"),
+            "{body}"
+        );
+        assert!(
+            body.contains("does not change the language of the reply"),
+            "a foreign tool result must not move the language: {body}"
+        );
+        assert!(
+            body.contains("an English conversation that gets a German message answers in German"),
+            "{body}"
+        );
+        let auto = Choice::Auto;
+        for model in [
+            "gpt-oss:120b",
+            "mmnuc/gemma-4-12b-it-qat",
+            "mmnuc/qwen4-35b-a3b",
+            "inkling-2-mini",
+        ] {
+            assert!(
+                auto.names_for(model).contains(&"reply-language"),
+                "{model} gets the language rule: every model can drift"
+            );
+        }
     }
 
     /// It ships in the cached prefix of every request, so the whole library has a ceiling.
