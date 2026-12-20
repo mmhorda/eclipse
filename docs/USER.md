@@ -1849,7 +1849,9 @@ The run's own usage line does not include it. A run that delegated prints a line
 `delegated: 1 subagent (big) — child usage: 4120 prompt / 310 completion tokens, 3 iterations`
 (`; 1 failed` when one did, and `tokens not reported by the server` when the server said nothing).
 A child that fails comes back to the model as a tool error with the reason; it does not fail your
-run.
+run. A child that spends its whole iteration budget is not a failure: it answers with a summary of
+what it did and where it stopped, the parent reads that as a **partial** result and judges it, and
+the readout says so — `delegated: 1 subagent (slow; 1 at its budget) — …` (`#2431`).
 
 **Where the child's session goes.** Not into yours: your transcript holds the call and the answer.
 The child's own session is a row in the store, marked as a child, and
@@ -2510,10 +2512,11 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   to arrive between the requests. `cron` and the gateway's API turns are the same.
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
 - `--max-iterations N` gives **this run** a different turn budget than
-  `[agent] max_iterations`: the loop stops after `N` model <-> tool round-trips and the
-  error names `N`. `1` is the minimum — `--max-iterations 0` is refused, because a run
-  allowed no request is not a run. The startup panel and `/status` show the budget the
-  process will actually use.
+  `[agent] max_iterations`: after `N` model <-> tool round-trips the run gets one final,
+  tool-less call asking for a summary of what it did, where it stopped and what is left, and
+  that summary is the turn's reply (`#2431`). `1` is the minimum — `--max-iterations 0` is
+  refused, because a run allowed no request is not a run. The startup panel and `/status` show
+  the budget the process will actually use.
 - **A turn that only repeats itself is stopped, and there are three shapes of that.** One call
   asked again and again with the same arguments earns one sentence saying the answer will not
   change, and the run ends at twice the threshold (`[agent] max_identical_tool_calls`,
@@ -4771,7 +4774,10 @@ way Hermes' engine has none: the number that fits a one-line answer is not the n
 file plus its tests plus a retry, and a cap that binds is a cap that makes the model abandon a plan
 halfway. If the box wants one, `[agent] max_iterations = 40` is a number, and `unlimited` is the
 word; `0` and `-1` mean the same thing. When a cap *is* set, the model is told with two calls left
-and again on the last one, so it delivers instead of verifying. A config written before this change
+and again on the last one, so it delivers instead of verifying. If it still spends the cap, the
+turn does not die on a count: one final tool-less call asks for a summary of the work done, where
+it stopped and what is left, and that is the reply — with the way to carry on named in it
+(`#2431`). A config written before this change
 has `max_iterations = 10` in it and keeps that number — the default only moves for a fresh install,
 so delete the line (or set it to `unlimited`) to lift it.
 
@@ -4996,6 +5002,16 @@ each stage replaces the last: a turn that never goes near memory skips 🧠 rath
 a turn you stop with `/stop` keeps whatever it was wearing, and a message that was deleted (or a
 bot without the right) costs one refused call, not one per stage. `reactions = false` under
 `[bots.<name>]` is for a chat that wants answers and no marks on its own messages.
+
+**A turn that runs out of its iteration budget is not a dead turn (`#2431`).** When a box has an
+`[agent] max_iterations` cap and a turn spends it, the model gets one last tool-less call asking for
+a summary of what it did, where it stopped and what is left — and that summary is the reply. The
+answer arrives as a card: `⏸ the iteration budget ran out — this is what got done, not the whole
+job`, with a ▶ Continue button under it. Pressing it sends "Continue from where you stopped, and
+finish what is left." as the next turn of the same conversation, with a fresh budget — you do not
+have to know which word resumes it. If the summary call itself fails, the reply says so in those
+terms and names the way forward: ask again here, `/retry`, `/resume`, or raise the cap with
+`/set agent.max_iterations <n>`.
 
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
