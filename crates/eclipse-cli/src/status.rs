@@ -401,9 +401,11 @@ impl Status {
             // Cache: the tokens the server did not have to prefill.
             match (last.cached_tokens, last.prompt_tokens) {
                 (Some(c), Some(p)) if p > 0 => parts.push(style.dim(&format!(
-                    "⚡{} ({:.0}%)",
+                    "⚡{} ({})",
                     short_tokens(c),
-                    c as f64 / p as f64 * 100.0
+                    // `#2439`: one rounding rule for every surface, and `100%` only for a turn
+                    // that really prefilled nothing — a 99.6 % hit used to print as `(100%)`.
+                    eclipse_core::usage::cache_share_text(c, p).unwrap_or_default()
                 ))),
                 (Some(c), _) => parts.push(style.dim(&format!("⚡{}", short_tokens(c)))),
                 _ => {}
@@ -516,8 +518,10 @@ impl Status {
                 t.turns,
                 short_tokens(t.prompt_tokens),
                 short_tokens(t.completion_tokens),
-                match t.cache_ratio() {
-                    Some(r) => format!(" · cache {:.0}%", r * 100.0),
+                match t.cache_share_text() {
+                    // `#2439`: the same rounding the row prints, so `/status` cannot round a
+                    // 99.6 % session up to a full hit either.
+                    Some(r) => format!(" · cache {r}"),
                     None => String::new(),
                 }
             ),
@@ -1164,6 +1168,44 @@ mod tests {
         assert!(line.contains("↑15 t/s"), "120 tokens in 8 s: {line}");
         assert!(line.contains("⚡19.0K (82%)"), "{line}");
         assert!(line.contains("first 0.9s"), "{line}");
+    }
+
+    /// `#2439`: the row printed `(100%)` for a cache that was 546 tokens short, because the share
+    /// was rounded to whole percent. `100%` here means nothing was prefilled.
+    #[test]
+    fn a_nearly_warm_cache_does_not_print_as_a_full_hit() {
+        let mut s = Status::new("m", "h:1", 327_680, "/w".into());
+        s.record(TurnUsage {
+            prompt_tokens: Some(128_674),
+            completion_tokens: Some(537),
+            total_tokens: Some(129_211),
+            cached_tokens: Some(128_128),
+            prompt_ms: Some(400),
+            completion_ms: Some(6_000),
+            latency_ms: 6_400,
+            ttft_ms: Some(900),
+        });
+        let line = s.line(&plain());
+        assert!(line.contains("⚡128K (99.6%)"), "{line}");
+        assert!(
+            !line.contains("(100%)"),
+            "546 prompt tokens were prefilled fresh: {line}"
+        );
+
+        // The whole prompt from the cache is the one case that prints `100%`.
+        let mut warm = Status::new("m", "h:1", 327_680, "/w".into());
+        warm.record(TurnUsage {
+            prompt_tokens: Some(1000),
+            cached_tokens: Some(1000),
+            latency_ms: 100,
+            ..Default::default()
+        });
+        let line = warm.line(&plain());
+        assert!(line.contains("⚡1.0K (100%)"), "{line}");
+
+        // And the panel's session row uses the same arithmetic, not a rounding of its own.
+        let detail = flat(&s.detail(&plain()));
+        assert!(detail.contains("cache 99.6%"), "{detail}");
     }
 
     #[test]

@@ -2701,16 +2701,29 @@
       ? '⚡' + UNKNOWN
       : '⚡' + tokens(d.cached_tokens) +
         (d.prompt_tokens > 0
-          ? ' (' + Math.round(d.cached_tokens / d.prompt_tokens * 100) + '%)' : '');
+          ? ' (' + cacheShare(d.cached_tokens, d.prompt_tokens) + ')' : '');
     const speed = (typeof d.tokens_per_sec === 'number' && isFinite(d.tokens_per_sec))
       ? d.tokens_per_sec.toFixed(0) : UNKNOWN;
     return [
-      ctx,
-      'first ' + duration(d.ttft_ms),
-      'wall ' + duration(d.latency_ms),
-      '↑' + speed + ' t/s',
-      cache,
+      { text: ctx, title: STATS_TITLES.ctx },
+      { text: 'first ' + duration(d.ttft_ms), title: STATS_TITLES.first },
+      { text: 'wall ' + duration(d.latency_ms), title: STATS_TITLES.wall },
+      { text: '↑' + speed + ' t/s', title: STATS_TITLES.speed },
+      { text: cache, title: STATS_TITLES.cache },
     ];
+  }
+
+  // The cache share, in the one arithmetic every surface prints (`#2439`): `100%` only when the
+  // whole prompt came from the cache. Rounding to whole percent turned `128128/128674` — 99.58 %,
+  // 546 tokens prefilled fresh — into `100%`, the one answer that says nothing was prefilled, so
+  // below a full hit the figure that would round up prints one decimal instead.
+  function cacheShare(cached, prompt) {
+    if (!(prompt > 0)) return '';
+    if (cached >= prompt) return '100%';
+    const share = Math.min(100, cached / prompt * 100);
+    const whole = Math.round(share) + '%';
+    if (whole !== '100%') return whole;
+    return Math.min(99.9, share).toFixed(1) + '%';
   }
 
   // The context cell as nodes: every character is text except the bar's own tripwire and the
@@ -2732,11 +2745,23 @@
     return out;
   }
 
-  // Paint the row: the context cell in spans, everything after it as the one line it always was.
+  // Paint the row: every field is its own span so each can carry what it is (`#2439`), and the
+  // context cell keeps the per-character colouring it needs. Before this, everything after the
+  // context cell was one text node — so `⚡128K (100%)` could only share the row's single title,
+  // which said nothing about the cache, and a reader took the share for another speed.
   function paintStats(parts, age) {
-    const nodes = ctxNodes(parts[0]);
-    const rest = parts.slice(1).join(' · ') + (age ? ' · ' + age : '');
-    if (rest) nodes.push(document.createTextNode(' · ' + rest));
+    const nodes = ctxNodes(parts[0].text);
+    const rest = parts.slice(1);
+    const tail = rest.concat(age ? [{ text: age, title: '' }] : []);
+    for (const f of tail) {
+      nodes.push(document.createTextNode(' · '));
+      if (!f.title) { nodes.push(document.createTextNode(f.text)); continue; }
+      const span = document.createElement('span');
+      span.textContent = f.text;
+      span.title = f.title;
+      span.setAttribute('aria-label', f.title);
+      nodes.push(span);
+    }
     stats.replaceChildren(...nodes);
   }
 
@@ -2750,6 +2775,19 @@
   // What the row's title says while it is about now, beside the painters that write it. The markup
   // carries the same sentence; a reload shows it until a turn replaces it.
   const LIVE_TITLE = 'the same numbers the CLI prints above its prompt';
+
+  // What each field of the row is, one span at a time (`#2439`). The row's own title used to be
+  // the only sentence for all five, so hovering `⚡128K (100%)` said nothing about the cache and
+  // the glyph the reader did not know (`⚡`, immediately after `↑95 t/s`, same styling) read as
+  // another speed. `t/s` names the speed in its own field; these name the rest.
+  const STATS_TITLES = {
+    ctx: 'prompt tokens of the model’s window, and where compaction begins (│)',
+    first: 'time to the first streamed character of the turn',
+    wall: 'wall time of the whole request',
+    speed: 'decode speed, tokens per second — the server’s own decode timing when it reports one',
+    cache: '⚡ prompt tokens served from the server’s KV/prefix cache, and what share of the ' +
+      'prompt that was — 100% only when nothing was prefilled',
+  };
 
   // How long ago, for a row that is showing a turn nobody is watching (#344). Short, because it
   // rides on a line that is already dense, and `now` never prints — a live turn has no suffix.

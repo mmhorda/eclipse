@@ -2614,14 +2614,11 @@ impl App {
     }
 }
 
-/// Usage totals are rendered by the view; this keeps the arithmetic in one place.
-pub fn cache_share(u: &TurnUsage) -> Option<f64> {
-    let prompt = u.prompt_tokens?;
-    let cached = u.cached_tokens?;
-    if prompt == 0 {
-        return None;
-    }
-    Some(cached as f64 / prompt as f64)
+/// The cache share as the read-out prints it, or `None` when the server said nothing we can
+/// divide by. `#2439`: the arithmetic lives in [`eclipse_core::usage::cache_share_text`], so the
+/// terminal, the full-screen read-out and the dashboard cannot round it three different ways.
+pub fn cache_share_text(u: &TurnUsage) -> Option<String> {
+    eclipse_core::usage::cache_share_text(u.cached_tokens?, u.prompt_tokens?)
 }
 
 /// Whether `path` sits under `home` as a directory, rather than merely starting with its text.
@@ -3533,7 +3530,7 @@ mod tests {
     fn a_silent_server_reads_as_unknown_not_as_zero() {
         let u = TurnUsage::default();
         assert_eq!(tokens_per_sec_text(&u), "--");
-        assert_eq!(cache_share(&u), None);
+        assert_eq!(cache_share_text(&u), None);
     }
 
     fn record(ts: u64, message: eclipse_core::message::Message) -> eclipse_core::session::Record {
