@@ -5958,10 +5958,12 @@ asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather t
 block: the question worth answering is "what is my model being told", and a list of booleans answers
 it badly. The gate is a case-insensitive substring of the model name because that is all a request
 knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
-`contains("ollama")` matched `ollama.com`; a model name is not a URL. Four blocks carry an empty
-gate — `task-completion`, `parallel-tool-calls`, `tool-use-enforcement` and `code-style` — because
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Five blocks carry an empty
+gate — `task-completion`, `parallel-tool-calls`, `tool-use-enforcement`, `reply-language` and
+`code-style` — because
 they are rules about being an agent rather than about being a particular model, and a name no
-family matches is exactly the model nobody wrote a gate for (#904); the style block keeps
+family matches is exactly the model nobody wrote a gate for (#904); the language block names the
+answer's language and keeps a conversation in it (#2424), the style block keeps
 decorative emoji out of the code a reader copies while leaving prose alone (#917), and the
 enforcement block's own scope names the agent itself next to the machine and the repository, and
 forbids handing back a lookup it could perform.

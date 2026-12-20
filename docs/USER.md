@@ -2170,13 +2170,15 @@ prompt_blocks = "auto"     # the default
 ```
 
 `auto` takes every block whose gate matches `[provider] model`: `task-completion`,
-`parallel-tool-calls`, `tool-use-enforcement` and `code-style` for every model — the rules that
-hold for any reader, including "facts come from a tool, and one of those facts is what your own
-commands, flags and config keys actually are", and "decorate prose, never code: emoji around a
-fence read as voice; inside a fence they are characters the reader must delete before pasting" —
+`parallel-tool-calls`, `tool-use-enforcement`, `reply-language` and `code-style` for every model —
+the rules that hold for any reader, including "facts come from a tool, and one of those facts is
+what your own commands, flags and config keys actually are", "answer in the language the person
+writes in: a foreign tool result does not move it and an English conversation stays English"
+(`#2424`), and "decorate prose, never code: emoji around a fence read as voice; inside a fence they
+are characters the reader must delete before pasting" —
 then `execution-guidance` for the families it was written for (gpt/codex, qwen, deepseek, glm,
 grok, muse), and `google-operational` instead of `execution-guidance` for Gemini and Gemma. A
-model no family claims still gets the four ungated blocks, so an unfamiliar name is never left
+model no family claims still gets the five ungated blocks, so an unfamiliar name is never left
 without the instruction to look. A list takes exactly
 the names it holds, whatever the model; a name this build does not ship is a config error rather
 than a silent no-op. `off` sends none of them — the prompt is then the sentence and the files,
