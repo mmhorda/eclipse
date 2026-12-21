@@ -612,13 +612,18 @@ fn place(
     // `#2197`: discovery keys a skill by its frontmatter `name`, not its directory, and resolves
     // equal names last-wins — so a differently-named directory declaring an installed skill's name
     // is a silent shadow. Refused here, where the person can still rename it.
+    //
+    // `#2471`: and discovery descends into category folders (`<dest>/<category>/SKILL.md`), while
+    // this check read only the stage's own root `SKILL.md`. A staged tree whose only `SKILL.md` is
+    // nested passed `verify`, skipped the shadow check, and shadowed an installed name.
     let shadow = if kind == Kind::Skill {
-        declared_name(&stage).and_then(|declared| match declared {
-            Some(declared) => {
-                let taken = shadowed_by(dest, &declared)?;
-                Ok(taken.map(|taken| (declared, taken)))
+        declared_names(&stage).and_then(|declared| {
+            for declared in declared {
+                if let Some(taken) = shadowed_by(dest, &declared)? {
+                    return Ok(Some((declared, taken)));
+                }
             }
-            None => Ok(None),
+            Ok(None)
         })
     } else {
         Ok(None)
@@ -737,6 +742,47 @@ fn verify(dir: &Path, kind: Kind, name: &str) -> Result<(), Error> {
             "there is no `{manifest}` in it, so it is not a {}",
             kind.noun()
         )));
+    }
+    Ok(())
+}
+
+/// Every `name` a staged skill declares, at any depth discovery reaches.
+///
+/// `#2471`: `declared_name` reads only the stage's own root `SKILL.md`, so a staged tree whose only
+/// `SKILL.md` is nested (a category folder) declared nothing here while `verify` accepted it and
+/// `skills::discover` loaded it. The walk is discovery's — dot-prefixed entries are not skills, a
+/// directory holding a `SKILL.md` is not descended into, and the depth is `skills::MAX_DEPTH`.
+fn declared_names(dir: &Path) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    if std::fs::symlink_metadata(dir.join(crate::skills::SKILL_FILE)).is_ok() {
+        if let Some(name) = declared_name(dir)? {
+            out.push(name);
+        }
+        return Ok(out);
+    }
+    collect_declared_names(dir, 0, &mut out)?;
+    Ok(out)
+}
+
+fn collect_declared_names(dir: &Path, depth: usize, out: &mut Vec<String>) -> Result<(), Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(dir, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let child = entry.path();
+        if !child.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if std::fs::symlink_metadata(child.join(crate::skills::SKILL_FILE)).is_ok() {
+            if let Some(name) = declared_name(&child)? {
+                out.push(name);
+            }
+        } else if depth + 1 < crate::skills::MAX_DEPTH {
+            collect_declared_names(&child, depth + 1, out)?;
+        }
     }
     Ok(())
 }

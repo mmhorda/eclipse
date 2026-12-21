@@ -1065,6 +1065,11 @@ impl Checkpoints {
                 }
             }
         }
+        // `#2484`: `report.removed` above is the plan, which `dry_run` returns. A real restore
+        // reports only what the loop actually took off the disk: a directory left in place
+        // (`Removal::Skipped`) was never removed and must not be listed as removed.
+        report.removed = deleted.clone();
+        report.removed.sort();
         // What is on disk now came from the snapshot, so the ledger has to say so: a second safe
         // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
         // written fails the restore, because the next safe restore would read a ledger describing

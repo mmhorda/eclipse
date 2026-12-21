@@ -804,8 +804,13 @@ fn names_job(line: &str, name: &str) -> bool {
     let Some(rest) = rest.trim_start().strip_prefix('=') else {
         return false;
     };
-    let wanted = quote(name);
-    let Some(after) = rest.trim_start().strip_prefix(wanted.as_str()) else {
+    // `#2482`: `load` parses TOML, where a single-quoted `name = '...'` is a literal string too.
+    // Valid job names are `[A-Za-z0-9_-]` (`validate_job_name`), so no escaping is in play.
+    let body = rest.trim_start();
+    let after = body
+        .strip_prefix(quote(name).as_str())
+        .or_else(|| body.strip_prefix(format!("'{name}'").as_str()));
+    let Some(after) = after else {
         return false;
     };
     let after = after.trim_start();

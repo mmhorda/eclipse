@@ -538,10 +538,17 @@ fn asks_off(asked: &str, policy: &Policy) -> bool {
     if matches!(asked, "none" | "off" | "false") {
         return true;
     }
-    match (policy.map.get(asked), policy.off_text()) {
-        (Some(mapped), Some(off)) => mapped == off,
-        _ => false,
+    let Some(mapped) = policy.map.get(asked) else {
+        return false;
+    };
+    // `#2467`: a map target naming the off switch is the off switch whatever shape the switch
+    // itself takes — `off_text()` is `None` for a `Flag(false)` or a `Body` fragment, so
+    // `minimal = "none"` on a bool backend sent `true` (thinking *on*) and on a body backend sent
+    // the string `"none"` at `field` instead of the fragment.
+    if matches!(mapped.as_str(), "none" | "off" | "false") {
+        return true;
     }
+    policy.off_text().is_some_and(|off| mapped == off)
 }
 
 /// The nearest level this wire has, never stronger than the one asked for.
@@ -1381,6 +1388,48 @@ mod tests {
             mapped.resolve(Some("turbo")),
             Wire::Set(serde_json::Value::Bool(true))
         );
+    }
+
+    /// `#2467`: `asks_off` only matched a mapped off value when the switch was spelled as text, so
+    /// a `map` pointing at `"none"` on a bool switch sent `true` — thinking *on* — and on a body
+    /// switch sent the string `"none"` at `field` instead of the fragment.
+    #[test]
+    fn a_map_target_naming_the_off_switch_selects_it_on_every_shape() {
+        let mut bool_policy = Policy {
+            field: "chat_template_kwargs.enable_thinking".into(),
+            kind: Kind::Bool,
+            off: Some(OffSwitch::Flag(false)),
+            ollama_off: None,
+            levels: vec!["low".into()],
+            map: BTreeMap::new(),
+            default: None,
+        };
+        bool_policy.map.insert("minimal".into(), "none".into());
+        assert_eq!(
+            bool_policy.resolve(Some("minimal")),
+            Wire::Set(serde_json::Value::Bool(false)),
+            "a mapped `none` turns a bool switch off, not on"
+        );
+
+        let mut body_policy = Policy {
+            field: "reasoning_effort".into(),
+            kind: Kind::Level,
+            off: Some(OffSwitch::Body(serde_json::json!({"think": false}))),
+            ollama_off: None,
+            levels: vec!["low".into(), "high".into()],
+            map: BTreeMap::new(),
+            default: None,
+        };
+        body_policy.map.insert("minimal".into(), "off".into());
+        assert_eq!(
+            body_policy.resolve(Some("minimal")),
+            Wire::Body(serde_json::json!({"think": false})),
+            "a mapped `off` selects the body fragment"
+        );
+        // The text switch still answers to its own declared word.
+        let mut text_policy = level_policy(&["low", "high"]);
+        text_policy.map.insert("minimal".into(), "none".into());
+        assert_eq!(text_policy.resolve(Some("minimal")), set("none"));
     }
 
     /// A backend with an off switch and no graded dial is the measured shape of gemma on llama.cpp:

@@ -2750,7 +2750,16 @@
   // context cell was one text node — so `⚡128K (100%)` could only share the row's single title,
   // which said nothing about the cache, and a reader took the share for another speed.
   function paintStats(parts, age) {
-    const nodes = ctxNodes(parts[0].text);
+    // `#2439` says every field is its own span so each can carry what it is; `#2487` — the context
+    // cell is a field too, so it gets its own span (a text node cannot hold a title) and keeps the
+    // per-character colouring `ctxNodes` gives it.
+    const ctx = document.createElement('span');
+    ctx.append(...ctxNodes(parts[0].text));
+    if (parts[0].title) {
+      ctx.title = parts[0].title;
+      ctx.setAttribute('aria-label', parts[0].title);
+    }
+    const nodes = [ctx];
     const rest = parts.slice(1);
     const tail = rest.concat(age ? [{ text: age, title: '' }] : []);
     for (const f of tail) {
@@ -3042,13 +3051,13 @@
     // is this one answering on another model" without opening it. No pin: the row answers on the
     // lane default, and says nothing rather than naming it.
     const pinned = s.pin ? (s.pin.model || s.pin.route || '') : '';
+    let pinTag = null;
     if (pinned) {
-      const tag = document.createElement('span');
-      tag.className = 'pinmodel';
-      tag.textContent = pinned;
-      tag.title = 'this session answers on ' + pinned + ' — a /model pick, not the lane default';
+      pinTag = document.createElement('span');
+      pinTag.className = 'pinmodel';
+      pinTag.textContent = pinned;
+      pinTag.title = 'this session answers on ' + pinned + ' — a /model pick, not the lane default';
       li.dataset.pin = pinned;
-      name.append(' ', tag);
     }
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
@@ -3086,7 +3095,9 @@
     item('rename', 'rename', 'give this session a title');
     item('copy', 'copy id', 'copy the id to the clipboard');
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
-    li.append(name, dots, menu);
+    // `#2488`: the pin tag is the row's, not the name's — `.name.textContent` is quoted back by
+    // `showOpen` and prefilled by `rename`, so the model must not be read as part of the title.
+    li.append(name, ...(pinTag ? [pinTag] : []), dots, menu);
     return li;
   }
 
@@ -6456,6 +6467,15 @@
         }
         break;
       case 'notice':
+        // `#2426` audit: a sentence the run says about itself — the notice that a session's
+        // pinned route is gone and this turn answers on the configured default — carries no
+        // `kind`, and it is a status line, not a token of the reply: the settled answer must
+        // not overwrite it (`#2486`: one label, dispatched on the payload, because the two
+        // `notice` frames have different jobs).
+        if (data.kind === undefined) {
+          status.textContent = '⚑ ' + data.text;
+          break;
+        }
         // A line the server answered instead of the model (`#254`): a command's result, or the
         // reason it was refused. No turn happened, so the line the person typed is drawn here —
         // as a command, not as a question the model was asked.
@@ -6552,12 +6572,6 @@
       case 'recall':
         status.textContent = '🧠 recalled ' + data.facts +
           (data.facts === 1 ? ' memory' : ' memories');
-        break;
-      // `#2426` audit: a sentence the run says about itself — the notice that a session's pinned
-      // route is gone and this turn answers on the configured default. A status line and not a
-      // token of the reply, so the settled answer cannot overwrite it.
-      case 'notice':
-        status.textContent = '⚑ ' + data.text;
         break;
       // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
       // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it

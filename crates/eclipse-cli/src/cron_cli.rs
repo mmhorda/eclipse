@@ -467,9 +467,20 @@ pub async fn run(
         // what happened instead of promising a next time that will never come.
         let once = matches!(job.schedule, eclipse_core::cron::Schedule::Once { .. });
         if once {
-            let mut retired = job.clone();
-            retired.enabled = false;
-            cron::replace_job(root, &retired)?;
+            // `#2448`: retire what is on disk now, not the pre-run snapshot — a job that
+            // re-armed itself during its run must keep the new schedule, not be clobbered
+            // by the `once` it fired on.
+            let still_once = cron::load(root).ok().and_then(|jobs| {
+                jobs.into_iter()
+                    .find(|candidate| candidate.name == job.name)
+            });
+            if let Some(current) = still_once {
+                if current.schedule == job.schedule {
+                    let mut retired = current;
+                    retired.enabled = false;
+                    cron::replace_job(root, &retired)?;
+                }
+            }
         }
         let finished = now_ms() as i64;
         {

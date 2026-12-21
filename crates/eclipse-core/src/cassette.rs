@@ -778,6 +778,77 @@ mod tests {
         assert_eq!(reply.content.as_deref(), Some("hi"));
     }
 
+    /// `#2468`: the settings `OpenAiProvider::request_settings` stores left out `stream`,
+    /// `stream_usage`, `send_reasoning` and `tool_images` — all of which change the wire request
+    /// but none of which `request_body(&[], &[])` can see — so a recording made under one setting
+    /// replayed under another without reporting a divergence.
+    #[tokio::test]
+    async fn a_replay_under_another_stream_or_tool_images_setting_is_a_divergence() {
+        let config = |stream: bool| crate::config::ProviderConfig {
+            base_url: "http://h/v1".into(),
+            model: "m".into(),
+            api_key: Some("k".into()),
+            stream,
+            ..crate::config::ProviderConfig::default()
+        };
+        let plain = crate::provider::OpenAiProvider::new(&config(false)).unwrap();
+        let streamed = crate::provider::OpenAiProvider::new(&config(true)).unwrap();
+        let mut native_config = config(false);
+        native_config.tool_images = crate::config::ToolImages::Native;
+        let native = crate::provider::OpenAiProvider::new(&native_config).unwrap();
+
+        let messages = vec![Message::user("hello")];
+        let cassette = Cassette {
+            version: CASSETTE_VERSION,
+            name: "stream".into(),
+            can_see: false,
+            requests: vec![RecordedRequest {
+                messages: messages.clone(),
+                tools: Vec::new(),
+                settings: plain.request_settings(),
+                reply: msg("hi"),
+            }],
+        };
+
+        // The same configuration replays the recorded turn.
+        let replay = ReplayProvider::new(cassette.clone(), plain.request_settings());
+        assert_eq!(
+            replay
+                .chat(&messages, &[])
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("hi")
+        );
+
+        // Streaming instead of not, and the other picture placement, are other requests:
+        // the settings note rides in the failure's body, not its message.
+        for (changed, key) in [
+            (streamed.request_settings(), "stream"),
+            (native.request_settings(), "tool_images"),
+        ] {
+            let replay = ReplayProvider::new(cassette.clone(), changed);
+            let err = replay.chat(&messages, &[]).await.unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("diverged at turn 0"), "{text}");
+            match &err {
+                crate::error::Error::Provider(crate::error::ProviderFailure::Response {
+                    body,
+                    ..
+                }) => {
+                    assert!(
+                        body.as_deref().is_some_and(
+                            |b| b.contains(&format!("request settings differ in {key}"))
+                        ),
+                        "{body:?}"
+                    )
+                }
+                other => panic!("expected a provider response failure, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn replay_refuses_a_turn_the_recording_does_not_have() {
         let inner = Arc::new(Stub {

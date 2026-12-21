@@ -2609,7 +2609,9 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         kept.insert(0, omission_note(dropped));
     }
     working.lines = kept;
-    let mut text = render(&working, session_id, limits, &working.lines);
+    // `#2470`: Step 3 measured the tight marker; re-rendering with the long one here would hand
+    // back the rows trimming just bought and push Step 5 into eliding `keep` lines.
+    let mut text = render_with(&working, session_id, limits, &working.lines, true);
     if spent(&text) <= budget {
         return text;
     }
