@@ -1296,6 +1296,22 @@ impl ChatProvider for OpenAiProvider {
             if let Some(choice) = choice {
                 object.entry("tool_choice").or_insert(choice);
             }
+            // `#2468`: `request_body(&[], &[])` cannot say any of these — `stream` is added by the
+            // streaming path, `send_reasoning` only acts on assistant history and `tool_images`
+            // only on a tool message with a picture — so a recording made under one setting
+            // compared equal to a replay under another and the old reply came back.
+            object.entry("stream").or_insert_with(|| json!(self.stream));
+            if self.stream {
+                object
+                    .entry("stream_options")
+                    .or_insert_with(|| json!({"include_usage": self.profile.stream_usage}));
+            }
+            object
+                .entry("send_reasoning")
+                .or_insert_with(|| json!(self.profile.send_reasoning));
+            object
+                .entry("tool_images")
+                .or_insert_with(|| json!(self.tool_images));
         }
         Some(body)
     }
@@ -1806,6 +1822,26 @@ pub fn window_from_ollama_show(body: &serde_json::Value) -> Option<usize> {
         .get("model_info")
         .and_then(serde_json::Value::as_object)
     {
+        // `#2465`: `general.architecture` names the key that is this model's, and `model_info` is
+        // a `BTreeMap` read in key order — so a multimodal payload's `clip.context_length` of 512
+        // won over `llama.context_length` of 131072. The named arch is consulted first, both as a
+        // dotted key and as a nested object, and only then does every key get tried.
+        if let Some(arch) = info
+            .get("general.architecture")
+            .and_then(serde_json::Value::as_str)
+        {
+            if let Some(n) = info
+                .get(&format!("{arch}.context_length"))
+                .and_then(positive)
+                .or_else(|| {
+                    info.get(arch)
+                        .and_then(|v| v.get("context_length"))
+                        .and_then(positive)
+                })
+            {
+                return Some(n);
+            }
+        }
         // Flat: `"<arch>.context_length"`.
         if let Some(n) = info
             .iter()
@@ -2192,6 +2228,60 @@ mod tests {
         assert_ne!(
             plain, settings,
             "whether the backend takes tools is part of the request"
+        );
+    }
+
+    /// `#2468`: `request_settings` built from `request_body(&[], &[])`, where `stream`,
+    /// `stream_usage`, `send_reasoning` and `tool_images` change nothing — so a recording made
+    /// under one setting compared equal to a replay under another and the old reply came back.
+    #[test]
+    fn a_cassettes_settings_name_stream_reasoning_and_tool_images() {
+        // `stream` defaults to true, so the non-streaming case is the one spelled out.
+        let mut non_streaming = cfg("http://h/v1");
+        non_streaming.stream = false;
+        let plain = OpenAiProvider::new(&non_streaming).unwrap();
+        let settings = plain.request_settings().unwrap();
+        assert_eq!(settings["stream"], json!(false));
+        assert!(
+            settings.get("stream_options").is_none(),
+            "a non-streaming request asks for no stream options: {settings}"
+        );
+        // The default profile is `openai`, whose `send_reasoning` is on.
+        assert_eq!(settings["send_reasoning"], json!(true));
+        assert_eq!(settings["tool_images"], json!("followup"));
+
+        let streamed = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
+        assert_ne!(
+            streamed.request_settings().unwrap(),
+            settings,
+            "a streamed request is not the same request"
+        );
+        assert_eq!(streamed.request_settings().unwrap()["stream"], json!(true));
+        assert_eq!(
+            streamed.request_settings().unwrap()["stream_options"],
+            json!({"include_usage": true})
+        );
+
+        // Round-tripping the assistant's reasoning is a different body on the wire: the same
+        // base config, so `send_reasoning` is the one key that moved.
+        let mut reasoning = ProviderProfile::builtin("openai").unwrap();
+        reasoning.send_reasoning = false;
+        let reasoning = OpenAiProvider::with_profiles(&non_streaming, &[reasoning]).unwrap();
+        assert_ne!(
+            reasoning.request_settings().unwrap(),
+            settings,
+            "whether reasoning is echoed back is part of the request"
+        );
+
+        // Where a tool's picture rides is a different message shape — again the only key moved.
+        let mut native = cfg("http://h/v1");
+        native.stream = false;
+        native.tool_images = crate::config::ToolImages::Native;
+        let native = OpenAiProvider::new(&native).unwrap();
+        assert_ne!(
+            native.request_settings().unwrap(),
+            settings,
+            "where a tool's picture goes is part of the request"
         );
     }
 
@@ -4233,6 +4323,45 @@ mod tests {
                 "model_info": {"llama.context_length": 0}
             })),
             None
+        );
+    }
+
+    /// `#2465`: `model_info` is read in key order, so a multimodal model's
+    /// `clip.context_length` (512) won over the `llama.context_length` (131072) that
+    /// `general.architecture` named — under-reporting the window and compacting early.
+    #[test]
+    fn the_arch_named_in_general_architecture_wins_over_an_earlier_key() {
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "general.architecture": "llama",
+                    "clip.context_length": 512_u64,
+                    "llama.context_length": 131_072_u64,
+                }
+            })),
+            Some(131_072),
+            "the named arch's window, not the vision encoder's"
+        );
+        // The same ordering bug in the nested shape a proxy may hand back.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "general.architecture": "llama",
+                    "clip": {"context_length": 512_u64},
+                    "llama": {"context_length": 131_072_u64},
+                }
+            })),
+            Some(131_072)
+        );
+        // An arch that names no entry still falls back to whatever key is stated.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "general.architecture": "llama",
+                    "qwen35.context_length": 32_768_u64,
+                }
+            })),
+            Some(32_768)
         );
     }
 

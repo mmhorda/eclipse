@@ -84,18 +84,22 @@ fn words_of(text: &str) -> Vec<String> {
             current.clear();
         }
     };
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if !ch.is_alphanumeric() {
             flush(&mut current, &mut out);
             continue;
         }
         // `HassTurn` → "hass" + "turn": a lowercase-or-digit run ending at an uppercase letter
         // starts a new word, unless the run was uppercase (an acronym, which stays whole).
+        // `HTTPServer` → "http" + "server": an acronym followed by a TitleCase word ends before
+        // that word, at the last uppercase letter — the one a lowercase character follows.
+        let prev = current.chars().last();
+        let next = chars.peek().copied();
         let starts_new = ch.is_uppercase()
-            && current
-                .chars()
-                .last()
-                .is_some_and(|prev| prev.is_lowercase() || prev.is_numeric());
+            && (prev.is_some_and(|prev| prev.is_lowercase() || prev.is_numeric())
+                || (prev.is_some_and(|prev| prev.is_uppercase())
+                    && next.is_some_and(|next| next.is_lowercase())));
         if starts_new {
             flush(&mut current, &mut out);
         }
@@ -148,18 +152,22 @@ where
         .filter(|w| !is_stop_word(w) || name_vocabulary.contains(w.as_str()))
         .cloned()
         .collect();
-    if words.is_empty() {
-        words = raw;
-    }
     // One copy of each word: a repeat is emphasis, not a second piece of evidence.
     let mut seen = std::collections::HashSet::new();
     words.retain(|w| seen.insert(w.clone()));
 
     if words.is_empty() {
-        // An empty query lists everything, in name order.
-        let mut all: Vec<&crate::tools::ToolDescriptor> = docs.iter().map(|(d, _, _)| *d).collect();
-        all.sort_by(|a, b| a.name.cmp(&b.name));
-        return all;
+        if raw.is_empty() {
+            // An empty query lists everything, in name order.
+            let mut all: Vec<&crate::tools::ToolDescriptor> =
+                docs.iter().map(|(d, _, _)| *d).collect();
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            return all;
+        }
+        // Stop words are dropped even when that empties the query: a query of nothing but
+        // grammar ("the of a") names no tool, so no tool matches, rather than every tool being
+        // ranked by the stop words its description happens to contain.
+        return Vec::new();
     }
 
     // How many tools carry each word — the document frequency the weight is from.
@@ -983,6 +991,28 @@ mod tests {
         assert!(!out.contains("notes_add"), "{out}");
     }
 
+    /// Stop words are dropped even when that empties the query: "the of a" names no tool, so no
+    /// tool matches, rather than every tool being ranked by the grammar words in its description
+    /// (#2458).
+    #[tokio::test]
+    async fn a_query_of_only_stop_words_matches_no_tool() {
+        let r = registry(Policy::Allow, &["notes_add", "web_thing"]);
+        let out = run(&r, SEARCH, json!({"query": "the of a"}), &AllowAll)
+            .await
+            .output;
+        assert!(out.contains("No deferred tool matches"), "{out}");
+        // The "There are N:" trailer names the tools, so only the match list is asserted empty:
+        // no numbered entry for either of them.
+        assert!(
+            !out.contains("1. notes_add") && !out.contains("2. notes_add"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("1. web_thing") && !out.contains("2. web_thing"),
+            "{out}"
+        );
+    }
+
     /// The stop-word table is searched by binary search, so it has to stay sorted.
     #[test]
     fn the_stop_word_table_is_sorted_and_has_no_duplicate() {
@@ -1011,6 +1041,18 @@ mod tests {
         // An acronym stays whole: "HTTP" is one word, not "H", "T", "T", "P".
         assert_eq!(words_of("fetch HTTP URL"), ["fetch", "http", "url"]);
         assert!(words_of("   ").is_empty());
+    }
+
+    /// An uppercase acronym followed by a TitleCase word splits before that word, so whole-word
+    /// queries for its parts reach `HTTPServer`, `LLMProxy` and `getHTTPResponse` (#2457).
+    #[test]
+    fn words_of_splits_an_acronym_from_a_following_title_case_word() {
+        assert_eq!(words_of("HTTPServer"), ["http", "server"]);
+        assert_eq!(words_of("LLMProxy"), ["llm", "proxy"]);
+        assert_eq!(words_of("getHTTPResponse"), ["get", "http", "response"]);
+        // A run of two acronyms has no lowercase boundary inside it, so it stays one word:
+        // the split only fires where an uppercase letter is followed by a lowercase one.
+        assert_eq!(words_of("HTTPURLRouter"), ["httpurl", "router"]);
     }
 
     #[tokio::test]

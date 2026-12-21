@@ -206,7 +206,9 @@ impl WorktreeRun {
         };
 
         for n in 1..=count {
-            let branch = format!("eclipse/flare/{safe_run}/{n}");
+            // `#2483`: the nonce names this run, not the staging dir only — a branch kept
+            // by `keep()` would otherwise block the next run of the same id.
+            let branch = format!("eclipse/flare/{safe_run}-{nonce}/{n}");
             let wt_path = me.staging_dir.join(format!("flare-{n}"));
             let wt_str = wt_path.to_string_lossy().into_owned();
             let added = git_run(
@@ -265,7 +267,18 @@ impl WorktreeRun {
     pub fn commit_flare(&self, n: usize) -> Result<FlareChanges, WorktreeError> {
         let wt = self.get(n).ok_or_else(|| WorktreeError::DiffFailed {
             flare: n,
-            branch: format!("eclipse/flare/{}/{n}", self.run_id),
+            // `#2483`: the fallback name must carry the nonce too, or a `keep()`ed branch is
+            // re-issued and the next `git worktree add -b` refuses it. The nonce is not stored
+            // on the struct, so the fallback rebuilds it from the staging dir's name.
+            branch: format!(
+                "eclipse/flare/{}/{}",
+                self.staging_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_prefix("eclipse-flare-"))
+                    .unwrap_or(&self.run_id),
+                n
+            ),
             detail: "no worktree created for this flare".to_string(),
         })?;
 

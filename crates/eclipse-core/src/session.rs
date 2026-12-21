@@ -2268,11 +2268,16 @@ impl SessionStore {
     /// Whether `id` is this bot's own conversation (`origin = bot:<name>`, `#1494`): what its lane
     /// may file. A person's `native` row, a child, a flare or another bot's conversation is
     /// pointed at, never owned — `/new` drops the pointer and leaves those exactly as they are.
-    pub fn owns_bot_row(&self, bot: &str, id: &str) -> bool {
-        self.origin(id)
-            .ok()
-            .flatten()
-            .is_some_and(|origin| origin == format!("{BOT_ORIGIN}{bot}"))
+    ///
+    /// `#2469`: a store failure — an open that failed, `SQLITE_BUSY` past `busy_timeout` — used to
+    /// be swallowed into `false`, which read as "not mine to file" and made `/new` drop the lane
+    /// pointer and its grants instead of failing. The error propagates, as [`try_exists`] does.
+    ///
+    /// [`try_exists`]: Self::try_exists
+    pub fn owns_bot_row(&self, bot: &str, id: &str) -> Result<bool> {
+        Ok(self
+            .origin(id)?
+            .is_some_and(|origin| origin == format!("{BOT_ORIGIN}{bot}")))
     }
 
     /// Where this conversation is pointed (`#1494`): `(bot, chat) → session id`, or `None` for
@@ -7029,16 +7034,29 @@ mod tests {
         let theirs = store.bot_session("nox").unwrap();
         let other = store.bot_session("lux").unwrap();
 
-        assert!(store.owns_bot_row("nox", &theirs));
+        assert!(store.owns_bot_row("nox", &theirs).unwrap());
         assert!(
-            !store.owns_bot_row("nox", &mine),
+            !store.owns_bot_row("nox", &mine).unwrap(),
             "a native row is not the lane's"
         );
         assert!(
-            !store.owns_bot_row("nox", &other),
+            !store.owns_bot_row("nox", &other).unwrap(),
             "another bot's is not either"
         );
-        assert!(!store.owns_bot_row("nox", "1796000000000-4242-0"));
+        assert!(!store.owns_bot_row("nox", "1796000000000-4242-0").unwrap());
+    }
+
+    /// `#2469`: `owns_bot_row` swallowed `origin(id)`'s error with `.ok()`, so a store failure
+    /// (an open that failed, `SQLITE_BUSY` past `busy_timeout`) read as "not owned by this bot" —
+    /// and `/new` dropped the lane pointer and its grants rather than reporting the failure.
+    #[test]
+    fn a_store_error_is_not_read_as_a_row_this_bot_does_not_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        assert!(
+            store.owns_bot_row("nox", "not an id").is_err(),
+            "the error propagates instead of becoming `false`"
+        );
     }
 
     /// `#1494`: the human's list carries a lane's conversation now — badged, not filtered — while

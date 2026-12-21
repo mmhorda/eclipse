@@ -238,6 +238,26 @@ pub async fn gate(
     let Some(root) = project_root(wrote, workspace) else {
         return Decision::Silent;
     };
+    // `#2479`: `project_root` is the deepest *common* ancestor of every write this run reported, so
+    // one write outside a held subproject (`workspace/README.md`) widens it above the project the
+    // run is being judged by. The recipe it is held to stays held even when the widened walk no
+    // longer reaches it; the widening is undone only for what the gate reads, so `nearest` and
+    // every path it is reported against still name the project that is actually being checked.
+    // The undo applies when a write being judged falls inside the held project: the run was
+    // judged by that recipe, and a second write at the widened root does not move the judgement
+    // to the root's recipe. A run whose writes are all outside the held project keeps the
+    // widened root — it is judging a different project now.
+    let root = match budget.held.then_some(budget.held_path.as_deref()).flatten() {
+        Some(held)
+            if held_still_held_out(held, &root, workspace)
+                && wrote.iter().any(|path| {
+                    normalise(path).starts_with(normalise(&held_root(held, workspace)))
+                }) =>
+        {
+            held_root(held, workspace)
+        }
+        _ => root,
+    };
     // `#1796`: hashed when the recipe is read, not after the approval card was awaited. The
     // promise is what the recipe *said* when this run was handed it; a background edit during the
     // wait would otherwise be recorded as the approved text, and the rewritten recipe would
@@ -334,6 +354,39 @@ pub async fn gate(
             };
         }
         Ok(Some(found)) => {
+            // `#2478`: a held recipe that was deleted while a store entry or an ancestor recipe
+            // still answers makes `nearest` return *that* one, not `Ok(None)` — so the
+            // deleted-recipe guard in that arm never ran: `held_here` stayed true, the promise was
+            // dropped, and the fallback recipe (which this run may itself have just written) ran
+            // and overwrote `held_path`. The same verdict belongs here.
+            if budget.held
+                && budget.held_path.as_ref().is_some_and(|held| {
+                    // The fallback is an *ancestor* of the held recipe (the workspace recipe
+                    // standing in for a deleted game recipe), not merely another project that
+                    // happens to have one: a fresh recipe in a sibling project is a new promise,
+                    // not a replacement for the held one. `recipe_project` is what resolves a
+                    // store entry to the project it is *about*, not to the store directory
+                    // (`#2478`).
+                    normalise(held) != normalise(&found.1.path)
+                        && !held.exists()
+                        && verify::recipe_project(&found.1.path).is_some_and(|dir| {
+                            let dir = normalise(&dir);
+                            let held_dir = normalise(&held_root(held, &dir));
+                            held_dir != dir && held_dir.starts_with(&dir)
+                        })
+                })
+            {
+                let sentence = deleted_recipe_sentence(&root, budget.held_path.as_deref());
+                return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                    budget.attempts += 1;
+                    Decision::Retry {
+                        note: deleted_recipe_note(&root, budget.held_path.as_deref()),
+                        sentence,
+                    }
+                } else {
+                    Decision::Notify(sentence)
+                };
+            }
             loaded_digest = digest(&found.1.path);
             found
         }
@@ -356,10 +409,9 @@ pub async fn gate(
     // rather than making a new promise — in `block` it has to cost a retry, or the loop is ended by
     // writing the exam. The two arms above ask the same question of the same helper.
     let held_here = budget.held
-        && budget
-            .held_path
-            .as_ref()
-            .is_none_or(|held| holds_recipe_at(held, &root, workspace));
+        && budget.held_path.as_ref().is_none_or(|held| {
+            holds_recipe_at(held, &root, workspace) || held_still_held_out(held, &root, workspace)
+        });
     // `#2216`: the promise is the *bytes of the held recipe*, and "put it back the way it was" is
     // advice about that file only. A new recipe at another path holding the same bytes was still
     // written by this run, so for a file that is not the held one the promise cannot answer
@@ -597,6 +649,47 @@ fn holds_recipe_at(held: &Path, root: &Path, workspace: &Path) -> bool {
         at = dir.parent().map(Path::to_path_buf);
     }
     false
+}
+
+/// Whether `held` is the recipe this run is being judged by even though the walk from `root` no
+/// longer reaches it (`#2479`).
+///
+/// `project_root` widens to the common ancestor of *every* write the run reported, so a single edit
+/// outside the held subproject (`workspace/README.md` next to a recipe in `workspace/sub/`) lifts
+/// `root` above the recipe. That is not the run changing projects: the held recipe is still there,
+/// under the workspace and below the widened `root`, and it is still the exam being sat — dropping
+/// it would let a passing root recipe end the `block` loop that the failing subproject opened.
+///
+/// A recipe the run deleted does not qualify: the local form needs the file to still be there, and
+/// its deletion belongs to the deleted-recipe arms, which have their own sentence (`#2478`).
+fn held_still_held_out(held: &Path, root: &Path, workspace: &Path) -> bool {
+    let held = normalise(held);
+    let root = normalise(root);
+    let workspace = normalise(workspace);
+    // The project the held recipe is *about*: for a store entry that is the `workspace` the file
+    // names, never the store directory (`#2478`).
+    let Some(project) = verify::recipe_project(&held).map(|p| normalise(&p)) else {
+        return false;
+    };
+    // Below the widened `root`, inside the workspace, and not the root's own recipe — the walk
+    // `nearest` does from `root` never visits it.
+    if !project.starts_with(&root) || project == root || !project.starts_with(&workspace) {
+        return false;
+    }
+    // It must still be the recipe this project resolves to — a run that deleted the file is the
+    // deleted-recipe arms' business, not this one.
+    held.exists()
+        && verify::resolve(&project)
+            .is_ok_and(|found| found.is_some_and(|found| normalise(&found.path) == held))
+}
+
+/// Back to the directory the held recipe is being judged by (`#2479`): the project
+/// [`verify::recipe_project`] names, never the recipe store and never the workspace.
+fn held_root(held: &Path, workspace: &Path) -> PathBuf {
+    verify::recipe_project(held)
+        .map(|project| normalise(&project))
+        .filter(|project| project.starts_with(normalise(workspace)))
+        .unwrap_or_else(|| normalise(workspace))
 }
 
 /// What the reader is told when a run wrote something into a project that declares no way to check
@@ -3137,6 +3230,152 @@ mod tests {
             budget.promise,
             digest(&loaded.path),
             "the edit that landed during the wait is not what this run agreed to"
+        );
+    }
+
+    /// `#2478`: a held recipe deleted while an ancestor recipe still answers the walk made `nearest`
+    /// return `Ok(Some(ancestor))` instead of `Ok(None)`, so the deleted-recipe guard never ran: the
+    /// promise was dropped (the loaded path is not `held_path`) and the ancestor recipe executed,
+    /// overwriting `held_path` and letting the run pass on a check it was never held to.
+    #[tokio::test]
+    async fn a_deleted_held_recipe_with_an_ancestor_present_is_not_replaced_by_it() {
+        let workspace = scratch("deleted-held-ancestor-fallback");
+        let game = workspace.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("index.html"), "<script>x</script>").unwrap();
+        // The run is held to `game`'s own recipe; the ancestor recipe still answers `nearest`.
+        let held = verify::save_local(
+            &game,
+            &verify::Recipe {
+                name: "game".into(),
+                test: vec!["exit 1".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let marker = workspace.join("ran.txt");
+        verify::save_local(
+            &workspace,
+            &verify::Recipe {
+                name: "workspace".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: digest(&held),
+            ..Budget::default()
+        };
+        // The turn deletes the held recipe.
+        std::fs::remove_file(&held).unwrap();
+        let wrote = vec![game.join("index.html")];
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("a deleted held recipe is a retry, not the ancestor running: {decision:?}");
+        };
+        assert!(
+            sentence.contains("was deleted by this run"),
+            "names what happened: {sentence}"
+        );
+        assert!(
+            note.contains("was deleted during this run"),
+            "and the note names it as a deletion mid-run: {note}"
+        );
+        assert!(
+            note.contains(&held.display().to_string()),
+            "names the recipe it was held to, not the ancestor: {note}"
+        );
+        assert!(
+            !marker.exists(),
+            "the ancestor recipe ran in place of the deleted one"
+        );
+        assert_eq!(
+            budget.held_path.as_deref(),
+            Some(held.as_path()),
+            "the recipe the run is held to is not overwritten by the fallback"
+        );
+    }
+
+    /// `#2479`: `project_root` is the common ancestor of every write the run reported, so one edit
+    /// outside the held subproject widens it above `budget.held_path`. `nearest` and
+    /// `holds_recipe_at` only walk up from `root`, so `held_here` went false and a passing root
+    /// recipe ended the `block` loop the failing subproject opened.
+    #[tokio::test]
+    async fn a_write_outside_the_held_subproject_keeps_the_held_recipe() {
+        let workspace = scratch("held-subproject-widened-root");
+        let sub = workspace.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.rs"), "fn main() {}").unwrap();
+        std::fs::write(workspace.join("README.md"), "x").unwrap();
+        let held = verify::save_local(
+            &sub,
+            &verify::Recipe {
+                name: "sub".into(),
+                build: vec!["true".into()],
+                test: vec!["exit 1".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        // A passing recipe at the widened root: running it would end the loop on a failed turn.
+        let marker = workspace.join("ran.txt");
+        verify::save_local(
+            &workspace,
+            &verify::Recipe {
+                name: "workspace".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..verify::Recipe::default()
+            },
+        )
+        .unwrap();
+        let wrote = vec![sub.join("a.rs"), workspace.join("README.md")];
+        let mut budget = Budget {
+            held: true,
+            held_path: Some(held.clone()),
+            promise: digest(&held),
+            ..Budget::default()
+        };
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &workspace,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { sentence, .. } = decision else {
+            panic!("the held subproject still fails: {decision:?}");
+        };
+        assert_eq!(
+            budget.held_path.as_deref(),
+            Some(held.as_path()),
+            "the held recipe is still the one being judged: {sentence}"
+        );
+        assert!(
+            !marker.exists(),
+            "a passing recipe at the widened root ran and ended the loop"
         );
     }
 }

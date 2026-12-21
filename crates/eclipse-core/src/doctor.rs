@@ -1761,7 +1761,7 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 )
                 .fix("set `vision route` to a route that declares `vision = true`"),
             );
-        } else if let Some(named) = routes.iter().find(|r| r.name == route) {
+        } else if let Some(named) = crate::config::find_route(&routes, route) {
             if !crate::vision::route_sees(&named.config, &profiles) {
                 let profile = named.config.profile.as_deref().unwrap_or("openai");
                 found.push(
@@ -1779,6 +1779,26 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     )),
                 );
             }
+        } else {
+            // `#2480`: the route is resolved the way `Auto` resolves it — by name or label — and
+            // one that resolves to nothing is said out loud instead of falling off the end silent.
+            let route_list = routes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "vision",
+                    format!(
+                        "`vision route = \"{route}\"` is not a route that exists, so there is \
+                         nothing to describe a picture: every attach is refused. Routes: \
+                         {route_list}"
+                    ),
+                )
+                .fix("set `vision route` to one of the routes that exist"),
+            );
         }
     }
 }

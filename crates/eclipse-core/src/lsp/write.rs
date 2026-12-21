@@ -140,7 +140,15 @@ impl Hook {
             // was polled — `tx.send` then succeeds, `deliver` clears its note because the note was
             // "delivered", and the message sits in a receiver about to be dropped. Recovering it
             // here is what keeps "a note is never silently dropped" true.
-            Err(_) => rx.try_recv().ok().flatten(),
+            //
+            // `#2481`: and the receiver is closed *before* the drain, so there is no window left in
+            // which `deliver`'s `tx.send` still succeeds while the note lands in a receiver this
+            // function is about to drop: closing makes that send fail, and `deliver` queues the note
+            // in the store instead.
+            Err(_) => {
+                rx.close();
+                rx.try_recv().ok().flatten()
+            }
             // The task will finish on its own and queue its note: the write has already returned.
             Ok(Err(_)) => None,
         }

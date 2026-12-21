@@ -988,6 +988,11 @@ pub struct AppState {
     /// Every dashboard handler reads through [`Self::agent`], [`Self::bots`], [`Self::model`] and
     /// [`Self::config_error`] rather than the startup-snapshot fields below.
     runtime: RwLock<Runtime>,
+    /// `#2476`: one runtime rebuild at a time. The write that asks for a rebuild has already
+    /// released `config_writes` by the time it awaits here, so two `NextRun` writes can overlap
+    /// between the disk write and the swap; holding this across the read-and-swap makes the
+    /// runtime a newer write built win, not whichever rebuild happened to finish last.
+    runtime_rebuilds: tokio::sync::Mutex<()>,
     pub store: eclipse_core::session::SessionStore,
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
@@ -1111,6 +1116,7 @@ impl AppState {
         });
         Self {
             runtime,
+            runtime_rebuilds: tokio::sync::Mutex::new(()),
             store,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
@@ -2263,6 +2269,29 @@ async fn config_now(st: &Shared) -> Result<eclipse_core::config::Config, String>
 /// than dropped by a write that never mentioned it. A pick the new tree no longer offers is said on
 /// stderr instead of being lost in silence.
 async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Result<(), String> {
+    // `#2476` audit: the write that asks for this released `config_writes` before it got here, so
+    // two `NextRun` writes (or two `/api/routes*` / `/api/mcp*` writes) can overlap between the
+    // disk write and this swap — and the older rebuild landing last used to put its older
+    // `Runtime` over the newer one. One rebuild at a time, and built from the file as it is *now*
+    // rather than from the `cfg` the caller wrote, so the runtime left live describes the newest
+    // file (both writes) and not whichever rebuild happened to finish last.
+    let _one_rebuild = st.runtime_rebuilds.lock().await;
+    let cfg = {
+        let path = st.config_path.clone();
+        let profile = st.profile.clone();
+        blocking(move || match path {
+            Some(path) => eclipse_core::config::Config::load_with_profile(
+                Some(&path),
+                profile.as_deref(),
+                &eclipse_core::config::process_env,
+            )
+            .ok(),
+            None => None,
+        })
+        .await
+        .flatten()
+        .unwrap_or(cfg)
+    };
     // `#2312`: the route and model a person picked (`/route`, `/model`, the dashboard's own menus)
     // live on the agent this call is about to replace, so rebuilding it from the file dropped them
     // silently — a write to an unrelated `NextRun` key moved the next run back to `[provider]
@@ -4196,12 +4225,19 @@ pub(crate) async fn apply_model_for(
         None => None,
     };
     let session = session.map(str::trim).filter(|s| !s.is_empty());
+    // `#2475` audit: an empty or blank `route` is not a route. The dashboard sends the field
+    // empty when nothing was picked, and as `Some("")` it slipped past the `unpin_session` arm
+    // below (which asks for `None`) and left the session's pin in place instead of clearing it.
+    let route = route
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
     // `#2426` audit: a pin could be written and never cleared. `{"model": null}` with no route is
     // the dashboard's "back to the configured model" row, and for a session that means *no pin*:
     // the session answers on the configured default again, which is the only thing the row can
     // honestly promise — a pin that kept the route and dropped the model would answer on that
     // route's configured model instead, and the row does not say which route.
-    if let (Some(id), None, None) = (session, picked.as_ref(), route.as_deref()) {
+    if let (Some(id), None, None) = (session, picked.as_ref(), route) {
         agent
             .unpin_session(id)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -4218,7 +4254,7 @@ pub(crate) async fn apply_model_for(
         // writes `None` for either field, which is exactly the shape a `null` model means here.
         // The window is re-probed for the pinned model the same way.
         let pin = agent
-            .pin_session_from("dashboard", id, route.as_deref(), picked.as_deref())
+            .pin_session_from("dashboard", id, route, picked.as_deref())
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let probe = agent.clone();
         let pinned = id.to_string();
@@ -4246,7 +4282,7 @@ pub(crate) async fn apply_model_for(
     // not leave the next turn pointed at a route nobody successfully picked — the body named both,
     // and the 400 says neither was taken.
     let previous = agent.pinned_route();
-    let repinned = route.as_deref().filter(|n| !n.trim().is_empty());
+    let repinned = route;
     if let Some(name) = repinned {
         if let Err(e) = agent.set_route(Some(name)) {
             return Err((StatusCode::BAD_REQUEST, e.to_string()));
@@ -10881,6 +10917,91 @@ mod tests {
         assert!(on_disk.contains("waited"), "{on_disk}");
     }
 
+    /// `#2476`: the config write releases `config_writes` before `reload_runtime` awaits, so two
+    /// concurrent `NextRun` writes could swap the runtime out of order. One rebuild at a time, and
+    /// built from the file as it is now: a write does not swap `st.runtime` while another rebuild
+    /// holds the slot, and the swap that lands carries the newest text on disk.
+    #[tokio::test]
+    async fn a_settings_write_waits_for_the_runtime_rebuild_already_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let workspace = toml_quote_str(&dir.path().display().to_string());
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[provider]\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\n\
+                 model = \"before-model\"\n\
+                 [sessions]\n\
+                 dir = {sessions}\n\
+                 [tools]\n\
+                 workspace_root = {workspace}\n"
+            ),
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::Config::load_with_profile(
+            Some(&config_path),
+            None,
+            &eclipse_core::config::process_env,
+        )
+        .unwrap();
+        let initial_agent = Arc::new(
+            Agent::from_config_reporting(
+                &cfg,
+                &eclipse_core::config::process_env,
+                eclipse_core::hooks::Reporting::default(),
+            )
+            .unwrap(),
+        );
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let st = Arc::new(
+            authed(Some(initial_agent.clone()), store, "before-model", None)
+                .with_config_path(Some(config_path.clone()), None),
+        );
+
+        // Hold the rebuild slot, as another `NextRun` write's rebuild would.
+        let held = st.runtime_rebuilds.lock().await;
+        let writer = {
+            let st = st.clone();
+            tokio::spawn(
+                async move { apply_setting(&st, "provider.model", Some("after-model")).await },
+            )
+        };
+        // The disk write is not behind the rebuild slot — only the swap is.
+        let mut on_disk = String::new();
+        for _ in 0..100 {
+            on_disk = std::fs::read_to_string(&config_path).unwrap_or_default();
+            if on_disk.contains("after-model") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            on_disk.contains("after-model"),
+            "the write did not land: {on_disk}"
+        );
+        assert!(
+            Arc::ptr_eq(&initial_agent, &st.agent().expect("agent")),
+            "the swap happened while another rebuild held the slot"
+        );
+        // `#2476`: and the writer is genuinely *blocked* on the slot, not merely slow to reach
+        // it — without this the assertion above would also hold with the mutex removed.
+        assert!(
+            !writer.is_finished(),
+            "the writer finished while the rebuild slot was still held"
+        );
+        drop(held);
+        let written = writer.await.unwrap();
+        assert!(written.is_ok(), "{written:?}");
+        let swapped = st.agent().expect("rebuilt agent");
+        assert!(
+            !Arc::ptr_eq(&initial_agent, &swapped),
+            "the rebuild swapped the agent in once the slot was free"
+        );
+        assert_eq!(st.current_model().as_deref(), Some("after-model"));
+    }
+
     #[tokio::test]
     async fn a_key_nothing_reads_is_refused_rather_than_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -17094,6 +17215,74 @@ mod tests {
             None,
             "the lane default was not touched by a session's pin"
         );
+    }
+
+    /// `#2475` audit: the dashboard sends `route` as an empty string when nothing was picked, and
+    /// `Some("")` slipped past the `unpin_session` arm (which asked for `None`) and left the
+    /// session pinned instead of clearing it. An empty or blank route is not a route, so
+    /// `{"model": null, "route": "", "session": ...}` clears the pin like `{"model": null}` does.
+    #[tokio::test]
+    async fn a_blank_route_with_a_null_model_still_clears_the_sessions_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("s1", &Message::user("hello")).unwrap();
+        let base = "http://127.0.0.1:9/v1".to_string();
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store.clone(),
+            "small",
+            None,
+        )));
+
+        for blank in ["", "   "] {
+            agent
+                .pin_session("s1", Some("pc1"), Some("default-model"))
+                .expect("the pin lands");
+            assert!(
+                store.session_pin("s1").unwrap().is_some(),
+                "the pick wrote a row"
+            );
+            let r = app
+                .clone()
+                .oneshot(model_req(
+                    json!({ "model": null, "route": blank, "session": "s1" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "route {blank:?}");
+            let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+            assert_eq!(v["pinned"], json!(false), "route {blank:?}: {v}");
+            assert!(
+                store.session_pin("s1").unwrap().is_none(),
+                "route {blank:?}: a blank route is no route, so the pin is cleared"
+            );
+        }
     }
 
     /// `#2426`: the sessions list is a read-out surface, so it says which sessions are pinned and

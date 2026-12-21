@@ -310,6 +310,22 @@ fn read_recipe_file(path: &Path) -> Result<Option<RecipeFile>, VerifyError> {
         })
 }
 
+/// The project a recipe file is *about* (`#2478`): the `workspace` a stored recipe names, or the
+/// directory holding `.eclipse/environment.json` for a project's own file. `None` when the path is
+/// neither. The distinction matters: a stored recipe's parent is the store, not a project.
+pub fn recipe_project(path: &Path) -> Option<PathBuf> {
+    if let Ok(Some(file)) = read_recipe_file(path) {
+        if let Some(workspace) = &file.workspace {
+            return Some(PathBuf::from(workspace));
+        }
+    }
+    let eclipse = path.parent()?;
+    if eclipse.file_name()? != ".eclipse" {
+        return None;
+    }
+    eclipse.parent().map(Path::to_path_buf)
+}
+
 /// Find the recipe for `root`: the project's own file first, then the store.
 pub fn resolve_in(root: &Path, store: Option<&Path>) -> Result<Option<Loaded>, VerifyError> {
     let local = root.join(RECIPE_FILE);

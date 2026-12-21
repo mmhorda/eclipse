@@ -533,8 +533,9 @@ pub struct Agent {
     ///
     /// A capability declaration that lied is not re-tested every turn: without this, a session on
     /// that backend pays a native request, a 400 and a described retry for the rest of its life.
-    /// Cleared when the model or the route changes, because the flag is a fact about one backend.
-    sight_refused: std::sync::atomic::AtomicBool,
+    /// `#2450`: the flag is a fact about one backend, so it is keyed by `window_key()`
+    /// (`endpoint|model`) — one model's refusal is no claim about the next, on this or any session.
+    sight_refused: Mutex<std::collections::HashSet<String>>,
     /// `[provider] delegate`, for the role table; the tool itself holds the routes.
     delegate_name: Option<String>,
     /// Include prompts/arguments/results in spans. Off by default.
@@ -1290,7 +1291,7 @@ impl Agent {
             tool_images: crate::config::ToolImages::default(),
             sight: None,
             sight_describe: None,
-            sight_refused: std::sync::atomic::AtomicBool::new(false),
+            sight_refused: Mutex::new(std::collections::HashSet::new()),
             delegate_name: None,
             provider,
             tools,
@@ -1678,13 +1679,15 @@ impl Agent {
             return stated;
         }
         if let Some(key) = self.window_key() {
-            if let Ok(map) = self.model_windows.lock() {
-                if let Some(&window) = map.get(&key) {
-                    if window > 0 {
-                        return window;
-                    }
-                }
-            }
+            // `#2449`: a known `endpoint|model` never borrows the process-wide number — that
+            // atomic belongs to whichever model was probed last, not to this one.
+            let known = self
+                .model_windows
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).copied())
+                .unwrap_or(0);
+            return if known > 0 { known } else { 0 };
         }
         self.advertised_window
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2066,11 +2069,11 @@ impl Agent {
     /// would file the number under the lane's model and the pinned model would still quote the
     /// lane's window.
     pub fn set_advertised_window_for(&self, session_id: &str, tokens: usize) {
+        // `#2449`: only the pin's own key. The process-wide atomic would hand this pin's window
+        // to every later model that has none of its own.
         if let (Some(key), Ok(mut map)) = (self.pin_key(session_id), self.model_windows.lock()) {
             map.insert(key, tokens);
         }
-        self.advertised_window
-            .store(tokens, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `#2438`: whether the endpoint said the **pinned** model can see, filed under that pin's
@@ -2365,9 +2368,33 @@ impl Agent {
             .effective_cfg()
             .is_some_and(|cfg| cfg.vision == Some(false));
         let sees = declared || (!stated_blind && self.advertised_vision().unwrap_or(false));
-        sees && !self
-            .sight_refused
-            .load(std::sync::atomic::Ordering::Relaxed)
+        // `#2450`: only *this* backend's refusal counts — the key is the same `endpoint|model` a
+        // probed window is filed under, so a session on another route or model is asked afresh.
+        let refused = match self.window_key() {
+            Some(key) => self
+                .sight_refused
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(&key)),
+            None => self
+                .sight_refused
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains("")),
+        };
+        sees && !refused
+    }
+
+    /// Remember that the backend in force refused an image part (`#363`, `#2450`).
+    fn note_sight_refused(&self) {
+        if let Some(key) = self.window_key() {
+            if let Ok(mut set) = self.sight_refused.lock() {
+                set.insert(key);
+            }
+        } else if let Ok(mut set) = self.sight_refused.lock() {
+            // No config to key by: the process-wide "one backend" case, kept under a fixed name.
+            set.insert(String::new());
+        }
     }
 
     /// Rewrite the turn's pictures as text, or refuse the turn (`#346`).
@@ -2509,8 +2536,12 @@ impl Agent {
     /// The route in force for this run: the session's pin, else the lane's pick, else nothing
     /// (which is the first route in the chain).
     fn route_pick(&self) -> Option<String> {
+        // `#2453`: a pin naming only a model does not drop the lane's route — `pin_probe_target`
+        // resolves the lane's route for exactly that pin, so the probe key and the run must agree.
         if let Some(pin) = Self::run_pin() {
-            return pin.route;
+            if pin.route.is_some() {
+                return pin.route;
+            }
         }
         self.route_override.lock().ok().and_then(|r| r.clone())
     }
@@ -2586,9 +2617,9 @@ impl Agent {
         if let Ok(mut slot) = self.route_override.lock() {
             *slot = name.map(str::to_string);
         }
-        // The refusal `#363` remembers belongs to the route that answered, so moving route forgets it.
-        self.sight_refused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // `#2450`: nothing to clear — the refusal `#363` remembers is filed under the
+        // `endpoint|model` that refused, so moving route neither inherits it nor erases the
+        // fact recorded for the route being moved to.
         Ok(())
     }
 
@@ -2649,10 +2680,8 @@ impl Agent {
         if let Ok(mut slot) = self.model_override.lock() {
             *slot = model;
         }
-        // A different model is a different declaration: `#363`'s "this backend refuses image parts"
-        // is a fact about the one that just did.
-        self.sight_refused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // `#2450`: the refusal is keyed by `endpoint|model`, so a different model is a different
+        // key and the one just left keeps its own fact.
         Ok(())
     }
 
@@ -5894,8 +5923,10 @@ impl Agent {
                     // The declaration lied. Remember it for the rest of the process (`#363`: the
                     // flag makes the later turns plan a description straight away instead of paying
                     // for the same 400 again), clear the guess for this turn, and retry once.
-                    self.sight_refused
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    // `#2450`: remembered under *this* backend's `endpoint|model` key, so one
+                    // model's refusal is no claim about the next one — the `Mutex<HashSet<String>>`
+                    // helper is the only writer, and `turn_sees` reads the same key.
+                    self.note_sight_refused();
                     // The description block the turn model reads says where its account of the
                     // picture came from, so the fallback needs no event of its own: the reader
                     // sees the same sentence either way.
@@ -6584,6 +6615,11 @@ impl Agent {
                     last_call = Some(key.clone());
                     // A new streak: the last one's sentence was about the last one.
                     repeat_warned = false;
+                    // `#2451`: and the last one's *pending* sentence goes with it. Left queued,
+                    // the `take()` at the end of the turn marked `repeat_warned` true for a
+                    // `last_call` that is now this new call — which then skipped its own warning
+                    // and was stopped at twice the threshold "after a warning" nobody was sent.
+                    repeat_warning = None;
                 }
                 let in_a_row = repeats_in_a_row + 1;
                 if self.max_identical_calls > 0 {
@@ -6789,8 +6825,18 @@ impl Agent {
         // carry on from, not a dead end — so the model gets one last tool-less call to say what it
         // did, where it stopped and what is left, and that answer is the turn's reply. The same
         // principle `#1277` set for a failing gate: name what the run actually hit, not the count.
-        self.budget_summary(session_id, budget, &mut history, provider, cancel, on_event)
-            .await
+        self.budget_summary(
+            session_id,
+            budget,
+            &mut history,
+            &mut described,
+            provider,
+            router,
+            route_name,
+            cancel,
+            on_event,
+        )
+        .await
     }
 
     /// `#2431`: one final tool-less call after the iteration budget runs out, so the turn ends on
@@ -6807,12 +6853,18 @@ impl Agent {
     /// An interrupt during this call is the interrupted path (`Error::Cancelled`), never the
     /// fallback: a stopped turn must not be reported as a provider failure, and the pending steer
     /// the surfaces requeue on a cancel stays theirs.
+    // `#2452`: the summary is a request like any other, so it takes the same inputs as `drive`
+    // does for the request it serves — the description map, the router and the route name.
+    #[allow(clippy::too_many_arguments)]
     async fn budget_summary(
         &self,
         session_id: &str,
         budget: usize,
         history: &mut Vec<Message>,
+        described: &mut std::collections::HashMap<String, String>,
         provider: &dyn ChatProvider,
+        router: Option<&Arc<crate::router::Router>>,
+        route_name: &str,
         cancel: &crate::cancel::Cancel,
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
     ) -> Result<RunResult> {
@@ -6835,7 +6887,19 @@ impl Agent {
                 self.protect_last_n,
                 self.tail_budget(),
             );
-            let messages = crate::context::assemble(&system, history, windows, None);
+            let mut messages = crate::context::assemble(&system, history, windows, None);
+            // `#2452`: the summary is a request like any other — a backend that refuses
+            // pictures gets descriptions here too, and its cost and route are filed below.
+            self.sight(
+                Some(session_id),
+                &mut messages,
+                described,
+                self.turn_sees(provider),
+                false,
+                cancel,
+            )
+            .await?;
+            let hops_before = router.map(|r| r.hops().len()).unwrap_or(0);
             // No tools: the cap is on tool-calling iterations, so the way out is to say what
             // happened rather than to spend one more call (`#2431`).
             let reply = tokio::select! {
@@ -6851,6 +6915,78 @@ impl Agent {
                             .trim()
                             .to_string();
                     if !text.is_empty() {
+                        let usage = provider.take_usage().unwrap_or_default();
+                        if let Some(router) = router {
+                            for hop in router.hops().iter().skip(hops_before) {
+                                tracing::info!(
+                                    session = session_id,
+                                    turn = budget + 1,
+                                    from = %hop.from,
+                                    to = %hop.to,
+                                    reason = %hop.reason,
+                                    "route hop: this turn was served by a fallback route"
+                                );
+                            }
+                        }
+                        let context_tokens: usize = messages
+                            .iter()
+                            .map(crate::context::estimate_message_tokens)
+                            .sum();
+                        let cost = crate::session::TurnCost {
+                            at_ms: crate::session::now_ms(),
+                            ctx: self
+                                .context_reading(
+                                    usage
+                                        .prompt_tokens
+                                        .or((context_tokens > 0).then_some(context_tokens as u64)),
+                                )
+                                .text(12),
+                            prompt_tokens: usage.prompt_tokens,
+                            completion_tokens: usage.completion_tokens,
+                            cached_tokens: usage.cached_tokens,
+                            ttft_ms: usage.ttft_ms,
+                            latency_ms: (usage.latency_ms > 0).then_some(usage.latency_ms),
+                            tokens_per_sec: usage.tokens_per_sec(),
+                            window_tokens: (self.context_window() > 0)
+                                .then(|| self.context_window() as u64),
+                        };
+                        if let Err(e) = self.store.set_last_cost(session_id, &cost) {
+                            tracing::debug!(error = %e, "the budget summary's cost was not recorded");
+                        }
+                        let answered = router
+                            .map(|r| r.current().to_string())
+                            .unwrap_or_else(|| route_name.to_string());
+                        let served_by = if answered == route_name {
+                            "primary".to_string()
+                        } else {
+                            answered.clone()
+                        };
+                        let answered_model = self
+                            .route_infos_all()
+                            .into_iter()
+                            .find(|r| r.name == answered)
+                            .map(|r| r.model)
+                            .or_else(|| self.model())
+                            .unwrap_or_else(|| "unknown".into());
+                        let record = crate::session::TurnRoute {
+                            turn: budget + 1,
+                            at_ms: cost.at_ms,
+                            route: route_name.to_string(),
+                            model: answered_model,
+                            served_by,
+                            prompt_tokens: cost.prompt_tokens,
+                            completion_tokens: cost.completion_tokens,
+                            cached_tokens: cost.cached_tokens,
+                            window_tokens: cost.window_tokens,
+                        };
+                        if let Err(e) = self.store.record_turn_route(session_id, &record) {
+                            tracing::debug!(error = %e, "the budget summary's route was not recorded");
+                        }
+                        on_event(AgentEvent::TurnStats {
+                            usage,
+                            context_tokens,
+                            budget_tokens: self.context_budget(),
+                        });
                         let answer = Message::assistant(text.clone());
                         self.store.append(session_id, &answer)?;
                         history.push(answer);
