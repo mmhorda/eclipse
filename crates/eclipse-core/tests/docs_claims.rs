@@ -106,11 +106,18 @@ fn releases(document: &str) -> Vec<String> {
 
 /// The shape numbers a section claims it moved to.
 fn shape_steps(section: &str) -> Vec<u32> {
+    // `#2489`: a claim at the start of a sentence is capitalised, and the duplicate check
+    // must see it too — matching case-sensitively let a second claim slip past unseen.
     section
         .lines()
-        .filter_map(|line| line.split_once("config shape goes to **"))
-        .filter_map(|(_, rest)| rest.split_once("**"))
-        .filter_map(|(number, _)| number.trim().parse().ok())
+        .filter_map(|line| {
+            let lowered = line.to_ascii_lowercase();
+            lowered
+                .split_once("config shape goes to **")
+                .map(|(_, rest)| rest.to_string())
+        })
+        .filter_map(|rest| rest.split_once("**").map(|(number, _)| number.to_owned()))
+        .filter_map(|number| number.trim().parse().ok())
         .collect()
 }
 

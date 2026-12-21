@@ -2285,7 +2285,15 @@ impl fmt::Debug for BotConfig {
             .field("memory", &self.memory)
             .field("adapter", &self.adapter)
             .field("token_env", &self.token_env)
-            .field("api_base", &self.api_base)
+            // `#2464`: an API root can carry a credential in its userinfo or its query, so it is
+            // scrubbed exactly as [`UpdateConfig`]'s `remote` and `releases` are.
+            .field(
+                "api_base",
+                &self
+                    .api_base
+                    .as_deref()
+                    .map(|raw| redact_url(raw).unwrap_or_else(|| raw.to_string())),
+            )
             .field("allowed_chats", &self.allowed_chats)
             .field("reactions", &self.reactions)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -4165,18 +4173,27 @@ impl Config {
     }
 
     /// The settings of the route a run will start on (`#2438`): the pinned route when `--route`
-    /// (or `ECLIPSE_ROUTE`) named one, else `[provider]`.
+    /// (or `ECLIPSE_ROUTE`) named one, else the first route of `[provider] fallback` when there is
+    /// one, else `[provider]`.
+    ///
+    /// `#2460`: an unpinned run with `fallback` starts on `fallback[0]` — [`Config::chain`] says
+    /// so — and this read-out must name that same route rather than `[provider]`, which on a
+    /// routes-only config names no server at all.
     ///
     /// For the read-outs that hold a `Config` and no agent — `context show`, `doctor` — and so
     /// must name the same route the run would use. `None` when the pin names a route the file does
     /// not declare: `pin_route` already refused that before a command ran.
     pub fn route_in_force(&self) -> Option<crate::config::ProviderConfig> {
+        let all = self.declared_routes();
+        let find = |name: &str| find_route(&all, name).map(|r| r.config.clone());
         match self.route_pin.as_deref() {
-            Some(name) => {
-                let all = self.declared_routes();
-                find_route(&all, name).map(|r| r.config.clone())
-            }
-            None => Some(self.provider.clone()),
+            Some(name) => find(name),
+            // Unpinned: `chain()` starts on `fallback[0]` when there is one (`#2460`), and on
+            // `[provider]` itself when there is not.
+            None => match self.provider.fallback.as_deref().and_then(|l| l.first()) {
+                Some(first) => find(first).or_else(|| Some(self.provider.clone())),
+                None => Some(self.provider.clone()),
+            },
         }
     }
 
@@ -4195,28 +4212,39 @@ impl Config {
     ///
     /// [`Agent::context_window`]: ../runtime/struct.Agent.html#method.context_window
     pub fn stated_window(&self) -> Option<usize> {
-        match self.route_pin.as_deref() {
-            // A pinned route answers for itself and nothing else: `[provider]`'s window is a
-            // claim about `[provider]`'s model, and `--route cloud` is another model elsewhere.
-            Some(name) => {
-                let all = self.declared_routes();
-                let route = find_route(&all, name)
-                    .map(|r| r.config.window_tokens)
-                    .unwrap_or(0);
-                if route > 0 {
-                    return Some(route);
+        let all = self.declared_routes();
+        // `#2460`: an unpinned run with `[provider] fallback` starts on `fallback[0]`, not on
+        // `[provider]`, so that is the route whose stated window answers.
+        let unpinned = self
+            .provider
+            .fallback
+            .as_ref()
+            .and_then(|l| l.first())
+            .cloned();
+        let name = match self.route_pin.as_deref() {
+            Some(name) => name,
+            None => match unpinned.as_deref() {
+                Some(first) => first,
+                // Unpinned with no fallback, `[provider]` is the route a run starts on.
+                None => {
+                    if self.provider.window_tokens > 0 {
+                        return Some(self.provider.window_tokens);
+                    }
+                    return (self.context.window_tokens > 0).then_some(self.context.window_tokens);
                 }
-                (self.context.window_tokens > 0 && name == DEFAULT_ROUTE)
-                    .then_some(self.context.window_tokens)
-            }
-            // Unpinned, `[provider]` is the route a run starts on.
-            None => {
-                if self.provider.window_tokens > 0 {
-                    return Some(self.provider.window_tokens);
-                }
-                (self.context.window_tokens > 0).then_some(self.context.window_tokens)
-            }
+            },
+        };
+        // A route answers for itself and nothing else: `[provider]`'s window is a claim about
+        // `[provider]`'s model, and `--route cloud` is another model elsewhere.
+        let resolved = find_route(&all, name);
+        let route = resolved.map(|r| r.config.window_tokens).unwrap_or(0);
+        if route > 0 {
+            return Some(route);
         }
+        // `#2461`: a pin by `[provider]`'s `name` label resolves to the `default` route, so the
+        // test is on the *resolved* route's name, never on the raw spelling of the pin.
+        (self.context.window_tokens > 0 && resolved.is_some_and(|r| r.name == DEFAULT_ROUTE))
+            .then_some(self.context.window_tokens)
     }
 
     /// The routes a run will use, in order, checked.
@@ -4842,7 +4870,12 @@ fn scrub_pairs(params: &str) -> (String, bool) {
 /// plain URL — so the entry reads the same as before when there is nothing to hide.
 fn is_url_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    k.ends_with("_url") || k == "url" || k == "remote" || k == "releases"
+    k.ends_with("_url")
+        || k == "url"
+        || k == "remote"
+        || k == "releases"
+        // `#2464`: `[bots.<name>] api_base` is an API root, and a root can hold a credential.
+        || k == "api_base"
 }
 
 /// A URL with its secrets taken out, or `None` when there was nothing to take out.
@@ -5002,7 +5035,10 @@ fn inline_value(value: &toml::Value) -> String {
             "{{ {} }}",
             table
                 .iter()
-                .map(|(k, v)| format!("{k} = {}", inline_value(v)))
+                // `#2463`: a table key is quoted unless it is a legal TOML bare key. Written raw
+                // a dotted key became a nested table on re-parse (failing the read-back), and a
+                // key with a space, punctuation or nothing at all was invalid TOML outright.
+                .map(|(k, v)| format!("{} = {}", toml_string(k), inline_value(v)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -5634,7 +5670,9 @@ fn array_spans(
 
 fn mcp_spans(lines: &[String]) -> Vec<BlockSpan> {
     array_spans(lines, "[[mcp]]", |body| {
-        toml::from_str::<crate::mcp::Spec>(body)
+        // `#2462`: the fragment is parsed the way the read-back parses it, with `${VAR}`
+        // interpolated — a raw parse failed on `disabled = "${DISABLED}"` and lost the name.
+        entry_from_fragment::<crate::mcp::Spec>(body)
             .ok()
             .map(|spec| spec.name)
     })
@@ -5642,7 +5680,9 @@ fn mcp_spans(lines: &[String]) -> Vec<BlockSpan> {
 
 fn route_spans(lines: &[String]) -> Vec<BlockSpan> {
     array_spans(lines, "[[provider.route]]", |body| {
-        toml::from_str::<RouteConfig>(body)
+        // `#2462`: same rule as `mcp_spans` — `timeout_secs = "${TIMEOUT}"` made a raw parse fail
+        // and left `span.name` empty, so every name-based verb reported the entry missing.
+        entry_from_fragment::<RouteConfig>(body)
             .ok()
             .map(|route| route.name)
             .filter(|name| !name.is_empty())

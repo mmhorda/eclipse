@@ -3,8 +3,10 @@
 The local web dashboard: the same conversation as the terminal, in a browser on your own machine.
 
 `eclipse-web` serves one page and a small JSON API over it. It binds to loopback, signs you in with
-a token from your config, and runs one `Agent` for the whole process — which is why a live choice in
-the dashboard (the model, the reasoning effort) lasts until it stops and never writes `config.toml`.
+a token from your config, and runs one `Agent` for the whole process. A live reasoning-effort
+choice (and a model or route picked with no session) lasts until it stops; a pick made inside a
+session is saved as that session's pin in `sessions.db` and survives a restart. Neither writes
+`config.toml`.
 
 ## Install and run
 

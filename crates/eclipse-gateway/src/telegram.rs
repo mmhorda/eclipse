@@ -1093,6 +1093,38 @@ impl TurnJob {
         }
     }
 
+    /// The same conversation carrying `text` as a plain new turn under the message this job's
+    /// first turn answered — what a `▶ Continue` press builds (`#2474`).
+    ///
+    /// Unlike `follow_up` this never reads or removes the `(bot, chat)` entry in `steer_origins`:
+    /// a `Continue` card keeps the ended turn's job, and a *different* turn of the same
+    /// conversation may have recorded a live `SteerOrigin` since. Removing it here would steal
+    /// that turn's steer message and leave its own leftover follow-up falling back to its
+    /// `message_id`. So the ids are this job's own, and the steer map is left alone.
+    fn continued(&self, text: String) -> TurnJob {
+        let message = TelegramMessage {
+            message_id: self.message.message_id,
+            chat: self.message.chat.clone(),
+            from: self.message.from.clone(),
+            text: Some(text.clone()),
+            caption: None,
+            message_thread_id: self.message.message_thread_id,
+            reply_to_message: None,
+            photo: None,
+            document: None,
+            voice: None,
+            audio: None,
+            video: None,
+        };
+        TurnJob {
+            line: text.clone(),
+            prompt: text,
+            answered: None,
+            message,
+            ..self.clone()
+        }
+    }
+
     /// Forget the message a steer came from when no follow-up turn will answer it (`#2388`).
     ///
     /// The run read that steer at a boundary, so it was answered inside the turn it steered; the
@@ -3712,7 +3744,14 @@ struct PendingCard {
 enum CardKind {
     /// The provider step: the routes the config declares, drawn as `RouteRow`s so the card can be
     /// redrawn from what was remembered instead of looking the endpoints up a second time.
-    Routes { rows: Vec<RouteRow> },
+    ///
+    /// `#2473`: the chat's pin (`model_card`'s `pin_route` / `pin_model`) travels with the card, so
+    /// a press redraws the markers the header names instead of the lane's configured default.
+    Routes {
+        rows: Vec<RouteRow>,
+        pin_route: Option<String>,
+        pin_model: Option<String>,
+    },
     /// The model step: what that route's endpoint said it serves, as they were drawn.
     Models {
         route: Option<String>,
@@ -3722,6 +3761,10 @@ enum CardKind {
         /// The provider step this card came from, so going back is the *same* card and not a
         /// second, subtly different one (`#1123`).
         routes: Vec<RouteRow>,
+        /// The chat's pin (`#2473`): what the model list marks and what `Back` redraws with, so a
+        /// scope line cannot turn back into the lane default without it.
+        pin_route: Option<String>,
+        pin_model: Option<String>,
     },
     /// A gate (`#1095`): something in the run is *waiting* on this press. `done[i]` is what the
     /// card says once button `i` is pressed, and `reply` is where the choice goes.
@@ -3927,9 +3970,13 @@ fn with_scope(text: String, scope: &str) -> String {
 /// The lane a run would start on (`#2246`): the `/route` pin, or the first route while nothing is
 /// pinned. A pin outside the chain is already first in `route_infos_all` (`#920`), so the fallback
 /// cannot name a second, different lane.
-fn route_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
-    agent
-        .pinned_route()
+fn route_in_force(agent: &eclipse_core::runtime::Agent, pin_route: Option<&str>) -> Option<String> {
+    // `#2473`: the chat's session pin decides the lane in force — a `/model` pick writes that
+    // row and leaves the lane's own pin at the configured default, so the lane's `/route` pin is
+    // only the fallback for a session that pinned no route of its own.
+    pin_route
+        .map(str::to_string)
+        .or_else(|| agent.pinned_route())
         .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone()))
 }
 
@@ -3939,8 +3986,11 @@ fn route_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
 /// the first lane on that address, so a run pinned to a folded lane (`aux` on the endpoint whose
 /// row is `default`) matches no row id at all. The row is therefore the one whose **endpoint**
 /// carries the lane in force — the same grouping the card was drawn from.
-fn provider_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
-    let lead = route_in_force(agent)?;
+fn provider_in_force(
+    agent: &eclipse_core::runtime::Agent,
+    pin_route: Option<&str>,
+) -> Option<String> {
+    let lead = route_in_force(agent, pin_route)?;
     let endpoint = agent
         .route_infos_all()
         .into_iter()
@@ -3959,11 +4009,19 @@ fn provider_in_force(agent: &eclipse_core::runtime::Agent) -> Option<String> {
 /// card that would pin another endpoint must not claim a model this press would not pick. So the
 /// marker is the current model only when `route` is the lane in force; `None` for a card that lists
 /// the endpoint in force under no pin (`model_card`'s single-endpoint drawing).
-fn model_in_force(agent: &eclipse_core::runtime::Agent, route: Option<&str>) -> Option<String> {
+fn model_in_force(
+    agent: &eclipse_core::runtime::Agent,
+    route: Option<&str>,
+    pin_route: Option<&str>,
+    pin_model: Option<&str>,
+) -> Option<String> {
+    // `#2473`: the model in force is the session pin's — the one it names, or else the pinned
+    // route's configured model — and the lane default only for a chat that pinned nothing.
+    let in_force = pin_model.map(str::to_string).or_else(|| agent.model());
     match route {
-        Some(route) if route_in_force(agent).as_deref() == Some(route) => agent.model(),
+        Some(route) if route_in_force(agent, pin_route).as_deref() == Some(route) => in_force,
         Some(_) => None,
-        None => agent.model(),
+        None => in_force,
     }
 }
 
@@ -4170,6 +4228,11 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
     let pinned = lane_row(state, bot_name, chat)
         .and_then(|row| agent.session_pin(&row.id))
         .map(|pin| (row_model(agent, &pin), pin));
+    // `#2473`: the markers are drawn from the same resolution as the header. A `· current` on the
+    // lane default while `model: X (this session)` sits above it is the card calling two things
+    // current at once — and a `Back` that lost the scope line was the same disagreement.
+    let pin_route = pinned.as_ref().and_then(|(_, pin)| pin.route.clone());
+    let pin_model = pinned.as_ref().and_then(|(model, _)| model.clone());
     let current = match &pinned {
         Some((Some(model), _)) => model.clone(),
         Some((None, _)) => agent.model().unwrap_or_else(|| "(none)".to_string()),
@@ -4198,14 +4261,18 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
             &token,
             PendingCard {
                 bot: bot_name.to_string(),
-                kind: CardKind::Routes { rows: rows.clone() },
+                kind: CardKind::Routes {
+                    rows: rows.clone(),
+                    pin_route: pin_route.clone(),
+                    pin_model: pin_model.clone(),
+                },
             },
         );
         let (text, markup) = routes_card(
             &rows,
             &token,
             Some(&current),
-            provider_in_force(agent).as_deref(),
+            provider_in_force(agent, pin_route.as_deref()).as_deref(),
         );
         return LaneAnswer::Card {
             text: with_scope(text, &scope),
@@ -4236,6 +4303,8 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                         back: false,
                         // One endpoint: there is no provider step above this card to return to.
                         routes: Vec::new(),
+                        pin_route: pin_route.clone(),
+                        pin_model: pin_model.clone(),
                     },
                 },
             );
@@ -4244,7 +4313,12 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                 // One endpoint, and it is the one in force: the model this agent answers with is
                 // the model this card would keep, so the marker is honest here (`#2246`).
                 markup: picker_keyboard(
-                    &buttons_for(&models, &token, model_in_force(agent, None).as_deref()),
+                    &buttons_for(
+                        &models,
+                        &token,
+                        model_in_force(agent, None, pin_route.as_deref(), pin_model.as_deref())
+                            .as_deref(),
+                    ),
                     &token,
                 ),
                 slot: Some(CardSlot {
@@ -4539,10 +4613,12 @@ async fn press(
         let Some(0) = choice.parse::<usize>().ok() else {
             return stale_press();
         };
-        // `#2374`, `#2388`: the template is the turn that ended, so `follow_up` builds the next one
-        // in the same conversation, under the message that asked — with the budget fresh, because a
-        // budget is per run (`RunOptions::budget`).
-        let next = template.follow_up(eclipse_core::BUDGET_CONTINUE_PROMPT.to_string());
+        // `#2374`, `#2388`: the template is the turn that ended, so `continued` builds the next one
+        // in the same conversation, under *its* message — with the budget fresh, because a budget
+        // is per run (`RunOptions::budget`). `#2474`: it must not go through `follow_up`, which
+        // would remove whatever `SteerOrigin` this `(bot, chat)` has recorded now — a live steer
+        // of a *later* turn in the same conversation.
+        let next = template.continued(eclipse_core::BUDGET_CONTINUE_PROMPT.to_string());
         if !template.queue.send(next) {
             return stale_press();
         }
@@ -4698,7 +4774,11 @@ async fn press(
                 after: Some(after),
             }
         }
-        CardKind::Routes { rows } => {
+        CardKind::Routes {
+            rows,
+            pin_route,
+            pin_model,
+        } => {
             let Some(i) = picked(rows.len()) else {
                 return stale_press();
             };
@@ -4739,7 +4819,15 @@ async fn press(
                     // the route being listed *is* the route in force. A model name is meaningful on
                     // its route alone: marked on a card that would pin another endpoint, it would
                     // claim a model that press would not pick.
-                    let current = model_in_force(&agent, Some(route.as_str()));
+                    // `#2473`: the same resolution the first card used — the chat's pin, not the
+                    // lane's default — so a model step opened from a pinned chat marks the model
+                    // the header names.
+                    let current = model_in_force(
+                        &agent,
+                        Some(route.as_str()),
+                        pin_route.as_deref(),
+                        pin_model.as_deref(),
+                    );
                     // The model list closes as well as climbs (`#1124`); `Back` is not a way out
                     // of the picker, only of that step of it. Both sit on the last row (`#1128`):
                     // they leave the step, so they are buttons, not two more models.
@@ -4757,6 +4845,10 @@ async fn press(
                         let base = api_base.to_string();
                         let token = token.clone();
                         let route_name = route.clone();
+                        // `#2473`: the redrawn model step keeps the chat's pin, so its `Back` comes
+                        // back to the card the header described rather than the lane's default.
+                        let pin_route = pin_route.clone();
+                        let pin_model = pin_model.clone();
                         move || {
                             Box::pin(async move {
                                 remember(
@@ -4768,6 +4860,8 @@ async fn press(
                                             options: models,
                                             back,
                                             routes: rows.clone(),
+                                            pin_route,
+                                            pin_model,
                                         },
                                     },
                                 );
@@ -4800,6 +4894,8 @@ async fn press(
             options,
             back,
             routes,
+            pin_route,
+            pin_model,
         } => {
             if choice == "b" && back {
                 // The card this press was on, before the redraw mints its own token (`#2137`).
@@ -4814,13 +4910,36 @@ async fn press(
                 // The rows the first card was drawn from, not a second look at the endpoints —
                 // and the same renderer, so the card comes back whole: counts, model line, and
                 // the `✖ Close` the first one had (`#1123`).
+                // `#2473`: the scope line and the markers are the chat's pin, the same resolution
+                // the first card used. A `Back` that read `agent.model()` put `model: <lane
+                // default>` back over a session that answers on something else — a header that
+                // contradicted the card it was drawn from.
+                let current = pin_model
+                    .clone()
+                    .or_else(|| agent.model())
+                    .unwrap_or_else(|| "(none)".to_string());
+                let scope = match &pin_route {
+                    None if pin_model.is_none() => {
+                        format!("model: {current} (lane default — no pin on this session yet)")
+                    }
+                    route => format!(
+                        "model: {current} (this session — {}; a new session starts on the configured default)",
+                        route
+                            .as_deref()
+                            .map(|r| format!("route `{r}`"))
+                            .unwrap_or_else(|| "lane route".to_string())
+                    ),
+                };
                 let (text, markup) = routes_card(
                     &routes,
                     &token,
-                    agent.model().as_deref(),
-                    provider_in_force(&agent).as_deref(),
+                    Some(&current),
+                    provider_in_force(&agent, pin_route.as_deref()).as_deref(),
                 );
+                let text = with_scope(text, &scope);
                 let routes_back = routes.clone();
+                let pin_route_back = pin_route.clone();
+                let pin_model_back = pin_model.clone();
                 // `#2029`: registered only once the message took the redraw. A `Back` whose edit
                 // failed used to leave the freshly minted token in `CARDS` and in the slot while
                 // the old, dead buttons stayed on screen — a live card nobody can reach.
@@ -4834,7 +4953,11 @@ async fn press(
                                 &token,
                                 PendingCard {
                                     bot: bot.clone(),
-                                    kind: CardKind::Routes { rows: routes_back },
+                                    kind: CardKind::Routes {
+                                        rows: routes_back,
+                                        pin_route: pin_route_back,
+                                        pin_model: pin_model_back,
+                                    },
                                 },
                             );
                             retoken(&bot, chat, &base, &was, &token);
@@ -5065,7 +5188,9 @@ async fn serve_press(
             .unwrap_or_else(|e| e.into_inner())
             .get(token)
             .map(|card| match &card.kind {
-                CardKind::Routes { rows } => choice.parse::<usize>().is_ok_and(|i| i < rows.len()),
+                CardKind::Routes { rows, .. } => {
+                    choice.parse::<usize>().is_ok_and(|i| i < rows.len())
+                }
                 _ => false,
             })
     });
@@ -5317,14 +5442,24 @@ async fn lane_command(
             // and leaves the pointer and the grants exactly where they were, so the next message
             // went back into that conversation with the chat's standing approvals still armed.
             if let Some(id) = state.store.lane_pointer(bot_name, chat).ok().flatten() {
-                if !state.store.owns_bot_row(bot_name, &id) {
-                    return Some(LaneAnswer::Text(unpoint(
-                        &state,
-                        bot_name,
-                        chat,
-                        &id,
-                        "which is not mine to file",
-                    )));
+                match state.store.owns_bot_row(bot_name, &id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Some(LaneAnswer::Text(unpoint(
+                            &state,
+                            bot_name,
+                            chat,
+                            &id,
+                            "which is not mine to file",
+                        )));
+                    }
+                    // `#2469`: a store failure is not "not mine to file" — dropping the pointer
+                    // and its grants over a `SQLITE_BUSY` would lose the lane's own transcript.
+                    Err(why) => {
+                        return Some(LaneAnswer::Text(format!(
+                            "could not check which conversation this is: {why}"
+                        )));
+                    }
                 }
                 if lane_row(&state, bot_name, chat).is_none() {
                     return Some(LaneAnswer::Text(unpoint(
@@ -5366,14 +5501,22 @@ async fn lane_command(
                 return Some(LaneAnswer::Text(answer.text));
             };
             let id = row.id;
-            if !state.store.owns_bot_row(bot_name, &id) {
-                return Some(LaneAnswer::Text(unpoint(
-                    &state,
-                    bot_name,
-                    chat,
-                    &id,
-                    "which is not mine to file",
-                )));
+            match state.store.owns_bot_row(bot_name, &id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Some(LaneAnswer::Text(unpoint(
+                        &state,
+                        bot_name,
+                        chat,
+                        &id,
+                        "which is not mine to file",
+                    )));
+                }
+                Err(why) => {
+                    return Some(LaneAnswer::Text(format!(
+                        "could not check which conversation this is: {why}"
+                    )));
+                }
             }
             let Some(token) = card_token() else {
                 return Some(LaneAnswer::Text(
@@ -5457,8 +5600,16 @@ async fn lane_command(
                 // transcript by accident.
                 forget_grants(bot_name, chat);
                 if let Some(id) = session.as_deref() {
-                    if state.store.owns_bot_row(bot_name, id) {
-                        if let Err(why) = state.store.set_archived(id, true) {
+                    match state.store.owns_bot_row(bot_name, id) {
+                        Ok(true) => {
+                            if let Err(why) = state.store.set_archived(id, true) {
+                                return Some(LaneAnswer::Text(format!(
+                                    "could not start a new session: {why}"
+                                )));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(why) => {
                             return Some(LaneAnswer::Text(format!(
                                 "could not start a new session: {why}"
                             )));
@@ -6634,14 +6785,108 @@ fn escape(text: &str) -> String {
 /// neither of those already says. Everything interpolated is escaped, so a command carrying `<`,
 /// `>` or `&` renders instead of breaking the parse.
 fn gate_card_html(icon: &str, tool: &str, summary: &str, args: &str) -> String {
-    let mut out = format!("<b>🔐 {} {} wants to run</b>", escape(icon), escape(tool));
-    if !args.is_empty() {
-        out.push_str(&format!("\n\n<pre>{}</pre>", escape(&gate_args(args))));
-    }
+    const PRE_OPEN: &str = "\n\n<pre>";
+    const PRE_CLOSE: &str = "</pre>";
+    const QUOTE_OPEN: &str = "\n\n<blockquote>";
+    const QUOTE_CLOSE: &str = "</blockquote>";
+    let head = format!("<b>🔐 {} {} wants to run</b>", escape(icon), escape(tool));
+    let mut out = head.clone();
+    let units = |text: &str| text.encode_utf16().count();
+    let mut room = TELEGRAM_MAX_MESSAGE_CHARS.saturating_sub(units(&head));
+    // `#2472`: the ceiling is respected *inside* the tags. The tags themselves are never cut and
+    // neither is an entity (`&lt;`), because Telegram answers `can't parse entities` to a card cut
+    // through either, and the resend then falls back to raw markup with the policy block gone.
+    // The policy lines are what the person decides on, so they are paid for first; the arguments
+    // take what is left, clipped inside their own `<pre>` the way the progress block clips a tool
+    // card.
     let details = gate_details(tool, summary, args);
-    if !details.is_empty() {
-        out.push_str(&format!("\n\n<blockquote>{details}</blockquote>"));
+    let shown = if details.is_empty() {
+        String::new()
+    } else {
+        let wrap = units(QUOTE_OPEN) + units(QUOTE_CLOSE);
+        clip_html_text(&details, room.saturating_sub(wrap))
+    };
+    if !shown.is_empty() {
+        room = room.saturating_sub(units(QUOTE_OPEN) + units(QUOTE_CLOSE) + units(&shown));
     }
+    let plain = gate_args(args);
+    if !plain.is_empty() {
+        let wrap = units(PRE_OPEN) + units(PRE_CLOSE);
+        let shown_args = clip_html_text(&escape(&plain), room.saturating_sub(wrap));
+        if !shown_args.is_empty() {
+            out.push_str(PRE_OPEN);
+            out.push_str(&shown_args);
+            out.push_str(PRE_CLOSE);
+        }
+    }
+    if !shown.is_empty() {
+        out.push_str(QUOTE_OPEN);
+        out.push_str(&shown);
+        out.push_str(QUOTE_CLOSE);
+    }
+    out
+}
+
+/// `#2472`: `text` — already escaped Telegram HTML — clipped to `room` UTF-16 units without
+/// cutting a character pair and without cutting an entity, whose `;` is what makes the parser read
+/// `&lt;` as one character instead of a stray `&`. The size of the cut is said in the body, the
+/// way `clip_card` says it.
+fn clip_html_text(text: &str, room: usize) -> String {
+    let total = text.encode_utf16().count();
+    if total <= room {
+        return text.to_string();
+    }
+    const HEAD: &str = "\n… (clipped, ";
+    const TAIL: &str = " more)";
+    // Room for the mark at its widest — counted the way `clip_card` counts it.
+    let Some(keep) = room.checked_sub(HEAD.len() + TAIL.len() + 12) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut used = 0usize;
+    // `</code>` is 7 units that must fit for every code tag the cut leaves open, so it is
+    // reserved before the piece that would open it is taken.
+    let mut open_code = 0usize;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let piece = match rest.strip_prefix('&') {
+            // An entity travels whole or not at all: half of `&lt;` is not text, it is a 400.
+            Some(_) => match rest.find(';') {
+                Some(end) if end <= 8 => &rest[..=end],
+                _ => &rest[..1],
+            },
+            // `#2472`: a tag is atomic for the same reason an entity is — a cut through
+            // `<code>`/`</code>` is `can't parse entities` too.
+            None if rest.starts_with('<') => match rest.find('>') {
+                Some(end) if end <= 16 => &rest[..=end],
+                _ => &rest[..1],
+            },
+            None => {
+                let ch = rest.chars().next().unwrap_or(' ');
+                &rest[..ch.len_utf8()]
+            }
+        };
+        let width = piece.encode_utf16().count();
+        // What the open code tags would cost to close after this piece.
+        let after = match piece {
+            "<code>" => open_code + 1,
+            "</code>" => open_code.saturating_sub(1),
+            _ => open_code,
+        };
+        if used + width + after * "</code>".len() > keep {
+            break;
+        }
+        open_code = after;
+        out.push_str(piece);
+        used += width;
+        rest = &rest[piece.len()..];
+    }
+    // A `<code>` opened but not closed would be an unparsable card: close what the cut left
+    // open.
+    for _ in 0..open_code {
+        out.push_str("</code>");
+    }
+    out.push_str(&format!("{HEAD}{}{TAIL}", total - used));
     out
 }
 
@@ -8582,6 +8827,8 @@ mod tests {
                     options: vec!["small".into(), "big".into()],
                     back: false,
                     routes: Vec::new(),
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -10093,7 +10340,7 @@ mod tests {
             ],
         );
         // Nothing pinned: the first route of the chain is the one a turn starts on.
-        assert_eq!(provider_in_force(&agent).as_deref(), Some("default"));
+        assert_eq!(provider_in_force(&agent, None).as_deref(), Some("default"));
 
         let rows = route_rows_of(&agent);
         assert_eq!(rows.len(), 2, "two endpoints, two rows");
@@ -10101,7 +10348,7 @@ mod tests {
             &rows,
             "tok",
             Some("small"),
-            provider_in_force(&agent).as_deref(),
+            provider_in_force(&agent, None).as_deref(),
         );
         let json = markup.to_string();
         assert_eq!(
@@ -10132,7 +10379,7 @@ mod tests {
         );
         agent.set_route(Some("aux")).unwrap();
         assert_eq!(
-            provider_in_force(&agent).as_deref(),
+            provider_in_force(&agent, None).as_deref(),
             Some("default"),
             "a pin to a folded lane is the row of its endpoint"
         );
@@ -10142,7 +10389,7 @@ mod tests {
             &rows,
             "tok",
             Some("small"),
-            provider_in_force(&agent).as_deref(),
+            provider_in_force(&agent, None).as_deref(),
         )
         .1
         .to_string();
@@ -10186,11 +10433,11 @@ mod tests {
         );
         agent.set_model(Some("small".to_string())).unwrap();
         assert_eq!(
-            model_in_force(&agent, Some("default")).as_deref(),
+            model_in_force(&agent, Some("default"), None, None).as_deref(),
             Some("small")
         );
         assert_eq!(
-            model_in_force(&agent, Some("cloud")),
+            model_in_force(&agent, Some("cloud"), None, None),
             None,
             "the card for `cloud` claimed the model `default` answers with"
         );
@@ -10440,6 +10687,8 @@ mod tests {
                         label: "default · pc1".into(),
                         models: Some(2),
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -10530,6 +10779,8 @@ mod tests {
                         label: "default · pc1".into(),
                         models: Some(2),
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -10604,6 +10855,8 @@ mod tests {
                         label: "default · pc1".into(),
                         models: Some(2),
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -10700,6 +10953,8 @@ mod tests {
                         label: "pc1".into(),
                         models: Some(1),
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -11670,6 +11925,8 @@ mod tests {
                         label: "default · pc1".into(),
                         models: None,
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );
@@ -12824,7 +13081,11 @@ mod tests {
             "tok",
             PendingCard {
                 bot: "nox".into(),
-                kind: CardKind::Routes { rows: Vec::new() },
+                kind: CardKind::Routes {
+                    rows: Vec::new(),
+                    pin_route: None,
+                    pin_model: None,
+                },
             },
         );
         let held = tg.hold_delete();
@@ -12873,6 +13134,8 @@ mod tests {
                         label: "default · pc1".into(),
                         models: Some(2),
                     }],
+                    pin_route: None,
+                    pin_model: None,
                 },
             },
         );

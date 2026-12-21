@@ -24,8 +24,10 @@ whole word. Stop words are dropped from the query unless a tool *name* uses the 
 grammar in "turn off the lights" and the whole verb in `intent__HassTurnOff`. Within a tier a match
 is weighted by inverse document frequency with a name match counting three times, so the tool named
 after the question outranks one that merely mentions the words. A camelCase name is read as its
-words, so `llm__GetDateTime` answers "time". The four tiers are unchanged: a query that matched
-before still matches, only the order inside a tier moved.
+words, so `llm__GetDateTime` answers "time". The four tiers are unchanged for whole-word and
+camelCase matches, but whole-word matching intentionally drops accidental substring matches — a
+query of `cut` no longer matches a tool whose description merely says `executed` — rather than
+moving them inside a tier.
 
 ## [0.37.14] — 2026-12-21
 
@@ -42,7 +44,7 @@ there was nowhere else to put it: `ProviderConfig` carried a rail and no window.
 for `[provider]`'s own route and answers for nothing else, and a named route that states no window
 is asked about instead of being told another model's number. A `[[provider.route]]` table and
 `--route NAME` on `eclipse context show` now name the window that will answer — one box states a
-327K local model and a 1M cloud model at once. Config shape goes to **34**.
+327K local model and a 1M cloud model at once.
 
 `advertised_context_window` learns the native dialect it was missing: `POST /api/show`, reading
 `model_info.<arch>.context_length`. Measured against `ollama.com`, `/props`, `/props?model=` and

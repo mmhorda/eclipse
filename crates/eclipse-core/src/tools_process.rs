@@ -37,6 +37,34 @@ pub struct ProcessTable {
 struct Table {
     jobs: HashMap<String, Job>,
     order: Vec<String>,
+    /// `#2455`: slots promised to a `spawn` that is between `make_room` and its insert. Counted
+    /// against `MAX_JOBS` alongside `jobs.len()`, so two concurrent spawns cannot both pass the
+    /// check while the fork is outside the lock.
+    reserved: usize,
+}
+
+/// A slot in the table promised under the lock (`#2455`), handed back on drop unless the job was
+/// actually inserted. A failed `cmd.spawn()` therefore releases its reservation and does not
+/// shrink the table.
+struct Reservation<'a> {
+    table: &'a ProcessTable,
+    held: bool,
+}
+
+impl Reservation<'_> {
+    /// The job is in the table: the promised slot is now a real entry, so nothing is handed back.
+    fn keep(&mut self) {
+        self.held = false;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let mut table = self.table.lock();
+            table.reserved = table.reserved.saturating_sub(1);
+        }
+    }
 }
 
 struct Job {
@@ -95,6 +123,7 @@ impl ProcessTable {
             inner: Mutex::new(Table {
                 jobs: HashMap::new(),
                 order: Vec::new(),
+                reserved: 0,
             }),
             next: AtomicU64::new(0),
         }
@@ -108,15 +137,31 @@ impl ProcessTable {
     ///
     /// Checked before the child is forked: a table that is full of live jobs has nothing to evict
     /// and no business starting a process it could not follow.
-    fn make_room(&self) -> Result<(), ToolError> {
+    ///
+    /// `#2455`: the check and the insertion are separated by `cmd.spawn()`, which cannot hold the
+    /// mutex (it is a blocking fork). So a slot is *reserved* under the same lock that does the
+    /// counting, and handed back if the spawn fails. Without the reservation two concurrent
+    /// `background: true` spawns both saw 31 live jobs, both forked, and both inserted — past
+    /// `MAX_JOBS`.
+    fn make_room(&self) -> Result<Reservation<'_>, ToolError> {
         let mut table = self.lock();
-        if table.jobs.len() < MAX_JOBS {
-            return Ok(());
+        if table.jobs.len() + table.reserved < MAX_JOBS {
+            table.reserved += 1;
+            return Ok(Reservation {
+                table: self,
+                held: true,
+            });
         }
-        // One place has to be free for the job about to be inserted.
-        table.evict_finished(MAX_JOBS - 1);
-        if table.jobs.len() < MAX_JOBS {
-            return Ok(());
+        // One place has to be free for the job about to be inserted, and the slots already
+        // promised to other in-flight spawns are not free: the eviction target counts them.
+        let keep = (MAX_JOBS - 1).saturating_sub(table.reserved);
+        table.evict_finished(keep);
+        if table.jobs.len() + table.reserved < MAX_JOBS {
+            table.reserved += 1;
+            return Ok(Reservation {
+                table: self,
+                held: true,
+            });
         }
         Err(ToolError::Failed(format!(
             "{MAX_JOBS} background processes are already tracked and none has exited; \
@@ -146,7 +191,7 @@ impl ProcessTable {
         if let Some(cg) = &cgroup {
             cg.attach(&mut cmd);
         }
-        self.make_room()?;
+        let mut slot = self.make_room()?;
         let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))?;
@@ -163,6 +208,9 @@ impl ProcessTable {
         let id = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         {
             let mut table = self.lock();
+            // The reservation made in `make_room` is spent here: the slot it promised is
+            // this entry, so the count goes back to jobs alone before the insert.
+            table.reserved = table.reserved.saturating_sub(1);
             table.evict_finished(MAX_JOBS - 1);
             table.jobs.insert(
                 id.clone(),
@@ -179,6 +227,9 @@ impl ProcessTable {
             );
             table.order.push(id.clone());
         }
+        // The promised slot is a real entry now (`#2455`): dropping the reservation must not hand
+        // the slot back.
+        slot.keep();
         let table = Arc::clone(self);
         let watched = id.clone();
         tokio::spawn(async move {
@@ -469,13 +520,20 @@ impl Tool for ProcessTool {
                 }
                 let snap = self.table.find(id)?;
                 let elapsed = snap.elapsed.as_secs();
-                let mut text = snap.render(self.max_bytes);
-                if snap.exit.is_none() {
-                    text.push_str(&format!(
+                // `#2454`: the still-running notice is part of the answer, so it is formatted
+                // *before* the render and its length is taken off the ceiling. Appending it after
+                // `render(self.max_bytes)` pushed the result past the tool's own bound, and the
+                // runtime's `truncate` then cut the tail — replacing the notice with the marker.
+                let notice = if snap.exit.is_none() {
+                    format!(
                         "\n[still running after {elapsed}s; the wait limit was {}s — call `wait` again or use `background: true` for an even longer job]",
                         timeout.as_secs()
-                    ));
-                }
+                    )
+                } else {
+                    String::new()
+                };
+                let mut text = snap.render(self.max_bytes.saturating_sub(notice.len()));
+                text.push_str(&notice);
                 Ok(text)
             }
             other => Err(ToolError::InvalidArgs(format!(

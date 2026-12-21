@@ -283,7 +283,11 @@ pub fn write_env_vars(path: &std::path::Path, pairs: &[(&str, &str)]) -> Result<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(Error::io(path, e)),
     };
-    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+    // `#2459`: the same CR handling `dotenv::parse_inner` got in `#2418`. `str::lines` only
+    // splits on `\n`, so a CR-only `.env` came back as one line and no key was matched — the
+    // function appended a second value for a key it exists to keep single.
+    let normalized = existing.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized.lines().map(|l| l.to_string()).collect();
     for (key, value) in pairs {
         let mut found = false;
         let mut kept: Vec<String> = Vec::with_capacity(lines.len() + 1);

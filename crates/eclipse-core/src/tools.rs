@@ -3340,29 +3340,49 @@ impl Shell {
         // prints the words would get a second run with the password on stdin, and anything that
         // echoes stdin would then put it in the result. A piped sudo (whose stdin is the pipe) is
         // left alone too — `rewrite_sudo` does not touch it, so `uses_sudo` is false.
+        //
+        // `#2456`: a *cached* secret is no longer fed to stdin up front. By the second call
+        // `sudo` usually holds a warm credential timestamp and consumes nothing, so the plaintext
+        // password sat on stdin for the next command in the same shell string to print
+        // (`sudo true && cat`). The command runs as written; the secret is produced only when
+        // `sudo` says it wants one, and only for that rewritten call.
         let session_key = session.to_string();
         let cache_key = (!session_key.is_empty()).then_some(session_key.as_str());
-        let cached = cache_key.and_then(|key| {
-            self.secrets
-                .lock()
-                .ok()
-                .and_then(|map| map.get(key).cloned())
-        });
         let uses_sudo = command_uses_sudo(command);
-        let mut attempt = command.to_string();
-        let mut feed: Option<String> = None;
-        if let Some(secret) = &cached {
-            if uses_sudo {
-                attempt = rewrite_sudo(command);
-                feed = Some(secret.clone());
-            }
-        }
-        let mut cmd = self.build_command(&attempt, &dir)?;
+        let mut cmd = self.build_command(command, &dir)?;
         // The outer process needs a directory too: bubblewrap inherits it and then lands in the
         // one it was told to `--chdir` to.
         cmd.current_dir(&dir);
-        let (mut out, cgroup_unavailable) = self.exec_foreground(cmd, timeout, steer, feed).await?;
+        let (mut out, cgroup_unavailable) = self.exec_foreground(cmd, timeout, steer, None).await?;
         if uses_sudo && wants_password(&out) {
+            // `#2456`: the cache is now only reached *after* sudo said it wants a password, so
+            // the secret never sits on stdin of a call that consumes nothing. A cached secret
+            // that works saves the prompt; one that does not is forgotten rather than replayed.
+            let cached = cache_key.and_then(|key| {
+                self.secrets
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(key).cloned())
+            });
+            if let Some(secret) = cached {
+                let retry = rewrite_sudo(command);
+                let mut c = self.build_command(&retry, &dir)?;
+                c.current_dir(&dir);
+                let (again, _) = self
+                    .exec_foreground(c, timeout, steer, Some(secret))
+                    .await?;
+                if !wants_password(&again) {
+                    return Ok(self.afterwards(command, again, cgroup_unavailable.as_deref()));
+                }
+                out = again;
+            }
+            // Whatever is cached is not the password this call needs — a stale or wrong secret
+            // must not be replayed for the rest of the session (`#2456`).
+            if let Some(key) = cache_key {
+                if let Ok(mut map) = self.secrets.lock() {
+                    map.remove(key);
+                }
+            }
             if let Some(approver) = approver {
                 let asked = crate::question::SecretAsked::new(
                     format!("a command needs a password: `{}`", clip_command(command)),
@@ -7976,6 +7996,91 @@ time.sleep(300)
         assert!(
             !out.output.contains("hunter2"),
             "the secret must not reach the result: {}",
+            out.output
+        );
+    }
+
+    /// `#2456`: a cached secret is retried only once `sudo` has said it wants one — it never
+    /// rides the stdin of a call that consumes nothing, and a cached secret that still works
+    /// saves the prompt instead of being thrown away.
+    #[tokio::test]
+    async fn a_cached_password_is_tried_only_after_sudo_asks_for_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Ask(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Approver for Ask {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+            async fn ask_secret(
+                &self,
+                _: &crate::question::SecretAsked,
+            ) -> crate::question::SecretAnswer {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::question::SecretAnswer::Declined("no keyboard".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = ToolRegistry::new(4096);
+        let secrets = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            String,
+        >::new()));
+        // A secret already cached for session `s1`, and a `sudo` that wants a password and
+        // accepts `hunter2`.
+        secrets
+            .lock()
+            .unwrap()
+            .insert("s1".to_string(), "hunter2".to_string());
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
+                secrets: secrets.clone(),
+            }),
+            Policy::Allow,
+        );
+        let approver = Ask(AtomicUsize::new(0));
+        let fake = dir.path().join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let sudo = fake.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\nread -r pw || { echo 'sudo: a password is required' >&2; exit 1; }\n\
+             [ \"$pw\" = hunter2 ] || { echo 'sudo: 1 incorrect password attempt' >&2; exit 1; }\n\
+             echo ok\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = format!("PATH={}:$PATH sudo true", fake.display());
+        let scope = crate::tools::RunScope::new("s1");
+        let out = r
+            .dispatch_scoped(
+                "shell",
+                &json!({"command": command}).to_string(),
+                &approver,
+                None,
+                &scope,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("ok"), "{}", out.output);
+        assert_eq!(
+            approver.0.load(Ordering::SeqCst),
+            0,
+            "a working cached secret asks nobody: {}",
             out.output
         );
     }

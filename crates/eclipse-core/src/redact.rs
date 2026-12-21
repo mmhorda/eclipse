@@ -252,14 +252,14 @@ fn escape_ending_at(b: &[u8], k: usize) -> Option<(usize, u8)> {
     Some((k - 3, hex(b[k - 2])? * 16 + hex(b[k - 1])?))
 }
 
-/// Whether the bytes at `k` are a JSON body's escaped fold: `\r` or `\n` standing for the CR/LF a
-/// client folded a header with (`#2336`).
+/// Whether the bytes at `k` are a JSON body's escaped fold: `\r`, `\n` or `\t` standing for the
+/// CR/LF/TAB a client folded a header with (`#2336`, `#2466`).
 ///
 /// The raw bytes are in [`between_forward`]'s `PLAIN` set, but a header copied out of a JSON
 /// string spells them with a backslash, and the walk stepped over the backslash and stopped on
-/// the `r`/`n` — so an escaped fold ended a token at its first byte and hid the credential.
+/// the `r`/`n`/`t` — so an escaped fold ended a token at its first byte and hid the credential.
 fn fold_escape(b: &[u8], k: usize) -> bool {
-    b.get(k) == Some(&b'\\') && matches!(b.get(k + 1), Some(b'n' | b'r'))
+    b.get(k) == Some(&b'\\') && matches!(b.get(k + 1), Some(b'n' | b'r' | b't'))
 }
 
 /// Whether a JSON escape ending exactly at `k` is a break: `\n`, `\r` or `\t` (`#2397`).
@@ -1158,6 +1158,26 @@ mod tests {
                 "Authorization: Bearer ",
                 "[redacted:bearer-token]"
             ),
+        );
+    }
+
+    /// `#2466`: `fold_escape` read `\n` and `\r` but not `\t`, so a JSON-escaped tab in an
+    /// `Authorization` header either hid the header — dropping an 8-character token onto the
+    /// 16-character headerless floor — or corrupted the escape by absorbing its `t` into the
+    /// marker.
+    #[test]
+    fn a_json_escaped_tab_does_not_hide_an_authorization_header() {
+        // The escape before the scheme: the header is still recognised, so the token clears the
+        // header floor.
+        fires(
+            r#"{"Authorization":"\tBearer abcdefgh"}"#,
+            r#"{"Authorization":"\tBearer [redacted:bearer-token]"}"#,
+        );
+        // The escape after the scheme: the tab is a gap, not the first byte of the token, so it
+        // stays outside the marker.
+        fires(
+            r#"{"Authorization":"Bearer\tabcdefgh"}"#,
+            r#"{"Authorization":"Bearer\t[redacted:bearer-token]"}"#,
         );
     }
 
