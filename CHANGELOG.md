@@ -6,6 +6,76 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.16] — 2026-12-21
+
+A bug-fix release: all 43 findings of the 0.37.15 whole-tree audit, repaired across `eclipse-core`,
+`eclipse-gateway`, `eclipse-web` and `eclipse-cli` — and the config shape does not move, and this build
+ships **34**.
+
+### The sight check and the window (`#2449`–`#2453`)
+
+A known `endpoint|model` never borrows the process-wide advertised window, and
+`set_advertised_window_for` no longer writes that atomic; `sight_refused` is a set keyed by
+`window_key()`, so one backend's image refusal is a claim about that backend and no other (moving
+route or model clears nothing); a new repeat streak drops the previous streak's pending warning;
+`budget_summary` runs the sight check and files cost, route and hops like any other request; and
+`route_pick` falls back to the lane route for a pin that names only a model.
+
+### Config walkers, routes and redaction (`#2460`–`#2464`, `#2466`)
+
+`route_in_force` and `stated_window` follow `[provider] fallback` and compare the *resolved*
+route's name instead of the raw pin spelling; `mcp_spans`/`route_spans` parse through `${VAR}`
+interpolation; `inline_value` quotes table keys so an odd `extra_body` key survives the save;
+`api_base` is redacted in `Debug` and `to_toml_redacted`; and `fold_escape` knows the tab escape.
+
+### The ollama probe, cassettes and reasoning (`#2465`, `#2467`, `#2468`)
+
+`window_from_ollama_show` reads `general.architecture` instead of the first alphabetical arch key;
+`asks_off` honours an off-switch map target on bool and body policies; and cassette
+`request_settings` name `stream`, `send_reasoning` and `tool_images`, so a replay under another
+setting is a divergence and not a hit.
+
+### Tools, processes and the shell (`#2454`–`#2459`)
+
+A process `wait` notice fits inside the response cap; `ProcessTable::spawn` reserves its slot under
+the same lock that counts; a cached sudo secret is tried only *after* sudo asks for a password and
+is never pre-fed to stdin; `words_of` splits an acronym from a following TitleCase word and a query
+of only stop words matches nothing; and `.env` writing folds CR-only line endings.
+
+### Skills, compact, cron, worktree, checkpoints and the doctor (`#2448`, `#2470`, `#2471`, `#2480`–`#2484`)
+
+Compact fit no longer re-renders the long log marker after trimming against the tight one; the
+skill-install shadow check walks nested `SKILL.md` files; `doctor`'s vision check resolves a
+label-named route; cron `names_job` matches single-quoted names and a `once` job that re-arms
+itself keeps its new schedule; flare branch names carry the nonce; and `restore` reports only the
+directories it actually removed.
+
+### The verification gate (`#2478`, `#2479`)
+
+A deleted held recipe is refused instead of falling back to an ancestor or store recipe, and a
+write outside the held subproject no longer loses the held recipe when `project_root` widens.
+
+### The gateway lane (`#2469`, `#2472`–`#2474`)
+
+The approval card's HTML is clipped inside its tags (entities and tags travel whole, an open
+`<code>` is closed, the budget is reserved before the cut); the model picker marks the session pin
+rather than the lane default; a Continue press no longer drains another turn's steer origin; and
+`owns_bot_row` propagates a store error instead of reading it as "not mine".
+
+### The dashboard (`#2475`, `#2476`, `#2486`–`#2488`)
+
+An empty route string unpins instead of selecting; a concurrent config write can no longer swap an
+older runtime in (rebuilds are serialised); one `notice` handler dispatches on the payload so the
+status line is reachable again; the ctx stats field carries its own title; and the pinned-model tag
+is a sibling of the session name, not inside it.
+
+### Documentation and test guards (`#2485`, `#2489`–`#2491`)
+
+`docs/TECHNICAL.md` describes the current `tool_search` ranking; the web README says a session pin
+persists in `sessions.db`; the 0.37.15 changelog notes that whole-word matching drops accidental
+substring matches; and `docs_claims`' `shape_steps` matches case-insensitively (which is what
+caught a duplicate shape claim in the 0.37.14 section).
+
 ## [0.37.15] — 2026-12-21
 
 A bug-fix release: `tool_search` ranks a deferred tool by the words that mean something instead of by how many query words its description happens to contain. Nothing here is a config key — the config shape does not move, and this build ships **34**.
