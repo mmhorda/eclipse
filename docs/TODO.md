@@ -17,11 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.37.18**, dated **2026-12-22** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release: the dashboard's live clock
-  bounds every fetch and supersedes a stalled tick instead of latching (`#2500`), and
-  `config set`/`unset`/`explain` accept `provider.route.<name>.<key>` for a named route's own
-  settings (`#2499`). The config shape does not move: it stays **34**.
+- **0.37.19**, dated **2026-12-22** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release for the dashboard on a
+  phone: a dropped run stream reconnects to the same turn (`#2503`) and the model pill follows the
+  open session's own pick across a reload (`#2504`). The config shape does not move: it stays
+  **34**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v34** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -68,6 +68,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.37.19** | A dropped run stream reconnects to the same turn by its frame seq — a frozen phone tab, a network hand-off, a failed send (`#2503`) — and the model pill follows the open session's own pin across a reload (`#2504`) |
 | **0.37.18** | The dashboard's live clock survives a stalled fetch — bounded requests, a dated busy guard and concurrent reads (`#2500`) — and `config set`/`unset`/`explain` reach a named route's own settings as `provider.route.<name>.<key>` (`#2499`) |
 | **0.37.17** | The gateway's reachability probe sends `autoload=false` on both `/props` URLs, so it no longer makes llama-swap load the default model and evict the lane that was resident (`#2495`) |
 | **0.37.16** | All 43 findings of the 0.37.15 whole-tree audit, repaired across core, gateway, web and cli (`#2448`–`#2491`) |
@@ -96,10 +97,9 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.37.18 is released**, a bug-fix release: the dashboard's live clock bounds every fetch and
-supersedes a stalled tick so a frozen phone tab keeps updating (`#2500`), and the CLI writes a
-named route's own settings through `provider.route.<name>.<key>` (`#2499`). The config shape does
-not move: it stays **34**.
+**0.37.19 is released**, a bug-fix release for the dashboard on a phone: a dropped run stream
+reconnects to the same turn from its last drawn frame (`#2503`), and the model pill reads the open
+session's own pick after a reload (`#2504`). The config shape does not move: it stays **34**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
