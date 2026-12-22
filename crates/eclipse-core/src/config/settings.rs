@@ -425,10 +425,317 @@ impl Config {
     }
 
     /// The setting `path` names (`provider.model`), if this build has it.
+    ///
+    /// A route-scoped path, `provider.route.<name>.<key>`, answers with the route's own value —
+    /// the routes are not in the catalogue (a table of routes is a structure), so the row is
+    /// built here from the same `[provider]` row the key has, plus the route's two own keys
+    /// (`max_parallel`, `group`).
     pub fn setting(&self, path: &str) -> Option<Setting> {
-        self.settings()
-            .into_iter()
-            .find(|s| s.path() == path.trim())
+        let path = path.trim();
+        if let Some(setting) = self.settings().into_iter().find(|s| s.path() == path) {
+            return Some(setting);
+        }
+        let (name, key) = route_path(path)?;
+        let route = self.provider.route.iter().find(|r| r.name == name)?;
+        route_setting_row(route, name, key)
+    }
+}
+
+/// Split `provider.route.<name>.<key>` into the route name and the key, when the path has
+/// exactly that shape (a deeper path is not a route key).
+pub fn route_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.trim().strip_prefix("provider.route.")?;
+    let (name, key) = rest.split_once('.')?;
+    if name.is_empty() || key.is_empty() || key.contains('.') {
+        return None;
+    }
+    Some((name, key))
+}
+
+/// Keys `validate_route` refuses inside a route — they belong directly under `[provider]`.
+/// `name` is the route's id, and an edit does not rename (`route_update`), so it is not settable
+/// either.
+const PROVIDER_ONLY_ROUTE_KEYS: &[&str] = &[
+    "name", "fallback", "aux", "approver", "title", "judge", "delegate", "route",
+];
+
+/// The shape of one route key: `max_parallel` and `group` live on the route itself, and every
+/// other key answers to the `[provider]` catalogue row of the same name so the two surfaces can
+/// never disagree about its type, default or words.
+fn route_key_shape(
+    key: &str,
+) -> Option<(
+    Kind,
+    Option<toml::Value>,
+    bool,
+    &'static str,
+    &'static [&'static str],
+)> {
+    if PROVIDER_ONLY_ROUTE_KEYS.contains(&key) {
+        return None;
+    }
+    let schema = Config::default();
+    if let Some(row) = schema.setting(&format!("provider.{key}")) {
+        return Some((row.kind, row.default, row.secret, row.about, row.choices));
+    }
+    match key {
+        "max_parallel" => Some((
+            Kind::Integer,
+            None,
+            false,
+            "How many flares this route may run at once; unset takes the profile's default",
+            &[],
+        )),
+        "group" => Some((
+            Kind::Str,
+            None,
+            false,
+            "Routes that share one server share its bound; a group takes its lowest member's `max_parallel`",
+            &[],
+        )),
+        _ => None,
+    }
+}
+
+/// Every key a route accepts, sorted, for a refusal that says what would have worked.
+fn route_key_names() -> Vec<String> {
+    let mut names: Vec<String> = Config::default()
+        .settings()
+        .into_iter()
+        .filter(|s| s.section == "provider" && !PROVIDER_ONLY_ROUTE_KEYS.contains(&s.key.as_str()))
+        .map(|s| s.key)
+        .collect();
+    names.push("group".to_string());
+    names.push("max_parallel".to_string());
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The catalogue row for `route`'s own value of `key`, shaped exactly like a `[provider]` row.
+fn route_setting_row(route: &super::RouteConfig, name: &str, key: &str) -> Option<Setting> {
+    let (kind, default, secret, about, choices) = route_key_shape(key)?;
+    let table = match toml::Value::try_from(route) {
+        Ok(toml::Value::Table(table)) => table,
+        _ => return None,
+    };
+    Some(Setting {
+        section: format!("provider.route.{name}"),
+        key: key.to_string(),
+        kind,
+        default,
+        value: table.get(key).cloned(),
+        secret,
+        applies: applies_to("provider"),
+        about,
+        choices,
+    })
+}
+
+/// Serialise a route to a TOML table, apply one key edit and read it back as a route.
+///
+/// The round trip is the proof: a value of the wrong type is refused by the route's own
+/// deserialiser, which names the route and the key, and `validate_route` runs in `route_update`
+/// before anything is spliced into the file.
+fn apply_route_key(
+    route: &mut super::RouteConfig,
+    key: &str,
+    value: Option<&toml::Value>,
+) -> std::result::Result<(), String> {
+    let mut table = match toml::Value::try_from(&*route) {
+        Ok(toml::Value::Table(table)) => table,
+        Ok(_) => return Err("the route does not serialise as a table".to_string()),
+        Err(e) => return Err(format!("the route could not be read for an edit: {e}")),
+    };
+    match value {
+        Some(value) => {
+            table.insert(key.to_string(), value.clone());
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+    let parsed: super::RouteConfig =
+        toml::Value::Table(table)
+            .try_into()
+            .map_err(|e: toml::de::Error| {
+                format!(
+                    "`{key}` does not fit this route: {}",
+                    one_line(&e.to_string())
+                )
+            })?;
+    *route = parsed;
+    Ok(())
+}
+
+/// Check that `name` is a `[[provider.route]]` entry in `text` and `key` is one it reads.
+fn check_route_key(text: &str, name: &str, key: &str) -> std::result::Result<(), String> {
+    if name == super::DEFAULT_ROUTE {
+        return Err(format!(
+            "`{}` is the [provider] table itself, not a [[provider.route]] entry; write `provider.{key}`",
+            super::DEFAULT_ROUTE
+        ));
+    }
+    let declared = super::route_names_in_text(text)?;
+    let routes: Vec<&String> = declared
+        .iter()
+        .filter(|n| n.as_str() != super::DEFAULT_ROUTE)
+        .collect();
+    if !routes.iter().any(|n| n.as_str() == name) {
+        return Err(if routes.is_empty() {
+            "no `[[provider.route]]` entry exists in this file".to_string()
+        } else {
+            format!(
+                "no `[[provider.route]]` entry named `{name}`; this file declares {}",
+                routes
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+    }
+    if route_key_shape(key).is_none() {
+        return Err(format!(
+            "route `{name}` has no key `{key}`; a route's keys are: {}",
+            route_key_names().join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Set `provider.route.<name>.<key>` in `text`, touching only that route's block.
+fn set_route_in_text(
+    text: &str,
+    name: &str,
+    key: &str,
+    value: &toml::Value,
+) -> std::result::Result<String, String> {
+    check_route_key(text, name, key)?;
+    let Some((kind, _default, _secret, _about, _choices)) = route_key_shape(key) else {
+        return Err(format!("route `{name}` has no key `{key}`"));
+    };
+    let normalised;
+    let value = match (&kind, value) {
+        (Kind::Float, toml::Value::Integer(n)) => {
+            normalised = toml::Value::Float(*n as f64);
+            &normalised
+        }
+        (Kind::List, toml::Value::String(raw)) => {
+            normalised = toml::Value::Array(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| toml::Value::String(s.to_string()))
+                    .collect(),
+            );
+            &normalised
+        }
+        _ => value,
+    };
+    let typed = Kind::of(value);
+    if typed != kind {
+        return Err(format!(
+            "route `{name}`: `{key}` holds {} — {} is {}",
+            kind,
+            render(value),
+            typed
+        ));
+    }
+    let mut failure: Option<String> = None;
+    let edited = super::route_update(text, name, |route| {
+        if let Err(e) = apply_route_key(route, key, Some(value)) {
+            failure = Some(e);
+        }
+    });
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let edited = edited?;
+    let checked = super::parse_text(&edited).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            one_line(&e.to_string())
+        )
+    })?;
+    let after = checked
+        .provider
+        .route
+        .iter()
+        .find(|r| r.name == name)
+        .and_then(|r| toml::Value::try_from(r).ok())
+        .and_then(|v| match v {
+            toml::Value::Table(t) => t.get(key).cloned(),
+            _ => None,
+        });
+    let path = format!("provider.route.{name}.{key}");
+    match after {
+        Some(after) if &after == value => Ok(edited),
+        // An empty value is absence (`empty_is_none`), so `key = ""` proves itself by loading
+        // as unset — the same arm `set_in_text` keeps.
+        None if is_empty_string(value) => Ok(edited),
+        Some(after) => Err(format!(
+            "the file would read `{path}` back as {}, not {}; nothing was saved",
+            render(&after),
+            render(value)
+        )),
+        None => Err(format!(
+            "`{path}` disappeared from the file when it was edited; nothing was saved"
+        )),
+    }
+}
+
+/// Comment one key out of a named route's block.
+fn unset_route_in_text(text: &str, name: &str, key: &str) -> std::result::Result<String, String> {
+    check_route_key(text, name, key)?;
+    let before = super::parse_text(text).map_err(|e| one_line(&e.to_string()))?;
+    let Some(before_route) = before
+        .provider
+        .route
+        .iter()
+        .find(|r| r.name == name)
+        .cloned()
+    else {
+        return Err(format!("no `[[provider.route]]` entry named `{name}`"));
+    };
+    let mut expected_table = match toml::Value::try_from(&before_route) {
+        Ok(toml::Value::Table(t)) => t,
+        _ => return Err("the route does not serialise as a table".to_string()),
+    };
+    expected_table.remove(key);
+    let expected: super::RouteConfig =
+        toml::Value::Table(expected_table)
+            .try_into()
+            .map_err(|e: toml::de::Error| {
+                format!(
+                    "`{key}` cannot be removed from route `{name}`: {}",
+                    one_line(&e.to_string())
+                )
+            })?;
+    let mut failure: Option<String> = None;
+    let edited = super::route_update(text, name, |route| {
+        if let Err(e) = apply_route_key(route, key, None) {
+            failure = Some(e);
+        }
+    });
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let edited = edited?;
+    let checked = super::parse_text(&edited).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            one_line(&e.to_string())
+        )
+    })?;
+    match checked.provider.route.iter().find(|r| r.name == name) {
+        Some(after) if *after == expected => Ok(edited),
+        Some(_) => Err(format!(
+            "the file would still read a different `provider.route.{name}.{key}`; nothing was saved"
+        )),
+        None => Err(format!(
+            "route `{name}` disappeared from the file when it was edited; nothing was saved"
+        )),
     }
 }
 
@@ -459,6 +766,9 @@ pub fn set_in_text(
     path: &str,
     value: &toml::Value,
 ) -> std::result::Result<String, String> {
+    if let Some((name, key)) = route_path(path) {
+        return set_route_in_text(text, name, key, value);
+    }
     let schema = Config::default();
     let Some(setting) = schema.setting(path) else {
         return Err(unknown_setting(&schema, path));
@@ -1136,6 +1446,9 @@ fn names_a_route_path(path: &str) -> bool {
 /// Commented rather than deleted: the line's neighbours explain it, and a person who unsets
 /// `web.port` should still be able to see what the key is called.
 pub fn unset_in_text(text: &str, path: &str) -> std::result::Result<String, String> {
+    if let Some((name, key)) = route_path(path) {
+        return unset_route_in_text(text, name, key);
+    }
     let schema = Config::default();
     let Some(setting) = schema.setting(path) else {
         return Err(unknown_setting(&schema, path));
@@ -1891,6 +2204,119 @@ mod tests {
         // And a key that names no route is not held hostage by an unrelated broken one.
         let edited = set_in_text("", "agent.max_iterations", &toml::Value::Integer(40)).unwrap();
         assert!(edited.contains("max_iterations = 40"));
+    }
+
+    /// `#2499`: a named route's own settings are writable through the same setter the dashboard
+    /// uses, without touching `[provider]` or any other route.
+    #[test]
+    fn a_route_key_is_set_and_unset_in_that_route_block_only() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+                    reasoning_effort = \"low\"\n\n\
+                    [[provider.route]]\nname = \"ollama-cloud\"\n\
+                    base_url = \"https://example.test/v1\"\nmodel = \"cloud\"\n\
+                    reasoning_effort = \"medium\"\n\n\
+                    [[provider.route]]\nname = \"other\"\n\
+                    base_url = \"http://127.0.0.1:2/v1\"\nmodel = \"o\"\n";
+        let edited = set_in_text(
+            text,
+            "provider.route.ollama-cloud.reasoning_effort",
+            &toml::Value::String("high".into()),
+        )
+        .expect("the route's own reasoning_effort is writable");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(
+            cfg.provider.reasoning_effort.as_deref(),
+            Some("low"),
+            "[provider]'s own value is untouched: {edited}"
+        );
+        let route = |name: &str| {
+            cfg.provider
+                .route
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .config
+                .reasoning_effort
+                .clone()
+        };
+        assert_eq!(route("ollama-cloud").as_deref(), Some("high"));
+        assert_eq!(route("other").as_deref(), None);
+        assert_eq!(edited.matches("reasoning_effort = \"high\"").count(), 1);
+
+        // `max_parallel` lives on the route itself, not on ProviderConfig.
+        let edited = set_in_text(text, "provider.route.other.max_parallel", &parse_value("3"))
+            .expect("max_parallel is a route key");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        let other = cfg
+            .provider
+            .route
+            .iter()
+            .find(|r| r.name == "other")
+            .unwrap();
+        assert_eq!(other.max_parallel, Some(3));
+        assert_eq!(edited.matches("max_parallel = 3").count(), 1);
+
+        // Unsetting removes it from that route only.
+        let unset = unset_in_text(text, "provider.route.ollama-cloud.reasoning_effort")
+            .expect("the route key unsets");
+        let cfg = super::super::parse_text(&unset).unwrap();
+        let ollama = cfg
+            .provider
+            .route
+            .iter()
+            .find(|r| r.name == "ollama-cloud")
+            .unwrap();
+        assert_eq!(ollama.config.reasoning_effort, None);
+        assert_eq!(cfg.provider.reasoning_effort.as_deref(), Some("low"));
+        assert!(!unset.contains("reasoning_effort = \"medium\""));
+
+        // The catalogue row and explain path answer for the same spelling.
+        let cfg = super::super::parse_text(&edited).unwrap();
+        let row = cfg
+            .setting("provider.route.ollama-cloud.reasoning_effort")
+            .expect("the route key has a catalogue row");
+        assert_eq!(row.value, Some(toml::Value::String("medium".into())));
+        assert!(row.about.contains("thinks"), "{row:?}");
+        assert!(cfg.setting("provider.route.ollama-cloud.bogus").is_none());
+
+        // Unknown route names the routes the file declares; unknown key names the route's keys.
+        let err = set_in_text(
+            text,
+            "provider.route.nope.reasoning_effort",
+            &toml::Value::String("high".into()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("nope") && err.contains("ollama-cloud") && err.contains("other"),
+            "{err}"
+        );
+        let err = set_in_text(
+            text,
+            "provider.route.ollama-cloud.timeout_sec",
+            &toml::Value::Integer(5),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("timeout_sec") && err.contains("max_parallel"),
+            "{err}"
+        );
+        let err = set_in_text(
+            text,
+            "provider.route.ollama-cloud.fallback",
+            &toml::Value::Array(vec![toml::Value::String("default".into())]),
+        )
+        .unwrap_err();
+        assert!(err.contains("fallback"), "{err}");
+        let err = set_in_text(
+            text,
+            "provider.route.ollama-cloud.max_parallel",
+            &toml::Value::String("lots".into()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("max_parallel") && err.contains("integer"),
+            "{err}"
+        );
     }
 
     /// `#735`: the label is written like any other key, but a label that repeats a route's id is
