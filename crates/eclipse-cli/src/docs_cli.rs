@@ -125,7 +125,7 @@ pub fn text(cfg: &Config) -> String {
 
 /// One key, or one variable, explained: what `eclipse config explain <name>` prints.
 pub fn explain(cfg: &Config, wanted: &str) -> Result<String, String> {
-    if let Some(setting) = cfg.settings().into_iter().find(|s| s.path() == wanted) {
+    if let Some(setting) = cfg.setting(wanted) {
         let mut out = format!("{wanted} — {}\n", kind_word(setting.kind));
         if !setting.about.is_empty() {
             out.push_str(&format!("  {}\n", setting.about));

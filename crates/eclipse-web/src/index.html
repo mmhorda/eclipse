@@ -2959,7 +2959,7 @@
   async function loadPanel(id, quiet) {
     if (!id) return;
     let r;
-    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '/activity'); }
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '/activity', { signal: liveSignal() }); }
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
@@ -3269,7 +3269,7 @@
     // rows back in it (#240). Off is the default, so the request is the same shape it always was.
     const url = '/api/sessions' + (showarchived.checked ? '?archived=1' : '');
     let r;
-    try { r = await fetch(url); }
+    try { r = await fetch(url, { signal: liveSignal() }); }
     catch (e) { return false; }
     if (r.status === 401) { location.reload(); return false; }
     if (!r.ok) return false;
@@ -3298,7 +3298,7 @@
 
   async function pollLive() {
     let r;
-    try { r = await fetch('/api/live'); }
+    try { r = await fetch('/api/live', { signal: liveSignal() }); }
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
@@ -3508,7 +3508,7 @@
     const open = openCallSeq();
     const since = open === null ? tailSeq + 1 : Math.min(tailSeq + 1, open);
     let r;
-    try { r = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '?since=' + since); }
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '?since=' + since, { signal: liveSignal() }); }
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
@@ -7672,19 +7672,36 @@
   // Nothing is asked while the tab is hidden — the reads resume on `visibilitychange`, so a tab
   // brought forward answers immediately rather than up to a tick later — and a tick still in flight
   // when the next one fires is skipped, so a slow network filesystem cannot stack requests.
+  // `#2500`: a read that never settles — a frozen phone tab, a half-open socket after a network
+  // hand-off — used to hold `tickBusy` for the rest of the page's life, so the list, the locks
+  // and the transcript stopped updating until a reload. Every request on the clock carries a
+  // deadline, the guard is dated so a tick older than its bound can be superseded, and the
+  // reads run together so one slow read does not hold the others behind it.
   const LIVE_TICK_MS = 3000;
+  const LIVE_FETCH_MS = 10000;
+  const LIVE_TICK_STALE_MS = 15000;
   let tickBusy = false;
+  let tickStartedAt = 0;
+
+  function liveSignal() {
+    return typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+      ? AbortSignal.timeout(LIVE_FETCH_MS)
+      : undefined;
+  }
 
   async function liveTick() {
     if (document.hidden) return;
-    if (tickBusy) return;
+    const started = Date.now();
+    if (tickBusy && started - tickStartedAt < LIVE_TICK_STALE_MS) return;
     tickBusy = true;
+    tickStartedAt = started;
     try {
-      await Promise.all([pollLive(), pollList()]);
-      await pollTail();
-      if (sessionId) await loadPanel(sessionId, true);
+      const panel = sessionId ? loadPanel(sessionId, true) : Promise.resolve();
+      await Promise.allSettled([pollLive(), pollList(), pollTail(), panel]);
     } finally {
-      tickBusy = false;
+      // Only the tick that owns the guard releases it: a superseded tick's late finally must
+      // not clear the flag a newer tick has already set.
+      if (tickStartedAt === started) tickBusy = false;
     }
   }
 
@@ -7697,6 +7714,8 @@
 
   setInterval(liveTick, LIVE_TICK_MS);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) liveTick(); });
+  window.addEventListener('online', () => liveTick());
+  window.addEventListener('pageshow', () => liveTick());
   // What is running at first paint, without rebuilding the list the server already rendered.
   pollLive();
 

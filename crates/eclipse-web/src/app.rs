@@ -13828,6 +13828,50 @@ mod tests {
         );
     }
 
+    /// `#2500`: one stalled fetch must cost one tick, not the page's whole life. Every request on
+    /// the clock carries a deadline, the busy guard is dated so a tick older than its bound is
+    /// superseded, the four reads run together, and a resumed or reconnected tab ticks at once.
+    #[test]
+    fn one_stalled_fetch_cannot_latch_the_live_clock() {
+        let tick = function_body(INDEX_HTML, "liveTick").expect("the page has a tick");
+        assert!(
+            tick.contains("Promise.allSettled") && tick.contains("tickStartedAt"),
+            "the tick runs the reads independently and dates its guard: {tick:?}"
+        );
+        assert!(
+            INDEX_HTML.contains("const LIVE_FETCH_MS = 10000;")
+                && INDEX_HTML.contains("const LIVE_TICK_STALE_MS = 15000;"),
+            "the fetch deadline and the guard bound exist"
+        );
+        let signal =
+            function_body(INDEX_HTML, "liveSignal").expect("the clock has a signal helper");
+        assert!(
+            signal.contains("AbortSignal.timeout(LIVE_FETCH_MS)"),
+            "every clock fetch is bounded: {signal:?}"
+        );
+        for route in [
+            "'/api/sessions/' + encodeURIComponent(id) + '/activity'",
+            "fetch(url, { signal: liveSignal() })",
+            "'/api/live'",
+            "'?since=' + since",
+        ] {
+            let line = INDEX_HTML
+                .lines()
+                .find(|l| l.contains(route))
+                .unwrap_or_else(|| panic!("no fetch for {route}"));
+            assert!(
+                line.contains("signal: liveSignal()"),
+                "the clock fetch for {route} carries the deadline: {line:?}"
+            );
+        }
+        for event in ["addEventListener('online'", "addEventListener('pageshow'"] {
+            assert!(
+                INDEX_HTML.contains(event),
+                "a resumed or reconnected tab ticks at once: {event}"
+            );
+        }
+    }
+
     /// `#1595`: a list that did not change is not repainted. `refreshSessions` rebuilds the sidebar
     /// through `replaceChildren`, so a blind 3 s rebuild would close an open row menu and jump the
     /// list — the signature is what keeps the clock from touching a list nobody moved. A write this
