@@ -462,15 +462,17 @@ const PROVIDER_ONLY_ROUTE_KEYS: &[&str] = &[
 /// The shape of one route key: `max_parallel` and `group` live on the route itself, and every
 /// other key answers to the `[provider]` catalogue row of the same name so the two surfaces can
 /// never disagree about its type, default or words.
-fn route_key_shape(
-    key: &str,
-) -> Option<(
+/// `(kind, default, secret, about, choices)` — the five columns a route key shares with its
+/// `[provider]` row.
+type RouteKeyShape = (
     Kind,
     Option<toml::Value>,
     bool,
     &'static str,
     &'static [&'static str],
-)> {
+);
+
+fn route_key_shape(key: &str) -> Option<RouteKeyShape> {
     if PROVIDER_ONLY_ROUTE_KEYS.contains(&key) {
         return None;
     }
