@@ -1469,8 +1469,9 @@
   // proves it read this page, and this token is that proof. It is in the page, not in the cookie,
   // so a page on another site cannot produce it.
   const CSRF = (document.querySelector('meta[name=csrf]') || {}).content || '';
-  const post = (url, body) => fetch(url, {
+  const post = (url, body, signal) => fetch(url, {
     method: 'POST',
+    signal,
     headers: body === undefined
       ? { 'X-Eclipse-CSRF': CSRF }
       : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
@@ -2846,6 +2847,8 @@
     // session must not blank it (#264), and the numbers do not vanish because the pane changed
     // (#344).
     paintCost(costOf(sessionId));
+    // `#2504`: opening another session changes the pill too when the two carry different pins.
+    paintModel();
   }
 
   // `#723`: the panel. `data` is `/api/sessions/:id/activity` — `{counts, sections}` — or null,
@@ -3058,6 +3061,9 @@
       pinTag.textContent = pinned;
       pinTag.title = 'this session answers on ' + pinned + ' — a /model pick, not the lane default';
       li.dataset.pin = pinned;
+      // `#2504`: the whole pin, so the stats row's pill can name the model and its route the same
+      // way a pick does (the visible tag above carries only the model).
+      li.dataset.pinJson = JSON.stringify(s.pin);
     }
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
@@ -3284,6 +3290,9 @@
     groupList();
     markActive();
     paintRunning();
+    // `#2504`: the open session's pin lands on the pill the moment the list that carries it does
+    // — the boot's own order asks for the session and the list together.
+    paintModel();
     return true;
   }
 
@@ -3855,6 +3864,15 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
       modelLabel.textContent = modelText(data.model, data.route);
+      // `#2504`: the row the sidebar holds carries the pin the pill is repainted from — without
+      // this, the next repaint (opening the session again, a tick that rebuilds the list) would
+      // put the lane default back over the pick.
+      const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
+      if (row) {
+        const pin = { route: data.route || 'default', model: data.model || '' };
+        row.dataset.pin = pin.model || pin.route;
+        row.dataset.pinJson = JSON.stringify(pin);
+      }
       closeModels();
       modelLabel.focus();
       status.textContent = 'the next turn uses ' + modelText(data.model, data.route);
@@ -4446,7 +4464,28 @@
     setConfigured = routeData.configured === true;
     showFirstRun(!setConfigured);
     if (wasUnconfigured && setConfigured) status.textContent = '';
-    if (setConfigured && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
+    if (setConfigured) paintModel();
+  }
+
+  // `#2504`: what the pill in the stats row says — the model the *next turn* uses. The server
+  // renders the lane default into it, and a routes or settings read refreshes that default, but
+  // a session with its own pin (#2426) answers on the pin: a reload, or any routes read after
+  // one, must not put the default back on the pill while the session is still pinned. That reads
+  // as "my pick was lost" when only the label moved.
+  function paintModel() {
+    const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
+    if (row && row.dataset.pin) {
+      let pin = null;
+      try { pin = row.dataset.pinJson ? JSON.parse(row.dataset.pinJson) : null; } catch (e) { pin = null; }
+      if (pin && (pin.model || pin.route)) {
+        modelLabel.textContent = modelText(pin.model || pin.route,
+          pin.route && pin.route !== 'default' ? pin.route : null);
+        return;
+      }
+      modelLabel.textContent = row.dataset.pin;
+      return;
+    }
+    if (routeData && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
       const first = routeData.routes.find(r => r.chain_position === 1) || routeData.routes[0];
       if (first && first.model) {
         modelLabel.textContent = modelText(first.model, first.is_default ? null : first.name);
@@ -7188,6 +7227,7 @@
   function nextSseFrame(buf) {
     let at = 0;
     let event = 'message';
+    let id = null;
     let data = null;
     while (at < buf.length) {
       const end = buf.indexOf('\n', at);
@@ -7195,9 +7235,10 @@
       let line = buf.slice(at, end);
       if (line.endsWith('\r')) line = line.slice(0, -1);
       at = end + 1;
-      if (line === '') return { event, data: data === null ? '' : data, rest: buf.slice(at) };
+      if (line === '') return { id, event, data: data === null ? '' : data, rest: buf.slice(at) };
       if (line.startsWith(':')) continue;
       if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('id:')) id = line.slice(3).trim();
       else if (line.startsWith('data:')) {
         const piece = line.slice(5).replace(/^ /, '');   // one optional space, per the format
         data = data === null ? piece : data + '\n' + piece;
@@ -7297,10 +7338,13 @@
     // composer only if the pane is still this stream's to reset.
     const mine = {};
     streaming = mine;
+    let runGone = false;
     try {
+      streamStop = new AbortController();
+      streamByteAt = Date.now();
       const resp = await post('/api/chat',
         carrying.length ? { message: text, session_id: sessionId, attachments: carrying }
-                        : { message: text, session_id: sessionId });
+                      : { message: text, session_id: sessionId }, streamStop.signal);
       if (resp.status === 401) { location.reload(); return; }
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
@@ -7311,8 +7355,20 @@
         restoreComposer();
         return;
       }
-      const finished = await readFrames(resp, mine);
+      const first = await readFrames(resp, mine, 0);
+      let finished = first.finished;
+      let gone = false;
       if (!finished && streaming === mine) {
+        const r = await followRun(mine, first.next);
+        finished = r.finished;
+        gone = r.gone;
+      }
+      if (!finished && gone && streaming === mine) {
+        // `#2503`: the socket was away long enough that the gateway ended the run (`UNREAD_GRACE`).
+        // Nothing was lost on this page's say-so — the transcript is the record, so it is read back.
+        add('notice', 'the run ended while this page was away — the transcript has its answer');
+        runGone = true;
+      } else if (!finished && streaming === mine) {
         // `#1613`: a stream that stops without `done` looks identical whether someone asked for a
         // restart or the run really was cut off. Ask the gateway — if it is gone, say what is
         // happening and wait; the run went with the process, which is what the card promised.
@@ -7323,7 +7379,20 @@
         }
       }
     } catch (e) {
-      if (streaming === mine) add('error', String(e));
+      if (streaming === mine) {
+        // `#2503`: the request itself never got an answer — the phone's radio dropped, or the tab
+        // was frozen before a single frame arrived. The run may have started on the gateway all
+        // the same; ask before telling the person their message was lost.
+        const live = sessionId ? await liveRun(sessionId) : null;
+        if (live && streaming === mine) {
+          await attachRun(live);
+          return;
+        }
+        add('error', String(e));
+        // Nothing ran here either, so the press is undone exactly as a refused request undoes it.
+        if (echo) echo.remove();
+        restoreComposer();
+      }
     } finally {
       // `#1509`: everything below belongs to the stream that still owns the pane. A `done` frees the
       // composer while this response stays open (a retain keeps it so), so a message sent in that
@@ -7351,6 +7420,9 @@
       // `#1613`: a page watching for a restart owns the status line until the gateway answers.
       if (!retainLine && !gatewayRestarting) status.textContent = '';
       input.focus();
+      // `#2503`: a run the gateway ended while this page was away left only part of its frames
+      // here; the store holds the whole turn, so the transcript is read back once.
+      if (runGone && sessionId) await loadSession(sessionId);
       // `#723`: the run recorded its children as they finished, so the delegates section has rows
       // now that it did not have when the turn started.
       loadPanel(sessionId, true);
@@ -7377,22 +7449,130 @@
     }
   }
 
-  // `#1601`: the one place a run's frames are read.
+  // `#1601`, `#2503`: the one place a run's frames are read.
   //
   // The page that sends a message and the page that reloads and reattaches to a run in flight read
   // the same body the same way — the same frames, in the same order, drawn by the same `handle` —
   // and the only difference is how the response was obtained. Closing the reader closes the
   // connection; that is no longer a cancellation, because the run does not live in this response.
-  async function readFrames(resp, mine) {
+  //
+  // `#2503`: the server sends a keep-alive comment every 15 s even while a tool call is working, so
+  // a stream with no byte for `STREAM_SILENT_MS` is dead on the wire even when the browser has not
+  // been told yet. Phones freeze a background tab and drop the socket without an error; the
+  // `visibilitychange` listener closes such a stream at once instead of leaving the pane waiting on
+  // a read that will never settle, and the loop below asks for the run again from the last frame
+  // it drew.
+  const STREAM_SILENT_MS = 45000;
+  let streamByteAt = 0;
+  let streamStop = null;
+
+  function closeSilentStream() {
+    if (!streaming || !streamStop) return;
+    if (Date.now() - streamByteAt > STREAM_SILENT_MS) {
+      try { streamStop.abort(); } catch (e) { /* already closed */ }
+    }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) closeSilentStream(); });
+  window.addEventListener('online', closeSilentStream);
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // The phone's radio can be down for minutes. Wait for the browser to say it is back rather than
+  // spending requests into a dead network — and re-check on a timer, because `online` is not
+  // always fired (Android reports a captive link as online).
+  function waitOnline(ms) {
+    return new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('online', finish);
+        resolve();
+      };
+      window.addEventListener('online', finish);
+      setTimeout(finish, ms);
+    });
+  }
+
+  // `#2503`: a dropped read is not the end of the run — the run lives in the gateway, not in this
+  // response, and the same log can be asked for from the first frame this page did not draw. A
+  // phone that put the tab down, or a network that changed under it, loses the socket first and
+  // the turn not at all. The page asks again until the run is done, and only reports it lost when
+  // the gateway says there is no run to ask for (404 — it ended, and the store has the answer).
+  async function followRun(mine, since) {
+    let next = since;
+    let delay = 500;
+    for (;;) {
+      if (streaming !== mine) return { finished: false, gone: false, next };
+      if (!runId) {
+        // The drop landed before the `session` frame that names the run: ask the gateway once
+        // whether this session has a run going, the same question a reload asks.
+        const live = sessionId ? await liveRun(sessionId) : null;
+        if (!live || streaming !== mine) return { finished: false, gone: false, next };
+        runId = live.run_id;
+        paintStop(true);
+      }
+      if (navigator.onLine === false) {
+        status.textContent = 'the connection is down — waiting for it…';
+        await waitOnline(5000);
+        continue;
+      }
+      let resp;
+      try {
+        streamStop = new AbortController();
+        streamByteAt = Date.now();
+        resp = await fetch('/api/runs/' + encodeURIComponent(runId) + '/stream?since=' + next,
+                           { signal: streamStop.signal });
+      } catch (e) {
+        status.textContent = 'reconnecting…';
+        await sleep(delay);
+        delay = Math.min(delay * 2, 5000);
+        continue;
+      }
+      if (resp.status === 401) { location.reload(); return { finished: false, gone: false, next }; }
+      if (resp.status === 404) return { finished: false, gone: true, next };
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        add('error', err.error || ('HTTP ' + resp.status));
+        return { finished: false, gone: false, next };
+      }
+      status.textContent = 'reconnected — this run is still going';
+      delay = 500;
+      const r = await readFrames(resp, mine, next);
+      next = r.next;
+      if (r.finished) return { finished: true, gone: false, next };
+      if (streaming !== mine) return { finished: false, gone: false, next };
+      // A clean close without `done` is the run's log ending: there is nothing left to ask for.
+      if (!r.dropped) return { finished: false, gone: true, next };
+      // The read died on a dead socket: ask again from the first frame this page has not drawn.
+    }
+  }
+
+  async function readFrames(resp, mine, since) {
     let finished = false;
+    // `#2503`: the seq the server numbers frames with. `?since=0` starts at 1 (`attach_stream` reads
+    // `since.max(1)`), and every frame names its own seq as its SSE `id`, so the next request asks
+    // for the frame after the last one drawn — counting from zero would drift the moment the
+    // server drops evicted frames and says so with `truncated`.
+    let next = since > 0 ? since : 1;
+    let dropped = false;
     const reader = resp.body.getReader();
     try {
       const dec = new TextDecoder();
       let buf = '';
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (e) {
+          // A phone that slept, a network that changed: the read dies on a socket the server has
+          // already forgotten. That is not the run ending — `followRun` asks for it again.
+          dropped = true;
+          break;
+        }
+        if (chunk.done) break;
+        streamByteAt = Date.now();
+        buf += dec.decode(chunk.value, { stream: true });
         // One frame per pass: `nextSseFrame` hands back what is left of the buffer, so a chunk
         // that ends mid-frame keeps the fragment for the next read instead of tearing it.
         for (let frame; (frame = nextSseFrame(buf)); ) {
@@ -7406,6 +7586,11 @@
             try { handle(event, JSON.parse(data), mine); }
             catch (e) { add('error', 'a malformed event: ' + e); }
           }
+          if (event === 'truncated') {
+            // The server threw the oldest frames away and says where the log still starts.
+            try { const t = JSON.parse(data); if (Number.isFinite(t.first)) next = t.first; } catch (e) {}
+          } else if (frame.id) next = Number(frame.id) + 1;
+          else next += 1;
         }
       }
     } finally {
@@ -7413,7 +7598,7 @@
       // this tab from reading the rest of a stream it no longer wants — it does NOT cancel the run.
       try { await reader.cancel(); } catch (e) { /* the stream is already gone */ }
     }
-    return finished;
+    return { finished, next, dropped };
   }
 
   async function cancelRun() {
@@ -8919,7 +9104,10 @@
     paintStop(true);
     status.textContent = 'reattached — this run is still going';
     try {
-      const resp = await fetch('/api/runs/' + encodeURIComponent(run.run_id) + '/stream?since=0');
+      streamStop = new AbortController();
+      streamByteAt = Date.now();
+      const resp = await fetch('/api/runs/' + encodeURIComponent(run.run_id) + '/stream?since=0',
+                               { signal: streamStop.signal });
       if (resp.status === 401) return location.reload();
       // The run ended between the question and the attachment: its log is gone and the store has
       // the answer. Not an error — the finally below reads the transcript, which is the whole
@@ -8930,10 +9118,23 @@
         add('error', err.error || ('HTTP ' + resp.status));
         return;
       }
-      const finished = await readFrames(resp, mine);
-      if (!finished && streaming === mine) add('error', 'the run\'s stream ended before it did');
+      const first = await readFrames(resp, mine, 0);
+      let finished = first.finished;
+      let gone = false;
+      if (!finished && streaming === mine) {
+        const r = await followRun(mine, first.next);
+        finished = r.finished;
+        gone = r.gone;
+      }
+      if (!finished && !gone && streaming === mine) add('error', 'the run\'s stream ended before it did');
     } catch (e) {
-      if (streaming === mine) add('error', String(e));
+      // `#2503`: the attach request itself failed — the socket never opened. The run is still the
+      // gateway's; `followRun` asks again from the frame the page has not drawn, and gives up only
+      // when the gateway says the run is over.
+      if (streaming === mine) {
+        const r = await followRun(mine, 0);
+        if (!r.finished && !r.gone && streaming === mine) add('error', String(e));
+      }
     } finally {
       if (streaming !== mine) return;
       streaming = null;
