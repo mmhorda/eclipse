@@ -610,6 +610,16 @@ provider.model = "qwen3-coder"
 next run
 ```
 
+**A named route's own settings are addressed through the route.** `provider.model` sets
+`[provider]`, while `provider.route.<name>.model` sets the `[[provider.route]]` block called
+`<name>` and leaves `[provider]` and every other route untouched — a route inherits nothing from
+`[provider]`, so the two are separate keys. `config set`, `config unset` and `config explain` take
+the same path — for example `config set provider.route.ollama-cloud.reasoning_effort high`;
+`max_parallel` and `group`
+are the route's own keys, and a key that only belongs directly under `[provider]` (`fallback`,
+`aux`, `approver`, `title`, `judge`, `delegate`, `route`) is refused there. An unknown route is
+refused naming the routes the file declares, and an unknown key naming the keys a route reads.
+
 ### What asks before it runs
 
 A tool does not need permission; a **risk** does. Ordinary work — `ls`, `grep`, `cargo test`,
@@ -6894,6 +6904,14 @@ cards again, from the same parse.
 
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
+
+**The page keeps itself current on a 3 s clock, and a stalled request cannot wedge it.** The
+list, the running marks, the transcript tail and the panel are read together every tick, each
+with a 10 s deadline; a tick older than 15 s is superseded rather than blocking the next one, so
+a phone tab frozen mid-request — or a half-open socket after a Wi-Fi ↔ mobile hand-off — paints
+again on the next tick instead of staying quiet until a reload. Bringing the tab back, regaining
+the network (`online`) or restoring the page from the back/forward cache (`pageshow`) asks at
+once.
 
 ### Pictures
 
