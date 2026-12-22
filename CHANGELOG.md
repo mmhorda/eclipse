@@ -6,6 +6,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.17] — 2026-12-22
+
+A bug-fix release: the gateway's reachability probe no longer loads a model behind llama-swap, and
+the config shape does not move, and this build ships **34**.
+
+### The window probe (`#2495`)
+
+`advertised_model` sends `autoload=false` on both `/props` URLs. llama-swap refuses a model it is
+not running only when `autoload` is present and not `true`/`1`; with the parameter absent it
+dispatches, and a dispatch starts the model the request names and stops whatever else was resident
+in the swap group. The gateway asks its route's model once a minute, so a local lane that was not
+the configured default could not stay resident for a minute — the probe loaded the default and
+evicted it. With the guard llama-swap answers `409` for a lane it is not running (the bare dialect
+`404`), the existing non-2xx skip falls through to `/models`, which already carries
+`context_length` for every lane, so the window still resolves. `docs/USER.md` says the `/healthz`
+probe is a question and never a dispatch, and the new tests assert the request line the server
+actually received — the count-only helper could not see a URL, which is why no probe test caught
+this.
+
 ## [0.37.16] — 2026-12-21
 
 A bug-fix release: all 43 findings of the 0.37.15 whole-tree audit, repaired across `eclipse-core`,
