@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.18] — 2026-12-22
+
+A bug-fix release: the dashboard's live clock survives a stalled request, and a named route's
+settings are writable from the CLI — and the config shape does not move, and this build ships
+**34**.
+
+### The live clock (`#2500`)
+
+One stalled read no longer latches the dashboard's 3 s timer. Every clock request (`/api/live`,
+the session list, the transcript tail, the activity panel) carries a 10 s `AbortSignal.timeout`
+deadline, the busy guard is dated so a tick older than 15 s is superseded rather than blocking
+the next one, and the four reads run under `Promise.allSettled` so a slow panel does not hold
+the list and tail behind it. `online` and `pageshow` join `visibilitychange` as triggers, so a
+reconnected or restored tab ticks at once — a backgrounded Android Chrome tab whose fetch was
+frozen across the resume no longer stays stale until a reload.
+
+### Named route settings (`#2499`)
+
+`eclipse config set`, `config unset` and `config explain` accept `provider.route.<name>.<key>`,
+resolved through the same `route_update` the dashboard's route editor uses. The write edits
+only that `[[provider.route]]` block — `[provider]` and every other route stay byte-identical —
+and `max_parallel` and `group` join the route's own keys. An unknown route is refused naming
+the routes the file declares; an unknown key is refused naming the keys a route reads; and a
+key that belongs directly under `[provider]` (`fallback`, `aux`, `approver`, `title`, `judge`,
+`delegate`, `route`) is refused there instead of being steered to `provider.<key>`.
+
 ## [0.37.17] — 2026-12-22
 
 A bug-fix release: the gateway's reachability probe no longer loads a model behind llama-swap, and
