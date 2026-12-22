@@ -3103,7 +3103,11 @@ curl -H "Authorization: Bearer <web.auth_token>" \
   in, the same route reports `version`, `configured`, the cached model reachability probe
   (`model_reachable`, refreshed once a minute) and `cron` (failed jobs, last tick). The job names
   used to be public: a job is often named after what it backs up, so the detail is now behind the
-  login you already have (`#425`).
+  login you already have (`#425`). The probe is a question and never a dispatch (`#2495`): its
+  `/props` requests carry `autoload=false`, so a router that swaps models on demand answers
+  `409` for a lane it is not running instead of starting the gateway's default model and evicting
+  whatever else was resident — the window then still resolves from `/models`, which carries it
+  for every lane.
 - A run that fails answers by its class: **502** when the model backend did not answer (**500** when
   the gateway itself could not), and a **400** with the core's own sentence when the turn was refused
   (for example a picture the answering model cannot see). Where the failure happened — the endpoint,

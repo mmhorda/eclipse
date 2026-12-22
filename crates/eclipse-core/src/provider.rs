@@ -1634,6 +1634,18 @@ pub struct Advertised {
 ///    answers, its id is the one we asked about.
 /// 2. `/props?model=<id>` — routers that expose per-model props. Best effort: llama-swap
 ///    answers `model not found` to the ids it lists, so this is a try, not a promise.
+///
+/// Both carry `autoload=false` (`#2495`). A router that swaps models on demand (llama-swap)
+/// starts the model a `/props` names and stops whatever else was resident — so a probe that
+/// asks without the guard is a swap trigger, not a question, and the gateway asks once a
+/// minute. With the guard llama-swap answers `409 model X is not loaded; autoload=false
+/// requests cannot start it` for a model it is not running (a `404` to the bare dialect,
+/// `no model id could be identified`), the `!is_success` below skips it and dialect 3 answers
+/// from `/models`, which already carries `context_length` for every lane. Measured on
+/// llama-swap v284, 2026-12-22: unguarded, `GET /props?model=<other>` came back 404 after
+/// 6.5 s with the resident lane evicted; guarded it came back 409 and left the lane alone,
+/// and `GET /props?autoload=false` answered 404 without swapping — so the guard on both
+/// URLs is safe.
 /// 3. `/models` — an entry carrying `context_length`, `context_window`, `max_model_len`,
 ///    `n_ctx` or `meta.n_ctx`. Matched by id: exact first, then a tolerant match on the last
 ///    path segment (`x` configured, `mmnuc/x` served) so one endpoint's namespacing is not a
@@ -1665,10 +1677,13 @@ pub async fn advertised_model(
         .ok()
         .unwrap_or_default();
 
-    // 1 & 2: llama.cpp's props, bare and per-model.
+    // 1 & 2: llama.cpp's props, bare and per-model. `autoload=false` on both (`#2495`): llama-swap
+    // treats a props request without it as a dispatch and starts the model it names, stopping
+    // whatever else was resident — a probe that swaps lanes is not a probe. llama.cpp ignores the
+    // unknown query parameter and still answers its `n_ctx`.
     for url in [
-        format!("{root}/props"),
-        format!("{root}/props?model={}", encode_query(model)),
+        format!("{root}/props?autoload=false"),
+        format!("{root}/props?model={}&autoload=false", encode_query(model)),
     ] {
         let mut req = client.get(url);
         if let Some(key) = api_key {
@@ -2798,6 +2813,36 @@ mod tests {
                 };
                 read_request(&mut s).await;
                 seen += 1;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, h)
+    }
+
+    /// `serve_script`, but it also keeps the **request line** of every request it answered.
+    ///
+    /// `serve_script` only counts, so none of the window-probe tests could say which URL was
+    /// asked — which is how the probe came to send a bare `/props` that makes llama-swap swap
+    /// models (`#2495`). This is the same script, and the caller reads the URLs back.
+    async fn serve_script_recording(
+        script: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, headers, body) in script {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept());
+                let Ok(Ok((mut s, _))) = accepted.await else {
+                    break;
+                };
+                let req = read_request(&mut s).await;
+                seen.push(req.lines().next().unwrap_or_default().to_string());
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -4138,6 +4183,75 @@ mod tests {
     /// One `/props` 404, one `/props?model=` 404, then the model list — the probe's order.
     fn props_then_models(models: &'static str) -> Vec<(&'static str, &'static str, &'static str)> {
         vec![PROPS_404, PROPS_404, ("200 OK", "", models)]
+    }
+
+    /// `#2495`: neither props URL may be sent without `autoload=false`.
+    ///
+    /// llama-swap's `handleProps` refuses a model it is not running **only** when `autoload` is
+    /// present and not `true`/`1`; with the parameter absent it dispatches, and a dispatch
+    /// starts the model the request names and stops whatever else was resident in the swap
+    /// group. Measured on llama-swap v284: `GET /props?model=<other>` answered 404 after 6.5 s
+    /// and had evicted the resident lane, while the same request with `&autoload=false` answered
+    /// 409 and left it alone. The gateway sends these two requests once a minute, so this was
+    /// a probe that reloaded the default model behind Max's back.
+    ///
+    /// The assertion is on the request line the server actually received — the count-only
+    /// helper the other probe tests use cannot see a URL, which is why none of them caught it.
+    #[tokio::test]
+    async fn the_props_probe_asks_without_letting_a_router_load_a_model() {
+        let (base, h) = serve_script_recording(vec![PROPS_404, PROPS_404, PROPS_404]).await;
+        let _ = advertised_context_window(
+            &base,
+            None,
+            "mmnuc/qwen4-35b-a3b",
+            Duration::from_millis(400),
+        )
+        .await;
+        let seen = h.await.unwrap();
+        assert_eq!(
+            seen.len(),
+            3,
+            "two props probes and the model list: {seen:?}"
+        );
+        // `GET /props?autoload=false HTTP/1.1` — the bare dialect, guarded.
+        assert!(
+            seen[0].contains("/props?autoload=false"),
+            "the bare /props probe must carry autoload=false: {:?}",
+            seen[0]
+        );
+        // `GET /props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false HTTP/1.1` — the per-model one.
+        assert!(
+            seen[1].contains("/props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false"),
+            "the per-model /props probe must carry autoload=false: {:?}",
+            seen[1]
+        );
+    }
+
+    /// The half of `#2495` that keeps the fix from breaking llama-swap: a 409 is just another
+    /// non-2xx, so the guarded probe falls through to `/models` — which already carries
+    /// `context_length` for every lane — and the window still resolves.
+    #[tokio::test]
+    async fn a_router_refusing_to_autoload_still_answers_the_window_from_the_model_list() {
+        let rows = r#"{"data":[{"id":"mmnuc/muse-glimmer-1.5-30b","context_length":524288},
+                               {"id":"mmnuc/qwen4-35b-a3b","context_length":327680}]}"#;
+        let conflict = (
+            "409 Conflict",
+            "",
+            r#"{"error":"model mmnuc/qwen4-35b-a3b is not loaded; autoload=false requests cannot start it"}"#,
+        );
+        let (base, h) =
+            serve_script_recording(vec![conflict, conflict, ("200 OK", "", rows)]).await;
+        let got = advertised_context_window(
+            &base,
+            None,
+            "mmnuc/qwen4-35b-a3b",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(got, Some(327680), "the list's figure, not an invented one");
+        let seen = h.await.unwrap();
+        assert!(seen[0].contains("autoload=false"), "{:?}", seen[0]);
+        assert!(seen[1].contains("autoload=false"), "{:?}", seen[1]);
     }
 
     #[tokio::test]
