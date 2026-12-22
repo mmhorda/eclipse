@@ -8661,6 +8661,15 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+/// `#2503`: the same event, carrying the log seq it was read from as its SSE `id`, so a page whose
+/// socket dropped knows the exact frame to ask for next instead of counting what it drew.
+fn sse_at(seq: u64, name: &str, data: serde_json::Value) -> Event {
+    Event::default()
+        .event(name)
+        .id(seq.to_string())
+        .data(data.to_string())
+}
+
 /// The response body every `POST /api/chat` answer is: one SSE stream, whichever kind of answer it
 /// is. Boxed because a command's answer and a run are two different streams in one handler — and
 /// an unboxed `impl Stream` cannot be one of two types.
@@ -9448,7 +9457,7 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
             loop {
                 if let Some((seq, frame)) = pending.pop_front() {
                     return Some((
-                        Ok::<_, Infallible>(sse(frame.name, frame.data)),
+                        Ok::<_, Infallible>(sse_at(seq, frame.name, frame.data)),
                         (hub, seq + 1, pending, told, reader),
                     ));
                 }
@@ -14803,7 +14812,7 @@ mod tests {
             .split("if (!resp.ok) {")
             .nth(1)
             .and_then(|rest| {
-                rest.split("const finished = await readFrames(resp, mine);")
+                rest.split("const first = await readFrames(resp, mine, 0);")
                     .next()
             })
             .expect("the refusal branch");
@@ -14826,7 +14835,7 @@ mod tests {
         // it always was — read from the call that ends it rather than from a local that no longer
         // exists.
         let end = html
-            .split("const finished = await readFrames(resp, mine);")
+            .split("const first = await readFrames(resp, mine, 0);")
             .nth(1)
             .and_then(|rest| rest.split("busy = false;").next())
             .expect("the finally block");
@@ -14849,6 +14858,160 @@ mod tests {
         assert!(
             html.contains("const reader = resp.body.getReader();"),
             "and the reader lives in the one function that closes it (`#1601`)"
+        );
+    }
+
+    /// `#2503`: a dropped read is the phone's socket dying, not the run ending. The page asks the
+    /// same log for the first frame it did not draw and keeps the composer attached to the run;
+    /// the old behaviour painted `TypeError: network error` and dropped `runId` while the gateway
+    /// kept working for `UNREAD_GRACE`.
+    #[tokio::test]
+    async fn a_dropped_stream_asks_for_the_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The seq comes from the frame's own `id` — not from counting frames the page drew, which
+        // drifts the moment the server evicts the oldest ones and says so with `truncated`.
+        assert!(
+            html.contains("else if (line.startsWith('id:')) id = line.slice(3).trim();"),
+            "the SSE parser reads the frame's id"
+        );
+        assert!(
+            html.contains("else if (frame.id) next = Number(frame.id) + 1;"),
+            "a drawn frame names the one to ask for next"
+        );
+        assert!(
+            html.contains("if (Number.isFinite(t.first)) next = t.first;"),
+            "a truncated log re-bases the request to where the server still has frames"
+        );
+
+        // A read that throws is recorded, not rethrown into a red line over the pane.
+        let read = function_body(&html, "readFrames").expect("the one reader");
+        assert!(
+            read.contains("dropped = true;") && read.contains("} catch (e) {"),
+            "a dead socket is flagged, not fatal: {read}"
+        );
+        assert!(
+            read.contains("return { finished, next, dropped };"),
+            "the caller learns where to resume"
+        );
+
+        // The loop that asks again, until the run is done or the gateway says it is gone.
+        let follow = function_body(&html, "followRun").expect("the resume loop");
+        assert!(
+            follow.contains("'/api/runs/' + encodeURIComponent(runId) + '/stream?since=' + next"),
+            "the resume asks the run's own log from the next seq: {follow}"
+        );
+        assert!(
+            follow
+                .contains("if (resp.status === 404) return { finished: false, gone: true, next };"),
+            "only a missing run ends the attachment — 404 is the answer, not a red error"
+        );
+        assert!(
+            follow.contains("if (navigator.onLine === false)"),
+            "an offline phone waits for the network instead of spending requests into it"
+        );
+        assert!(
+            follow.contains("if (r.finished) return { finished: true, gone: false, next };"),
+            "a finished run ends the loop"
+        );
+        assert!(
+            html.contains("const r = await followRun(mine, first.next);"),
+            "the send path resumes from the frame it reached"
+        );
+        // submit() must not paint the raw exception and drop the run when the stream dies.
+        let submit = function_body(&html, "submit").unwrap_or("");
+        assert!(
+            !submit.contains("if (streaming === mine) add('error', String(e));"),
+            "the send path no longer reports a dropped stream as a lost turn"
+        );
+
+        // A frozen tab wakes on a socket that will never answer: the keep-alive clock closes it
+        // locally, and the resume loop asks again.
+        assert!(
+            html.contains("const STREAM_SILENT_MS = 45000;"),
+            "the silence bound exists"
+        );
+        assert!(
+            html.contains("function closeSilentStream()"),
+            "the silent stream has a closer"
+        );
+        assert!(
+            html.contains("document.addEventListener('visibilitychange', () => { if (!document.hidden) closeSilentStream(); });"),
+            "coming back to the page checks the socket"
+        );
+        assert!(
+            html.contains("window.addEventListener('online', closeSilentStream);"),
+            "and so does the network returning"
+        );
+        assert!(
+            html.contains("await post('/api/chat',") && html.contains("streamStop.signal"),
+            "the send's own stream carries the abort handle"
+        );
+        // A POST that failed before any answer asks the gateway whether a run started, and gives
+        // the composer back only when none did.
+        assert!(
+            html.contains("const live = sessionId ? await liveRun(sessionId) : null;"),
+            "a failed send checks for a run before calling the message lost"
+        );
+    }
+
+    /// `#2504`: the model pill in the stats row follows the open session's pin, not the lane
+    /// default: after a reload mid-run the server renders the default and any routes read put it
+    /// back, which read as "my pick was lost" while the session still answered on its own model.
+    #[tokio::test]
+    async fn the_model_pill_follows_the_open_sessions_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let pill = function_body(&html, "paintModel").expect("the pill painter");
+        assert!(
+            pill.contains("row.dataset.pinJson") && pill.contains("row.dataset.pin"),
+            "the pill reads the pin off the row: {pill}"
+        );
+        assert!(
+            pill.contains("pin.route && pin.route !== 'default' ? pin.route : null"),
+            "a named route rides on the pill the same way a pick's does: {pill}"
+        );
+        assert!(
+            pill.contains("chain_position === 1"),
+            "the lane default is the fallback only when the session has no pin: {pill}"
+        );
+        let sync = function_body(&html, "syncLiveChromeFromRoutes").expect("the routes sync");
+        assert!(
+            sync.contains("if (setConfigured) paintModel();"),
+            "a routes read repaints through the pin, not over it: {sync}"
+        );
+        let clear = function_body(&html, "clearStats").expect("the stats clear");
+        assert!(
+            clear.contains("paintModel();"),
+            "switching sessions repaints the pill: {clear}"
+        );
+        let list = function_body(&html, "refreshSessions").expect("the list rebuild");
+        assert!(
+            list.contains("paintModel();"),
+            "the list that carries the pin repaints the pill once it lands: {list}"
+        );
+        assert!(
+            html.contains("li.dataset.pinJson = JSON.stringify(s.pin);"),
+            "the row keeps the whole pin, model and route"
+        );
+        let pick = function_body(&html, "pickModel").expect("the pick");
+        assert!(
+            pick.contains("row.dataset.pinJson = JSON.stringify(pin);"),
+            "a pick writes the pin onto the row it just moved: {pick}"
         );
     }
 
@@ -15741,6 +15904,29 @@ mod tests {
         assert_eq!(list[0].messages, 2);
     }
 
+    /// `#2503`: every frame of a run names the log seq it was read from as its SSE `id`, so a
+    /// page whose socket dropped asks for the next one by number instead of counting what it drew.
+    #[tokio::test]
+    async fn a_run_frame_carries_its_seq_as_its_sse_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let resp = router(st)
+            .oneshot(chat_req(json!({"message": "hello"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = text(resp).await;
+        assert!(
+            body.contains("id: 1\n"),
+            "the first frame (the session) is seq 1: {body}"
+        );
+        assert!(body.contains("id: 2\n"), "the next frame is seq 2: {body}");
+        assert!(
+            !body.contains("id: 0\n"),
+            "the log is one-based — a page asking for 0 starts at 1: {body}"
+        );
+    }
+
     /// `#220`: a big paste is one chip in the composer and one fold in the transcript, the threshold
     /// is the terminal's (`eclipse_core::paste`), and every character of the text still reaches the
     /// model — the chips are a display, and forgetting to expand them sends a placeholder.
@@ -16292,12 +16478,7 @@ mod tests {
 
     /// The one `stats` event in a chat stream, parsed.
     fn stats_payload(body: &str) -> serde_json::Value {
-        let data = body
-            .lines()
-            .skip_while(|l| *l != "event: stats")
-            .nth(1)
-            .and_then(|l| l.strip_prefix("data: "))
-            .unwrap_or_else(|| panic!("no stats event in {body}"));
+        let data = frame_data(body, "event: stats");
         serde_json::from_str(data).unwrap()
     }
 
@@ -16632,14 +16813,22 @@ mod tests {
         }
     }
 
+    /// The `data:` line belonging to the frame whose `event:` line is `event` (`#2503`: a frame
+    /// also carries its seq as `id:`, so the data line is no longer the second line of the frame).
+    fn frame_data<'a>(seen: &'a str, event: &str) -> &'a str {
+        let at = seen
+            .find(event)
+            .unwrap_or_else(|| panic!("no {event} in {seen}"));
+        seen[at..]
+            .split("\n\n")
+            .next()
+            .and_then(|frame| frame.lines().find_map(|l| l.strip_prefix("data: ")))
+            .unwrap_or_else(|| panic!("no data line after {event} in {seen}"))
+    }
+
     /// Value of the first `"id":"…"` after `event: approval_request`.
     fn request_id(seen: &str) -> String {
-        let at = seen.find("event: approval_request").unwrap();
-        let data = seen[at..]
-            .lines()
-            .nth(1)
-            .unwrap()
-            .trim_start_matches("data: ");
+        let data = frame_data(seen, "event: approval_request");
         serde_json::from_str::<serde_json::Value>(data).unwrap()["id"]
             .as_str()
             .unwrap()
@@ -16648,12 +16837,7 @@ mod tests {
 
     /// The string value of `name` in the first `session` frame of a stream (`#1601`).
     fn field(seen: &str, name: &str) -> String {
-        let at = seen.find("event: session").expect("a session frame");
-        let data = seen[at..]
-            .lines()
-            .nth(1)
-            .unwrap()
-            .trim_start_matches("data: ");
+        let data = frame_data(seen, "event: session");
         serde_json::from_str::<serde_json::Value>(data).unwrap()[name]
             .as_str()
             .unwrap_or_else(|| panic!("no {name} in {data}"))

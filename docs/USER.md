@@ -6913,6 +6913,20 @@ again on the next tick instead of staying quiet until a reload. Bringing the tab
 the network (`online`) or restoring the page from the back/forward cache (`pageshow`) asks at
 once.
 
+**A dropped run stream reconnects to the same turn instead of ending it.** A reply in flight is
+read from the run's own frame log, and every frame carries its seq, so a page whose socket died —
+the phone froze the tab, the network changed — asks for the next frame by number and keeps reading
+the same answer. Only the gateway saying there is no such run (the turn ended while the page was
+away) ends the attachment: the page says so and reads the transcript instead. A stream silent for
+45 s (the server sends a keep-alive every 15 s) is closed on `visibilitychange`/`online` and asked
+for again. A message whose send failed before any frame arrived first checks whether a run
+started for the session: if one did the page attaches to it, and if not the words go back into the
+composer instead of being lost.
+
+**The model in the stats row is the session's, not the process's.** After a reload the pill reads
+the open session's own pick (a `/model` pick is that session's pin); only a session with no pin
+shows the lane default.
+
 ### Pictures
 
 Attach one with the `+` menu's **image…** row (or a paste), and `[vision] mode` decides which model
