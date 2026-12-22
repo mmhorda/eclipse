@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.37.19] — 2026-12-22
+
+A bug-fix release for the dashboard on a phone: a dropped run stream reconnects to the same turn
+instead of ending it, and the model pill follows the session's own pick across a reload —
+the config shape does not move, and this build ships **34**.
+
+### A dropped run stream reconnects (`#2503`)
+
+Every frame of a run's SSE stream carries its log seq as `id:`, and a page whose socket died — a
+frozen background tab, a network hand-off — asks `/api/runs/:id/stream?since=<next>` for the next
+frame instead of painting `TypeError: network error` and dropping the run. A stream silent past
+45 s (the server sends a keep-alive every 15 s) is closed on `visibilitychange`/`online` and
+re-asked, and only a missing run (404) ends the attachment — a notice, then the transcript read
+back. A message whose send died before any frame first checks whether a run started for the
+session and attaches to it, or gives the words back to the composer. `attachRun` takes the same
+path, so a reload that catches a live run recovers from a drop too.
+
+### The model pill follows the session (`#2504`)
+
+After a reload the `#model` pill read the lane default, and any routes read put it back, while the
+session still answered on its own pin. The pill is painted from the open session's pin (the
+sidebar row carries it) and falls back to the lane default only when the session has none.
+
 ## [0.37.18] — 2026-12-22
 
 A bug-fix release: the dashboard's live clock survives a stalled request, and a named route's
