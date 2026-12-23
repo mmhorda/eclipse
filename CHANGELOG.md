@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The model pill and the picker read the session's target (`#2513`)
+
+`Agent::session_target` resolves the route and model a session's next turn asks for — its pin,
+else the lane's pick, else the chain head — and `GET /api/sessions` rows carry it as `target`.
+The stats pill paints that instead of falling back to the configured chain's first route, so a
+lane-level pick (a pick made on the blank pane or in a terminal) no longer puts the file's model
+over the session; `GET /api/providers?session=` and `GET /api/models?session=` mark `current`
+from the session's pin, and a route-only pin answers with the route's own model. The config
+shape does not move, and this build ships **35**.
+
 ## [0.38.0] — 2026-12-23
 
 Two Telegram progress-block enhancements: the block gets a dial of its own, and a block that fills
