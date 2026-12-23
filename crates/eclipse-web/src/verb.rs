@@ -28,6 +28,12 @@ pub struct Answer {
     /// `Some` when the verb changes the machine and must be confirmed first (`#1612`, `#1613`):
     /// the page draws a card, and the press — not the line that was typed — is what queues it.
     pub confirm: Option<Confirm>,
+    /// `#2513`: what a `/model` line left the next turn using — the model and the route, through
+    /// the same resolver the picker's answer uses. `None` for every verb that moves no pick, so
+    /// the page repaints the stats pill from the server's answer instead of waiting for a list
+    /// tick to tell it.
+    pub model: Option<String>,
+    pub route: Option<String>,
 }
 
 /// A confirm card's authorisation (`#1612`, `#1613`).
@@ -51,6 +57,8 @@ impl Answer {
             clear_session: false,
             yolo: None,
             confirm: None,
+            model: None,
+            route: None,
         }
     }
 
@@ -61,6 +69,8 @@ impl Answer {
             clear_session: false,
             yolo: None,
             confirm: None,
+            model: None,
+            route: None,
         }
     }
 
@@ -76,6 +86,8 @@ impl Answer {
                 token,
                 verb: verb.to_string(),
             }),
+            model: None,
+            route: None,
         }
     }
 }
@@ -304,6 +316,8 @@ pub async fn serve(
             clear_session: true,
             yolo: None,
             confirm: None,
+            model: None,
+            route: None,
         },
         "/id" => Answer::said(match session.filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
@@ -325,10 +339,19 @@ pub async fn serve(
             // the terminal write — a pick that only moved the lane default would be inherited by
             // every other conversation on the dashboard and lost at the next restart.
             match apply_model_for(st, Some(arg.to_string()), None, session).await {
-                Ok(answer) => Answer::said(match session.filter(|s| !s.trim().is_empty()) {
-                    Some(_) => model_sentence_for_session(answer["model"].as_str().unwrap_or("?")),
-                    None => model_sentence(answer["model"].as_str().unwrap_or("?")),
-                }),
+                // `#2513`: the pick's own target rides the answer, so the page repaints the model
+                // pill now rather than at the next list tick (or never, if the row it holds
+                // predates the pin).
+                Ok(answer) => Answer {
+                    model: answer["model"].as_str().map(str::to_string),
+                    route: answer["route"].as_str().map(str::to_string),
+                    ..Answer::said(match session.filter(|s| !s.trim().is_empty()) {
+                        Some(_) => {
+                            model_sentence_for_session(answer["model"].as_str().unwrap_or("?"))
+                        }
+                        None => model_sentence(answer["model"].as_str().unwrap_or("?")),
+                    })
+                },
                 Err((_, why)) => Answer::refused(why),
             }
         }
@@ -579,22 +602,31 @@ fn split_set(arg: &str) -> Option<(&str, &str)> {
 }
 
 fn model_readout(st: &AppState, session: Option<&str>) -> String {
-    let current = st.current_model().unwrap_or_else(|| "(none)".into());
     let configured = st.configured_model().unwrap_or_else(|| "(none)".into());
+    let session = session.filter(|s| !s.trim().is_empty());
     // `#2426`: a session that pinned a model answers on that pin, and the line says so; an
     // unpinned session answers on the lane default. Two different facts, two different sentences.
     let pin = session
-        .filter(|s| !s.trim().is_empty())
         .and_then(|id| st.store.session_pin(id).ok().flatten())
         .filter(|p| !p.is_empty());
+    // `#2513`: the model named is the resolved target (a pinned route with no model answers on
+    // that route's configured model; an unpinned session on the lane's pick), read through the
+    // one resolver instead of falling back to the lane's model for a pinned route.
+    let (route, model) = match st.agent() {
+        Some(agent) => agent.session_target(session),
+        None => (None, st.current_model()),
+    };
+    let current = model
+        .or_else(|| st.current_model())
+        .unwrap_or_else(|| "(none)".into());
     match pin {
         Some(pin) => format!(
             "model: {} (this session — pinned{pin_route}; a new session starts on the configured \
              default, which is {configured})",
-            pin.model.as_deref().unwrap_or(&current),
-            pin_route = pin
-                .route
+            current,
+            pin_route = route
                 .as_deref()
+                .or(pin.route.as_deref())
                 .map(|r| format!(" on route `{r}`"))
                 .unwrap_or_default()
         ),

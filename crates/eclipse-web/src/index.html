@@ -3065,6 +3065,11 @@
       // way a pick does (the visible tag above carries only the model).
       li.dataset.pinJson = JSON.stringify(s.pin);
     }
+    // `#2513`: the server's answer for what this row's next turn uses — the pin, else the lane's
+    // pick, else the chain head. Kept apart from the pin above because a row with no pin still
+    // has a target, and that target is not the configured chain's first route once a lane pick
+    // is in force.
+    if (s.target) li.dataset.targetJson = JSON.stringify(s.target);
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
     // built on hover is a control the keyboard cannot reach; `data-act` is what the click handler
@@ -3262,7 +3267,8 @@
   // rebuild would close an open row menu and lose the list's scroll position.
   function listSignature(rows) {
     return (rows || [])
-      .map(s => [s.id, s.updated_ms || 0, s.title || '', s.messages || 0].join('\u001f'))
+      .map(s => [s.id, s.updated_ms || 0, s.title || '', s.messages || 0,
+        (s.target && s.target.route) || '', (s.target && s.target.model) || ''].join('\u001f'))
       .join('\u001e');
   }
   let listSig = null;
@@ -3863,15 +3869,23 @@
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
-      modelLabel.textContent = modelText(data.model, data.route);
+      const target = { route: data.route || 'default', model: data.model || '' };
+      modelLabel.textContent = modelText(target.model || target.route, target.route);
       // `#2504`: the row the sidebar holds carries the pin the pill is repainted from — without
       // this, the next repaint (opening the session again, a tick that rebuilds the list) would
-      // put the lane default back over the pick.
+      // put the lane default back over the pick. `#2513`: the answer's `target` is the resolved
+      // model (a route pick with no model names the route's own model), and a pick that cleared
+      // the pin (back to the configured/lane default) drops the pin instead of keeping it.
       const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
       if (row) {
-        const pin = { route: data.route || 'default', model: data.model || '' };
-        row.dataset.pin = pin.model || pin.route;
-        row.dataset.pinJson = JSON.stringify(pin);
+        if (data.pinned === false) {
+          delete row.dataset.pin;
+          delete row.dataset.pinJson;
+        } else {
+          row.dataset.pin = target.model || target.route;
+          row.dataset.pinJson = JSON.stringify(target);
+        }
+        row.dataset.targetJson = JSON.stringify(target);
       }
       closeModels();
       modelLabel.focus();
@@ -4032,7 +4046,9 @@
     let providers = null;
     let current = null;
     try {
-      const pr = await fetch('/api/providers');
+      // `#2513`: the open session rides along, so the row marked `current` is the route this
+      // session's next turn uses — a pinned session's route, not the lane's.
+      const pr = await fetch('/api/providers' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''));
       if (pr.status === 401) return location.reload();
       if (pr.ok) {
         const data = await pr.json().catch(() => ({}));
@@ -4081,7 +4097,12 @@
     // asked for it (#731).
     const answered = redrawAfterClick(mine, label ? 'listing ' + label + '…' : 'listing models…');
     let r;
-    const url = '/api/models' + (route ? '?route=' + encodeURIComponent(route) : '');
+    // `#2513`: with the open session, `model` is what *its* next turn uses, so the row marked
+    // `current` in the list is the one the turn will ask for.
+    const qs = [];
+    if (route) qs.push('route=' + encodeURIComponent(route));
+    if (sessionId) qs.push('session=' + encodeURIComponent(sessionId));
+    const url = '/api/models' + (qs.length ? '?' + qs.join('&') : '');
     try { r = await fetch(url); }
     catch (e) {
       answered();
@@ -4467,22 +4488,45 @@
     if (setConfigured) paintModel();
   }
 
-  // `#2504`: what the pill in the stats row says — the model the *next turn* uses. The server
-  // renders the lane default into it, and a routes or settings read refreshes that default, but
-  // a session with its own pin (#2426) answers on the pin: a reload, or any routes read after
-  // one, must not put the default back on the pill while the session is still pinned. That reads
-  // as "my pick was lost" when only the label moved.
+  // `#2513`: what the pill is about to paint for a row. The server's `target` is what the next
+  // turn of that session will ask for — its pin, else the lane's pick, else the chain head — and
+  // it is the only source that knows a runtime pick: the routes list is the file's chain, so a
+  // lane-level pick (a pick made on the blank pane, or in a terminal) is invisible there and the
+  // pill used to fall back to the configured model while the request went to the picked route.
+  function rowModelTarget(li) {
+    if (!li) return null;
+    if (li.dataset.targetJson) {
+      try {
+        const t = JSON.parse(li.dataset.targetJson);
+        if (t && (t.model || t.route)) return t;
+      } catch (e) { /* fall through to the pin */ }
+    }
+    if (li.dataset.pin) {
+      let pin = null;
+      try { pin = li.dataset.pinJson ? JSON.parse(li.dataset.pinJson) : null; } catch (e) { pin = null; }
+      if (pin && (pin.model || pin.route)) return pin;
+      return { route: 'default', model: li.dataset.pin };
+    }
+    return null;
+  }
+
+  // `#2513`: move the pill to a target the server just answered with (a pick, or a `/model`
+  // line) and carry it onto the open session's row, so the next repaint paints the same thing.
+  function setModelTarget(model, route) {
+    modelLabel.textContent = modelText(model || route, route);
+    const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
+    if (row) row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
+  }
+
+  // `#2504`, `#2513`: what the pill in the stats row says — the model the *next turn* uses. The
+  // server resolves it per session (`target` on the `GET /api/sessions` row), and the row carries
+  // it; a reload, a routes read or a settings read must not put the default back over it. The
+  // routes fallback below is only for a server that sends no `target` at all.
   function paintModel() {
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
-    if (row && row.dataset.pin) {
-      let pin = null;
-      try { pin = row.dataset.pinJson ? JSON.parse(row.dataset.pinJson) : null; } catch (e) { pin = null; }
-      if (pin && (pin.model || pin.route)) {
-        modelLabel.textContent = modelText(pin.model || pin.route,
-          pin.route && pin.route !== 'default' ? pin.route : null);
-        return;
-      }
-      modelLabel.textContent = row.dataset.pin;
+    const target = rowModelTarget(row);
+    if (target) {
+      modelLabel.textContent = modelText(target.model || target.route, target.route);
       return;
     }
     if (routeData && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
@@ -6536,6 +6580,9 @@
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
+        // `#2513`: a `/model` line's answer carries the target the pick left in force, so the
+        // pill moves on the command itself rather than waiting for the list tick.
+        if (data.model) setModelTarget(data.model, data.route);
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
@@ -6547,8 +6594,8 @@
         // A turn in flight is the one row that is current, so it carries no `… ago` (#344).
         paintLive(data);
         if (data.effort) setEffort(data.effort, data.effort_detail, data.effort_session);
-        // `#641`: the row names the provider when one is in force, not only the model.
-        if (data.model) modelLabel.textContent = modelText(data.model, data.route);
+        // `#2513`: no model on a turn's `stats` frame — the pill names the model the *next* turn
+        // uses, and a turn that has just finished used the pick from before a mid-run pick.
         // `#713`: the event stream is the clock the page already keeps, so the background rows ride
         // it rather than starting a timer of their own.
         if (tasksOpen) loadTasks(true);

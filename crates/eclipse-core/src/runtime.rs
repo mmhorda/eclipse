@@ -2831,6 +2831,58 @@ impl Agent {
         Ok(())
     }
 
+    /// `#2513`: the route and model the next turn of a session will ask for, resolved outside a
+    /// run — the session's pin first, then the lane's pick, then the chain head.
+    ///
+    /// One resolver for the dashboard's stats pill, its provider step and its model list. Each
+    /// of them read the configuration's chain before, so a lane-level pick (a pick made with no
+    /// session beside it, or in a terminal) was answered on the picked route while every read-out
+    /// still named the configured model — and a pinned session's provider step named the lane's
+    /// route instead of its own. The order is a run's own (`route_pick`, `model_pick`): a pin with
+    /// a route and no model takes that route's configured model, never the lane's model pick, and
+    /// a pin whose route this agent no longer has is ignored the way `resolved_pin` drops it at
+    /// the next turn.
+    pub fn target_for_pin(
+        &self,
+        pin: Option<&crate::session::SessionPin>,
+    ) -> (Option<String>, Option<String>) {
+        let known = |name: &str| {
+            self.routes.iter().any(|r| r.name == name)
+                || self.off_chain.iter().any(|r| r.name == name)
+        };
+        let pin = pin.filter(|p| p.route.as_deref().is_none_or(known));
+        let route = pin
+            .and_then(|p| p.route.clone())
+            .or_else(|| self.pinned_route())
+            .or_else(|| self.route_infos_all().first().map(|r| r.name.clone()));
+        let model = match pin {
+            Some(p) => p
+                .model
+                .clone()
+                .or_else(|| route.as_deref().and_then(|name| self.route_model(name)))
+                .or_else(|| self.effective_cfg().map(|c| c.model.clone())),
+            None => self.model(),
+        };
+        (route, model)
+    }
+
+    /// [`target_for_pin`](Self::target_for_pin) for a session id, read from the store's pin row.
+    pub fn session_target(&self, session_id: Option<&str>) -> (Option<String>, Option<String>) {
+        let pin = session_id.and_then(|id| self.session_pin(id));
+        self.target_for_pin(pin.as_ref())
+    }
+
+    /// The model a route this agent offers is configured with.
+    fn route_model(&self, name: &str) -> Option<String> {
+        if let Some(route) = self.routes.iter().find(|r| r.name == name) {
+            return Some(route.config.model.clone());
+        }
+        self.off_chain
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.config.model.clone())
+    }
+
     /// Carry the picks made on `old` onto this freshly built agent, where this one still offers
     /// them (`#2312`).
     ///
@@ -16342,6 +16394,69 @@ memory = {memory:?}
             a.model().as_deref(),
             Some("main-model"),
             "a session pin is not the lane default"
+        );
+    }
+
+    /// `#2513`: the target the read-outs name — the session's pin, else the lane's pick, else the
+    /// chain head — is one resolver, and a pin with a route and no model does not wear the lane's
+    /// model pick. The pill, the provider step and the model list all read this.
+    #[tokio::test]
+    async fn the_target_of_a_session_is_its_pin_then_the_lanes_pick_then_the_chain_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = two_route_agent(
+            Scripted::new(Vec::new()),
+            Scripted::new(Vec::new()),
+            dir.path(),
+        );
+        let unpinned = seeded(&a, "chat");
+        let pinned = seeded(&a, "pinned chat");
+
+        // Nothing picked: the chain head and its configured model.
+        assert_eq!(a.session_target(None).0.as_deref(), Some("main"));
+        assert_eq!(a.session_target(None).1.as_deref(), Some("main-model"));
+        assert_eq!(a.session_target(Some(&unpinned)).0.as_deref(), Some("main"));
+        assert_eq!(
+            a.session_target(Some(&unpinned)).1.as_deref(),
+            Some("main-model")
+        );
+
+        // A lane pick (a pick made with no session beside it) moves both, and no pin row exists.
+        a.set_route(Some("second")).unwrap();
+        a.set_model(Some("lane-picked".into())).unwrap();
+        assert_eq!(
+            a.session_target(Some(&unpinned)),
+            (Some("second".into()), Some("lane-picked".into())),
+            "the lane pick answers while no session pinned anything"
+        );
+
+        // A route-only pin answers on that route's configured model, never the lane's model pick.
+        a.pin_session(&pinned, Some("main"), None).unwrap();
+        assert_eq!(
+            a.session_target(Some(&pinned)),
+            (Some("main".into()), Some("main-model".into())),
+            "a pinned route does not inherit the lane's model pick"
+        );
+        assert_eq!(
+            a.session_target(Some(&unpinned)),
+            (Some("second".into()), Some("lane-picked".into())),
+            "the neighbour is untouched"
+        );
+
+        // A pin to a route this agent no longer has is ignored, as the next turn drops it.
+        a.store()
+            .save_session_pin(
+                &unpinned,
+                &crate::session::SessionPin {
+                    route: Some("retired-lane".into()),
+                    model: None,
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            a.session_target(Some(&unpinned)),
+            (Some("second".into()), Some("lane-picked".into())),
+            "a stale pin falls to the lane"
         );
     }
 
