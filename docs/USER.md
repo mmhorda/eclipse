@@ -6933,9 +6933,13 @@ for again. A message whose send failed before any frame arrived first checks whe
 started for the session: if one did the page attaches to it, and if not the words go back into the
 composer instead of being lost.
 
-**The model in the stats row is the session's, not the process's.** After a reload the pill reads
-the open session's own pick (a `/model` pick is that session's pin); only a session with no pin
-shows the lane default.
+**The model in the stats row is what the session's next turn uses.** The server resolves it —
+the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
+lane (made on the blank pane, or in a terminal), else the first route in the configured chain —
+and the pill, the provider step's `current` row and the model list's `current` row all read that
+same answer. A session moved onto another route cannot show the configured model beside a
+provider that says it is elsewhere, and a pick made on the blank pane stays on the pill once the
+new session exists.
 
 ### Pictures
 

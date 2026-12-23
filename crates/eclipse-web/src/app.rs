@@ -2888,6 +2888,7 @@ async fn update_state(State(st): State<Shared>) -> Json<eclipse_core::update::Sn
 /// line: one store call either way, so the page cannot order the rows differently (`#240`).
 async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) -> Response {
     let store = st.store.clone();
+    let agent = st.agent();
     let all = list.archived.unwrap_or(0) != 0;
     let Some(listed) = blocking(move || {
         let rows = if all {
@@ -2916,6 +2917,15 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                     // distinction the issue asks the read-outs to draw, drawn in the data the
                     // sidebar already fetches.
                     let pin = pins.get(&s.id);
+                    // `#2513`: what this row's next turn will ask for — its pin, else the lane's
+                    // pick, else the chain head — resolved here by the agent's own rule so the
+                    // stats pill never has to guess it from the configured routes list (a
+                    // lane-level pick answers on its route while the chain still names the file's
+                    // model). `null` when no agent is configured.
+                    let target = agent.as_ref().map(|a| {
+                        let (route, model) = a.target_for_pin(pin);
+                        json!({ "route": route, "model": model })
+                    });
                     json!({
                         "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
                         "preview": s.preview, "title": s.title, "pinned": s.pinned,
@@ -2931,6 +2941,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         "pin": pin.map(|p| json!({
                             "route": p.route, "model": p.model, "at_ms": p.at_ms,
                         })),
+                        "target": target,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -3594,7 +3605,14 @@ fn provider_row(p: &eclipse_core::router::ProviderInfo, reachable: bool) -> serd
     })
 }
 
-async fn list_providers(State(st): State<Shared>) -> Response {
+/// The session a picker read is about (`#2513`): the provider step and the model list both mark
+/// `current` from the session's target, not from the lane's, so a pinned session shows its own.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ProvidersQuery {
+    session: Option<String>,
+}
+
+async fn list_providers(State(st): State<Shared>, Query(q): Query<ProvidersQuery>) -> Response {
     let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
@@ -3607,12 +3625,19 @@ async fn list_providers(State(st): State<Shared>) -> Response {
     for (p, up) in listed.iter().zip(reached) {
         rows.push(provider_row(p, up));
     }
+    let session = q
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     Json(json!({
-        // The lane the next turn starts on — the pin, or the first route while nothing is pinned.
-        // Never a model name: two lanes on one endpoint can serve the same model, and the row that
-        // happens to come first must not wear the word (`#718`).
+        // The lane the next turn starts on — the session's pin (#2513), else the lane's pick,
+        // else the first route while nothing is pinned. Never a model name: two lanes on one
+        // endpoint can serve the same model, and the row that happens to come first must not
+        // wear the word (`#718`).
         "current": agent
-            .pinned_route()
+            .session_target(session)
+            .0
             .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
         "providers": rows,
     }))
@@ -3622,6 +3647,9 @@ async fn list_providers(State(st): State<Shared>) -> Response {
 #[derive(Debug, Default, serde::Deserialize)]
 struct ModelsQuery {
     route: Option<String>,
+    /// `#2513`: the open session, so `model` is what *its* next turn uses — a pin first, then the
+    /// lane's pick, then the chain head — and the list marks the right row as current.
+    session: Option<String>,
 }
 
 /// Whether anything answers on the host and port `endpoint` names. The connect runs on the
@@ -3726,10 +3754,17 @@ async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> 
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
     let route = q.route.filter(|r| !r.trim().is_empty());
+    let session = q
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (now_route, now_model) = agent.session_target(session);
     match agent.list_models_for(route.as_deref()).await {
         Ok(models) => Json(json!({
-            "model": st.current_model(),
+            "model": now_model.or_else(|| st.current_model()),
             "configured": st.configured_model(),
+            "route": now_route,
             "models": models,
         }))
         .into_response(),
@@ -4241,10 +4276,13 @@ pub(crate) async fn apply_model_for(
         agent
             .unpin_session(id)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        // `#2513`: the answer names what the next turn now uses — the lane's pick, or the chain
+        // head — through the same resolver the read-outs use.
+        let (route_now, model_now) = agent.session_target(Some(id));
         return Ok(json!({
-            "model": st.current_model(),
+            "model": model_now.or_else(|| st.current_model()),
             "configured": st.configured_model(),
-            "route": agent.pinned_route(),
+            "route": route_now,
             "session": id,
             "pinned": false,
         }));
@@ -4268,10 +4306,14 @@ pub(crate) async fn apply_model_for(
                 probe.set_advertised_window_for(&pinned, window);
             }
         });
+        // `#2513`: the resolved model the pin left in force — a pinned route with no model names
+        // that route's configured model, not the `(route default)` placeholder the page used to
+        // paint onto the pill.
+        let (route_now, model_now) = agent.session_target(Some(id));
         return Ok(json!({
-            "model": pin.model.clone().unwrap_or_else(|| "(route default)".into()),
+            "model": model_now.or(pin.model.clone()),
             "configured": st.configured_model(),
-            "route": pin.route,
+            "route": route_now.or(pin.route.clone()),
             "session": id,
             "pinned": true,
         }));
@@ -4310,8 +4352,11 @@ pub(crate) async fn apply_model_for(
                 // rather than only which model was typed (#641).
                 // `#999`: the same rule `list_providers` follows — the pin first, then the chain.
                 // Reporting the chain's first route named a provider the next turn would not use.
+                // `#2513`: read through the one resolver, so this answer, the picker's `current`
+                // and the pill cannot disagree.
                 "route": agent
-                    .pinned_route()
+                    .session_target(None)
+                    .0
                     .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
             }))
         }
@@ -8697,6 +8742,10 @@ fn notice_stream(answer: Answer) -> EventStream {
                     "token": c.token,
                     "verb": c.verb,
                 })),
+                // `#2513`: a `/model` line's target, so the page repaints the stats pill the
+                // moment the server has moved the pick.
+                "model": answer.model,
+                "route": answer.route,
             }),
         )),
         Ok(sse("done", json!({}))),
@@ -13890,8 +13939,10 @@ mod tests {
         let body =
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
-            INDEX_HTML.contains("[s.id, s.updated_ms || 0, s.title || '', s.messages || 0]"),
-            "the signature is the four facts a row draws"
+            INDEX_HTML.contains(
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '']"
+            ),
+            "the signature is the four facts a row draws plus the target the pill paints (#2513)"
         );
         let compare = body
             .lines()
@@ -14962,11 +15013,14 @@ mod tests {
         );
     }
 
-    /// `#2504`: the model pill in the stats row follows the open session's pin, not the lane
-    /// default: after a reload mid-run the server renders the default and any routes read put it
-    /// back, which read as "my pick was lost" while the session still answered on its own model.
+    /// `#2504`, `#2513`: the model pill in the stats row follows the open session's server-side
+    /// `target` — its pin, else the lane's pick, else the chain head — not the configured chain's
+    /// first route. `#2504` read the pin off the row; a lane-level pick (a pick made with no
+    /// session beside it) has no pin row at all, so that fallback put the config's model back on
+    /// the pill while the request went to the picked route and the provider step correctly said
+    /// `current`.
     #[tokio::test]
-    async fn the_model_pill_follows_the_open_sessions_pin() {
+    async fn the_model_pill_follows_the_open_sessions_target_not_the_configured_chain() {
         let dir = tempfile::tempdir().unwrap();
         let html = text(
             router(state(dir.path(), true))
@@ -14978,21 +15032,22 @@ mod tests {
 
         let pill = function_body(&html, "paintModel").expect("the pill painter");
         assert!(
-            pill.contains("row.dataset.pinJson") && pill.contains("row.dataset.pin"),
-            "the pill reads the pin off the row: {pill}"
-        );
-        assert!(
-            pill.contains("pin.route && pin.route !== 'default' ? pin.route : null"),
-            "a named route rides on the pill the same way a pick's does: {pill}"
+            pill.contains("rowModelTarget(row)"),
+            "the pill paints the row's target: {pill}"
         );
         assert!(
             pill.contains("chain_position === 1"),
-            "the lane default is the fallback only when the session has no pin: {pill}"
+            "the configured chain is the fallback only when the server sends no target: {pill}"
+        );
+        let target = function_body(&html, "rowModelTarget").expect("the row reader");
+        assert!(
+            target.contains("dataset.targetJson") && target.contains("dataset.pinJson"),
+            "the row's server target wins, its pin is the fallback: {target}"
         );
         let sync = function_body(&html, "syncLiveChromeFromRoutes").expect("the routes sync");
         assert!(
             sync.contains("if (setConfigured) paintModel();"),
-            "a routes read repaints through the pin, not over it: {sync}"
+            "a routes read repaints through the target, not over it: {sync}"
         );
         let clear = function_body(&html, "clearStats").expect("the stats clear");
         assert!(
@@ -15002,17 +15057,178 @@ mod tests {
         let list = function_body(&html, "refreshSessions").expect("the list rebuild");
         assert!(
             list.contains("paintModel();"),
-            "the list that carries the pin repaints the pill once it lands: {list}"
+            "the list that carries the target repaints the pill once it lands: {list}"
+        );
+        let sig = function_body(&html, "listSignature").expect("the list signature");
+        assert!(
+            sig.contains("s.target"),
+            "a lane pick moves the target and the signature notices it: {sig}"
         );
         assert!(
-            html.contains("li.dataset.pinJson = JSON.stringify(s.pin);"),
-            "the row keeps the whole pin, model and route"
+            html.contains("if (s.target) li.dataset.targetJson = JSON.stringify(s.target);"),
+            "the row keeps the server's target"
         );
         let pick = function_body(&html, "pickModel").expect("the pick");
         assert!(
-            pick.contains("row.dataset.pinJson = JSON.stringify(pin);"),
-            "a pick writes the pin onto the row it just moved: {pick}"
+            pick.contains("row.dataset.targetJson = JSON.stringify(target);"),
+            "a pick writes the target onto the row it just moved: {pick}"
         );
+        let providers = function_body(&html, "openModels").expect("the provider step");
+        assert!(
+            providers.contains("/api/providers' + (sessionId ? '?session='"),
+            "the provider step asks about the open session: {providers}"
+        );
+        let models = function_body(&html, "loadModels").expect("the model list");
+        assert!(
+            models.contains("qs.push('session=' + encodeURIComponent(sessionId))"),
+            "the model list asks about the open session: {models}"
+        );
+    }
+
+    /// `#2513`: the dashboard's read-outs name the target of the session on screen. A pick made
+    /// with no session beside it (the blank pane, or a terminal) moves the lane route and model
+    /// and writes no pin; the pill used to fall back to the configured chain's first route, and
+    /// the provider/model steps answered from the lane even when the session carried a pin.
+    #[tokio::test]
+    async fn the_read_outs_name_the_sessions_target_not_the_configured_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = serve_models(&[("main-model", None)]).await;
+        let cloud = serve_models(&[("deepseek-v4.1-flash:1214", None)]).await;
+        let route = |name: &str, base: &str, model: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("s1", &Message::user("hi")).unwrap();
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![
+                    route("default", &main, "main-model"),
+                    route("ollama-cloud", &cloud, "deepseek-v4.1-flash:1214"),
+                ],
+                eclipse_core::config::ChainSource::Fallback,
+            ),
+        );
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store.clone(),
+            "main-model",
+            None,
+        )));
+
+        // The pick the blank pane makes: no `session`, so it is the lane's — and no pin row.
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({
+                "model": "deepseek-v4.1-flash:1214",
+                "route": "ollama-cloud",
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", text(r).await);
+        assert!(
+            store.session_pin("s1").unwrap().is_none(),
+            "a lane pick writes no pin"
+        );
+
+        // The row the sidebar draws carries the target of its next turn: the lane pick, not the
+        // chain head the configured routes list names.
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["id"] == json!("s1"))
+            .expect("the row");
+        assert_eq!(
+            row["target"],
+            json!({ "route": "ollama-cloud", "model": "deepseek-v4.1-flash:1214" }),
+            "the target is the lane pick, not the chain head: {row}"
+        );
+
+        // The provider step and the model list mark the session's route/model as current.
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers?session=s1", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["current"], json!("ollama-cloud"), "{v}");
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/models?session=s1", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["model"], json!("deepseek-v4.1-flash:1214"), "{v}");
+        assert_eq!(v["route"], json!("ollama-cloud"), "{v}");
+
+        // A session pin wins over the lane's pick, and the answer of a route-only pin names the
+        // route's configured model rather than a placeholder.
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({
+                "model": null,
+                "route": "default",
+                "session": "s1",
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            v["model"],
+            json!("main-model"),
+            "the pinned route's own model: {v}"
+        );
+        assert_eq!(v["route"], json!("default"), "{v}");
+        assert_eq!(v["pinned"], json!(true), "{v}");
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers?session=s1", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "the session's pin, not the lane's: {v}"
+        );
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/models?session=s1", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["model"], json!("main-model"), "{v}");
+        // Without `session` the same reads still answer for the lane (the terminal's question).
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["current"], json!("ollama-cloud"), "{v}");
     }
 
     /// `#264`: the read-out's tripwire is a character, so a page that prints the string as one
