@@ -5978,8 +5978,15 @@ async fn bot_turn(
     // needs the registry the run dispatches through.
     // `#1626`: `[gateway] tool_display` is read from the same file the agent is running with, so
     // the block draws what that config says rather than what the process that spawned it had.
-    let display = lane_config(&state)
+    // `#2508`: and so is `[gateway] progress_display`, from the same read.
+    let config = lane_config(&state);
+    let display = config
+        .as_ref()
         .map(|cfg| cfg.gateway.tool_display)
+        .unwrap_or_default();
+    let progress_display = config
+        .as_ref()
+        .map(|cfg| cfg.gateway.progress_display)
         .unwrap_or_default();
     let progress = tokio::spawn(progress_block(
         lane.clone(),
@@ -5988,6 +5995,7 @@ async fn bot_turn(
         progress_rx,
         Arc::clone(&drew),
         display,
+        progress_display,
     ));
     // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
     // same channel from a task that outlives the run — and the block is what draws its line.
@@ -6201,6 +6209,11 @@ struct Progress {
     /// has more readers than the person whose workspace they came from. `false` is the default,
     /// so a block built without asking draws the phrase and nothing more.
     dm: bool,
+    /// `#2508`: how much of the block is drawn — `[gateway] progress_display`. `full` is the block
+    /// every release before the key drew, `quiet` keeps the call rows and drops everything around
+    /// them, and `off` draws no block at all. Filtering here, at the one place every event enters,
+    /// is what makes the mode a fact about the whole block rather than about one arm of it.
+    progress: eclipse_core::config::ProgressDisplay,
 }
 
 impl Progress {
@@ -6223,8 +6236,35 @@ impl Progress {
         self
     }
 
+    /// `#2508`: `[gateway] progress_display` — how much of the block is drawn.
+    fn with_progress(mut self, progress: eclipse_core::config::ProgressDisplay) -> Self {
+        self.progress = progress;
+        self
+    }
+
     /// Fold one event in, and say whether the block changed.
     fn apply(&mut self, event: AgentEvent) -> bool {
+        // `#2508`: `[gateway] progress_display` decides what the block carries at all, and it is a
+        // filter over the *event* rather than a flag in each arm below — an arm that forgot to read
+        // it would put the commentary or a memory line back under `quiet`, which is the one thing
+        // the key exists to stop. `off` is the strictest reading of the same rule: nothing reaches
+        // the chat, and the answer is the only thing the turn says.
+        //
+        // `quiet` draws the call rows and nothing around them. A verdict is a sentence *about* a
+        // call rather than the row itself, so it goes; the call's slot is still released, because a
+        // map that holds a dead id is a leak in the one structure the turn keeps rebuilding.
+        match self.progress {
+            eclipse_core::config::ProgressDisplay::Full => {}
+            eclipse_core::config::ProgressDisplay::Off => return false,
+            eclipse_core::config::ProgressDisplay::Quiet => match event {
+                AgentEvent::ToolCall { .. } | AgentEvent::ToolCallDelta { .. } => {}
+                AgentEvent::ToolResult { call_id, .. } => {
+                    self.calls.remove(&call_id);
+                    return false;
+                }
+                _ => return false,
+            },
+        }
         match event {
             // A streamed fragment. Held, never shown on its own: it is either the commentary the
             // next call introduces or the answer, which gets its own message.
@@ -6482,13 +6522,90 @@ impl Progress {
     /// block.
     fn render_from(&self, start: usize, flavour: Flavour) -> String {
         let mut out = self.earlier(start);
-        for piece in &self.pieces[start..] {
+        let body = self.range_text(start, self.pieces.len(), flavour);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&body);
+        out
+    }
+
+    /// The pieces `start..end` as the chat reads them, joined with no marker above them
+    /// (`#2509`) — what a rolled block's frozen half is, and what [`render_from`](Self::render_from)
+    /// is a marker in front of.
+    fn range_text(&self, start: usize, end: usize, flavour: Flavour) -> String {
+        let mut out = String::new();
+        for piece in &self.pieces[start.min(self.pieces.len())..end.min(self.pieces.len())] {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(&self.piece_text(piece, flavour));
         }
         out
+    }
+
+    /// `#2509`: the leading pieces that fill the budget, and the text they read as — what a roll
+    /// freezes into the message already on screen. `None` when the whole block fits, so there is
+    /// nothing to roll.
+    ///
+    /// A roll never cuts a call off its own verdict: the boundary stops before the earliest call
+    /// this block is still waiting on, so a verdict still lands under the row it belongs to
+    /// (`a_verdict_lands_under_its_own_call` holds across the seam). When even that boundary is
+    /// the block's first entry the guard gives way, because a row the person is reading vanishing
+    /// is the fault this exists to stop.
+    fn frozen_prefix(&self, flavour: Flavour) -> Option<(usize, String, String)> {
+        if self.pieces.len() < 2 {
+            return None;
+        }
+        let whole = self.range_text(0, self.pieces.len(), flavour);
+        if whole.encode_utf16().count() <= PROGRESS_BUDGET_UNITS {
+            return None;
+        }
+        // The largest prefix that fits in a message of its own. Never all of them: the block that
+        // comes after the roll has to have something in it.
+        let mut fits = 0usize;
+        for end in 1..self.pieces.len() {
+            if self.range_text(0, end, flavour).encode_utf16().count() > PROGRESS_BUDGET_UNITS {
+                break;
+            }
+            fits = end;
+        }
+        if fits == 0 {
+            // One entry is over the budget by itself — a shell command goes into the block
+            // unclipped. Freezing it would put the same text in two messages; `render`'s clipped
+            // fallback (`#1210`, `#1292`) is the honest renderer for that, and the `… N earlier
+            // lines` marker it carries is the only place that marker survives a roll.
+            return None;
+        }
+        // A call still waiting for its verdict keeps its row with it: stop the cut before the
+        // earliest such call rather than after it, so the verdict still has a row to sit under. A
+        // call at the block's very first index has nothing above it to freeze, and a prefix of
+        // nothing would roll on every tick for ever — the cut then goes where the budget says, and
+        // the verdict lands at the foot of the new block instead of under a row two messages up.
+        let cut = match self.calls.values().copied().min() {
+            Some(pending) if pending > 0 => fits.min(pending),
+            _ => fits,
+        };
+        Some((
+            cut,
+            self.range_text(0, cut, flavour),
+            self.range_text(0, cut, Flavour::Plain),
+        ))
+    }
+
+    /// Drop the first `count` pieces, which have just been frozen into the message on screen
+    /// (`#2509`).
+    ///
+    /// A call whose row moved out of the live block is forgotten rather than renumbered: there is
+    /// no row here to hang its verdict under, and a verdict that landed at a renumbered index
+    /// would sit under somebody else's call.
+    fn forget(&mut self, count: usize) {
+        let count = count.min(self.pieces.len());
+        self.pieces.drain(..count);
+        self.calls.retain(|_, index| *index >= count);
+        for index in self.calls.values_mut() {
+            *index -= count;
+        }
     }
 
     /// The `… N earlier lines` marker a trimmed block opens with.
@@ -7009,13 +7126,25 @@ async fn progress_block(
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     drew: Arc<tokio::sync::Notify>,
     display: eclipse_core::config::ToolDisplay,
+    progress: eclipse_core::config::ProgressDisplay,
 ) -> Option<i64> {
+    // `#2508`: `progress_display = "off"` draws no block at all — the chat gets the typing tick and
+    // then the answer. The task is still spawned and the receiver still drained, because the run's
+    // sink hands every event to this channel and a closed one is not a shape any lane should have
+    // to expect. `drew` is notified at once: `#1521` makes the answer wait for the block's first
+    // message so the two cannot land backwards, and there is no message here for it to overtake.
+    if progress == eclipse_core::config::ProgressDisplay::Off {
+        drew.notify_one();
+        while events.recv().await.is_some() {}
+        return None;
+    }
     let mut state = match registry {
         Some(registry) => Progress::default().with_registry(registry),
         None => Progress::default(),
     }
     .with_display(display)
-    .with_dm(lane.dm);
+    .with_dm(lane.dm)
+    .with_progress(progress);
     let mut message_id: Option<i64> = None;
     let mut flavour = Flavour::Html;
     // What the chat is currently showing: an edit that repeats it is a Bot API call for nothing.
@@ -7025,6 +7154,8 @@ async fn progress_block(
     let mut muted = false;
     let mut tick = tokio::time::interval(PROGRESS_EDIT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `#2509`: whether the answer has been told the block said its first word (`#1521`). Once.
+    let mut notified = false;
     loop {
         // `break` and `continue` inside a `select!` branch belong to the macro's own loop, so the
         // one exit is a flag read after the select.
@@ -7050,15 +7181,25 @@ async fn progress_block(
                         shown = drawn.text;
                         // `#1521`: the first word is in the chat (or the chat refused it, which is
                         // just as final). The turn's own task is waiting on this before it lets the
-                        // answer go.
-                        drew.notify_one();
+                        // answer go. Once, and only once — a rolled block sends a second message
+                        // and that one is not what the answer is waiting for.
+                        if !notified {
+                            drew.notify_one();
+                            notified = true;
+                        }
                     }
                 }
             },
             _ = tick.tick() => {
-                if let (Some(id), false) = (message_id, muted) {
-                    if state.render(flavour) != shown {
-                        let drawn = draw_progress(&lane, Some(id), &state, flavour).await;
+                if !muted {
+                    // `#2509`: a block that has filled is frozen where it stands — its last edit —
+                    // and the turn carries on in a fresh message below it. A row the person is
+                    // still reading never leaves the chat.
+                    if message_id.is_some() {
+                        roll_progress(&lane, &mut state, &mut message_id, &mut flavour, &mut muted, &mut shown).await;
+                    }
+                    if !muted && state.render(flavour) != shown {
+                        let drawn = draw_progress(&lane, message_id, &state, flavour).await;
                         muted = drawn.muted;
                         message_id = drawn.message_id;
                         flavour = drawn.flavour;
@@ -7074,12 +7215,109 @@ async fn progress_block(
         }
     }
     // One last rewrite, so the block ends with every verdict in it before the answer goes out.
-    if let (Some(id), false) = (message_id, muted) {
-        if state.render(flavour) != shown {
-            let _ = draw_progress(&lane, Some(id), &state, flavour).await;
+    // `#2509`: and a block that filled between the last tick and the end rolls here too, rather
+    // than trimming — a fast burst of events can overrun the budget without a tick landing in the
+    // middle of it, and the last message a person reads should not be the one that dropped rows.
+    if !muted {
+        roll_progress(
+            &lane,
+            &mut state,
+            &mut message_id,
+            &mut flavour,
+            &mut muted,
+            &mut shown,
+        )
+        .await;
+        if !muted && state.render(flavour) != shown {
+            let drawn = draw_progress(&lane, message_id, &state, flavour).await;
+            message_id = drawn.message_id;
         }
     }
     message_id
+}
+
+/// `#2509`: freeze the part of the block that has filled, and carry the turn on in a fresh
+/// message below it.
+///
+/// Until this, the block kept itself under `PROGRESS_BUDGET_UNITS` by dropping its oldest entries,
+/// so on a long tool-heavy turn a row the person was reading vanished the moment the next verdict
+/// landed. A full block is now left exactly as it stands — the chat reads as an append-only log —
+/// and every later piece goes into a new message sent under it, which is the only editable one
+/// from then on.
+///
+/// A burst of events with no tick between them can fill more than one message. The first chunk
+/// freezes into the message already on screen; a chunk after that is a message of its own, sent
+/// whole and never rewritten; the rest stays in the live block, which the caller sends.
+///
+/// Nothing is frozen unless a roll is real: a block that fits, or one whose single entry is over
+/// the budget by itself, is the ordinary case and keeps the trimmed rendering (`#1210`).
+async fn roll_progress(
+    lane: &Lane,
+    state: &mut Progress,
+    message_id: &mut Option<i64>,
+    flavour: &mut Flavour,
+    muted: &mut bool,
+    shown: &mut String,
+) {
+    loop {
+        let Some((count, html, plain)) = state.frozen_prefix(*flavour) else {
+            return;
+        };
+        // The chunk goes out as the rendering this turn is using, with the other one behind it:
+        // the plain text is the same entries with no markup, so a chat that refused the entities
+        // gets a chunk it will take instead of falling back to a trimmed block (`#1174`).
+        let (attempts, fallback) = match *flavour {
+            Flavour::Html => (html, Some(plain)),
+            Flavour::Plain => (plain, None),
+        };
+        let written = draw_once(lane, *message_id, &attempts, *flavour).await;
+        let mut fell_back = false;
+        let mut refusal: Option<String> = None;
+        let result = match (written, fallback) {
+            (Ok(id), _) => Ok(id),
+            (Err(why), Some(plainer)) => {
+                match draw_once(lane, *message_id, &plainer, Flavour::Plain).await {
+                    Ok(id) => {
+                        fell_back = true;
+                        Ok(id)
+                    }
+                    Err(other) => {
+                        refusal = Some(format!(
+                            "{} / {}",
+                            sanitize(&why, &lane.token),
+                            sanitize(&other, &lane.token)
+                        ));
+                        Err(())
+                    }
+                }
+            }
+            (Err(why), None) => {
+                refusal = Some(sanitize(&why, &lane.token));
+                Err(())
+            }
+        };
+        if let Err(()) = result {
+            eprintln!(
+                "[telegram] lane ({}): a rolled progress block was refused, so the block stays as it was: {}",
+                lane.bot,
+                refusal.unwrap_or_default()
+            );
+            *muted = true;
+            return;
+        }
+        if fell_back {
+            eprintln!(
+                "[telegram] lane ({}): a rolled progress block fell back to plain text",
+                lane.bot
+            );
+            *flavour = Flavour::Plain;
+        }
+        // The chunk is in the chat and the pieces it holds are gone from the live block, so what
+        // comes next is a new send rather than an edit of the message this just filled.
+        state.forget(count);
+        *message_id = None;
+        *shown = String::new();
+    }
 }
 
 /// `#1485`: the memory write as one line — what the bank is doing, and what it kept.
@@ -9890,6 +10128,7 @@ mod tests {
             reactor,
             rx,
             Arc::new(tokio::sync::Notify::new()),
+            Default::default(),
             Default::default(),
         ));
         tx.send(AgentEvent::Delta("let me look that up".into()))
@@ -14825,6 +15064,82 @@ allowed_chats = [42]
         assert!(!folded.contains("\"path\""), "{folded}");
     }
 
+    /// `#2508`: `[gateway] progress_display = "quiet"` is Hermes-quiet — the call rows and nothing
+    /// around them. The commentary, the verdict under each call, the memory lines and the notices
+    /// all go; the rows themselves stay, which is the difference between this key and
+    /// `tool_display = "hidden"` (that one drops the rows and keeps everything else).
+    #[test]
+    fn a_quiet_block_draws_the_call_rows_and_nothing_around_them() {
+        let mut block =
+            Progress::default().with_progress(eclipse_core::config::ProgressDisplay::Quiet);
+        // Everything the default block draws, in the order a real turn produces it.
+        block.apply(AgentEvent::Recalled { facts: 3 });
+        block.apply(AgentEvent::Notice("the pinned route is gone".into()));
+        block.apply(AgentEvent::Delta("let me read that file".into()));
+        block.apply(call_event("c1", "read_file", r#"{"path":"plan.md"}"#));
+        block.apply(result_event("c1", "read_file", "2 lines", false));
+        block.apply(AgentEvent::Delta("now I write it".into()));
+        block.apply(call_event("c2", "write_file", r#"{"path":"plan.md"}"#));
+        block.apply(result_event("c2", "write_file", "wrote 12 bytes", false));
+        block.apply(AgentEvent::Retain { report: None });
+        let html = block.render(Flavour::Html);
+        let plain = block.render(Flavour::Plain);
+
+        assert!(html.contains("Reading plan.md"), "{html}");
+        assert!(html.contains("Writing plan.md"), "{html}");
+        for gone in [
+            "recalled",
+            "pinned route",
+            "let me read that file",
+            "now I write it",
+            "2 lines",
+            "wrote 12 bytes",
+            "retaining",
+            "🧠",
+        ] {
+            assert!(!html.contains(gone), "`{gone}` survived quiet: {html}");
+            assert!(!plain.contains(gone), "`{gone}` survived quiet: {plain}");
+        }
+        // A verdict still has to reach *somewhere*: the call it belongs to is gone from the map,
+        // so nothing is left holding an index into a block that was never written.
+        assert!(block.calls.is_empty(), "{:?}", block.calls);
+    }
+
+    /// `#2508`: `progress_display = "off"` draws no block at all — not a send, not an edit, and the
+    /// answer is the only message the turn leaves. The task is still spawned and still drains the
+    /// channel, and `drew` is notified at once because there is no message for the answer to
+    /// overtake (`#1521`).
+    #[tokio::test]
+    async fn an_off_block_sends_nothing_and_lets_the_answer_go() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let drew = Arc::new(tokio::sync::Notify::new());
+        let block = tokio::spawn(progress_block(
+            lane.clone(),
+            None,
+            Reactor::new(lane, 1, false),
+            rx,
+            Arc::clone(&drew),
+            Default::default(),
+            eclipse_core::config::ProgressDisplay::Off,
+        ));
+        tx.send(AgentEvent::Delta("thinking".into())).unwrap();
+        tx.send(call_event("c1", "shell", r#"{"command":"true"}"#))
+            .unwrap();
+        // The answer waits on `drew` (`#1521`) and there is no block to wait for.
+        tokio::time::timeout(Duration::from_secs(2), drew.notified())
+            .await
+            .expect("an off block notifies at once, so the answer never waits for a message it will not get");
+        drop(tx);
+        let id = block.await.expect("the task finishes");
+        assert_eq!(id, None, "no progress message was sent");
+        let sent = tg.sent.lock().unwrap().clone();
+        assert!(sent.is_empty(), "an off block sends nothing: {sent:?}");
+        let edited = tg.edited.lock().unwrap().clone();
+        assert!(edited.is_empty(), "and edits nothing: {edited:?}");
+    }
+
     /// `#1670`: `full` draws a tool's raw arguments only in the bot's own DM. A group has more
     /// readers than the person whose workspace they came from, and for `write_file` those
     /// arguments are the file.
@@ -14965,6 +15280,7 @@ allowed_chats = [42]
             Reactor::new(lane, 1, false),
             rx,
             Arc::clone(&drew),
+            Default::default(),
             Default::default(),
         ));
 
@@ -15114,7 +15430,10 @@ allowed_chats = [42]
         assert!(one < verdict && verdict < two, "{plain}");
     }
 
-    /// A trimmed block says how much it dropped: a bare `…` read as a rendering glitch.
+    /// `#2509`: the trimmed rendering is the **fallback** now, and it still says how much it left
+    /// out — a bare `…` reads as a rendering glitch. It is what a block whose one entry is over the
+    /// budget by itself falls back to; a block of ordinary rows rolls instead
+    /// (`a_full_block_rolls_into_a_continuation_and_no_row_vanishes`).
     #[test]
     fn a_trimmed_block_says_how_much_it_left_out() {
         let mut block = Progress::default();
@@ -15141,6 +15460,268 @@ allowed_chats = [42]
             html.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
             "the block is over its budget"
         );
+    }
+
+    /// `#2509`: a block that has filled is frozen where it stands and the turn goes on in a fresh
+    /// message below it — the chat reads as an append-only log, and no row a person is reading
+    /// disappears when the next verdict lands. This drives the roll the way the lane does, on the
+    /// same 40-step turn the trimmed test uses, and asserts the property the issue asks for: every
+    /// call row appears **once** across the frozen halves and the live block, in order.
+    #[test]
+    fn a_full_block_rolls_into_a_continuation_and_no_row_vanishes() {
+        let mut block = Progress::default();
+        let mut frozen_halves: Vec<String> = Vec::new();
+        let mut rows: Vec<String> = Vec::new();
+        for step in 0..40 {
+            block.apply(AgentEvent::Delta("x".repeat(300)));
+            block.apply(call_event(
+                &format!("c{step}"),
+                "read_file",
+                &format!(r#"{{"path":"file{step}.md"}}"#),
+            ));
+            block.apply(result_event(&format!("c{step}"), "read_file", "ok", false));
+            // The tick's work, as `progress_block` orders it: roll if the block has filled, then
+            // render what is left.
+            while let Some((count, frozen, _plain)) = block.frozen_prefix(Flavour::Html) {
+                assert!(
+                    frozen.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+                    "a frozen half is a message of its own and has to fit one"
+                );
+                assert!(count > 0, "a roll that freezes nothing would roll for ever");
+                block.forget(count);
+                frozen_halves.push(frozen);
+            }
+            assert!(
+                block.render(Flavour::Html).encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+                "the live block is always within the budget"
+            );
+        }
+        // The tail is the last message; the chat reads frozen half, frozen half, tail.
+        frozen_halves.push(block.render(Flavour::Html));
+        let chat = frozen_halves.join("\n");
+        assert!(
+            frozen_halves.len() > 2,
+            "40 steps of 300-character commentary is several messages: {}",
+            frozen_halves.len()
+        );
+        for step in 0..40 {
+            let row = format!("Reading file{step}.md");
+            assert_eq!(
+                chat.matches(&row).count(),
+                1,
+                "`{row}` has to appear exactly once across the whole chat, not {} times",
+                chat.matches(&row).count()
+            );
+        }
+        // And in the order the turn produced them: an append-only log is only append-only if the
+        // rows a person already read are still *above* the new ones.
+        let mut at = 0;
+        for step in 0..40 {
+            let row = format!("Reading file{step}.md");
+            let found = chat[at..]
+                .find(&row)
+                .unwrap_or_else(|| panic!("`{row}` is out of order or missing"));
+            at += found + row.len();
+            rows.push(row);
+        }
+        assert_eq!(rows.len(), 40, "every row was placed once, in order");
+    }
+
+    /// `#2509`: a roll never cuts a call off its own verdict. The boundary stops before the
+    /// earliest call whose verdict has not landed, so a verdict always has a row to sit under —
+    /// the ordering `a_verdict_lands_under_its_own_call` states has to hold across the seam too.
+    #[test]
+    fn a_roll_leaves_a_waiting_call_with_its_verdict() {
+        let mut block = Progress::default();
+        // A few settled rows first, so the boundary has something to freeze before the waiting call.
+        for step in 0..5 {
+            block.apply(call_event(
+                &format!("c{step}"),
+                "read_file",
+                &format!(r#"{{"path":"file{step}.md"}}"#),
+            ));
+            block.apply(result_event(&format!("c{step}"), "read_file", "ok", false));
+        }
+        // One call in flight while the rest of the turn carries on — what a parallel call looks
+        // like: its row is early in the block and its verdict has not arrived.
+        block.apply(call_event("live", "read_file", r#"{"path":"last.md"}"#));
+        // Enough after it to overrun the budget several times over.
+        for step in 0..20 {
+            block.apply(AgentEvent::Delta("x".repeat(300)));
+            block.apply(call_event(
+                &format!("d{step}"),
+                "read_file",
+                &format!(r#"{{"path":"more{step}.md"}}"#),
+            ));
+            block.apply(result_event(&format!("d{step}"), "read_file", "ok", false));
+        }
+        let (count, frozen, _plain) = block
+            .frozen_prefix(Flavour::Html)
+            .expect("the block has filled and can roll");
+        assert!(
+            !frozen.contains("Reading last.md"),
+            "the roll took a call whose verdict has not landed: {frozen}"
+        );
+        // The boundary is the waiting call's own index: everything settled above it freezes, and
+        // nothing from it down does.
+        let at = block
+            .pieces
+            .iter()
+            .position(
+                |piece| matches!(piece, Piece::Call { words, .. } if words.contains("last.md")),
+            )
+            .expect("the waiting call is in the block");
+        assert_eq!(count, at, "{count}");
+        assert!(
+            frozen.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+            "the frozen half still has to fit a message"
+        );
+        block.forget(count);
+        // The waiting call is the block's first entry now, and its verdict still lands directly
+        // under it — the property `a_verdict_lands_under_its_own_call` states, across the seam.
+        assert!(
+            matches!(block.pieces.first(), Some(Piece::Call { words, .. }) if words.contains("last.md")),
+            "the waiting call is still the live block's first row: {:?}",
+            block.pieces.first().map(|p| match p {
+                Piece::Call { words, .. } => words.clone(),
+                Piece::Verdict { text, .. } => text.clone(),
+                _ => "other".to_string(),
+            })
+        );
+        block.apply(result_event("live", "read_file", "one\ntwo\nthree", false));
+        assert!(
+            matches!(block.pieces.get(1), Some(Piece::Verdict { text, .. }) if text == "3 lines"),
+            "its verdict landed under its own row: {:?}",
+            block.pieces.get(1).map(|p| match p {
+                Piece::Verdict { text, .. } => text.clone(),
+                Piece::Call { words, .. } => words.clone(),
+                Piece::Said(t) => t.clone(),
+                _ => "other".to_string(),
+            })
+        );
+        assert!(
+            block.calls.is_empty(),
+            "and the call's slot is released: {:?}",
+            block.calls
+        );
+    }
+
+    /// `#2509`: a call still waiting for its verdict holds up the boundary a roll cuts at, so its
+    /// verdict still lands under its own row. When that call is the block's **first** entry there
+    /// is no prefix above it to freeze — and the roll goes ahead anyway rather than trimming, the
+    /// degenerate case being one where the alternative is a row vanishing from a chat mid-turn.
+    #[test]
+    fn a_waiting_call_at_the_very_top_rolls_instead_of_trimming() {
+        let mut block = Progress::default();
+        block.apply(call_event("live", "read_file", r#"{"path":"first.md"}"#));
+        for step in 0..20 {
+            block.apply(AgentEvent::Delta("x".repeat(300)));
+            block.apply(call_event(
+                &format!("d{step}"),
+                "read_file",
+                &format!(r#"{{"path":"more{step}.md"}}"#),
+            ));
+            block.apply(result_event(&format!("d{step}"), "read_file", "ok", false));
+        }
+        let (count, frozen, _plain) = block
+            .frozen_prefix(Flavour::Html)
+            .expect("the block has filled, so it rolls");
+        assert!(count > 0, "a roll that froze nothing would roll for ever");
+        assert!(
+            frozen.contains("Reading first.md"),
+            "the waiting call's row is in the frozen half, not gone: {frozen}"
+        );
+        assert!(
+            frozen.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+            "the frozen half is a message of its own and has to fit one"
+        );
+        block.forget(count);
+        let rest = block.render(Flavour::Html);
+        assert!(
+            rest.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+            "the live block fits"
+        );
+        assert!(
+            !rest.contains("Reading first.md"),
+            "and the row is not in two messages at once: {rest}"
+        );
+    }
+
+    /// `#2509`: the roll on the real lane path — a turn whose block fills sends a **second**
+    /// message rather than rewriting one, and no text that ever went to the chat drops a row.
+    ///
+    /// This is the wiring the unit tests above cannot see: the trim path leaves a
+    /// `… N earlier lines` marker in the message it rewrote, so its absence across every edit is
+    /// what says the lane rolled instead.
+    #[tokio::test]
+    async fn the_lane_rolls_a_full_block_into_a_second_message() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let block = tokio::spawn(progress_block(
+            lane.clone(),
+            None,
+            Reactor::new(lane, 1, false),
+            rx,
+            Arc::new(tokio::sync::Notify::new()),
+            Default::default(),
+            Default::default(),
+        ));
+        // One event draws the block's first message; the rest fill it past its budget.
+        tx.send(call_event("c0", "read_file", r#"{"path":"file0.md"}"#))
+            .unwrap();
+        for step in 1..40 {
+            tx.send(AgentEvent::Delta("x".repeat(300))).unwrap();
+            tx.send(call_event(
+                &format!("c{step}"),
+                "read_file",
+                &format!(r#"{{"path":"file{step}.md"}}"#),
+            ))
+            .unwrap();
+            tx.send(result_event(&format!("c{step}"), "read_file", "ok", false))
+                .unwrap();
+        }
+        // The run is over: dropping the sender is what ends the block's loop, as `on_event`
+        // dropping is in the lane.
+        drop(tx);
+        // The block rolls on its own tick (2 s), and the answer goes out after it is done.
+        let id = tokio::time::timeout(Duration::from_secs(10), block)
+            .await
+            .expect("the block settles")
+            .expect("the task finishes");
+        assert!(id.is_some(), "the block drew at least one message");
+
+        let sent = tg.sent.lock().unwrap().clone();
+        assert!(
+            sent.len() >= 2,
+            "a rolled block is a continuation message, not one rewritten message: {} send(s)",
+            sent.len()
+        );
+        let edited = tg.edited.lock().unwrap().clone();
+        // Every text the block ever put in the chat, in no particular order: the roll path must
+        // never mark a message as trimmed, and every row it drew has to be in one of them.
+        let texts: Vec<String> = std::iter::once(sent[0].text.clone())
+            .chain(sent.iter().skip(1).map(|s| s.text.clone()))
+            .chain(edited.iter().map(|(_, text)| text.clone()))
+            .collect();
+        for text in &texts {
+            assert!(
+                !text.contains("earlier lines"),
+                "the block trimmed instead of rolling: {text}"
+            );
+            assert!(
+                text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+                "a message is over the block's budget: {}",
+                text.encode_utf16().count()
+            );
+        }
+        for step in 0..40 {
+            let row = format!("Reading file{step}.md");
+            assert!(
+                texts.iter().any(|text| text.contains(&row)),
+                "`{row}` never reached the chat"
+            );
+        }
     }
 
     /// `#1210`: one entry can be over the budget by itself — a shell command goes into the block
