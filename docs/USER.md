@@ -5148,8 +5148,10 @@ verdict under it counting what the tool did (`✔ exit 0 · 14 lines`, `✔ 12 m
 the sentence the model wrote before it (`#1170`, `#1174`). The call is never the arguments as
 JSON: a tool this build knows has a phrase, a plugin or an MCP server describes itself, and
 anything else is named. A call repeated with the same arguments is one row with `×2` rather than
-a wall, two commands in a row read as adjacent blocks, and a block trimmed to fit the message
-limit says how many earlier lines it dropped. The words are Telegram HTML — bold for the call, a
+a wall, two commands in a row read as adjacent blocks, and a block that fills the message limit
+**rolls**: the part that fits is frozen where it stands and the rest of the turn goes into a new
+message below, so the chat reads as an append-only log and a row you are reading never vanishes
+under you. The words are Telegram HTML — bold for the call, a
 block for the command, a quote for the verdict — and every value in it is escaped, so a tool's
 output can never break the message; if a client refuses the entities the same entries are drawn
 plain instead of leaving tags on screen. A twenty-call turn therefore leaves
@@ -5158,6 +5160,14 @@ after the answer arrives, so the trail is still readable. A typing action ticks 
 runs, and the client's "/" menu is filled with the commands this lane serves, so they can be
 discovered instead of guessed. An edited message is answered — "an edit is not a new message" —
 rather than re-run (which would spend a turn and leave two answers) or dropped.
+
+**How much of it gets drawn is yours to say (`#2508`).** `[gateway] progress_display` is the dial
+for the block itself, and `[gateway] tool_display` the dial for the call rows inside it:
+`progress_display = "full"` (the default, and everything above) draws the commentary, the calls,
+their verdicts, the recall and retain lines and the notices; `"quiet"` keeps the call rows and
+drops everything around them; `"off"` draws no block at all, so the chat shows the typing tick and
+then the answer. With `tool_display = "hidden"` the rows go too, so `quiet` becomes an empty block
+and `off` is the setting that actually means silence.
 
 Two limits are Telegram's and not the turn's. The progress block is clipped inside its wrapper — a
 `<pre>` cut in half is a parse error the client answers `400`, and the block then stays plain for the

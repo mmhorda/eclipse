@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 34;
+pub const CONFIG_VERSION: u32 = 35;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1445,6 +1445,10 @@ pub struct GatewayConfig {
     /// (`#1626`): `folded` (default), `full` (the call plus its arguments, clipped) or `hidden`
     /// (the progress block keeps the commentary and the answer, and draws no call).
     pub tool_display: ToolDisplay,
+    /// How much of the progress block the gateway lanes draw — Telegram's running log (`#2508`):
+    /// `full` (default) is the block as every release before the key drew it, `quiet` is the call
+    /// rows alone, and `off` draws no block at all and leaves the answer.
+    pub progress_display: ProgressDisplay,
 }
 
 pub fn default_api_session_ttl_hours() -> u64 {
@@ -1462,6 +1466,7 @@ impl Default for GatewayConfig {
             api_session_ttl_hours: default_api_session_ttl_hours(),
             telegram_poll_timeout_secs: default_telegram_poll_timeout_secs(),
             tool_display: ToolDisplay::default(),
+            progress_display: ProgressDisplay::default(),
         }
     }
 }
@@ -1615,6 +1620,39 @@ impl ToolDisplay {
             ToolDisplay::Folded => "folded",
             ToolDisplay::Full => "full",
             ToolDisplay::Hidden => "hidden",
+        }
+    }
+}
+
+/// How much of a gateway lane's progress block is drawn: `[gateway] progress_display`.
+///
+/// `#2508`: `tool_display` quiets the *call rows* and can hide them outright, but the block around
+/// them — the model's commentary, the recall and retain lines, the notices — had no key at all, so
+/// the quietest setting a file could ask for still read like a running log. This is the dial for the
+/// block itself, in the same shape as every other display key: three words, the default drawing
+/// exactly what shipped before the key existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressDisplay {
+    /// The block as every release before this key drew it: commentary, call rows, verdicts, the
+    /// recall and retain lines, notices.
+    #[default]
+    Full,
+    /// The call rows and nothing around them — no commentary, no verdicts, no memory lines, no
+    /// notices. What `tool_display` still hides is the rows themselves.
+    Quiet,
+    /// No progress block at all: the chat sees the typing tick and then the answer.
+    Off,
+}
+
+impl ProgressDisplay {
+    /// The word this mode is called in the file, for `config check`, `config docs` and the
+    /// block's own sentences.
+    pub fn word(self) -> &'static str {
+        match self {
+            ProgressDisplay::Full => "full",
+            ProgressDisplay::Quiet => "quiet",
+            ProgressDisplay::Off => "off",
         }
     }
 }
@@ -9208,6 +9246,31 @@ timeout_secs = 900
         // `#1626`: hiding a call is a display choice, not a deletion — the word says so, which is
         // the same promise `reasoning_display = hidden` makes.
         assert_eq!(ToolDisplay::Hidden.word(), "hidden");
+    }
+
+    /// `#2508`: `[gateway] progress_display` is the dial for the block itself, in the same three-word
+    /// shape as every other display key. `full` is the default and draws exactly what shipped
+    /// before the key; `quiet` and `off` are the two quieter words, and a fourth is refused naming
+    /// the three that exist.
+    #[test]
+    fn progress_display_parses_its_three_words_and_refuses_a_fourth() {
+        let c = Config::from_toml_str("[gateway]\nprogress_display = \"quiet\"\n").unwrap();
+        assert_eq!(c.gateway.progress_display, ProgressDisplay::Quiet);
+        let c = Config::from_toml_str("[gateway]\nprogress_display = \"off\"\n").unwrap();
+        assert_eq!(c.gateway.progress_display, ProgressDisplay::Off);
+        assert_eq!(
+            Config::from_toml_str("").unwrap().gateway.progress_display,
+            ProgressDisplay::Full,
+            "the block every release before the key drew is what a file that says nothing gets"
+        );
+
+        let err = Config::from_toml_str("[gateway]\nprogress_display = \"hush\"\n").unwrap_err();
+        assert!(err.contains("progress_display"), "{err}");
+        for word in ["full", "quiet", "off"] {
+            assert!(err.contains(word), "the refusal names `{word}`: {err}");
+        }
+        assert_eq!(ProgressDisplay::Off.word(), "off");
+        assert_eq!(ProgressDisplay::Quiet.word(), "quiet");
     }
 
     /// `#813`: the terminal is off unless the file asks for it, and a file that asks keeps the

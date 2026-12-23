@@ -5858,10 +5858,21 @@ two blocks, and the verdict is inserted directly under the call it belongs to by
 the model's text is shown only once a call follows it, because the final answer streams down the
 same `Delta` channel and gets its own message. Text still pending when the run ends is therefore
 the answer, and is dropped. The block is sent on the first change and rewritten at
-most every `PROGRESS_EDIT_EVERY` (2 s), trimmed by whole lines to `PROGRESS_BUDGET_UNITS`
+most every `PROGRESS_EDIT_EVERY` (2 s) within `PROGRESS_BUDGET_UNITS`
 (`TELEGRAM_MAX_MESSAGE_CHARS - 512`, in UTF-16 code units — `#1142`); a refused send or edit
 mutes it instead of retrying every tick, and the answer waits for the task
 (`PROGRESS_SETTLE`, 10 s) so a chat never reads the turn backwards.
+
+**A full block rolls; it does not trim (`#2509`).** The budget used to be kept by dropping the
+oldest entries, so on a tool-heavy turn a row the person was reading vanished the moment the next
+verdict landed. `Progress::frozen_prefix` takes the longest leading run of pieces that fits a
+message, the tick freezes it into the message already on screen (its last edit), and everything
+after it goes into a new message sent below — the chat reads as an append-only log, and only the
+newest message is editable. The cut stops **before** the earliest call still waiting for its
+verdict, so a verdict always has a row to sit under; a call at the block's very first index has
+nothing above it to freeze, and the roll then goes ahead where the budget says. The
+`… N earlier lines` marker survives only as the fallback it always was for one entry over the
+budget by itself (`render_clipped`, `#1210`/`#1292`).
 
 The trim counts the text inside a wrapper, not the rendered string: a budget spent by clipping
 `<pre>…` sends a tag Telegram cannot parse, answers `400 can't parse entities`, and mutes the block to

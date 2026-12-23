@@ -940,6 +940,7 @@ pub fn about(path: &str) -> &'static str {
         ("gateway.check_interval_hours", "Hours between gateway update checks (log-only, never auto-upgrades); 0 = off"),
         ("gateway.telegram_poll_timeout_secs", "Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (clamped to 1–50; hard HTTP ceiling is 10 s higher)"),
         ("gateway.tool_display", "How tool calls are drawn in a chat lane's progress block: `folded` (default), `full` (plus clipped arguments), `hidden` (no call rows)"),
+        ("gateway.progress_display", "How much of a chat lane's progress block is drawn: `full` (default: everything), `quiet` (call rows only), `off` (no block at all; the answer alone)"),
         // [hooks]
         // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
         // opposite of what this sentence used to say — an operator who wrote
@@ -1400,6 +1401,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "web.reasoning_display" => &["folded", "full", "hidden"],
         "web.tool_display" => &["folded", "full", "hidden"],
         "gateway.tool_display" => &["folded", "full", "hidden"],
+        "gateway.progress_display" => &["full", "quiet", "off"],
         "tools.fetch_html" => &["text", "raw"],
         // `about()` calls this a closed two-value set, and a form that offered free text for it
         // let a typo through to a load that refuses it (`#2095`).
