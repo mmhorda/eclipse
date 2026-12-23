@@ -6,6 +6,40 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.0] — 2026-12-23
+
+Two Telegram progress-block enhancements: the block gets a dial of its own, and a block that fills
+stops dropping the rows a person is reading. The config shape goes to **35** — `[gateway]
+progress_display` is new.
+
+### A dial for the progress block (`#2508`)
+
+`[gateway] tool_display` could hide the call rows but nothing could quiet the block around them, so
+even the quietest setting a file could ask for still read like a running log: the model's
+commentary, the verdict under each call, the recall and retain lines and the notices all survived
+`tool_display = "hidden"`, and no key of any name touched them. `[gateway] progress_display` is the
+dial for the block itself, in the same three-word shape as every other display key: `full` is the
+default and draws exactly what shipped before it, `quiet` keeps the call rows and drops everything
+around them, and `off` draws no block at all — the typing tick and then the answer. The filter sits
+in `Progress::apply`, the one place every event enters, so an arm of the block cannot forget to
+read it. `config keys`, `config explain`, the settings catalogue and the dashboard's form all get
+the key and its three values.
+
+### A full progress block rolls instead of trimming (`#2509`)
+
+The block kept itself under `PROGRESS_BUDGET_UNITS` by dropping its oldest entries and prepending
+`… N earlier lines`, and every `ToolResult` inserts a verdict under its call and pushes another old
+line out. On a tool-heavy turn — 194 pieces in the Basalt upgrade turn — roughly 140 lines were
+dropped while the run was still going, so a row the person was reading vanished the moment a tool
+finished. A full block now **rolls**: `Progress::frozen_prefix` takes the longest leading run of
+pieces that fits a message, the tick freezes it into the message already on screen as its last
+edit, and the rest of the turn goes into a new message sent below it, which is the only editable
+one from then on. The chat reads as an append-only log. The cut stops before the earliest call
+still waiting for its verdict, so a verdict keeps a row to sit under; the `… N earlier lines`
+marker survives only as the clipped fallback it always was for a single entry over the budget by
+itself. `docs/TECHNICAL.md` and `docs/USER.md` say so, and `a_trimmed_block_says_how_much_it_left_out`
+is now the fallback's test beside the four that drive the roll.
+
 ## [0.37.19] — 2026-12-22
 
 A bug-fix release for the dashboard on a phone: a dropped run stream reconnects to the same turn
