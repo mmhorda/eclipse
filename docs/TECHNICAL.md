@@ -6370,12 +6370,18 @@ untouched, so no remote host is permitted either way. The
 `<h1>` carries the mark `aria-hidden` with `alt=""` and the version from `env!("CARGO_PKG_VERSION")`,
 so the accessible name stays the word.
 
-**The model picker moved into the stats row (#238).** It was inside the sidebar's `<h1>`, its panel
-below the title, styled like a footnote with `text-decoration:underline dotted` — for the app's
-most-changed setting. The button and its panel now live in `#statsrow` (`position:relative`), the
-strip under the composer (`#form`), and the panel is `position:absolute; bottom:calc(100% + 6px); right:0`, so it opens upward over the composer and transcript rather than reflowing the column it reports on. The rows are `role="menuitem"` buttons in one list, so
-`focusRow` walks exactly what Tab would reach, and `Escape` is one level at a time (submenu → list →
-closed, focus back on the button).
+**The model picker moved into the controls row above the composer (#238).** It was inside the
+sidebar's `<h1>`, its panel below the title, styled like a footnote with `text-decoration:underline
+dotted` — for the app's most-changed setting. The button and its panel now live in `#statsrow`
+(`position:relative`), the row above the composer (`#form`), and the panel is
+`position:absolute; bottom:calc(100% + 6px); right:0`, so it opens upward over the transcript
+rather than reflowing the column it reports on. The effort picker is its own button and its own
+menu (`#effort`, `#effortmenu`): the reasoning switch and the route's levels moved out of the
+model list's submenu and open from the button that carries the level in force. The composer itself
+is one card with the attach, voice and Send controls inside it, and the read-outs sit in a strip of
+chips below the card (`#statstrip`). The rows are `role="menuitem"` buttons in one list per menu,
+so `focusRow` walks exactly what Tab would reach, and `Escape` closes the menu and hands focus back
+to its button.
 
 **A menu row may redraw the menu, but nothing it does may make its own click look like a click
 outside (#731).** Emptying `#modellist` in a row's own handler detaches the very `<button>` whose

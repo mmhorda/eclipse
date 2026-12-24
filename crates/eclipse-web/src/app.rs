@@ -15699,7 +15699,7 @@ mod tests {
         let row = html
             .split("id=\"statsrow\"")
             .nth(1)
-            .and_then(|rest| rest.split("<div id=\"status\"").next())
+            .and_then(|rest| rest.split("<form id=\"form\"").next())
             .expect("the stats row");
         assert!(
             row.contains("id=\"model\""),
@@ -15711,10 +15711,16 @@ mod tests {
         );
         assert!(row.contains("role=\"menu\""), "a menu, not a panel");
 
-        // The submenu exists and its rows are live: the level list comes from the route's policy
-        // (`GET /api/reasoning`), a pick posts to `/api/reasoning`, and the note says what a pick
-        // lasts for (`#275`) — no hardcoded union of levels anywhere in the page.
-        assert!(html.contains("showReasoning"), "the reasoning submenu");
+        // The effort picker is its own menu now: the button carries the level in force and opens
+        // the switch and the route's levels; the model list names models and nothing else.
+        assert!(
+            html.contains("function openEffort()") && html.contains("id=\"effortmenu\""),
+            "the reasoning picker has its own menu"
+        );
+        assert!(
+            !html.contains("Reasoning ›"),
+            "the model list no longer hides the effort picker behind a submenu"
+        );
         assert!(
             html.contains("fetch('/api/reasoning' + (sessionId ? '?session='")
                 && html.contains("fetch('/api/reasoning' + (id ? '?session='"),
@@ -15743,7 +15749,7 @@ mod tests {
             html.contains("id=\"effort\""),
             "the row carries the effort the next turn will ask for"
         );
-        assert!(html.contains(">effort not sent</span>"), "{html:.0}");
+        assert!(html.contains(">effort not sent</button>"), "{html:.0}");
         assert!(
             !html.contains("{{EFFORT}}"),
             "every placeholder is filled on the way out"
@@ -15781,11 +15787,11 @@ mod tests {
             html.contains("li.dataset.cost = s.cost"),
             "the sidebar's rows carry what the session last cost, so a click needs no request"
         );
-        // Keyboard: one level at a time, and focus goes back where it came from.
+        // Keyboard: one menu per button, and escape closes it and returns focus to its button.
         assert!(html.contains("focusRow"), "arrows walk the rows");
         assert!(
-            html.contains("if (!modelSub.hidden) showModelList();"),
-            "esc is one level"
+            html.contains("else if (e.key === 'Escape') { e.preventDefault(); closeEffort(); effortEl.focus(); }"),
+            "esc closes the effort menu and hands focus back"
         );
         assert!(html.contains("modelLabel.focus()"), "and focus returns");
 
@@ -15990,21 +15996,21 @@ mod tests {
         );
         assert!(!html.contains("id=\"send\""), "one send control, not two");
 
-        // Both are buttons, not edges of the textarea.
+        // Both are buttons inside the card, bottom-aligned with it, not edges of the textarea.
         let styles = html.split("</style>").next().unwrap_or_default();
         let go = styles
             .split("button.go {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .unwrap_or_default();
-        assert!(go.contains("align-self:center"), "{go}");
+        assert!(go.contains("align-self:flex-end"), "{go}");
         assert!(go.contains("height:34px"), "{go}");
         let stop = styles
             .split("button.stop {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .unwrap_or_default();
-        assert!(stop.contains("align-self:center"), "{stop}");
+        assert!(stop.contains("align-self:flex-end"), "{stop}");
 
         // Send is Send in every state; the press is acknowledged, and the control comes back.
         assert!(
@@ -19647,7 +19653,7 @@ mod tests {
         )
         .await;
         assert!(
-            page.contains("data-label=\"high\"") && page.contains(">effort high</span>"),
+            page.contains("data-label=\"high\"") && page.contains(">effort high</button>"),
             "the boot page paints the session's target effort"
         );
 
@@ -20299,21 +20305,22 @@ mod tests {
         );
     }
 
-    /// `#1631`: the switch is drawn inside `#models`, whose row rule is `#models button` — an id
-    /// selector, so it beat `.switchrow`'s `display:flex`. The row went back to a block, `span.track`
-    /// stayed inline, a browser ignores width and height on an inline box, and the switch painted as
-    /// a bare 12 px knob in its own colour — `--bg` on, `--dim` off — with no pill behind it. Both
-    /// states looked wrong for one reason: the track that carries the state was never drawn. The
-    /// rule that fixes it has to name the menu as well as the class, or it loses the same fight.
+    /// `#1631`: the switch is drawn inside `#effortmenu`, whose row rule is `#effortmenu button` —
+    /// an id selector, so it beat `.switchrow`'s `display:flex`. The row went back to a block,
+    /// `span.track` stayed inline, a browser ignores width and height on an inline box, and the
+    /// switch painted as a bare 12 px knob in its own colour — `--bg` on, `--dim` off — with no
+    /// pill behind it. Both states looked wrong for one reason: the track that carries the state
+    /// was never drawn. The rule that fixes it has to name the menu as well as the class, or it
+    /// loses the same fight.
     #[test]
-    fn the_reasoning_switch_keeps_its_track_inside_the_model_menu() {
+    fn the_reasoning_switch_keeps_its_track_inside_the_effort_menu() {
         let styles = INDEX_HTML.split("</style>").next().unwrap_or_default();
         assert!(
-            styles.contains("#models button {"),
-            "the menu's row rule is what the switch has to out-weigh"
+            styles.contains("#effortmenu button"),
+            "the effort menu's row rule is what the switch has to out-weigh"
         );
         let rule = styles
-            .split("#models .switchrow")
+            .split("#effortmenu .switchrow")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .expect("a .switchrow rule that names the menu as well as the class");
@@ -20674,13 +20681,14 @@ mod tests {
             "the menu is still anchored to the row's right edge, which is the toggle's now"
         );
         assert!(
-            INDEX_HTML.contains("#modelwrap { position:relative;"),
+            INDEX_HTML.contains("#modelwrap, #effortwrap { position:relative;"),
             "nothing carries the position the menu hangs from"
         );
-        // The row itself is unchanged in every other way.
+        // The read-outs live under the composer in their own strip, so the controls row is what
+        // carries the toggles and the stats have a row of their own.
         assert!(
-            INDEX_HTML.contains("#statsrow #stats { flex:1;"),
-            "the stats column stopped taking the free space"
+            INDEX_HTML.contains("#statstrip #stats { display:flex;"),
+            "the stats strip is the chip row under the composer"
         );
     }
 
@@ -20755,13 +20763,23 @@ mod tests {
         // 1. The dismissal ignores a target the page has already replaced, and it decides that
         //    before it decides the click was outside the panel.
         let dismissal = html
-            .split("models.contains(e.target) || modelLabel.contains(e.target)")
-            .next()
-            .expect("the document-level dismissal that shuts the menu");
-        let just_before = &dismissal[dismissal.len().saturating_sub(240)..];
+            .split("document.addEventListener('click', e => {")
+            .nth(1)
+            .expect("the document-level dismissal that shuts the menus");
+        let guard = dismissal
+            .find("if (!document.contains(e.target)) return;")
+            .expect("the dismissal returns on a detached target");
+        let panel = dismissal
+            .find("!models.contains(e.target)")
+            .expect("it tests the panel");
         assert!(
-            just_before.contains("if (!document.contains(e.target)) return;"),
-            "the dismissal returns on a detached target before it tests the panel: {just_before}"
+            guard < panel,
+            "the dismissal returns on a detached target before it tests the panel: {dismissal}"
+        );
+        assert!(
+            dismissal.contains("!effortMenu.contains(e.target)")
+                && dismissal.contains("!effortEl.contains(e.target)"),
+            "the effort menu is dismissed the same way: {dismissal}"
         );
 
         // 2. Neither handler empties the list it is drawn in before its first await.
