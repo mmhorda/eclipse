@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.7`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.8`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -6632,6 +6632,12 @@ already existed, which is why this adds no writer, no socket, no schema and no `
   place rather than drawn twice, which is what makes a resent call safe. Appending goes through
   `add()`, so `#339`'s `follow()` decides whether the pane moves — scrolled up, the reader gets the
   `↓ N newer` chip they already knew, not a yank.
+
+  `#2547`: `pin()` records the offset it set (`pinnedTop`) and the scroll listener treats a scroll
+  still at that offset as the page's own, re-pinning when following and the layout moved under it.
+  Without that, the scroll event from the pin arrived after the status line below the pane had
+  appeared (shrinking it past `JUMP_SLACK`), so `atBottom()` was false and `pinned` was cleared —
+  the first long answer followed, and every turn after it stopped.
 
 **A transcript opens at its end** (`#2525`). The first read of a session is `GET /api/sessions/:id?limit=50`
 — `load_records_page` bounds the rows in SQL instead of `store.load` serialising the whole transcript
