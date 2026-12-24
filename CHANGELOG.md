@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.3] — 2026-12-24
+
+A bug-fix release for the dashboard: a huge session opens at its last page and reads older pages when you scroll up (`#2525`), and the flares and background sidebar buttons use the same sidebar button style as every other view (`#2526`); the config shape does not move, and this build ships **35**.
+
+### A huge session opens at its end and pages upward (`#2525`)
+
+Opening a session now reads its newest page (50 rows) through `GET /api/sessions/:id?limit=50`
+instead of `store.load` serialising and replaying the whole transcript. `?before=<seq>&limit=N` reads
+the page above it, the response keeps the same array body with an `X-Eclipse-Has-Older` header, and
+the page inserts older pages above the viewport while holding the scroll offset — triggered by
+scrolling near the top, clicking the `↑ load earlier messages` row, or a pane too short to fill.
+Live tails (`?since=`), run frames and reattached runs keep their own rows. The store gains
+`load_records_page` and `has_records_before`. The config shape does not move, and this build ships
+**35**.
+
+### The sidebar flares and background buttons use the sidebar button rule (`#2526`)
+
+`#flares` and `#tasks` had pane styles but no button rule, so the flares tab rendered as the browser's
+native grey button and had no hover/open state; they now share the `#cron, #bots` rule and its
+`:hover, .on` treatment (`#tasks[hidden]` stays hidden until a background run exists). The config
+shape does not move, and this build ships **35**.
+
 ## [0.38.2] — 2026-12-24
 
 A bug-fix release for the dashboard: the live context bar and effort read-out follow the session's target (`#2517`), the composer draft and its attachments stay with the session they were typed in (`#2519`), and a message carrying attachments waits in the queue for the next turn instead of being refused (`#2521`); the config shape does not move, and this build ships **35**.

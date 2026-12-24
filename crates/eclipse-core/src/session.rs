@@ -2473,6 +2473,81 @@ impl SessionStore {
         self.records(id, Some(from))
     }
 
+    /// The last `limit` records of a transcript, oldest first — a page from the end (`#2525`).
+    /// `before` bounds the page to rows older than that store row number, so the page above the
+    /// window a reader has drawn can be asked for without reading the rows below it.
+    ///
+    /// The order is ascending like every other reader here (`load`, `load_records`,
+    /// `load_records_since`), so the page is drawn oldest first in the window it belongs to. The
+    /// query reads the newest rows with `ORDER BY seq DESC LIMIT ?`, then reverses them: SQLite
+    /// walks the `(session_id, seq)` index once, bounded by the limit, instead of reading the
+    /// whole transcript and slicing the tail in Rust.
+    pub fn load_records_page(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        validate_id(id)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        let before = before.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT seq, at_ms, body FROM messages \
+                 WHERE session_id = ?1 AND (?2 IS NULL OR seq < ?2) \
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![id, before, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (seq, at, body) = row?;
+                out.push(Self::decode_record(id, seq, at, body)?);
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// Whether a row older than `before` exists — what tells a paged pane there is another page
+    /// above the window it just drew (`#2525`). One indexed `EXISTS`, no transcript read.
+    pub fn has_records_before(&self, id: &str, before: u64) -> Result<bool> {
+        validate_id(id)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        let before = i64::try_from(before).unwrap_or(i64::MAX);
+        self.with_db(|db| {
+            let found: i64 = db.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1 AND seq < ?2)",
+                params![id, before],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })
+    }
+
+    /// One stored row as a record. The row number travels with the message: a compiled handoff
+    /// cites `[#N]`, and a ref that cannot be resolved to a row is a dead end dressed up as a
+    /// citation.
+    fn decode_record(id: &str, seq: i64, at: i64, body: String) -> Result<Record> {
+        let mut message: Message =
+            serde_json::from_str(&body).map_err(|e| Error::Session(format!("{id}:{seq}: {e}")))?;
+        message.seq = Some(seq.max(0) as u64);
+        Ok(Record {
+            ts: at.max(0) as u64,
+            message,
+        })
+    }
+
     fn records(&self, id: &str, from: Option<u64>) -> Result<Vec<Record>> {
         validate_id(id)?;
         // An unknown id is an error rather than an empty transcript: "there is nothing
@@ -2498,15 +2573,7 @@ impl SessionStore {
             let mut out = Vec::new();
             for row in rows {
                 let (seq, at, body) = row?;
-                let mut message: Message = serde_json::from_str(&body)
-                    .map_err(|e| Error::Session(format!("{id}:{seq}: {e}")))?;
-                // The row number travels with the message: a compiled handoff cites `[#N]`, and
-                // a ref that cannot be resolved to a row is a dead end dressed up as a citation.
-                message.seq = Some(seq.max(0) as u64);
-                out.push(Record {
-                    ts: at.max(0) as u64,
-                    message,
-                });
+                out.push(Self::decode_record(id, seq, at, body)?);
             }
             Ok(out)
         })
@@ -4628,6 +4695,46 @@ mod tests {
             .append(id, &Message::tool_result("c1", "file contents"))
             .unwrap();
         store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// `#2525`: a page from the end of a transcript, and the page above it, both bounded in SQL and
+    /// both oldest-first; `has_records_before` is the cursor's answer for whether another page
+    /// exists.
+    #[test]
+    fn a_transcript_page_reads_the_newest_rows_and_the_page_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = store(dir.path());
+        for i in 0..5 {
+            st.append("s1", &Message::user(format!("m{i}"))).unwrap();
+        }
+        let tail = st.load_records_page("s1", None, 2).unwrap();
+        let tail: Vec<(u64, String)> = tail
+            .into_iter()
+            .map(|r| {
+                (
+                    r.message.seq.unwrap(),
+                    r.message.content.unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![(3, "m3".into()), (4, "m4".into())],
+            "the first page is the last two rows, oldest first"
+        );
+        assert!(st.has_records_before("s1", 3).unwrap());
+        assert!(!st.has_records_before("s1", 0).unwrap());
+
+        let older = st.load_records_page("s1", Some(3), 2).unwrap();
+        let older: Vec<u64> = older.iter().map(|r| r.message.seq.unwrap()).collect();
+        assert_eq!(older, vec![1, 2], "the page above the window");
+        assert!(st.has_records_before("s1", 1).unwrap());
+
+        let oldest = st.load_records_page("s1", Some(1), 2).unwrap();
+        let oldest: Vec<u64> = oldest.iter().map(|r| r.message.seq.unwrap()).collect();
+        assert_eq!(oldest, vec![0]);
+        assert!(!st.has_records_before("s1", 0).unwrap());
+        assert!(st.load_records_page("nope", None, 2).is_err());
     }
 
     /// `#1495`: a refused `-s` names the row it probably meant. The tail is what the header draws,
