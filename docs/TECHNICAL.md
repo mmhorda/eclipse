@@ -6198,7 +6198,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/sessions/:id/archive` | login + CSRF | `{"archived": bool}` → `set_archived`: the row leaves `GET /api/sessions` and every retention policy, and keeps its transcript, its title and its place in `search`; 404 unknown id (#240) |
 | `POST /api/sessions/:id/delete` | login + CSRF | `delete` — transcript, title, memory and lock file; 404 unknown id |
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
-| `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one `{phrase, block, verdict, state, icon}` per tool call, by index; absent when the message made none) — the messages themselves are unchanged, plus `seq`, the store's row number (`#1595`: it is what the page asks the tail by, and `Message::seq` is `serde(skip)` because it is not wire payload from a provider's point of view); `?since=N` is the tail — the rows from row N on, read by the store's own `load_records_since` rather than by loading the transcript and slicing it; 400 invalid id, 404 missing |
+| `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one `{phrase, block, verdict, state, icon}` per tool call, by index; absent when the message made none) — the messages themselves are unchanged, plus `seq`, the store's row number (`#1595`: it is what the page asks the tail by, and `Message::seq` is `serde(skip)` because it is not wire payload from a provider's point of view); `?since=N` is the tail — the rows from row N on, read by the store's own `load_records_since` rather than by loading the transcript and slicing it; `#2525`: `?limit=N` (1..200) reads the newest N rows, `?before=<seq>&limit=N` the page older than row `seq`, both through `load_records_page` (SQL `ORDER BY seq DESC LIMIT`, then reversed to oldest-first), body unchanged and an `X-Eclipse-Has-Older: 1|0` header from `has_records_before` says whether an older row exists; `since` cannot be combined with `before` or `limit` (400); 400 invalid id, 404 missing |
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
 | `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, flares, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, run, stop, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. `#1166`: `stop` is the id a row can be cancelled by (`Section::stop_of`), `null` for a row that cannot be — plus `run` for the flare run itself. An empty session is `sections: []`, not an error |
 | `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed, partial}]}` (`partial` is `#2431`: the child stopped on its iteration budget and its reply is a summary). A session that delegated nothing is an empty list |
@@ -6624,6 +6624,21 @@ already existed, which is why this adds no writer, no socket, no schema and no `
   place rather than drawn twice, which is what makes a resent call safe. Appending goes through
   `add()`, so `#339`'s `follow()` decides whether the pane moves — scrolled up, the reader gets the
   `↓ N newer` chip they already knew, not a yank.
+
+**A transcript opens at its end** (`#2525`). The first read of a session is `GET /api/sessions/:id?limit=50`
+— `load_records_page` bounds the rows in SQL instead of `store.load` serialising the whole transcript
+(which on a store with inline base64 pictures is megabytes and a replay loop of hundreds of rows before
+the pane settles). The response stays the same array of messages and carries
+`X-Eclipse-Has-Older: 1|0`; the page keeps `historyOldest` (the window's first `seq`), `historyHasOlder`,
+`historyEpoch` and `historyUntil` (the reattached run's `#1601` cut-off). Scrolling within 120 px of
+the top, clicking the `#older` row, or a window too short to fill the pane calls `loadOlder()`: it asks
+`?before=<oldest>&limit=50`, draws the page through `paintStored` (filtering by `historyUntil` for a
+reattached run), moves the new nodes just below `#older` with `log.insertBefore`, and restores the
+scroll anchor through `pin(keep)` — the one assignment to `log.scrollTop`. While `prepending`, `follow()`
+does nothing so the inserted page neither prunes nor jumps. A stale page read is dropped on
+`historyEpoch` (bumped by `clearLog`), the same ownership rule as the first page; `tailSeq`/`tailCount`
+stay the tail's cursor (the count is the newest row number + 1, not the rows on screen), and the tail
+still reads `?since=` from `tailSeq + 1`.
 
 One interval carries all of it plus `#723`'s panel read. A hidden tab asks nothing (`document.hidden`
 is checked at the top of the tick, and `visibilitychange` runs it again on return), and a tick still in

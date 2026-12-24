@@ -6829,6 +6829,17 @@ in the transcript you were reading rather than on a blank pane. A link whose ses
 deleted opens the newest one and says so once, instead of drawing an empty conversation under an id
 that no longer exists.
 
+### A big session opens at its end (`#2525`)
+
+Opening a session asks for its newest page — the last fifty messages — not the whole transcript, so a
+session that has run for days shows its end at once instead of waiting for every stored row and
+inline picture. When the store has rows older than the page on screen, a dashed
+`↑ load earlier messages` row sits above the oldest one; scrolling near the top does the same read
+(as does clicking the row). The older page is inserted above the viewport and the scroll position is
+held, so the line you were reading stays put; the read says whether another page exists, and the row
+disappears once the first message is drawn. A live tail, a run's own frames and a reattached run
+(`#1601`) still draw only what they own — the window is only the history the pane has on screen.
+
 ### The composer grows with the message
 
 **Shift+Enter** adds a line and **Enter** sends, and the box follows what you type: it starts at
