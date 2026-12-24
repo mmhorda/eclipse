@@ -156,7 +156,7 @@ impl Reading {
     /// The fill as a share of the window. `None` when there is nothing to be a share of.
     pub fn share(&self) -> Option<f64> {
         let used = self.used?;
-        (self.denominator > 0).then(|| used as f64 / self.denominator as f64)
+        (self.denominator > 0).then_some(used as f64 / self.denominator as f64)
     }
 
     /// Whether the prompt has gone past the tripwire. False when there is no tripwire.

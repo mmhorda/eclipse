@@ -90,7 +90,7 @@ impl TurnUsage {
         if let Some(done) = self.completion_ms.filter(|m| *m > 0) {
             return Some(tokens * 1000.0 / done as f64);
         }
-        (self.latency_ms > 0).then(|| tokens * 1000.0 / self.latency_ms as f64)
+        (self.latency_ms > 0).then_some(tokens * 1000.0 / self.latency_ms as f64)
     }
 
     /// Prefill speed, when the server timed it.
@@ -143,7 +143,7 @@ impl UsageTotals {
 
     /// Share of prompt tokens that the server did not have to prefill, 0.0–1.0.
     pub fn cache_ratio(&self) -> Option<f64> {
-        (self.prompt_tokens > 0).then(|| self.cached_tokens as f64 / self.prompt_tokens as f64)
+        (self.prompt_tokens > 0).then_some(self.cached_tokens as f64 / self.prompt_tokens as f64)
     }
 
     /// What a surface prints for `⚡` over the whole process, for the panel's `this process` row.

@@ -6871,18 +6871,30 @@ the words brings the height with them, and a paste that becomes a chip never shr
 
 ### Voice mode: hold the mic to talk
 
-The 🎙 button in the composer records in the page and sends the clip as an audio attachment, the
+The 🎙 button in the composer records in the page as an audio attachment and sends the clip the
 same way an attached audio file is transcribed (`[audio] transcribe`). **Hold** it to talk —
-recording runs only while the button is held, releasing sends the turn. **Click** it to toggle
-hands-free: the microphone stays open, a spoken question is sent after 600 ms of silence, and
-the reply is spoken sentence by sentence as it streams, through `POST /api/speak` — the same
-`[audio] speak` route the agent's `speak` tool uses, so the voice, model and endpoint are whatever
-the gateway config names. The strip above the composer shows what is happening
-(`● recording…`, `◐ thinking…`, `🔊 speaking…`): click it while speaking to interrupt, or while
-idle to close the microphone and leave voice mode. The recording is captured as 16 kHz mono PCM
-and wrapped as WAV in the page because the transcribe route refuses `webm/opus`. Voice input
-needs an https page (or localhost); the button answers with that sentence rather than failing
-silently when the browser has no microphone API.
+recording runs only while the button is held, releasing sends the turn, and the button is grey
+again afterwards. **Click** it to toggle hands-free on or off: while it is yellow the microphone
+stays open and a spoken question is sent after 600 ms of silence. The page is the voice of a voice
+turn: the hidden `[[voice]]` hint asks the model for plain spoken sentences and says the dashboard
+reads the reply aloud, so it does not reach for the `speak` tool as well (that is how Hermes'
+voice chat works — the transport speaks, the agent writes text). The finished reply is voiced
+sentence by sentence through `POST /api/speak` — the same `[audio] speak` route the `speak` tool
+uses, so the voice, model and endpoint are whatever the gateway config names. The spoken sentence
+arrives as a `blob:` URL, so the page's CSP has to permit it (`media-src 'self' blob:`); with
+`'self'` alone Chrome blocked the player and the voice was silent in a real browser while every
+test that only called `play()` saw a resolved promise. If the model calls `speak` anyway, its
+`speech-*.mp3` card plays by itself and the page voices nothing for that turn. The
+strip above the composer says what is happening (`● recording…`, `◐ thinking…`, `🔊 speaking…`):
+click it while speaking to interrupt, or while idle to close the microphone and leave voice
+mode. Capture, the 16 kHz downsample and the voice-activity check run in an AudioWorklet on the
+audio thread; the page only builds the WAV header from the worklet's int16 buffer, so a held mic
+costs the UI nothing. Voice input needs an https page (or localhost); the button answers with that
+sentence rather than failing silently when the browser has no microphone API.
+
+A reply's audio is heard without a second tap: when a live turn delivers a `speech-*.mp3` (what the
+`speak` tool writes into the workspace), its card plays by itself, one card at a time. A recording,
+any other delivered audio and anything redrawn from a saved session stay silent until clicked.
 
 ### Typing while a run is in progress
 
@@ -7650,8 +7662,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   from here can read.
 - Every response (including 401/403) carries a `Content-Security-Policy`
   (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
-  img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self';
-  frame-ancestors 'none'`),
+  img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none';
+  form-action 'self'; frame-ancestors 'none'` — `media-src`'s `blob:` lets the page play the
+  voice it got from `POST /api/speak`),
   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
   `Referrer-Policy: no-referrer`. The CSP permits inline script and style because the
   page is a single self-contained file, so it limits where data can go but does not
