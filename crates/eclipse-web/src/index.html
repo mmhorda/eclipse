@@ -1653,6 +1653,9 @@
   // pane only while it still owns it — the same ownership rule `loadSession` uses for a stored
   // transcript (`#1156`).
   let streaming = null;
+  // `#2551`: the runs this page has let go of — one quiet reader per run id, held open so the
+  // gateway does not stop a turn nobody is looking at. See `watchRun` / `detachRun`.
+  let watched = new Map();
   // `#1613`: a restart was queued and this page is waiting for the gateway to answer again. The
   // status line belongs to that wait, so the end of the interrupted stream must not wipe it.
   let gatewayRestarting = false;
@@ -3968,7 +3971,9 @@
     }
   });
   document.getElementById('new').addEventListener('click', () => {
-    if (busy) return;
+    // `#2551`: a run in flight is let go of, not a reason to refuse the button — the run keeps
+    // going on the gateway (`detachRun` watches it) and the pane is free for the blank session.
+    if (busy) detachRun();
     // `#1156`: an empty pane is a takeover — a read in flight must not paint over it.
     disownRead();
     setView('session');
@@ -9674,10 +9679,79 @@
     } catch (e) { return null; }
   }
 
+  // `#2551`: one page follows one run, but a run belongs to the gateway, not to the pane.
+  //
+  // Moving to another session — or pressing `+ New session` — used to be refused outright while a
+  // run streamed (`if (busy) return;`), which froze the whole sidebar for the length of a turn.
+  // Now the page lets go: it drops the stream it was reading (the run does not stop — `#1601`),
+  // and a quiet reader in `watched` holds the run open so its unread grace does not end a turn
+  // nobody is looking at. Opening that session again asks `liveRun` and attaches through
+  // `attachRun`, which replays the log from the first frame.
+  function watchRun(id) {
+    if (!id || watched.has(id)) return;
+    const ctrl = new AbortController();
+    watched.set(id, ctrl);
+    // `since` past any seq the log will ever hold: this reader takes no frames — the pane that
+    // comes back reads them from the log — it only counts as one, which is what the run's
+    // watchdog asks. Nothing but the keep-alives comes down it, and the run's end closes it.
+    fetch('/api/runs/' + encodeURIComponent(id) + '/stream?since=18446744073709551615',
+          { signal: ctrl.signal })
+      .then(r => {
+        if (!r.ok || !r.body) return;
+        const rd = r.body.getReader();
+        const drain = () => rd.read().then(c => {
+          if (c.done) return;
+          return drain();
+        }).catch(() => {});
+        return drain();
+      })
+      .catch(() => {})
+      .finally(() => { if (watched.get(id) === ctrl) watched.delete(id); });
+  }
+  function unwatchRun(id) {
+    const ctrl = watched.get(id);
+    if (!ctrl) return;
+    watched.delete(id);
+    try { ctrl.abort(); } catch (e) { /* already closed */ }
+  }
+  // Let go of the run this pane is reading. Not a stop, and not a refusal: the run keeps its own
+  // place on the gateway, the pane is free for a new or another session, and coming back to that
+  // session reattaches to it.
+  function detachRun() {
+    if (!busy && !streaming) return;
+    const mine = streaming;
+    const id = runId;
+    const wasBusy = busy;
+    const wasSession = sessionId;
+    streaming = null;
+    busy = false;
+    submitting = false;
+    runId = null;
+    setGo('idle');
+    paintStop(false);
+    if (id) watchRun(id);
+    if (mine) {
+      try { if (streamStop) streamStop.abort(); } catch (e) { /* already closed */ }
+    }
+    // The run may not have named itself yet (`starting`, before the `session` frame). The message
+    // is in the gateway's hands all the same, so ask the session rather than abandon the run to
+    // the unread grace.
+    if (!id && wasBusy && wasSession) liveRun(wasSession).then(r => { if (r) watchRun(r.run_id); });
+    // Words queued for the run were already sent to it as steers; the bubbles belonged to the pane
+    // that held them and go with it. `held` words were never sent anywhere — back into the box.
+    steerQueue = [];
+    if (held) { restoreHeld(held); held = null; }
+    deferredLine = null;
+    endBlocks();
+    clearRunLine();
+  }
+
   // `#1601`: read a run that is already going — the same frames, from the beginning, into a pane
   // that already holds the turns before it. This is what a reload, a second tab, or a page whose
   // socket dropped comes back through.
   async function attachRun(run) {
+    // `#2551`: the quiet reader was only holding the run open while nothing on screen followed it.
+    unwatchRun(run.run_id);
     const mine = {};
     streaming = mine;
     busy = true;
@@ -9777,7 +9851,10 @@
   // The read below is disowned by its own bump inside `loadSession`; this one has to be owned
   // from before the probe, so a newer click can spend it.
   async function openSession(id) {
-    if (busy) return;
+    // `#2551`: the sidebar is the map of the store, not part of the stream. A run in flight in the
+    // session on screen is let go of (the gateway keeps it; `detachRun` watches it) so the session
+    // that was clicked opens, and coming back to the running one reattaches through `liveRun`.
+    if (busy) detachRun();
     const seq = ++sessionSeq;
     const live = await liveRun(id);
     if (seq !== sessionSeq || busy) return;

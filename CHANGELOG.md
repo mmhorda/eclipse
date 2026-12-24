@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.9] — 2026-12-25
+
+A bug-fix release for the dashboard's sidebar: a run in flight no longer freezes it, so `+ New session` and every session row answer a click while a reply streams; the config shape does not move, and this build ships **35**.
+
+### A run in flight lets go of the pane instead of locking the sidebar (`#2551`)
+
+`+ New session`, `openSession` and `loadSession` all returned early on the page's one `busy` flag, so while a reply streamed the sidebar ignored every click with no message and no spinner — the only way to another session was to stop the run first. The page follows one run at a time, but a run belongs to the gateway: `+ New session` and a click on another session now let go — the pane's stream is aborted, and a quiet reader on `GET /api/runs/:id/stream?since=<u64::MAX>` is held open, which takes no frames and exists only to be counted in `Hub::readers` so the unread grace does not stop a turn nobody is watching. The run keeps going, its row keeps the live mark, and opening that session again goes `liveRun` → `attachRun` and replays it from the log, the same way a reload does; the attach puts the quiet reader down first.
+
 ## [0.38.8] — 2026-12-24
 
 A bug-fix release for the dashboard's transcript: the pane keeps following the run after the first long answer and from one turn to the next, instead of stopping once there is scroll-up room; the config shape does not move, and this build ships **35**.
