@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.6] — 2026-12-24
+
+A feature release for voice mode: the dashboard gets a mic button — hold to talk (push-to-talk) or click for hands-free, replies spoken sentence by sentence through `POST /api/speak` (`#2538`); the config shape does not move, and this build ships **35**.
+
+### The dashboard has a voice mode: push-to-talk and hands-free (`#2538`)
+
+The composer gains a 🎙 button. **Hold** it to talk: the page captures 16 kHz mono PCM and wraps it as WAV (the transcribe route refuses `webm/opus`), sends the clip as an audio attachment through the normal chat path, and the stored user message is shown with its transcript once it lands. **Click** it to toggle hands-free: the microphone stays open, a spoken question is sent after 600 ms of silence, and the mic reopens when the spoken reply ends. The reply is voiced sentence by sentence as it streams through `POST /api/speak` — the same `[audio] speak` route the `speak` tool uses, so no model, voice or endpoint is named in the page. A strip above the composer shows `● recording…`, `◐ thinking…`, `🔊 speaking…`: click it while speaking to interrupt, or while idle to leave voice mode and close the microphone. The user bubble strips the `[[voice]]` hint and the transcript header and shows the spoken words. Voice input needs a secure context (https or localhost); the button says so instead of failing silently. The config shape does not move, and this build ships **35**.
+
 ## [0.38.5] — 2026-12-24
 
 A feature release for voice mode: `POST /api/speak` voices any text through the `[audio] speak` route, so a dashboard or an app can speak a reply as it streams without the `speak` tool's round-trip, approval and file; the config shape does not move, and this build ships **35**.
