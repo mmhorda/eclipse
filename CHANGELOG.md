@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.8] — 2026-12-24
+
+A bug-fix release for the dashboard's transcript: the pane keeps following the run after the first long answer and from one turn to the next, instead of stopping once there is scroll-up room; the config shape does not move, and this build ships **35**.
+
+### The pane keeps following the run after the first long answer (`#2547`)
+
+The scroll listener read every scroll event as the reader's intent (`pinned = atBottom()`), but the browser delivers the scroll from `pin()`'s own assignment a frame or two later — by which time a status line appearing below the transcript has shrunk the log's `clientHeight` by more than `JUMP_SLACK` (24 px), so `atBottom()` read false and following was switched off at the start of the next turn. `pin()` now records the offset it set (`pinnedTop`), a scroll at that offset is the page's own and leaves `pinned` alone, and while following a layout change that moved the bottom is answered by re-pinning to the end. A scroll away from `pinnedTop` is still read as the reader's intent, so scrolling up still gives the `↓ N newer` button and clicking it or scrolling back down hands the scroll to the run again.
+
 ## [0.38.7] — 2026-12-24
 
 A release for the dashboard's bottom of the page and the voice fixes that landed on `develop` since 0.38.6: the composer is one card with its controls inside, the controls row returns above it with `effort` as its own picker, the stats are chips under the card, and voice mode speaks one reply once through an audio worklet; the config shape does not move, and this build ships **35**.
