@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.1`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.2`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -4745,10 +4745,13 @@ prints `--` for each unknown field rather than `0`, which would read as "this tu
 changing the trait's return type for every provider. The stream accumulator keeps whatever
 `usage`/`timings` chunks arrive into one body, so the streaming and non-streaming paths feed
 the same parser. The runtime then emits `AgentEvent::TurnStats { usage, context_tokens,
-budget_tokens }` once per request — `context_tokens` is the estimate of the prompt it
-actually assembled after trimming, which is the only number that reflects trimming. The web
-surface maps it to an SSE `stats` event; the CLI intercepts it before the printer (the status
-line owns it) and folds it into a `Status`.
+budget_tokens, reading, report }` once per request — `context_tokens` is the estimate of the prompt
+it actually assembled after trimming, which is the only number that reflects trimming. `#2517`:
+`reading` is `Agent::context_reading`'s own `Reading` for that request and `report` is
+`Agent::reasoning_report()`, both built on the run's task (the session pin in scope), so the web
+`stats` frame and the stored cost row paint the run's route, window and effort — never a reading
+taken before the run started on the lane's route. The web surface maps it to an SSE `stats` event;
+the CLI intercepts it before the printer (the status line owns it) and folds it into a `Status`.
 
 **The bar's arithmetic lives in `eclipse_core::contextbar`**, not in either front end (#264).
 `short_tokens`, `bar`, `bar_marked` and a `Reading { used, denominator, marker }` with
@@ -6144,6 +6147,32 @@ keeps its own scroll and the page body does not — so the Send button stays on 
 send, or refilled by a refusal, it is re-measured; inserting a paste chip does not re-measure,
 because a chip is a peer of the textarea and must not shrink it.
 
+**The composer draft is scoped to the session on screen** (`#2519`). `drafts` maps a session id
+(`''` for the blank `+ New session` pane) to `{text, attached, pastes}`; `enterDraft` stashes the
+composer under its current scope and loads the target's, and the entry points call it on every move
+— `loadSession` (sidebar click, boot), `+ New session`, `/new`'s `clear_session` notice, deleting
+the open session — while `adoptDraft` moves the blank scope onto the id a new run's `session` frame
+names. `forgetDraft` drops the scope's saved copy when submit or a steer empties the composer. The
+`attached` and `pastes` arrays used to be page-global and were emptied only on a send, so an
+attachment left in the composer by a refused steer while a run was in flight travelled into the
+next session's first message, was stored under that session's attachment directory and reached the
+model as part of it; scoping the draft the way Hermes Desktop does closes that path without
+discarding a draft on a glance at another session.
+
+**A busy Send carrying attachments queues the next turn** (`#2521`). `turnQueues` maps a session id
+(`''` for the blank pane) to `[{id, text, said, attachments}]`, persisted in
+`localStorage['eclipse.turnqueue.<id>']` (a payload over the browser quota stays in memory for the
+page). `submit()` with `busy` and `attached.length` calls `queueTurnForNext` instead of `steer` —
+the steer queue is words-only (`Steer` is `VecDeque<String>`, `POST /api/runs/:id/steer` takes
+`{message}`), and a steered message joins as a mid-turn `user` row after tool results, where image
+parts are not carried (Hermes Desktop states the same reason). The entry is drawn as a
+`queued next` bubble with its attachment names and a ✖ (`removeTurnQueueEntry`); `adoptTurnQueue`
+moves the blank scope onto the id a new run's `session` frame names; `forgetTurnQueue` drops the
+stored queue when the session is deleted. `drainTurnQueue` shifts the head into the composer and
+calls `submit()` — the ordinary `POST /api/chat` path with `attachments`, so `compose_turn` stores
+the picture, transcodes audio and enforces the per-turn budgets — scheduled when the in-flight run
+settles and when `loadSession` opens an idle session.
+
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
 `Credentials` from the environment and `.env` and refuses to start on a hash it cannot parse;
@@ -6192,8 +6221,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/routes/test` | login + CSRF | Probes a draft or saved route with `provider::list_models(base_url, key, 5s)` (resolving process env then `.env` then literal); always answers **200** `{ok, latency_ms, api_key_status, models, error}` (probe failure is data, not a 5xx) and never echoes or logs the key. The default route resolves its key the way `GET /api/routes` reports it — `ECLIPSE_API_KEY`, then `api_key_env`, then a literal — and an empty `api_key` draft does not mask a set variable; `effective` role values treat an empty `flares.routes` as every declared route and a `""` role as unset (`#2346`, `#2347`) |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider, and a 400 moves nothing: a body that also names a `route` puts the pin back where it was, so a refused pick cannot leave the next turn on an endpoint nobody chose (`#2142`); nothing is written to the config. `session` makes the pick that session's pin (`Agent::pin_session_from`, `pinned: true`) instead of the lane's, and answers `model`/`route` from `Agent::session_target` — a route-only pin names that route's configured model, not a placeholder (`#2513`); the same target rides the `notice` frame of a `/model` line in the composer; A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
-| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Agent::describe_effort` for each word — `Policy::describe_at` with the route's address, so a row names the switch the request really carries (`think` on a local Ollama, `reasoning_effort` on the cloud — `#2103`) — so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
-| `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
+| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Agent::describe_effort` for each word — `Policy::describe_at` with the route's address, so a row names the switch the request really carries (`think` on a local Ollama, `reasoning_effort` on the cloud — `#2103`) — so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing. `?session=<id>` (`#2517`) answers for that session's target route and model (`Agent::session_target` → `Agent::reasoning_report_for_target`, `reasoning_control_for_target`, `describe_effort_for_target`, `reasoning_dial_for_target`) — the boot page and the submenu pass the open session, so a pinned session reads its route's configured level, not the lane's |
+| `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). `#2517`: `{"session": "<id>", "level": "high"}` validates and turns that session's target route's dial (`Agent::reasoning_dial_for_target`); without `session` the lane's dial answers, as before. A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
 | `POST /api/chat` | login | SSE stream (below). A line the command table serves for `Front::Web` never reaches the model (#254): it is parsed first, executed, and answered with one `notice` then `done` — no run, so no session lock, no chat slot, no tokens. A real command this surface does not have is a `notice` with `kind: "refusal"` carrying the table's own sentence; a line starting with `/` that is not a command is refused the way the terminal refuses it (`unknown command; try /help`) rather than sent as prose; everything else is a prompt, unchanged |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
 | `POST /api/runs/:id/cancel` | login | Cancels that chat run → `{"cancelled":true}`; 400 non-hex/over-64-char id, 404 unknown or already finished |
@@ -6691,7 +6720,7 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `tool_call_delta` | `{index, json}` |
 | `tool_call` | `{call_id, name, arguments}` |
 | `tool_result` | `{call_id, name, output, is_error}` — `call_id` is what pairs the two (`#366`); matching on `name` put the mark on the wrong row as soon as a turn called one tool twice |
-| `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens, window_tokens, ctx, effort, effort_detail, effort_session}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement. `window_tokens` is the *denominator* the bar ends at, and `ctx` is `Reading::text(12)` — the literal string the CLI prints, so the page does no arithmetic; `effort`/`effort_detail`/`effort_session` are the dial's `label`/`in_force`/`session` from `Agent::reasoning_report()`, and the page's row shows the label with the long form in its `title` |
+| `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens, window_tokens, ctx, effort, effort_detail, effort_session}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement. `window_tokens` is the *denominator* the bar ends at, and `ctx` is `Reading::text(12)` — the literal string the CLI prints, so the page does no arithmetic; `effort`/`effort_detail`/`effort_session` are the dial's `label`/`in_force`/`session` from the event's `report` (`Agent::reasoning_report()` on the run's own task, so the session's pin is in force — `#2517`); the page's row shows the label with the long form in its `title`. `window_tokens`/`ctx` come from the event's `reading`, the same `Reading` the cost row stores |
 | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
 | `schema_rejected` | `{error, retrying}` |
 | `approval_request` | `{id, tool, summary, timeout_secs}` |

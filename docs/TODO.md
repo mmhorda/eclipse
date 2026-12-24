@@ -17,11 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.1**, dated **2026-12-23** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A bug-fix release for the dashboard's model
-  read-outs: the stats pill and the picker name the session's target — its pin, else the lane's
-  pick, else the chain head — instead of the configured chain's first route (`#2513`). The config
-  shape does not move: **35**.
+- **0.38.2**, dated **2026-12-24** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). A bug-fix release for the dashboard: the live
+  context bar and effort read-out follow the session's target (`#2517`), the composer draft and its
+  attachments belong to the session on screen (`#2519`), and a message carrying attachments queues
+  for the next turn instead of being refused (`#2521`). The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -68,6 +68,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.2** | The live context bar and effort read-out follow the session's target (`#2517`); the composer draft and its attachments belong to the session on screen (`#2519`); a message carrying attachments queues for the next turn like Hermes Desktop (`#2521`) |
 | **0.38.1** | The dashboard's model read-outs name the session's target, not the configured chain: `GET /api/sessions` rows carry `target`, the stats pill paints it, and the provider/model steps take `?session=` (`#2513`) |
 | **0.38.0** | The Telegram progress block gets a dial of its own — `[gateway] progress_display` is `full`, `quiet` (call rows only) or `off` (no block; the answer alone) (`#2508`) — and a block that fills rolls into a continuation message instead of dropping its oldest rows mid-run (`#2509`) |
 | **0.37.19** | A dropped run stream reconnects to the same turn by its frame seq — a frozen phone tab, a network hand-off, a failed send (`#2503`) — and the model pill follows the open session's own pin across a reload (`#2504`) |
@@ -99,8 +100,10 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.1 is released**: a bug-fix release for the dashboard's model read-outs — the stats pill
-and the picker name the session's target (`#2513`), with the config shape unchanged at **35**.
+**0.38.2 is released**: a bug-fix release for the dashboard — the live context bar and effort
+read-out follow the session's target (`#2517`), the composer draft and its attachments belong to
+the session on screen (`#2519`), and a message carrying attachments queues for the next turn
+(`#2521`), with the config shape unchanged at **35**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work

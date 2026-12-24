@@ -6,6 +6,40 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.2] — 2026-12-24
+
+A bug-fix release for the dashboard: the live context bar and effort read-out follow the session's target (`#2517`), the composer draft and its attachments stay with the session they were typed in (`#2519`), and a message carrying attachments waits in the queue for the next turn instead of being refused (`#2521`); the config shape does not move, and this build ships **35**.
+
+### A message with attachments waits in the queue for the next turn (`#2521`)
+
+While a run is in flight, **Send** with attachment chips queues the whole draft (text and picture,
+file, audio, path or link chips) as the next turn instead of refusing it — the steer path is
+words-only and attachments cannot ride the running turn. The queued entry is drawn as
+`· queued for the next turn` with its attachment names and a ✖ to take it back; the queue is per
+session, persisted across a reload, and drained through the ordinary `/api/chat` path when the run
+settles or the session is opened idle. The config shape does not move, and this build ships **35**.
+
+### The composer draft and its attachments belong to the session on screen (`#2519`)
+
+The composer's text, attachment chips and paste chips are scoped per session (`drafts` /
+`enterDraft` / `adoptDraft` / `forgetDraft`): switching sessions, `+ New session`, `/new` and
+deleting the open session stash the draft under the session it was typed in and load the target's,
+and a sent or steered draft drops its saved copy. An attachment left behind by a refused steer in
+one session (the page-global arrays were emptied only on a send) no longer rides the next session's
+`Hello :)` to the model and into that session's store. The config shape does not move, and this
+build ships **35**.
+
+### The live context bar and the effort read-out follow the session's target (`#2517`)
+
+The `stats` frame the dashboard paints during a turn carries the run's own `contextbar::Reading`
+and `reasoning::InForce` (`AgentEvent::TurnStats` gained `reading` and `report`, computed on the
+run's task with the session pin in scope), so a session pinned to `ollama-cloud` shows
+`ctx 468K/1.0M █████░░░│░░░ 45%` and `effort high` instead of the configured chain's `ctx 468K/524K`
+and `effort low`. The boot page's `{{EFFORT}}`, `GET /api/reasoning?session=` and
+`POST /api/reasoning {session, level}` read and turn the session's target route's dial, control
+and configured level; the page passes its session and repaints the strip when the session or its
+model target changes. The config shape does not move, and this build ships **35**.
+
 ## [0.38.1] — 2026-12-23
 
 A bug-fix release for the dashboard's model read-outs: the stats pill and the picker name the

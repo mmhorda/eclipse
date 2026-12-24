@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use tracing::Instrument;
 
 /// Progress notifications emitted while a prompt is being processed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `#2517`: `PartialEq` only — a turn's `TurnStats` carries a `contextbar::Reading`, whose tripwire
+// is an `f64` share of the window and so cannot be `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     ToolCall {
         /// The model's id for this call (`#366`). The result carries the same one, so a surface
@@ -68,6 +70,14 @@ pub enum AgentEvent {
         /// else 0 when no window is known and no rail is in force. It is the number
         /// [`Agent::context_budget`] returns, so a front end that shows it shows what was used.
         budget_tokens: usize,
+        /// `#2517`: the context bar this request was reported against, built by the run's own
+        /// `context_reading` — the session's route in force, not the lane's. A front end that
+        /// painted its own bar from the configured route showed another model's window while
+        /// the turn ran (`ctx 468K/524K` against a 1M model).
+        reading: crate::contextbar::Reading,
+        /// `#2517`: the reasoning in force for this run, read on the run's own task (the session
+        /// pin included) — the report `/status` prints, not the lane's configured level.
+        report: crate::reasoning::InForce,
     },
     /// `#646`: a queued steer was drained into the conversation at the iteration boundary, so the
     /// next request carries it. Sent after the message is stored, in arrival order, with how many
@@ -1582,6 +1592,119 @@ impl Agent {
             self.reasoning_control().as_ref(),
             base_url.as_deref(),
         )
+    }
+
+    /// `#2517`: the route, dial and model a session's target names, outside a run — the same
+    /// precedence [`Agent::session_target`] publishes (the pin first, then the lane's pick, then
+    /// the chain head), with the route's own dial and configured model.
+    ///
+    /// A named route this agent does not have is ignored, the way a stale pin is dropped at the
+    /// next turn: the lane's route in force answers instead.
+    fn target_route(
+        &self,
+        route: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<(
+        crate::config::ProviderConfig,
+        crate::reasoning::Shared,
+        String,
+    )> {
+        if let Some(name) = route {
+            if let Some(index) = self.routes.iter().position(|r| r.name == name) {
+                let dial = self
+                    .route_dials
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning));
+                let cfg = self.routes[index].config.clone();
+                let model = model
+                    .map(str::to_string)
+                    .unwrap_or_else(|| cfg.model.clone());
+                return Some((cfg, dial, model));
+            }
+            if let Some(index) = self.off_chain.iter().position(|r| r.name == name) {
+                let dial = self
+                    .off_chain_dials
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning));
+                let cfg = self.off_chain[index].config.clone();
+                let model = model
+                    .map(str::to_string)
+                    .unwrap_or_else(|| cfg.model.clone());
+                return Some((cfg, dial, model));
+            }
+        }
+        let (cfg, model) = self.report_route()?;
+        Some((cfg, std::sync::Arc::clone(&self.reasoning()), model))
+    }
+
+    /// The reasoning control `cfg`'s profile resolves to for `model` — the one guess
+    /// [`Agent::reasoning_control`] makes for the route in force, for a route a target names.
+    fn control_for_route(
+        &self,
+        cfg: &crate::config::ProviderConfig,
+        model: &str,
+    ) -> Option<crate::provider::Reasoning> {
+        use crate::provider::ProviderProfile;
+        ProviderProfile::resolve(
+            cfg.profile.as_deref().unwrap_or("openai"),
+            &self.plugins.provider_profiles(),
+        )
+        .ok()
+        .map(|profile| profile.reasoning_for(model))
+    }
+
+    /// `#2517`: the reasoning report for a session's target route and model rather than the
+    /// lane's route in force — what the boot page and `GET /api/reasoning` answer, so a session
+    /// pinned to a route with `reasoning_effort = "high"` does not read the configured chain's
+    /// `low`.
+    pub fn reasoning_report_for_target(
+        &self,
+        route: Option<&str>,
+        model: Option<&str>,
+    ) -> crate::reasoning::InForce {
+        let Some((cfg, dial, model)) = self.target_route(route, model) else {
+            return self.reasoning_report();
+        };
+        let control = self.control_for_route(&cfg, &model);
+        crate::reasoning::report_for(&dial, control.as_ref(), Some(cfg.base_url.as_str()))
+    }
+
+    /// `#2517`: the reasoning control the target's model resolves to, as data.
+    pub fn reasoning_control_for_target(
+        &self,
+        route: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<crate::provider::Reasoning> {
+        let (cfg, _dial, model) = self.target_route(route, model)?;
+        self.control_for_route(&cfg, &model)
+    }
+
+    /// `#2517`: what a level becomes on the target's route and model, in words.
+    pub fn describe_effort_for_target(
+        &self,
+        route: Option<&str>,
+        model: Option<&str>,
+        level: Option<&str>,
+    ) -> String {
+        match self.target_route(route, model) {
+            Some((cfg, _dial, model)) => crate::reasoning::sentence(
+                self.control_for_route(&cfg, &model).as_ref(),
+                level,
+                Some(cfg.base_url.as_str()),
+            ),
+            None => self.describe_effort(level),
+        }
+    }
+
+    /// `#2517`: the dial of the route a session's target names — the one `/reasoning` turns for
+    /// that session, falling back to the lane's dial when no target route is known.
+    pub fn reasoning_dial_for_target(&self, route: Option<&str>) -> crate::reasoning::Shared {
+        match self.target_route(route, None) {
+            Some((_cfg, dial, _model)) => dial,
+            None => self.reasoning(),
+        }
     }
 
     /// The context budget the loop will use for the next request: `provider.context_budget_tokens`
@@ -6038,15 +6161,16 @@ impl Agent {
             // worse than no numbers at all. The read-back is what the row paints, so nothing here
             // may be a number a surface would not print: `ctx` is `context_reading`'s own string,
             // the same call the status line makes.
+            // `#2517`: one reading, used by both the stored cost row and the event a front end
+            // paints — the run's own route in force, never a number recomputed outside the run.
+            let reading = self.context_reading(
+                usage
+                    .prompt_tokens
+                    .or((context_tokens > 0).then_some(context_tokens as u64)),
+            );
             let cost = crate::session::TurnCost {
                 at_ms: crate::session::now_ms(),
-                ctx: self
-                    .context_reading(
-                        usage
-                            .prompt_tokens
-                            .or((context_tokens > 0).then_some(context_tokens as u64)),
-                    )
-                    .text(12),
+                ctx: reading.text(12),
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage.cached_tokens,
@@ -6063,6 +6187,8 @@ impl Agent {
                 usage,
                 context_tokens,
                 budget_tokens: self.context_budget(),
+                reading,
+                report: self.reasoning_report(),
             });
             let action = tokio::select! {
                 biased;
@@ -6984,15 +7110,14 @@ impl Agent {
                             .iter()
                             .map(crate::context::estimate_message_tokens)
                             .sum();
+                        let reading = self.context_reading(
+                            usage
+                                .prompt_tokens
+                                .or((context_tokens > 0).then_some(context_tokens as u64)),
+                        );
                         let cost = crate::session::TurnCost {
                             at_ms: crate::session::now_ms(),
-                            ctx: self
-                                .context_reading(
-                                    usage
-                                        .prompt_tokens
-                                        .or((context_tokens > 0).then_some(context_tokens as u64)),
-                                )
-                                .text(12),
+                            ctx: reading.text(12),
                             prompt_tokens: usage.prompt_tokens,
                             completion_tokens: usage.completion_tokens,
                             cached_tokens: usage.cached_tokens,
@@ -7038,6 +7163,8 @@ impl Agent {
                             usage,
                             context_tokens,
                             budget_tokens: self.context_budget(),
+                            reading,
+                            report: self.reasoning_report(),
                         });
                         let answer = Message::assistant(text.clone());
                         self.store.append(session_id, &answer)?;
@@ -7735,6 +7862,7 @@ mod tests {
                     usage,
                     context_tokens,
                     budget_tokens,
+                    ..
                 } => Some((usage.clone(), *context_tokens, *budget_tokens)),
                 _ => None,
             })
@@ -16457,6 +16585,89 @@ memory = {memory:?}
             a.session_target(Some(&unpinned)),
             (Some("second".into()), Some("lane-picked".into())),
             "a stale pin falls to the lane"
+        );
+    }
+
+    /// `#2517`: a turn's `TurnStats` carries the context bar and the effort report the run itself
+    /// saw — the session pin's route window and effort — not the lane's configured route.
+    #[tokio::test]
+    async fn turn_stats_carry_the_sessions_route_window_and_effort() {
+        use crate::config::{ChainSource, ProviderConfig};
+        use crate::reasoning::Dial;
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("first answer")]);
+        let second = Scripted::new(vec![Message::assistant("second answer")]);
+        let route = |name: &str, p: Arc<Scripted>, window: usize, effort: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: ProviderConfig {
+                model: format!("{name}-model"),
+                base_url: format!("http://127.0.0.1:1/{name}"),
+                window_tokens: window,
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            },
+            provider: p,
+        };
+        let a = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(
+                vec![
+                    route("main", provider.clone(), 524_288, "low"),
+                    route("cloud", second.clone(), 1_048_576, "high"),
+                ],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![
+                Arc::new(Dial::new(Some("low".into()))),
+                Arc::new(Dial::new(Some("high".into()))),
+            ]);
+        let lane = seeded(&a, "lane chat");
+        let pinned = seeded(&a, "pinned chat");
+        a.pin_session(&pinned, Some("cloud"), None).unwrap();
+
+        let stats =
+            |events: &Vec<AgentEvent>| -> (crate::contextbar::Reading, crate::reasoning::InForce) {
+                events
+                    .iter()
+                    .find_map(|e| match e {
+                        AgentEvent::TurnStats {
+                            reading, report, ..
+                        } => Some((*reading, report.clone())),
+                        _ => None,
+                    })
+                    .expect("one stats event")
+            };
+        let events = Mutex::new(Vec::new());
+        a.run(Some(&lane), "hi", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        let (reading, report) = stats(&events);
+        assert_eq!(reading.denominator, 524_288, "the lane's route window");
+        assert_eq!(report.label, "low", "the lane's route effort");
+
+        let events = Mutex::new(Vec::new());
+        a.run(Some(&pinned), "hi", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        let (reading, report) = stats(&events);
+        assert_eq!(
+            reading.denominator, 1_048_576,
+            "the pinned route's window, not [context] window_tokens"
+        );
+        assert_eq!(
+            report.label, "high",
+            "the pinned route's effort, not the chain's low"
+        );
+        assert!(
+            !report.session,
+            "the level came from the route's file, not a live override"
         );
     }
 

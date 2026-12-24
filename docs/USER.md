@@ -6845,6 +6845,14 @@ and the run reads it at its next step — after the tool call it is in the middl
 model request — so the mark disappears exactly when the model has seen the words. Nothing is lost
 and nothing arrives too late to matter.
 
+**A message with attachments waits for the next turn** (`#2521`). Attachments cannot ride the run
+in flight — a steered message lands just after tool results, where image parts are not carried — so
+**Send** with any chip attached does not steer and is not refused: the whole draft (its text and its
+picture, file, audio, path or link chips) is queued for the next turn, the way Hermes Desktop does.
+It is drawn as `· queued for the next turn` with its attachment names and a ✖ to take it back; the
+queue is per session, survives a reload of the page, and starts automatically when the run in
+flight settles or the session is opened idle. Words alone still steer the run as above.
+
 **Stop is its own button**, next to Send, and it appears only while there is something to stop. Send
 never turns into Stop: a control that changes what it does is how "I have another thought" became
 unexpressible in the first place.
@@ -6859,6 +6867,14 @@ the count.
 — or `+ New session` — while the page is still reading the finished turn back, the words are left in
 the composer rather than sent: a message is never started as the first turn of a session it was not
 typed in.
+
+**And the whole draft belongs to the session on screen** (`#2519`): the text, every attachment chip
+and every pasted-text chip. Switching sessions, `+ New session`, `/new` and deleting the open
+session stash the draft under the session it was typed in and give the composer the new session's
+own draft (an empty one for a new session). An attachment left behind by a refused steer in one
+session can no longer ride the next session's `Hello :)` to the model or into that session's store;
+come back to the first session and the chip is still there. Sending or steering drops that session's
+saved draft.
 
 **A queued message can be taken back on its own.** Each bubble waiting for the run carries a small
 ✖ at the end of it: press it and that one message is dropped — the run keeps working, reads
@@ -6940,6 +6956,15 @@ and the pill, the provider step's `current` row and the model list's `current` r
 same answer. A session moved onto another route cannot show the configured model beside a
 provider that says it is elsewhere, and a pick made on the blank pane stays on the pill once the
 new session exists.
+
+**The context bar and the effort in the same row follow that target too** (`#2517`). The live
+`stats` row painted while a turn runs is the run's own reading — the target route's window as the
+denominator and its compaction threshold as the tripwire — and its effort is the level the run
+carries, not the `[context] window_tokens` / `[provider] reasoning_effort` of the configured chain.
+The first paint of the page, the `GET /api/reasoning?session=` the submenu reads and a pick from it
+all answer for the open session's target route: a session pinned to a route with a 1M window and
+`reasoning_effort = "high"` shows `ctx …/1.0M` and `effort high` even while the chain head says
+`524K` and `low`.
 
 ### Pictures
 
@@ -7409,10 +7434,12 @@ add form ready and its preset picker focused). Everything in the view is backed 
   route declares the level and the file is silent, `effort not sent` when the backend takes no
   level at all — and the same row in the accent colour while `/reasoning` has overridden it for
   this process. Hovering it gives the long sentence the terminal
-  gives — `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
+  gives —  `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
   level, its origin and the field it is sent as are all in one place. It is read from the running
   dial, never from `config.toml`: `/reasoning high` in a terminal changes it mid-session, and a
-  read-out that quoted the file would be reporting the previous state as the current one.
+  read-out that quoted the file would be reporting the previous state as the current one. The dial
+  it reads is the open session's target route's (`#2517`), so opening another session or picking
+  its model repaints the strip with that route's level.
 - **The model.** The name under `eclipse` in the sidebar is a button: it lists what the endpoint
   serves (`GET <base_url>/models`), marks the one the next turn will use, and switching is one
   click. Like `/model` in the terminal this changes the next turn only — the config file is not
