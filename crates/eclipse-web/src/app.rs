@@ -1510,6 +1510,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/model", post(choose_model))
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
+        // Voice mode: the client voices a reply sentence by sentence through the same
+        // `[audio] speak` route the `speak` tool uses, with no tool round-trip and no file.
+        .route("/api/speak", post(speak))
         .route("/api/approvals/:id", post(decide_approval))
         // `#1612`, `#1613`: the press under a `/restart` or `/upgrade` card. The token is the
         // consent — the line that was typed minted it and could not spend it.
@@ -8918,6 +8921,111 @@ async fn decide_maintenance(
         None => "the queueing task did not answer; nothing may have been queued".to_string(),
     };
     Json(json!({ "text": text })).into_response()
+}
+
+/// The body of `POST /api/speak` — the words to voice, and the optional fields a voice-mode
+/// client sends only when the person chose one. Nothing here names a model, voice, port or host.
+#[derive(Deserialize)]
+struct SpeakRequest {
+    /// The words to voice. Required: an absent or blank value is a 400, not an empty clip.
+    #[serde(default)]
+    text: String,
+    /// The voice name sent to the route as `voice`. Omitted → the route's own default (`alloy`,
+    /// which the local OmniVoice route aliases to its speaker); the endpoint knows no voice.
+    #[serde(default)]
+    voice: Option<String>,
+    /// `wav` (default) or `mp3`; anything else is a 400 naming both.
+    #[serde(default)]
+    format: Option<String>,
+    /// The conversation the sentence belongs to. Accepted for the clients' sake and not needed to
+    /// route: the `[audio] speak` route is the config's, not the session's.
+    #[serde(default)]
+    session: Option<String>,
+}
+
+/// `POST /api/speak` — voice any text through the `[audio] speak` route.
+///
+/// Voice mode voices a reply sentence by sentence as it streams, so it cannot wait for the agent
+/// to decide to call the `speak` tool (a tool round-trip, an approval by policy, a file written
+/// into the workspace). This route makes the same call the tool makes — `speak_audio` against
+/// `AudioRoute::speak_from(&config)` — and answers with the audio bytes and the media type the
+/// route named (`audio/wav`, `audio/mpeg`); a client plays whatever bytes arrive. The route, its
+/// `base_url`, `model` and credential come from `config.toml`, read fresh per request, so no host,
+/// port, model or voice name lives here and a config edit needs no restart.
+///
+/// Behind the login + CSRF/origin guard every other POST passes. Empty or over-long `text` is a
+/// 400 (the ceiling is the tool's own `MAX_SPEECH_CHARS`); no `[audio] speak` route is a 503; a
+/// route that fails is a 502 carrying its reason.
+async fn speak(State(st): State<Shared>, Json(body): Json<SpeakRequest>) -> Response {
+    let SpeakRequest {
+        text,
+        voice,
+        format,
+        session,
+    } = body;
+    // Accepted for the clients' sake; the route is the config's, not the session's.
+    let _named_session = session.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let text = text.trim();
+    if text.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "`text` is required and cannot be empty",
+        )
+        .into_response();
+    }
+    let chars = text.chars().count();
+    let limit = eclipse_core::audio::MAX_SPEECH_CHARS;
+    if chars > limit {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("`text` is {chars} characters, over the {limit}-character limit for one /api/speak call"),
+        )
+        .into_response();
+    }
+    let format = match format.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        None => "wav",
+        Some(f) if f.eq_ignore_ascii_case("wav") => "wav",
+        Some(f) if f.eq_ignore_ascii_case("mp3") => "mp3",
+        Some(other) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("`format` must be wav or mp3, not `{other}`"),
+            )
+            .into_response()
+        }
+    };
+    let voice = voice.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(why) => return error(StatusCode::SERVICE_UNAVAILABLE, why).into_response(),
+    };
+    let Some(route) = eclipse_core::audio::AudioRoute::speak_from(&cfg) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no `[audio] speak` route is configured: name a route in `[audio] speak` whose \
+             endpoint serves `/audio/speech`, and /api/speak can voice a reply",
+        )
+        .into_response();
+    };
+    match eclipse_core::audio::speak_audio(&route, text, voice, format).await {
+        Ok(spoken) => {
+            // The route's own media type when it named an audio one; otherwise the format asked
+            // for, since `speak_audio` has already sniffed the bytes as audio.
+            let fallback = if format == "mp3" {
+                "audio/mpeg"
+            } else {
+                "audio/wav"
+            };
+            let named = spoken
+                .content_type
+                .starts_with("audio/")
+                .then(|| HeaderValue::from_str(&spoken.content_type).ok())
+                .flatten()
+                .unwrap_or_else(|| HeaderValue::from_static(fallback));
+            ([(header::CONTENT_TYPE, named)], spoken.bytes).into_response()
+        }
+        Err(why) => error(StatusCode::BAD_GATEWAY, why).into_response(),
+    }
 }
 
 /// Streams agent progress as server-sent events: `session`, then `md` (the assistant's text
@@ -26763,5 +26871,283 @@ model = \"small\"
             test_route_key(true, None, None, Some("saved"), bare),
             (Some("saved".to_string()), "literal")
         );
+    }
+
+    /// A local stand-in for a speech route: answers every request with a fixed status,
+    /// content-type and body, and sends back the body it was posted. No test names a real model
+    /// or host — the same rule the core audio tests keep.
+    async fn fake_tts(
+        status: &'static str,
+        content_type: &'static str,
+        reply: Vec<u8>,
+    ) -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let tx = tx.clone();
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break idx + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while raw.len() < header_end + len {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body = raw[header_end..raw.len().min(header_end + len)].to_vec();
+                    let _ = tx.send(body);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = s.write_all(response.as_bytes()).await;
+                    let _ = s.write_all(&reply).await;
+                });
+            }
+        });
+        (base, rx)
+    }
+
+    /// A config whose `[audio] speak` names a route pointing at `base`, or names none.
+    fn speak_config_file(dir: &std::path::Path, base: Option<&str>) -> std::path::PathBuf {
+        let path = dir.join("config.toml");
+        let mut text = format!(
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"seed\"\n\
+             [sessions]\n\
+             dir = {}\n\
+             [tools]\n\
+             workspace_root = {}\n",
+            toml_quote_str(&dir.join("sessions").display().to_string()),
+            toml_quote_str(&dir.display().to_string()),
+        );
+        match base {
+            Some(base) => text.push_str(&format!(
+                "[[provider.route]]\n\
+                 name = \"speak-route\"\n\
+                 base_url = {}\n\
+                 model = \"fake-tts\"\n\
+                 [audio]\n\
+                 speak = \"speak-route\"\n",
+                toml_quote_str(base)
+            )),
+            None => text.push_str("[audio]\nspeak = \"\"\n"),
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Voice mode's route: `POST /api/speak` voices any text through the config's `[audio] speak`
+    /// route and answers with the bytes and media type that route named. The captured request
+    /// body is what the assertions read — a stub's own reply says nothing about what it was sent.
+    #[tokio::test]
+    async fn the_speak_route_voices_text_through_the_configured_audio_speak_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = eclipse_core::audio::silent_wav_one_second();
+        let (base, mut seen) = fake_tts("200 OK", "audio/wav", wav.clone()).await;
+        let config = speak_config_file(dir.path(), Some(&base));
+        let app = router(state_with(dir.path(), true, Some(config)));
+
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/speak",
+                Some(TEST_CSRF),
+                Some(json!({"text": "  hello there  ", "session": "01-2-3"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/wav")
+        );
+        let got = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            got.as_ref(),
+            wav.as_slice(),
+            "the route's bytes come back untouched"
+        );
+
+        // What the route was asked: the config's model, the trimmed text, the default voice and
+        // the default format — nothing the endpoint or the page invented.
+        let asked: serde_json::Value =
+            serde_json::from_slice(&seen.try_recv().expect("the route was called")).unwrap();
+        assert_eq!(asked["model"], json!("fake-tts"));
+        assert_eq!(asked["input"], json!("hello there"));
+        assert_eq!(asked["voice"], json!("alloy"));
+        assert_eq!(asked["response_format"], json!("wav"));
+
+        // An explicit voice and format travel as given, and the route's own media type still wins
+        // over the format asked for.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/speak",
+                Some(TEST_CSRF),
+                Some(json!({"text": "second line", "voice": "nox", "format": "mp3"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let asked: serde_json::Value =
+            serde_json::from_slice(&seen.try_recv().expect("the route was called twice")).unwrap();
+        assert_eq!(asked["voice"], json!("nox"));
+        assert_eq!(asked["response_format"], json!("mp3"));
+    }
+
+    /// The route sits behind the page's own CSRF/origin guard: a POST with no token, or another
+    /// session's, is refused before the handler runs and nothing reaches the speech route.
+    #[tokio::test]
+    async fn the_speak_route_is_refused_without_the_csrf_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = eclipse_core::audio::silent_wav_one_second();
+        let (base, mut seen) = fake_tts("200 OK", "audio/wav", wav).await;
+        let config = speak_config_file(dir.path(), Some(&base));
+        let app = router(state_with(dir.path(), true, Some(config)));
+
+        for token in [None, Some("not-the-token")] {
+            let r = app
+                .clone()
+                .oneshot(cron_req(
+                    "POST",
+                    "/api/speak",
+                    token,
+                    Some(json!({"text": "hello"})),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "token {token:?}");
+        }
+        assert!(
+            seen.try_recv().is_err(),
+            "nothing reached the speech route without a token"
+        );
+    }
+
+    /// Empty text, an over-long text and a format other than wav/mp3 are 400s decided before any
+    /// network call — the route's own limits, with the route's own numbers.
+    #[tokio::test]
+    async fn the_speak_route_refuses_empty_text_and_an_unknown_format_before_calling_the_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, mut seen) = fake_tts(
+            "200 OK",
+            "audio/wav",
+            eclipse_core::audio::silent_wav_one_second(),
+        )
+        .await;
+        let config = speak_config_file(dir.path(), Some(&base));
+        let app = router(state_with(dir.path(), true, Some(config)));
+
+        let limit = eclipse_core::audio::MAX_SPEECH_CHARS;
+        let cases: [(serde_json::Value, String); 5] = [
+            (json!({"text": ""}), "cannot be empty".to_string()),
+            (json!({"text": "   "}), "cannot be empty".to_string()),
+            (json!({}), "cannot be empty".to_string()),
+            (
+                json!({"text": "x".repeat(limit + 1)}),
+                format!("over the {limit}-character limit"),
+            ),
+            (
+                json!({"text": "hello", "format": "ogg"}),
+                "must be wav or mp3".to_string(),
+            ),
+        ];
+        for (body, expected) in cases {
+            let r = app
+                .clone()
+                .oneshot(cron_req(
+                    "POST",
+                    "/api/speak",
+                    Some(TEST_CSRF),
+                    Some(body.clone()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+            let said = body_text(r).await;
+            assert!(said.contains(&expected), "{said}");
+        }
+        assert!(
+            seen.try_recv().is_err(),
+            "no refusal reached the speech route"
+        );
+    }
+
+    /// A config with no `[audio] speak` route is a 503 saying which key to set — not a 500 and
+    /// not a call to some default endpoint.
+    #[tokio::test]
+    async fn the_speak_route_answers_503_when_no_audio_speak_route_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = speak_config_file(dir.path(), None);
+        let app = router(state_with(dir.path(), true, Some(config)));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/speak",
+                Some(TEST_CSRF),
+                Some(json!({"text": "hello"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let said = body_text(r).await;
+        assert!(said.contains("[audio] speak"), "{said}");
+    }
+
+    /// A speech route that refuses the request is a 502 carrying the route's own reason.
+    #[tokio::test]
+    async fn the_speak_route_answers_502_with_the_routes_reason_when_speech_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen) = fake_tts(
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"no such voice"}"#.to_vec(),
+        )
+        .await;
+        let config = speak_config_file(dir.path(), Some(&base));
+        let app = router(state_with(dir.path(), true, Some(config)));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/speak",
+                Some(TEST_CSRF),
+                Some(json!({"text": "hello", "voice": "ghost"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        let said = body_text(r).await;
+        assert!(said.contains("no such voice"), "{said}");
+        assert!(said.contains("[audio] speak"), "{said}");
     }
 }

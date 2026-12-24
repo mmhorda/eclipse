@@ -1006,13 +1006,42 @@ pub(crate) fn container_of(bytes: &[u8]) -> Option<&'static str> {
     sniff_media(bytes).map(|media| media.name)
 }
 
+/// What one speech route answered: the audio bytes and the media type its `Content-Type` header
+/// named (`audio/wav`, `audio/mpeg`, …), lowercased and stripped of parameters.
+///
+/// An empty `content_type` means the route named no type at all. The bytes have already been
+/// sniffed (a 200 that is an HTML page or a picture is refused), so the caller can fall back to
+/// the container the bytes really are when the header says nothing useful.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpokenAudio {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
 /// Synthesise speech by posting JSON to `<route>/audio/speech` and returning raw audio bytes.
+///
+/// The `speak` tool writes its own file and needs only the bytes. A caller that serves them on —
+/// the dashboard's `POST /api/speak` — needs the media type the route answered with as well, and
+/// that is [`speak_audio`].
 pub async fn speak_bytes(
     route: &AudioRoute,
     text: &str,
     voice: Option<&str>,
     response_format: &str,
 ) -> Result<Vec<u8>, String> {
+    speak_audio(route, text, voice, response_format)
+        .await
+        .map(|spoken| spoken.bytes)
+}
+
+/// Synthesise speech by posting JSON to `<route>/audio/speech`, keeping the media type the route
+/// answered with beside the bytes.
+pub async fn speak_audio(
+    route: &AudioRoute,
+    text: &str,
+    voice: Option<&str>,
+    response_format: &str,
+) -> Result<SpokenAudio, String> {
     let input = text.trim();
     if input.is_empty() {
         return Err("`text` is required and cannot be empty".into());
@@ -1171,7 +1200,18 @@ pub async fn speak_bytes(
             ));
         }
     }
-    Ok(audio)
+    // The header may carry parameters (`audio/wav; rate=24000`); the media type alone is what a
+    // response names.
+    let content_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(SpokenAudio {
+        bytes: audio,
+        content_type,
+    })
 }
 
 /// Does a headerless 200 look like the endpoint answering with words rather than samples?
@@ -1866,6 +1906,27 @@ mod tests {
             .await
             .expect("a WAV body is speech");
         assert_eq!(got, wav);
+    }
+
+    /// `POST /api/speak` serves the bytes back with the media type the route answered with, so it
+    /// reads `SpokenAudio::content_type` — parameters dropped, case folded — and never a guess.
+    #[tokio::test]
+    async fn speak_audio_keeps_the_media_type_the_route_answered_with() {
+        let wav = silent_wav_one_second();
+        let (base, _seen) = mock_tts("audio/wav; rate=24000", wav.clone()).await;
+        let got = speak_audio(&local_route(&base, "tts"), "hi", None, "wav")
+            .await
+            .expect("a WAV body is speech");
+        assert_eq!(got.bytes, wav);
+        assert_eq!(got.content_type, "audio/wav");
+
+        let samples: Vec<u8> = (0..64u16).map(|i| (i % 251) as u8).collect();
+        let (base, _seen) = mock_tts("Audio/PCM", samples.clone()).await;
+        let got = speak_audio(&local_route(&base, "tts"), "hi", None, "pcm")
+            .await
+            .expect("declared pcm is headerless by nature");
+        assert_eq!(got.bytes, samples);
+        assert_eq!(got.content_type, "audio/pcm");
     }
 
     async fn mock_stt(

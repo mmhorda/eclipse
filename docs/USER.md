@@ -4293,6 +4293,17 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   workspace root: `speak` writes, so it is confined to the one write root. The extension names the
   bytes, so `.wav`, `.mp3`, `.opus`/`.ogg`, `.flac`, `.aac` and `.pcm` are the only names it fills,
   and `.txt` or an extensionless path is refused rather than written with mp3 bytes.
+- **Voicing any reply — `POST /api/speak`.** The dashboard's route (and any client's) makes the
+  same call `speak` makes, without the tool round-trip, the approval or the file: body
+  `{"text": "…", "voice": "…"?, "format": "wav"|"mp3"?, "session": "…"?}`, where every optional
+  field is omitted unless a person picked one (`format` defaults to `wav`; omitted `voice` sends
+  the route its default). It reads `[audio] speak` from `config.toml` on every request, so an
+  edited route takes effect without a restart and no host, port, model or voice name lives in the
+  page. It answers the audio bytes with the `Content-Type` the route named (`audio/wav`,
+  `audio/mpeg`) — a client plays what arrives and never assumes a format. Empty or over-long
+  `text` (the tool's own 16 384-character ceiling) and a format other than wav/mp3 are **400**;
+  no `[audio] speak` route is a **503**; a route that fails is a **502** with its reason. Behind
+  the same login and CSRF/origin guard as every other POST.
 - **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
   `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
   whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
