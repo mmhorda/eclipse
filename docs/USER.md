@@ -6869,6 +6869,21 @@ The cap is ten lines or 40% of the window, whichever is smaller, so a phone in l
 give the prompt half the screen. Sending empties it and puts the height back; a refusal that returns
 the words brings the height with them, and a paste that becomes a chip never shrinks it.
 
+### Voice mode: hold the mic to talk
+
+The 🎙 button in the composer records in the page and sends the clip as an audio attachment, the
+same way an attached audio file is transcribed (`[audio] transcribe`). **Hold** it to talk —
+recording runs only while the button is held, releasing sends the turn. **Click** it to toggle
+hands-free: the microphone stays open, a spoken question is sent after 600 ms of silence, and
+the reply is spoken sentence by sentence as it streams, through `POST /api/speak` — the same
+`[audio] speak` route the agent's `speak` tool uses, so the voice, model and endpoint are whatever
+the gateway config names. The strip above the composer shows what is happening
+(`● recording…`, `◐ thinking…`, `🔊 speaking…`): click it while speaking to interrupt, or while
+idle to close the microphone and leave voice mode. The recording is captured as 16 kHz mono PCM
+and wrapped as WAV in the page because the transcribe route refuses `webm/opus`. Voice input
+needs an https page (or localhost); the button answers with that sentence rather than failing
+silently when the browser has no microphone API.
+
 ### Typing while a run is in progress
 
 The composer does not lock while a turn runs. Type, press **Send**, and the message joins the run

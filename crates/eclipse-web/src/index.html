@@ -1137,6 +1137,17 @@
   #flaretable tr.jobs .job small { color:var(--dim); font:11px ui-monospace, monospace; }
   #flaretable tr.jobs .job small.why { color:var(--warn); overflow-wrap:anywhere; }
   #flaretable tr.jobs .empty { color:var(--dim); font-size:12px; }
+
+  /* Voice mode (V4): the mic button in the composer and the strip above it. */
+  #voice { flex:0 0 auto; align-self:flex-end; width:38px; height:38px; border:1px solid var(--line);
+           border-radius:50%; background:var(--panel); color:var(--dim); font-size:16px; cursor:pointer;
+           display:flex; align-items:center; justify-content:center; user-select:none; -webkit-user-select:none;
+           touch-action:none; }
+  #voice:hover { background:var(--hover); }
+  #voice.on { color:var(--accent, #e8a33d); border-color:var(--accent, #e8a33d); }
+  #voice.rec { color:var(--bad); border-color:var(--bad); }
+  #voicestrip { padding:4px 20px 0; font-size:12px; color:var(--dim); cursor:pointer; user-select:none; }
+  #voicestrip[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -1414,6 +1425,7 @@
     <div id="pastes" hidden></div>
     <!-- What the `+` menu attached (#239): one removable chip per item, saying what it is and how
          much of it there is. The chips are the request: nothing is read behind the model's back. -->
+    <div id="voicestrip" hidden></div>
     <div id="attached" hidden></div>
     <div id="composer">
       <!-- The `/` menu (#282): rows are the server's commands, so nothing here names one. -->
@@ -1439,6 +1451,7 @@
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
+      <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free">🎙</button>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
@@ -1762,6 +1775,12 @@
   const PASTE_FOLD_CHARS = 8000;
 
   function userMessage(text) {
+    // a voice turn carries the [[voice]] hint and (after transcription) a labelled transcript
+    // block; the bubble shows the person's own words only
+    let vt = String(text || '').trim();
+    while (vt.startsWith('[[voice]]')) { const i = vt.indexOf('\n'); vt = i >= 0 ? vt.slice(i + 1).trimStart() : ''; }
+    vt = vt.replace(/^\[transcript of [^\]]*\][ \t]*\n*/m, '').trim();
+    text = vt || '🎙 (voice)';
     const lines = text.replace(/\n+$/, '').split('\n').length;
     const chars = Array.from(text).length;
     if (lines === 1 || (lines <= PASTE_FOLD_LINES && chars <= PASTE_FOLD_CHARS)) {
@@ -6525,6 +6544,7 @@
   // already been superseded must not rewrite the status line of the run that replaced it.
   function handle(event, data, owner) {
     if (owner && owner !== streaming) return;
+    if (window.__eclVoice) window.__eclVoice.onEvent(event, data);
     switch (event) {
       case 'session':
         // A run that starts a session takes the column, whatever was in it.
@@ -9802,6 +9822,283 @@
     gwRefresh();
     setInterval(() => { if (!gwpanel.hidden) gwRefresh(); }, 5000);
   }
+
+
+  // ---------- Voice mode (V4): push-to-talk + hands-free, spoken replies via POST /api/speak ----------
+  // Hold 🎙 = push-to-talk (record while held, send on release). Click 🎙 = toggle hands-free
+  // (VAD listens, 600 ms of silence sends the turn, the reply is spoken sentence by sentence and
+  // the mic opens again when the audio ends). Click the strip to interrupt or to exit.
+  // The recording is 16 kHz mono PCM wrapped as WAV in the page: whisper refuses the webm/opus a
+  // browser recorder produces. Nothing here names a model, a voice or an endpoint — /api/speak
+  // resolves the gateway's [audio] speak route.
+  const VOICE_HINT = '[[voice]] Voice mode: reply the way you would speak it out loud — at most 2 short sentences, no lists, no code, no file paths, no tool narration unless the user asked for the work itself.';
+  (() => {
+    const btn = document.getElementById('voice');
+    const strip = document.getElementById('voicestrip');
+    if (!btn || !strip) return;
+    const SR = 16000;
+    const SILENCE_MS = 600;
+    let mode = 'off';       // off | ptt | hands
+    let phase = 'idle';     // idle | rec | think | speak
+    let ctx = null, source = null, proc = null, mic = null;
+    let chunks = [];
+    let listening = false, speechActive = false, speechMs = 0, silMs = 0, noise = 80;
+    let turnText = '', emitted = 0, queue = [], playing = null, doneWaiting = false, streamTurn = false;
+    let holdTimer = null, holding = false;
+
+    function paint() {
+      btn.classList.toggle('on', mode !== 'off');
+      btn.classList.toggle('rec', phase === 'rec');
+      btn.textContent = phase === 'rec' ? '●' : '🎙';
+      btn.title = mode === 'off' ? 'voice: hold to talk / click for hands-free'
+        : mode === 'ptt' ? 'hold to talk · click the strip to exit'
+        : 'hands-free on · hold to talk · click the strip to exit';
+      strip.hidden = mode === 'off';
+      if (mode === 'off') return;
+      strip.textContent = phase === 'rec' ? '● recording… release to send'
+        : phase === 'think' ? '◐ thinking…'
+        : phase === 'speak' ? '🔊 speaking — click here to interrupt'
+        : mode === 'hands' ? '🎧 hands-free: listening… click here to stop'
+        : '🎙 hold to talk · click here to exit';
+    }
+
+    async function ensureMic() {
+      if (ctx) { if (ctx.state === 'suspended') await ctx.resume(); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('voice input needs https or localhost');
+      }
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      ctx = new Ctx({ sampleRate: SR });
+      mic = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      source = ctx.createMediaStreamSource(mic);
+      proc = ctx.createScriptProcessor(1024, 1, 1);
+      proc.onaudioprocess = ev => onChunk(ev.inputBuffer.getChannelData(0));
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      source.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+      if (ctx.state === 'suspended') await ctx.resume();
+    }
+
+    function onChunk(f32) {
+      if (phase === 'rec') { chunks.push(new Float32Array(f32)); return; }
+      if (!listening) return;
+      let sum = 0;
+      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+      const rms = Math.sqrt(sum / f32.length) * 32768;
+      const ms = (f32.length * 1000) / ctx.sampleRate;
+      const loud = rms > Math.max(noise * 3, 300);
+      if (!loud) noise = noise * 0.98 + rms * 0.02; else if (rms < noise * 4) noise = noise * 0.995 + rms * 0.005;
+      if (loud) {
+        if (!speechActive) { speechActive = true; speechMs = 0; chunks = []; silMs = 0; }
+        speechMs += ms;
+        silMs = 0;
+      } else if (speechActive) {
+        silMs += ms;
+      }
+      if (speechActive) {
+        chunks.push(new Float32Array(f32));
+        if (silMs >= SILENCE_MS) {
+          speechActive = false;
+          const ok = speechMs >= 250;
+          speechMs = 0; silMs = 0;
+          if (ok) { const f = finishWav(); if (f) sendWav(f); } else chunks = [];
+        }
+      }
+    }
+
+    function finishWav() {
+      const total = chunks.reduce((n, c) => n + c.length, 0);
+      if (total < ctx.sampleRate * 0.25) return null;
+      const rate = ctx.sampleRate;
+      const buf = new ArrayBuffer(44 + total * 2);
+      const v = new DataView(buf);
+      const wstr = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+      wstr(0, 'RIFF'); v.setUint32(4, 36 + total * 2, true); wstr(8, 'WAVE');
+      wstr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      wstr(36, 'data'); v.setUint32(40, total * 2, true);
+      let o = 44;
+      for (const c of chunks) {
+        for (let i = 0; i < c.length; i++) {
+          const s = Math.max(-1, Math.min(1, c[i]));
+          v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          o += 2;
+        }
+      }
+      chunks = [];
+      return new File([buf], 'voice.wav', { type: 'audio/wav' });
+    }
+
+    async function sendWav(file) {
+      listening = false;
+      let url;
+      try { url = await readDataUrl(file); } catch (e) { status.textContent = 'voice: ' + (e || 'could not read the recording'); setPhase('idle'); return; }
+      attached.push({ kind: 'audio', name: 'voice.wav', value: url });
+      renderAttached();
+      turnText = ''; emitted = 0; queue = []; doneWaiting = false; streamTurn = true;
+      setPhase('think');
+      input.value = VOICE_HINT;
+      try { await submit(); } catch (e) { status.textContent = 'voice: ' + (e && e.message ? e.message : e); }
+      if (!busy && streamTurn) { streamTurn = false; setPhase('idle'); if (mode === 'hands') listening = true; }
+    }
+
+    function setPhase(p) { phase = p; paint(); }
+
+    function startPtt() {
+      if (holding) return;
+      holding = true;
+      ensureMic().then(() => {
+        if (!holding) return;         // released while the permission prompt was open
+        mode = mode === 'off' ? 'ptt' : mode;
+        chunks = [];
+        listening = false;
+        setPhase('rec');
+      }).catch(e => { holding = false; status.textContent = 'voice: ' + (e && e.message ? e.message : e); mode = 'off'; paint(); });
+    }
+
+    function stopPtt() {
+      if (!holding) return;
+      holding = false;
+      if (phase !== 'rec') { paint(); return; }
+      const file = finishWav();
+      if (file) sendWav(file); else { setPhase('idle'); if (mode === 'hands') listening = true; }
+    }
+
+    function toggleHands() {
+      if (mode === 'hands') { mode = mode === 'hands' ? 'ptt' : mode; listening = false; paint(); return; }
+      ensureMic().then(() => {
+        mode = 'hands';
+        listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = [];
+        setPhase('idle');
+      }).catch(e => { status.textContent = 'voice: ' + (e && e.message ? e.message : e); });
+    }
+
+    function plain(t) {
+      return String(t || '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
+    }
+
+    function feedSentences() {
+      while (true) {
+        const rest = turnText.slice(emitted);
+        const m = rest.match(/[.!?…](?=\s|$)|\n\n/);
+        if (!m) break;
+        const cut = emitted + m.index + 1;
+        const raw = turnText.slice(emitted, cut);
+        emitted = cut;
+        const t = plain(raw);
+        if (t.length >= 12) enqueue(t);
+        else if (t) emitted = emitted - raw.length; // keep short fragments with the next sentence
+      }
+    }
+
+    function flushSentences() {
+      const t = plain(turnText.slice(emitted));
+      emitted = turnText.length;
+      if (t) enqueue(t);
+    }
+
+    function enqueue(t) {
+      queue.push(t);
+      if (!playing) playNext();
+    }
+
+    async function playNext() {
+      if (!queue.length) {
+        if (doneWaiting) turnFinished();
+        return;
+      }
+      if (!streamTurn) { queue = []; return; }
+      const text = queue.shift();
+      setPhase('speak');
+      try {
+        const r = await post('/api/speak', { text });
+        if (!r.ok || !streamTurn) { playNext(); return; }
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = new Audio(url);
+        playing = a;
+        a.onended = () => { URL.revokeObjectURL(url); if (playing === a) playing = null; playNext(); };
+        a.onerror = () => { URL.revokeObjectURL(url); if (playing === a) playing = null; playNext(); };
+        await a.play();
+      } catch (e) {
+        if (playing) { playing = null; }
+        playNext();
+      }
+    }
+
+    function stopSpeak() {
+      streamTurn = false;
+      doneWaiting = false;
+      queue = [];
+      if (playing) { try { playing.pause(); } catch (e) {} playing = null; }
+      setPhase('idle');
+      if (mode === 'hands') { listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = []; }
+      paint();
+    }
+
+    function turnFinished() {
+      doneWaiting = false;
+      streamTurn = false;
+      setPhase('idle');
+      if (mode === 'hands') { listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = []; }
+      paint();
+    }
+
+    window.__eclVoice = {
+      onEvent(event, data) {
+        if (!streamTurn) return;
+        if (event === 'delta' || event === 'md') {
+          if (typeof data.text === 'string' && data.text) { turnText += data.text; feedSentences(); }
+        } else if (event === 'done') {
+          flushSentences();
+          doneWaiting = true;
+          if (!playing && !queue.length) turnFinished();
+        } else if (event === 'cancelled' || event === 'error') {
+          stopSpeak();
+        }
+      },
+    };
+
+    btn.addEventListener('pointerdown', ev => {
+      ev.preventDefault();
+      try { btn.setPointerCapture(ev.pointerId); } catch (e) {}
+      holdTimer = setTimeout(() => { holdTimer = null; startPtt(); }, 220);
+    });
+    const release = () => {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+        // a short click: toggle hands-free (or leave it)
+        if (mode === 'off' || phase === 'idle') toggleHands();
+        else paint();
+        return;
+      }
+      stopPtt();
+    };
+    btn.addEventListener('pointerup', ev => { ev.preventDefault(); release(); });
+    btn.addEventListener('pointercancel', () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } stopPtt(); });
+    strip.addEventListener('click', () => {
+      if (phase === 'speak' || phase === 'think') { stopSpeak(); return; }
+      // idle: leave the mode (close the mic)
+      mode = 'off'; listening = false; voiceOff();
+    });
+
+    function voiceOff() {
+      stopSpeak();
+      if (mic) { mic.getTracks().forEach(t => { try { t.stop(); } catch (e) {} }); mic = null; }
+      if (source) { try { source.disconnect(); } catch (e) {} source = null; }
+      if (proc) { try { proc.disconnect(); } catch (e) {} proc = null; }
+      if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+      mode = 'off';
+      setPhase('idle');
+    }
+
+    paint();
+  })();
 
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
