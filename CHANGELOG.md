@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The composer draft and its attachments belong to the session on screen (`#2519`)
+
+The composer's text, attachment chips and paste chips are scoped per session (`drafts` /
+`enterDraft` / `adoptDraft` / `forgetDraft`): switching sessions, `+ New session`, `/new` and
+deleting the open session stash the draft under the session it was typed in and load the target's,
+and a sent or steered draft drops its saved copy. An attachment left behind by a refused steer in
+one session (the page-global arrays were emptied only on a send) no longer rides the next session's
+`Hello :)` to the model and into that session's store. The config shape does not move, and this
+build ships **35**.
+
 ### The live context bar and the effort read-out follow the session's target (`#2517`)
 
 The `stats` frame the dashboard paints during a turn carries the run's own `contextbar::Reading`

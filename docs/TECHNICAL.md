@@ -6147,6 +6147,18 @@ keeps its own scroll and the page body does not — so the Send button stays on 
 send, or refilled by a refusal, it is re-measured; inserting a paste chip does not re-measure,
 because a chip is a peer of the textarea and must not shrink it.
 
+**The composer draft is scoped to the session on screen** (`#2519`). `drafts` maps a session id
+(`''` for the blank `+ New session` pane) to `{text, attached, pastes}`; `enterDraft` stashes the
+composer under its current scope and loads the target's, and the entry points call it on every move
+— `loadSession` (sidebar click, boot), `+ New session`, `/new`'s `clear_session` notice, deleting
+the open session — while `adoptDraft` moves the blank scope onto the id a new run's `session` frame
+names. `forgetDraft` drops the scope's saved copy when submit or a steer empties the composer. The
+`attached` and `pastes` arrays used to be page-global and were emptied only on a send, so an
+attachment left in the composer by a refused steer while a run was in flight travelled into the
+next session's first message, was stored under that session's attachment directory and reached the
+model as part of it; scoping the draft the way Hermes Desktop does closes that path without
+discarding a draft on a glance at another session.
+
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
 `Credentials` from the environment and `.env` and refuses to start on a hash it cannot parse;
