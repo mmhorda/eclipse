@@ -2285,6 +2285,13 @@ file a call produced), so two attachments cannot disagree about what the turn sa
 cancelled on hang-up and `#643` let the turn continue unaddressable; both existed because there
 was nothing to reattach to, and the log is that thing.
 
+`#2551`: a page follows one run, so leaving it for another session or `+ New session` aborts its
+reader and opens a *quiet* one — `GET /api/runs/:id/stream?since=<u64::MAX>` — which is sent no
+frames and exists only to be counted in `Hub::readers`, the number the unread-grace watchdog reads.
+The run therefore survives the navigation, and `openSession` → `liveRun` → `attachRun` replays it
+from the log when its session is opened again; the attach drops the quiet reader first, so a run on
+screen has one reader.
+
 **`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
 gesture does rather than growing a second path. The full-screen interface holds the run in
 `Running { cancel, steer }` — the one `esc` and the Stop key cancel, and the queue Enter fills
