@@ -1362,6 +1362,7 @@ async fn run_prompt(
                 usage,
                 context_tokens,
                 budget_tokens,
+                ..
             } => {
                 if let Ok(mut v) = samples.lock() {
                     v.push(TurnSample {

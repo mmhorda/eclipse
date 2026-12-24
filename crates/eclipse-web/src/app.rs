@@ -13,7 +13,6 @@ use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
-use eclipse_core::contextbar::Reading;
 use eclipse_core::md;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::session::{CancelRun, FlareJobRow, FlareRunRow};
@@ -2494,9 +2493,20 @@ async fn index(
     // and 328K the moment you navigated. The row now arrives from the store (a session's recorded
     // turn) or from a live `stats` event, and shows `ctx --` when neither exists — because nothing
     // has been measured yet.
+    // `#2517`: the first paint reads the session's target route (its pin, else the lane's pick,
+    // else the chain head), not the lane's route in force — the same resolver the pill and the
+    // picker use. A session pinned to `ollama-cloud` (effort `high`) opened on a chain whose
+    // `[provider]` says `low` used to paint `effort low` until the menu was opened.
+    let boot_session = boot
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && eclipse_core::session::validate_id(s).is_ok())
+        .map(str::to_string);
     let (effort, effort_detail, effort_session) = match agent.as_deref() {
         Some(agent) => {
-            let report = agent.reasoning_report();
+            let (route, model) = agent.session_target(boot_session.as_deref());
+            let report = agent.reasoning_report_for_target(route.as_deref(), model.as_deref());
             let sentence = report.sentence();
             (report.label, sentence, report.session)
         }
@@ -4387,10 +4397,15 @@ pub(crate) fn unconfigured(st: &AppState) -> String {
 /// the level in force, where it came from, the words this route actually takes, and the policy's
 /// own sentence for each of them — a row that says `xhigh → sends high` is quoting the backend,
 /// not repeating the request.
-fn reasoning_json(agent: &Agent) -> serde_json::Value {
+fn reasoning_json(agent: &Agent, session: Option<&str>) -> serde_json::Value {
     use eclipse_core::provider::Reasoning;
-    let report = agent.reasoning_report();
-    let control = agent.reasoning_control();
+    // `#2517`: the session's target route and model (its pin, else the lane's pick, else the chain
+    // head), not the lane's route in force — a session pinned to `ollama-cloud` reads that route's
+    // configured effort, its own profile and its own dial.
+    let (route, model) = agent.session_target(session);
+    let report = agent.reasoning_report_for_target(route.as_deref(), model.as_deref());
+    let control = agent.reasoning_control_for_target(route.as_deref(), model.as_deref());
+    let dial = agent.reasoning_dial_for_target(route.as_deref());
     let (levels, described, note): (Vec<String>, serde_json::Value, String) = match &control {
         Some(Reasoning::Policy(policy)) => {
             let levels = policy.vocabulary();
@@ -4399,7 +4414,16 @@ fn reasoning_json(agent: &Agent) -> serde_json::Value {
             // a row that named the wrong one would be a promise the request does not keep.
             let said: serde_json::Map<String, serde_json::Value> = levels
                 .iter()
-                .map(|level| (level.clone(), json!(agent.describe_effort(Some(level)))))
+                .map(|level| {
+                    (
+                        level.clone(),
+                        json!(agent.describe_effort_for_target(
+                            route.as_deref(),
+                            model.as_deref(),
+                            Some(level)
+                        )),
+                    )
+                })
                 .collect();
             (levels, serde_json::Value::Object(said), String::new())
         }
@@ -4463,19 +4487,31 @@ fn reasoning_json(agent: &Agent) -> serde_json::Value {
         "resolved": report.resolved,
         // What the file names, so the submenu can offer "back to the file" with the level it
         // would go back to. `null` when the file sets nothing.
-        "configured": agent.reasoning().configured(),
+        "configured": dial.configured(),
         "levels": levels,
         "described": described,
         "note": note,
     })
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct ReasoningQuery {
+    /// `#2517`: the open session, so the dial and its vocabulary are that session's target
+    /// route's, the same target the pill names.
+    session: Option<String>,
+}
+
 /// `GET /api/reasoning` — the dial and this route's vocabulary, without changing anything.
-async fn read_reasoning(State(st): State<Shared>) -> Response {
+async fn read_reasoning(State(st): State<Shared>, Query(q): Query<ReasoningQuery>) -> Response {
     let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    Json(reasoning_json(&agent)).into_response()
+    let session = q
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Json(reasoning_json(&agent, session)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -4485,6 +4521,9 @@ struct ReasoningChoice {
     /// [`ModelChoice`] uses, for the same reason.
     #[serde(default, deserialize_with = "some_option")]
     level: Option<Option<String>>,
+    /// `#2517`: the open session, so the level is validated and set on that session's target
+    /// route's dial rather than the lane's.
+    session: Option<String>,
 }
 
 /// `POST /api/reasoning` `{"level": "high"}` sets the level for this dashboard run,
@@ -4506,7 +4545,7 @@ async fn choose_reasoning(
         )
         .into_response();
     };
-    match apply_reasoning(&st, level).await {
+    match apply_reasoning(&st, level, choice.session.as_deref()).await {
         Ok(answer) => Json(answer).into_response(),
         Err((code, why)) => error(code, why).into_response(),
     }
@@ -4519,23 +4558,38 @@ async fn choose_reasoning(
 pub(crate) async fn apply_reasoning(
     st: &AppState,
     level: Option<String>,
+    session: Option<&str>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(agent) = st.agent() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
     };
-    apply_reasoning_on(&agent, level)
+    apply_reasoning_on_target(&agent, session, level)
 }
 
 /// Turn `agent`'s dial, whichever front handed it over (`#1525`).
-///
-/// Refuses a level this route cannot take with the policy's own sentence, because a clamp reported
-/// as a success is the failure mode the menu exists to prevent.
 pub(crate) fn apply_reasoning_on(
     agent: &Agent,
     level: Option<String>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
+    apply_reasoning_on_target(agent, None, level)
+}
+
+/// Turn the dial of a session's target route (`#2517`), validating against that route's control
+/// and answering with that route's read-out.
+///
+/// Refuses a level this route cannot take with the policy's own sentence, because a clamp reported
+/// as a success is the failure mode the menu exists to prevent.
+pub(crate) fn apply_reasoning_on_target(
+    agent: &Agent,
+    session: Option<&str>,
+    level: Option<String>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     use eclipse_core::provider::Reasoning;
     use eclipse_core::reasoning::Wire;
+    let session = session.map(str::trim).filter(|s| !s.is_empty());
+    let (route, model) = agent.session_target(session);
+    let control = agent.reasoning_control_for_target(route.as_deref(), model.as_deref());
+    let dial = agent.reasoning_dial_for_target(route.as_deref());
     match level {
         Some(level) => {
             let level = level.trim().to_lowercase();
@@ -4547,7 +4601,7 @@ pub(crate) fn apply_reasoning_on(
             // `omit` is exempt: it is not a level the wire is asked to take, it is the absence of
             // the field, so every route can be told it and nothing can refuse it (`#278`).
             let omit = eclipse_core::reasoning::is_omit(&level);
-            match agent.reasoning_control() {
+            match control {
                 Some(Reasoning::Policy(policy)) => {
                     if !omit && matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
                         return Err((
@@ -4590,11 +4644,11 @@ pub(crate) fn apply_reasoning_on(
                     ));
                 }
             }
-            agent.reasoning().set_session(Some(level));
+            dial.set_session(Some(level));
         }
-        None => agent.reasoning().clear_session(),
+        None => dial.clear_session(),
     }
-    Ok(reasoning_json(agent))
+    Ok(reasoning_json(agent, session))
 }
 
 /// What `GET /api/sessions/:id` may be asked for beyond the whole transcript: the rows from one a
@@ -9102,8 +9156,6 @@ async fn chat(
         files: HashMap::new(),
         writes: HashMap::new(),
         checkpoints: st.checkpoints(),
-        rail: agent.context_reading(None),
-        report: agent.reasoning_report(),
         plan_store: st.store.clone(),
         plan_session: sid.clone(),
     };
@@ -9197,8 +9249,6 @@ struct RenderCtx {
     /// `#1611`: the store that can say what a written path held before the call. `None` on a
     /// dashboard whose config has the net off — then a write draws its preview and no diff.
     checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
-    rail: Reading,
-    report: eclipse_core::reasoning::InForce,
     plan_store: eclipse_core::session::SessionStore,
     plan_session: String,
 }
@@ -9210,8 +9260,6 @@ impl RenderCtx {
             files,
             writes,
             checkpoints,
-            rail,
-            report,
             plan_store,
             plan_session,
         } = self;
@@ -9342,35 +9390,34 @@ impl RenderCtx {
                     json!({ "text": text, "md": md::parse(&shown), "files": files }),
                 )
             }
+            // `#2517`: the bar and the effort are the run's own — computed on its task with the
+            // session pin in scope and carried on the event. The frame used to paint a reading
+            // taken before the run started, on the lane's route: `ctx 468K/524K` and `effort low`
+            // on a session whose turn ran at a 1M window and `high`.
             Out::Event(AgentEvent::TurnStats {
                 usage,
                 context_tokens,
                 budget_tokens,
+                reading,
+                report,
             }) => Frame::new(
                 "stats",
                 json!({
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens,
-                    "cached_tokens": usage.cached_tokens,
-                    "prompt_ms": usage.prompt_ms,
-                    "completion_ms": usage.completion_ms,
-                    "latency_ms": usage.latency_ms,
-                    "ttft_ms": usage.ttft_ms,
-                    "tokens_per_sec": usage.tokens_per_sec(),
-                    "context_tokens": context_tokens,
-                    "budget_tokens": budget_tokens,
-                    "window_tokens": rail.denominator,
-                    // The prompt the server counted, else the runtime's estimate — the CLI's
-                    // preference, in the CLI's own function.
-                    "ctx": Reading::new(
-                        usage
-                            .prompt_tokens
-                            .or((context_tokens > 0).then_some(context_tokens as u64)),
-                        rail.denominator,
-                        rail.marker,
-                        )
-                        .text(12),
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens,
+                        "cached_tokens": usage.cached_tokens,
+                        "prompt_ms": usage.prompt_ms,
+                        "completion_ms": usage.completion_ms,
+                        "latency_ms": usage.latency_ms,
+                        "ttft_ms": usage.ttft_ms,
+                        "tokens_per_sec": usage.tokens_per_sec(),
+                        "context_tokens": context_tokens,
+                        "budget_tokens": budget_tokens,
+                        "window_tokens": reading.denominator,
+                        // The prompt the server counted, else the runtime's estimate — the CLI's
+                        // preference, in the CLI's own function.
+                        "ctx": reading.text(12),
                         "effort": report.label.clone(),
                         "effort_detail": report.sentence(),
                         "effort_session": report.session,
@@ -15352,8 +15399,9 @@ mod tests {
         // lasts for (`#275`) — no hardcoded union of levels anywhere in the page.
         assert!(html.contains("showReasoning"), "the reasoning submenu");
         assert!(
-            html.contains("fetch('/api/reasoning')"),
-            "the words on offer are served, not spelled here"
+            html.contains("fetch('/api/reasoning' + (sessionId ? '?session='")
+                && html.contains("fetch('/api/reasoning' + (id ? '?session='"),
+            "the words on offer are served for the open session's target route, not spelled here"
         );
         assert!(
             !html.contains("const EFFORTS"),
@@ -19169,6 +19217,145 @@ mod tests {
             INDEX_HTML.contains("allow_run: 'Allowed for this run'"),
             "and the card says which answer it was"
         );
+    }
+
+    /// `#2517`: the effort read-out follows the open session's target route — the boot page,
+    /// `GET /api/reasoning?session=` and `POST /api/reasoning {session, level}` — never the lane's
+    /// route in force. A session pinned to a route whose file says `high` read the chain's `low`.
+    #[tokio::test]
+    async fn the_effort_readouts_follow_the_sessions_target_route() {
+        use eclipse_core::config::{ChainSource, ProviderConfig};
+        use eclipse_core::reasoning::Dial;
+        use eclipse_core::runtime::AgentRoute;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let route = |name: &str, effort: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: ProviderConfig {
+                base_url: format!("http://127.0.0.1:1/{name}"),
+                model: format!("{name}-model"),
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            },
+            provider: Arc::new(Canned),
+        };
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(ProviderConfig {
+                base_url: "http://127.0.0.1:1/main".into(),
+                model: "main-model".into(),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            })
+            .with_routes(
+                vec![route("main", "low"), route("cloud", "high")],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![
+                Arc::new(Dial::new(Some("low".into()))),
+                Arc::new(Dial::new(Some("high".into()))),
+            ]),
+        );
+        let id = store.new_id();
+        store.append(&id, &Message::user("earlier turn")).unwrap();
+        store
+            .save_session_pin(
+                &id,
+                &eclipse_core::session::SessionPin {
+                    route: Some("cloud".into()),
+                    model: Some("cloud-model".into()),
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
+        let app = router(Arc::new(authed(
+            Some(agent.clone()),
+            store,
+            "main-model",
+            None,
+        )));
+
+        // The lane's route answers when no session is named.
+        let lane = json_body(
+            app.clone()
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lane["effort"], json!("low"));
+        assert_eq!(lane["configured"], json!("low"));
+
+        // The pinned session reads its target route's configured effort.
+        let pinned = json_body(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/reasoning?session={id}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            pinned["effort"],
+            json!("high"),
+            "the session's target route, not the lane's"
+        );
+
+        // The first paint of the page names the same level.
+        let page = text(
+            app.clone()
+                .oneshot(get_req(&format!("/?session={id}"), "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains("data-label=\"high\"") && page.contains(">effort high</span>"),
+            "the boot page paints the session's target effort"
+        );
+
+        // A pick carrying the session moves that route's dial, not the lane's.
+        let picked = json_body(
+            app.clone()
+                .oneshot(reasoning_req(json!({ "session": id, "level": "medium" })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(picked["effort"], json!("medium"));
+        let lane_after = json_body(
+            app.clone()
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            lane_after["effort"],
+            json!("low"),
+            "the lane's dial is untouched"
+        );
+        let pinned_after = json_body(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/reasoning?session={id}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pinned_after["effort"], json!("medium"));
     }
 
     /// The verbs that change something go through the same function their route does — one

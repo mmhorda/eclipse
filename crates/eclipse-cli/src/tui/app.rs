@@ -1853,6 +1853,7 @@ impl App {
                 usage,
                 context_tokens,
                 budget_tokens,
+                ..
             } => {
                 self.status
                     .record_with_context(usage, context_tokens, budget_tokens);
@@ -3373,6 +3374,8 @@ mod tests {
             },
             context_tokens: 500,
             budget_tokens: 1000,
+            reading: eclipse_core::contextbar::Reading::new(Some(500), 0, None),
+            report: eclipse_core::reasoning::InForce::default(),
         });
         assert_eq!(a.status.context_used(), Some(500));
         assert_eq!(a.status.budget, 1000);
