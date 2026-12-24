@@ -1137,7 +1137,7 @@ mod tests {
             "a picture is a flat {PICTURE_TOKENS} tokens whatever its bytes"
         );
         assert!(estimate_message_bytes(&big) > estimate_message_bytes(&small) + 900_000);
-        assert!(estimate_body_bytes(&[big.clone()]) > 1_000_000);
+        assert!(estimate_body_bytes(std::slice::from_ref(&big)) > 1_000_000);
         assert!(estimate_picture_bytes(&[big]) > 1_000_000);
     }
 
@@ -1151,7 +1151,7 @@ mod tests {
         for i in 0..10 {
             h.push(call(&format!("c{i}")));
             h.push(Message::tool_result_with(
-                &format!("c{i}"),
+                format!("c{i}"),
                 format!("shot {i}"),
                 vec![wire_picture(&format!("v{i}.png"), 1_000_000)
                     .with_seen("a dark frame with a red bar")],
@@ -1232,7 +1232,7 @@ mod tests {
             for i in 0..n {
                 h.push(call(&format!("c{i}")));
                 h.push(Message::tool_result_with(
-                    &format!("c{i}"),
+                    format!("c{i}"),
                     format!("shot {i}"),
                     vec![wire_picture(&format!("v{i}.png"), 1_000_000)],
                 ));
@@ -1303,7 +1303,10 @@ mod tests {
         let big_picture =
             Message::tool_result_with("c1", "shot", vec![wire_picture("v1.png", 2_000_000)]);
 
-        assert!(!pictures_blamed_for_body(&[words.clone()], None));
+        assert!(!pictures_blamed_for_body(
+            std::slice::from_ref(&words),
+            None
+        ));
         assert!(
             !pictures_blamed_for_body(&[words.clone(), small_picture.clone()], None),
             "a 1 KB picture is not why a 350 KB body was refused"
