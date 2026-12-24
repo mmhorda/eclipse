@@ -6633,6 +6633,12 @@ already existed, which is why this adds no writer, no socket, no schema and no `
   `add()`, so `#339`'s `follow()` decides whether the pane moves — scrolled up, the reader gets the
   `↓ N newer` chip they already knew, not a yank.
 
+  `#2547`: `pin()` records the offset it set (`pinnedTop`) and the scroll listener treats a scroll
+  still at that offset as the page's own, re-pinning when following and the layout moved under it.
+  Without that, the scroll event from the pin arrived after the status line below the pane had
+  appeared (shrinking it past `JUMP_SLACK`), so `atBottom()` was false and `pinned` was cleared —
+  the first long answer followed, and every turn after it stopped.
+
 **A transcript opens at its end** (`#2525`). The first read of a session is `GET /api/sessions/:id?limit=50`
 — `load_records_page` bounds the rows in SQL instead of `store.load` serialising the whole transcript
 (which on a store with inline base64 pictures is megabytes and a replay loop of hundreds of rows before

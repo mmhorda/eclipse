@@ -6959,6 +6959,10 @@ appears over the bottom-right corner of the transcript while you are away; click
 the newest line and hands the scroll back to the run. Scrolling back down yourself does the same
 thing, so the button disappears on its own.
 
+The page's own scroll is told apart from yours: an answer repainting or a status line appearing
+below the transcript moves the pane without you touching anything, and that never reads as you
+having scrolled up. Following stays on from the first long answer to the next turn (`#2547`).
+
 An approval card is the one message that genuinely needs you, and it still does not steal the scroll:
 the button turns to the alert colour and names it — `↓ 1 approval` — so the card is as reachable as
 it would be if the page had dragged you to it, without interrupting the sentence you went back to
