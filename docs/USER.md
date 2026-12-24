@@ -2162,10 +2162,11 @@ run returns and the write finishes behind it.
 **And the write says what it did** (`#1485`). The block that a Telegram turn paints gains one last
 line where you read the tool calls: `🧠 retaining…` while the bank has the turn, then `🧠 N facts`,
 or `🧠 bank unreachable` if it could not be reached — a write that stored nothing and a bank that was
-down used to look identical from a chat. The dashboard says the same on its status line, and the
-terminal puts the start on its status row and the count one line under it. The line cannot come
-before the answer: a retain stores a finished turn, so there is nothing to store until the answer
-exists.
+down used to look identical from a chat. The dashboard says the same on its status line under the
+strip, and the line is transient there: the count clears itself a few seconds after the write
+answers, and the words `thinking…` go away when the run ends instead of staying on screen under a
+finished answer. The line cannot come before the answer: a retain stores a finished turn, so there
+is nothing to store until the answer exists.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
@@ -7378,7 +7379,7 @@ add form ready and its preset picker focused). Everything in the view is backed 
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
-- **The session rail closes, and on a phone it floats.** The `☰` in the stats row (`Ctrl+B`) hides
+- **The session rail closes, and on a phone it floats.** The `☰` in the status strip (`Ctrl+B`) hides
   and shows the session list; the button sits in the *main* column rather than in the rail, because
   a control inside the thing it hides goes away with it. The choice is remembered per browser, a
   first visit follows the viewport — open on a wide screen, closed under 720 px — and below that
@@ -7575,8 +7576,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   program. The picture is decorative (`aria-hidden`); the accessible name is the word. The tab gets
   the mark as its icon, on the sign-in page too, which is served without a login because a browser
   asks for a favicon before anyone has signed in and a mark is not a secret.
-- **The model is a control in the stats row**, at the right end of `ctx · first · wall · ↑ t/s · ⚡`,
-  not a footnote under the wordmark: it is the most-changed setting in the app. Its menu opens
+- **The model is a control in the status strip under the composer**, beside the read-outs
+  `ctx · first · wall · ↑ t/s · ⚡` and the effort, not a footnote under the wordmark: it is the
+  most-changed setting in the app. Its menu opens
   upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
   a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
 - **The Reasoning submenu** is where thinking is turned on, off and up, and the rows are live. It

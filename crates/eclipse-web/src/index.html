@@ -61,24 +61,34 @@
     color:var(--accent); }
   aside h1 #mark { display:block; width:22px; height:22px; flex:none; }
   aside h1 .version { color:var(--faint); font:11px ui-monospace, monospace; letter-spacing:0; }
-  /* The model: a control in the stats row, flush right (#238). The panel drops upward from it,
-     over the transcript, so it never reflows the column it is reporting on. */
-  #statsrow { position:relative; display:flex; align-items:baseline; gap:10px; padding:6px 20px 0; }
-  #statsrow #stats { flex:1; padding:0; }
+  /* The status strip under the composer. One row of chips, the Hermes order: the rail and gateway
+     at the left, the cost of the last turn in the middle, what the next turn will do at the right.
+     It lives *under* the composer rather than over it: the row is what the eye lands on once the
+     message is away, and above the box it pushed the composer down the page as it wrapped. */
+  #statsrow { position:relative; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+    padding:0 20px 8px; }
+  #statsrow #stats { flex:1; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+    min-width:0; padding:0; }
+  /* One chip for every read-out on the strip — the gateway, a stat, the effort, the modes — so the
+     row reads as a strip instead of a scatter of font sizes. */
+  #statsrow .chipstat, #statsrow #effort, #statsrow #yolo, #statsrow #judge {
+    display:inline-flex; align-items:center; gap:4px; flex:none; white-space:nowrap;
+    height:22px; padding:0 9px; border:1px solid var(--line); border-radius:999px;
+    font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
   /* Approvals off, in the colour the UI reserves for "pay attention to this" (#285). Shown only
      while it is on: the attribute is the server's answer, not a class the page toggles on its own. */
-  #statsrow #yolo { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
-    text-transform:uppercase; color:var(--bad); border:1px solid var(--bad);
-    border-radius:3px; padding:0 5px; }
+  #statsrow #yolo { font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--bad); border-color:var(--bad); }
   #statsrow #yolo[hidden] { display:none; }
   /* `#340`: `smart` approvals, in the same alert colour for the same reason — some calls run
      without a card, and the row has to say so before the first one does. */
-  #statsrow #judge { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
-    text-transform:uppercase; color:var(--bad); border:1px dashed var(--bad);
-    border-radius:3px; padding:0 5px; }
+  #statsrow #judge { font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--bad); border-style:dashed; border-color:var(--bad); }
   #statsrow #judge[hidden] { display:none; }
   /* The way back down (#339). Floated over the transcript's bottom corner like the model menu, in
-     the accent while it is only activity and in the alert colour once an approval is waiting. */
+     the accent while it is only activity and in the alert colour once an approval is waiting. It
+     hangs from the form — the transcript's bottom edge — because the strip sits below the form
+     now, and a chip anchored to the strip would have floated over the composer. */
   #jump { position:absolute; right:20px; bottom:calc(100% + 8px); z-index:19;
     background:var(--panel); color:var(--accent); border:1px solid var(--line); border-radius:999px;
     padding:5px 12px; font:600 12px/1.3 ui-monospace, monospace; cursor:pointer;
@@ -87,14 +97,14 @@
   #jump.card { color:var(--bad); border-color:var(--bad); }
   #jump[hidden] { display:none; }
   #model { flex:none; background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
+    border-radius:999px; height:22px; line-height:20px; padding:0 9px;
+    font:11px/1.4 ui-monospace, monospace; cursor:pointer;
     max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
   /* The effort in force, quietly: faint while it is the file's level, accent while the session is
      the reason. Colouring it always would make the ordinary case shout. */
-  #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
-    white-space:nowrap; }
-  #effort.session { color:var(--accent); }
+  #effort { color:var(--faint); }
+  #effort.session { color:var(--accent); border-color:var(--accent); }
   /* `#723`: the panel — the plan (`#657`), the background runs (`#713`), the flare runs (`#1166`),
      the words waiting for this run, and the children it delegated — one stack above the composer,
      in a fixed order, every section one line unless it has news or was clicked. It is a read-out,
@@ -812,7 +822,7 @@
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
-  #form { display:flex; flex-direction:column; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  #form { position:relative; display:flex; flex-direction:column; gap:8px; padding:14px 20px 10px; border-top:1px solid var(--line); width:100%; }
   /* The composer under a dragged file (#963): the page says where it will land before the drop
      does, and nothing else on the page marks itself. */
   #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
@@ -842,7 +852,12 @@
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
-  #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
+  /* The transient line under the strip: what the run is doing right now, and the answer an action
+     left behind. It draws nothing when it has nothing to say, so the strip does not sit on a
+     blank row, and it never outlives the action it describes. */
+  #status { color:var(--dim); font:11px/1.5 ui-monospace, monospace; text-align:left;
+    padding:0 20px 8px; overflow-wrap:anywhere; }
+  #status:empty { display:none; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
@@ -852,13 +867,16 @@
   #openlive { color:var(--ok); font:600 10px/1.4 ui-monospace, monospace; letter-spacing:.08em;
     text-transform:uppercase; }
   #openlive[hidden] { display:none; }
-  #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #stats { font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
+  #stats .chipstat { display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 9px;
+    border:1px solid var(--line); border-radius:999px; white-space:nowrap; }
+  #stats .chipstat.age { border-style:dashed; color:var(--faint); }
   /* `#1332`: the gateway's health as a dot, beside the rail toggle. `#gateway` — the line that used
      to sit over the composer — is gone: it could not wrap, it fought the readout for the row, and
      grey-on-grey it could not say "dead lane" faster than the eye could read the sentence. */
   #gwbtn { flex:none; display:inline-flex; align-items:center; gap:6px; background:transparent;
-    border:1px solid var(--line); border-radius:5px; color:var(--dim); cursor:pointer;
-    padding:1px 7px; font:11px/1.6 ui-monospace, monospace; }
+    border:1px solid var(--line); border-radius:999px; color:var(--dim); cursor:pointer;
+    height:22px; padding:0 9px; font:11px/1.4 ui-monospace, monospace; }
   #gwbtn:hover { color:var(--fg); border-color:var(--faint); }
   #gwbtn .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
   #gwbtn.ok .dot { background:var(--ok); }
@@ -866,11 +884,10 @@
   #gwbtn.bad .dot { background:var(--bad); }
   /* The card. Same material as `#models` — panel, line, one radius, one shadow — because two
      popovers that look like two different programs is how a dashboard starts to feel assembled. */
-  /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — this row is
-     the last one above the composer, so a card hung from its bottom edge landed on the composer and
-     the bottom of the window, and the rows past `Up` (restarts, the lanes, the foot) were the ones
-     cut off. `max-height` keeps a box with many lanes inside the window at the top instead: it
-     scrolls, and a scroll is never a clip. */
+  /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — the row is
+     under the composer now, so the card hangs above the strip and over the composer rather than
+     falling off the bottom of the window; `max-height` keeps a box with many lanes inside the
+     window at the top instead: it scrolls, and a scroll is never a clip. */
   #gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px); z-index:20; min-width:300px;
     max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;
     background:var(--panel); border:1px solid var(--line);
@@ -1341,74 +1358,6 @@
     </form>
   </section>
   <div id="log"></div>
-  <div id="statsrow">
-    <!-- `#964`: the session rail's toggle. It lives in this row and not in the rail, because a
-         control inside the thing it hides disappears with it — the one bug this button cannot
-         have. The shortcut is in the title for the same reason `files` carries its own. -->
-    <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
-            title="the session list (Ctrl+B)">&#9776;</button>
-    <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
-         toggles. It replaced a sentence over the composer that competed with the readout, could
-         not wrap, and carried no colour — so "polling 4s ago" and "retrying, getUpdates timed out"
-         were the same grey line. The dot is filled before anybody clicks (one silent read at
-         load), and the card behind it is the detail. -->
-    <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
-            title="the gateway behind this page — uptime, restarts, which lanes are attached">
-      <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
-    </button>
-    <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
-    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
-         same answer the old line read; this is a presentation change and adds no endpoint. -->
-    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
-      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
-      <dl id="gwrows"></dl>
-      <p id="gwerr"></p>
-      <p id="gwfoot"></p>
-    </section>
-    <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
-         a session can be running a level nobody chose in the file, and that was invisible here.
-         The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
-    <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on the same row as
-         the effort, in the alert colour, and it is on screen before the first card it does not
-         show. The server owns it: a reload shows what is really in force. -->
-    <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
-    <!-- `#340`: the aux route decides `ask`-policy calls in `smart` mode, so some run without a
-         card. Same row, same rule as `yolo`: a mode that decides without asking says so. -->
-    <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">judged</span>
-    <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
-         back down when they are not, and it says how much is waiting there. It sits in this row
-         (already `position:relative`) for the same reason the model menu does. -->
-    <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
-    <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
-    <!-- The model is the most-changed setting in the app, so it sits in the row that already
-         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
-         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
-    <span id="modelwrap">
-      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
-              title="the model the next turn uses — click to switch">{{MODEL}}</button>
-      <div id="models" hidden role="menu" aria-label="model">
-        <div id="modellist"></div>
-        <div id="modelsub" hidden></div>
-        <div id="modelnote"></div>
-      </div>
-    </span>
-    <!-- `#811`, `#1010`: the workspace pane's toggle, and the row's last control. It opens a pane,
-         so it comes after the settings the row reports rather than between them, and it is drawn
-         like the rail's toggle — a glyph in a drawn box — because that is how this row already
-         spells "this opens something". A glyph cannot carry the word the button used to show, so
-         the word is an `aria-label` and the shortcut stays in the title. -->
-    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
-            aria-label="the workspace pane"
-            title="the workspace the agent writes into (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1.1 1.1 0 0 1 1.1-1.1h3.1l1.5 1.7h5.9a1.1 1.1 0 0 1 1.1 1.1v6.9a1.1 1.1 0 0 1-1.1 1.1H2.7a1.1 1.1 0 0 1-1.1-1.1z"/></svg></button>
-    <!-- `#813`: the terminal's toggle, immediately after the folder because the two are the
-         same kind of control — a pane in the chat column, opened from this row. Drawn like it:
-         a bordered box with a `currentColor` glyph, the word in `aria-label`, the shortcut in
-         `title`, and accent while the drawer is open. -->
-    <button id="termbtn" type="button" aria-expanded="false" aria-controls="terminal"
-            aria-label="the terminal"
-            title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
-  </div>
-  <div id="status">{{STATUS}}</div>
   <div id="firstrun" hidden>
     <button id="configurebtn" type="button">configure a provider</button>
   </div>
@@ -1421,6 +1370,10 @@
        posts to the route that kind's own tab already uses. -->
   {{PANEL}}
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
+    <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
+         back down when they are not, and it says how much is waiting there. It hangs from the form
+         — the transcript's bottom edge — and stays out of flow. -->
+    <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
     <div id="pastes" hidden></div>
@@ -1456,6 +1409,70 @@
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
+  <div id="statsrow">
+    <!-- `#964`: the session rail's toggle. It lives in this row and not in the rail, because a
+         control inside the thing it hides disappears with it — the one bug this button cannot
+         have. The shortcut is in the title for the same reason `files` carries its own. -->
+    <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
+            title="the session list (Ctrl+B)">&#9776;</button>
+    <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
+         toggles. It replaced a sentence over the composer that competed with the readout, could
+         not wrap, and carried no colour — so "polling 4s ago" and "retrying, getUpdates timed out"
+         were the same grey line. The dot is filled before anybody clicks (one silent read at
+         load), and the card behind it is the detail. -->
+    <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
+            title="the gateway behind this page — uptime, restarts, which lanes are attached">
+      <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
+    </button>
+    <div id="stats" title="the same numbers the CLI prints above its prompt"><span class="chipstat">ctx --</span><span class="chipstat">first --</span><span class="chipstat">wall --</span><span class="chipstat">↑-- t/s</span><span class="chipstat">⚡--</span></div>
+    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
+         same answer the old line read; this is a presentation change and adds no endpoint. -->
+    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
+      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+      <dl id="gwrows"></dl>
+      <p id="gwerr"></p>
+      <p id="gwfoot"></p>
+    </section>
+    <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
+         a session can be running a level nobody chose in the file, and that was invisible here.
+         The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
+    <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on the same row as
+         the effort, in the alert colour, and it is on screen before the first card it does not
+         show. The server owns it: a reload shows what is really in force. -->
+    <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
+    <!-- `#340`: the aux route decides `ask`-policy calls in `smart` mode, so some run without a
+         card. Same row, same rule as `yolo`: a mode that decides without asking says so. -->
+    <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">judged</span>
+    <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
+    <!-- The model is the most-changed setting in the app, so it sits in the row that already
+         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
+         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
+    <span id="modelwrap">
+      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
+              title="the model the next turn uses — click to switch">{{MODEL}}</button>
+      <div id="models" hidden role="menu" aria-label="model">
+        <div id="modellist"></div>
+        <div id="modelsub" hidden></div>
+        <div id="modelnote"></div>
+      </div>
+    </span>
+    <!-- `#811`, `#1010`: the workspace pane's toggle, and the row's last control. It opens a pane,
+         so it comes after the settings the row reports rather than between them, and it is drawn
+         like the rail's toggle — a glyph in a drawn box — because that is how this row already
+         spells "this opens something". A glyph cannot carry the word the button used to show, so
+         the word is an `aria-label` and the shortcut stays in the title. -->
+    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
+            aria-label="the workspace pane"
+            title="the workspace the agent writes into (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1.1 1.1 0 0 1 1.1-1.1h3.1l1.5 1.7h5.9a1.1 1.1 0 0 1 1.1 1.1v6.9a1.1 1.1 0 0 1-1.1 1.1H2.7a1.1 1.1 0 0 1-1.1-1.1z"/></svg></button>
+    <!-- `#813`: the terminal's toggle, immediately after the folder because the two are the
+         same kind of control — a pane in the chat column, opened from this row. Drawn like it:
+         a bordered box with a `currentColor` glyph, the word in `aria-label`, the shortcut in
+         `title`, and accent while the drawer is open. -->
+    <button id="termbtn" type="button" aria-expanded="false" aria-controls="terminal"
+            aria-label="the terminal"
+            title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
+  </div>
+  <div id="status">{{STATUS}}</div>
   <!-- `#813`: the terminal, the chat column's last child. It is a drawer, not an overlay: while
        it is open the transcript gives up the height and the composer sits above it, in that
        order, so nothing is covered. Closed it is 0 high and draws nothing. -->
@@ -1611,10 +1628,40 @@
   // `#1613`: a restart was queued and this page is waiting for the gateway to answer again. The
   // status line belongs to that wait, so the end of the interrupted stream must not wipe it.
   let gatewayRestarting = false;
-  // `#1485`: whether the status line was last written by the memory write rather than by the run.
-  // The write can land after the run's own `done` — a retain is handed to its own task — so the end
-  // of the stream must not clear a line that is newer than the run.
-  let retainLine = false;
+  // The status line is transient by contract: it says what the run is doing, or what the last
+  // action answered, and then it goes. `holdStatus` paints a line that lives until the run moves
+  // on, `flashStatus` paints one with a lifetime of its own (a memory write's count is news, not
+  // state), and `clearStatus` takes the line down and cancels whatever was waiting to.
+  let statusTimer = 0;
+  function holdStatus(text) {
+    clearTimeout(statusTimer);
+    statusTimer = 0;
+    status.textContent = text;
+  }
+  function flashStatus(text, ms) {
+    clearTimeout(statusTimer);
+    status.textContent = text;
+    statusTimer = setTimeout(() => {
+      statusTimer = 0;
+      if (status.textContent === text) status.textContent = '';
+    }, ms);
+  }
+  function clearStatus() {
+    clearTimeout(statusTimer);
+    statusTimer = 0;
+    status.textContent = '';
+  }
+  // The words that describe a run in flight belong to the run: `clearRunLine` takes them down when
+  // it ends. Anything else on the line (a notice, an error, a flashed count) answered something
+  // newer and keeps its own lifetime.
+  const RUN_LINES = new Set(['thinking…', 'retaining…', 'cancelling…',
+    'waiting for your approval…', 'waiting for your answer…', 'waiting for a password…',
+    'reattached — this run is still going', 'reconnected — this run is still going',
+    'reconnecting…', 'the connection is down — waiting for it…']);
+  function clearRunLine() {
+    const t = status.textContent;
+    if (RUN_LINES.has(t) || t.endsWith('still queued for this run')) clearStatus();
+  }
   // `#646`: bubbles drawn for text that has not been read by the run yet, oldest first. The server
   // confirms each read with its own `steered` event, and the text is the key: the message the model
   // read is the message that was echoed.
@@ -2835,24 +2882,24 @@
   function paintStats(parts, age) {
     // `#2439` says every field is its own span so each can carry what it is; `#2487` — the context
     // cell is a field too, so it gets its own span (a text node cannot hold a title) and keeps the
-    // per-character colouring `ctxNodes` gives it.
-    const ctx = document.createElement('span');
-    ctx.append(...ctxNodes(parts[0].text));
-    if (parts[0].title) {
-      ctx.title = parts[0].title;
-      ctx.setAttribute('aria-label', parts[0].title);
-    }
-    const nodes = [ctx];
-    const rest = parts.slice(1);
-    const tail = rest.concat(age ? [{ text: age, title: '' }] : []);
-    for (const f of tail) {
-      nodes.push(document.createTextNode(' · '));
-      if (!f.title) { nodes.push(document.createTextNode(f.text)); continue; }
+    // per-character colouring `ctxNodes` gives it. Each field is a chip on the strip now: the chip
+    // is the separator, so the ` · ` joins are gone.
+    const nodes = parts.map((f, i) => {
       const span = document.createElement('span');
-      span.textContent = f.text;
-      span.title = f.title;
-      span.setAttribute('aria-label', f.title);
-      nodes.push(span);
+      span.className = 'chipstat';
+      if (i === 0) span.append(...ctxNodes(f.text));
+      else span.textContent = f.text;
+      if (f.title) {
+        span.title = f.title;
+        span.setAttribute('aria-label', f.title);
+      }
+      return span;
+    });
+    if (age) {
+      const a = document.createElement('span');
+      a.className = 'chipstat age';
+      a.textContent = age;
+      nodes.push(a);
     }
     stats.replaceChildren(...nodes);
   }
@@ -6319,7 +6366,7 @@
     el.append(text, note, actions);
     pendingApprovals.set(d.id, { note, actions, stop });
     log.appendChild(el);
-    status.textContent = 'waiting for your approval…';
+    holdStatus('waiting for your approval…');
     follow();
   }
 
@@ -6365,7 +6412,7 @@
     p.stop();
     p.actions.remove();
     p.note.textContent = outcomes[d.outcome] || d.outcome;
-    status.textContent = 'thinking…';
+    holdStatus('thinking…');
   }
 
   // `#714`: the model's question. The card sits at the bottom of the transcript — immediately above
@@ -6459,7 +6506,7 @@
     el.append(text, note, clock, rows, typing);
     pendingQuestions.set(d.id, pending);
     log.appendChild(el);
-    status.textContent = 'waiting for your answer…';
+    holdStatus('waiting for your answer…');
     follow();
   }
 
@@ -6481,7 +6528,7 @@
       expired: 'Expired — the run carried on without an answer.',
     }[p.outcome] || 'Resolved.';
     p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
-    status.textContent = 'thinking…';
+    holdStatus('thinking…');
   }
 
   // `#2407`: a masked prompt for a secret a shell command needs. The value stays in the field
@@ -6546,7 +6593,7 @@
     el.append(text, note, clock, row);
     pendingSecrets.set(d.id, pending);
     log.appendChild(el);
-    status.textContent = 'waiting for a password\u2026';
+    holdStatus('waiting for a password\u2026');
     follow();
   }
 
@@ -6566,7 +6613,7 @@
       expired: 'Expired \u2014 the run carried on without a password.',
     }[p.outcome] || 'Resolved.';
     p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
-    status.textContent = 'thinking\u2026';
+    holdStatus('thinking\u2026');
   }
 
   // `owner` is the stream this event arrived on (`#1509`): an event from a stream that no longer
@@ -6831,9 +6878,9 @@
         const at = steerQueue.findIndex(q => q.said === data.text);
         const row = at >= 0 ? steerQueue.splice(at, 1)[0] : null;
         if (row) { row.el.classList.remove('queued'); if (row.btn) row.btn.remove(); }
-        status.textContent = data.pending
+        holdStatus(data.pending
           ? data.pending + ' message(s) still queued for this run'
-          : 'thinking…';
+          : 'thinking…');
         // `#723`: the words the run just read leave the panel's queued section at this moment,
         // because the section is read from the queue that was just drained.
         loadPanel(sessionId, true);
@@ -6869,28 +6916,29 @@
       // composer must not wait for a bank. Idempotent with the reset at the end of the stream.
       case 'done':
         if (busy) { busy = false; setGo('idle'); runId = null; paintStop(false); }
+        // The run is over: the words that described it working go with it. A line that answered
+        // something else (a notice, an error, a flashed count with its own timer) stays.
+        clearRunLine();
         break;
       // `#1486`: the turn opens with what the previous one's background recall found. It arrives
       // before the first request, so it is the first thing the status line says about a turn — and
       // the run's own `thinking…` takes the line back as soon as it starts, which is right: the
       // archive has already answered.
       case 'recall':
-        status.textContent = '🧠 recalled ' + data.facts +
-          (data.facts === 1 ? ' memory' : ' memories');
+        flashStatus('🧠 recalled ' + data.facts +
+          (data.facts === 1 ? ' memory' : ' memories'), 4000);
         break;
       // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
-      // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
-      // is the last thing the status line says about a turn.
+      // turn, and N facts — or the refusal — when it answers. Both are transient: the count is
+      // news about a finished action, not state, so it goes instead of sitting under the strip
+      // for the rest of the session.
       case 'retain':
         if (data.started) {
-          status.textContent = 'retaining…';
-          retainLine = true;
+          holdStatus('retaining…');
         } else if (data.ok) {
-          status.textContent = '🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts');
-          retainLine = true;
+          flashStatus('🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts'), 5000);
         } else {
-          status.textContent = '🧠 bank unreachable';
-          retainLine = true;
+          flashStatus('🧠 bank unreachable', 8000);
         }
         break;
     }
@@ -7796,7 +7844,6 @@
     // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the
     // tail stops until this session is opened from the store again.
     tailId = null;
-    retainLine = false;
     runStopped = false;
     endBlocks();
     clearStats();
@@ -7819,7 +7866,7 @@
     const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
     let echo = null;
     if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
-    setGo('starting'); paintStop(false); status.textContent = 'thinking…';
+    setGo('starting'); paintStop(false); holdStatus('thinking…');
     // `#1509`: this turn's token, taken before the request goes out. The `finally` below resets the
     // composer only if the pane is still this stream's to reset.
     const mine = {};
@@ -7904,7 +7951,7 @@
         status.textContent = 'the run never started — your message is back in the composer';
       }
       // `#1613`: a page watching for a restart owns the status line until the gateway answers.
-      if (!retainLine && !gatewayRestarting) status.textContent = '';
+      if (!gatewayRestarting) clearRunLine();
       input.focus();
       // `#2503`: a run the gateway ended while this page was away left only part of its frames
       // here; the store holds the whole turn, so the transcript is read back once.
@@ -9584,14 +9631,13 @@
     busy = true;
     runId = run.run_id;
     // `#2062`: the run is the pane's from here, so what a *previous* run left behind — a stopped
-    // queue, a status line the memory write owns — is not this one's. `submit()` resets both
+    // queue, a status line a previous turn owns — is not this one's. `submit()` resets both
     // before it paints its first row; the same has to happen here or the flush below reads a
     // stale `runStopped`.
-    retainLine = false;
     runStopped = false;
     setGo('idle');
     paintStop(true);
-    status.textContent = 'reattached — this run is still going';
+    holdStatus('reattached — this run is still going');
     try {
       streamStop = new AbortController();
       streamByteAt = Date.now();
@@ -9630,7 +9676,7 @@
       busy = false; setGo('idle'); runId = null;
       paintStop(false);
       document.dispatchEvent(new CustomEvent('eclipse:run-end'));
-      status.textContent = '';
+      clearStatus();
       // `#2062`: a message typed as this run settled is drawn as a `.queued` bubble, and the read
       // below starts from `clearLog()` — so it was wiped without ever being sent, while its words
       // sat in `steerQueue` for the next turn to inherit. The same bargain `submit()` strikes with
@@ -9663,7 +9709,6 @@
       // carried into the next turn as if a command had asked for them.
       steerQueue = [];
       runStopped = false;
-      retainLine = false;
       if (held) { restoreHeld(held); held = null; }
       // The pane was drawn from the run's frames, which cover only this turn. The store has the
       // whole session now that the run has written it, so the transcript is read back once.

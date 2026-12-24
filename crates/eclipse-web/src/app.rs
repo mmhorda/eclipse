@@ -10225,7 +10225,7 @@ mod tests {
         assert!(INDEX_HTML.contains("staleCards('the ' + verb + ' went ahead"));
         assert!(INDEX_HTML.contains("for (const [id, p] of pendingQuestions)"));
         // And the end of the dead stream must not wipe the line that explains the wait.
-        assert!(INDEX_HTML.contains("!retainLine && !gatewayRestarting"));
+        assert!(INDEX_HTML.contains("if (!gatewayRestarting) clearRunLine();"));
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
@@ -13211,7 +13211,8 @@ mod tests {
 
     /// `#1485`: the page draws the settled memory write on the status line, and it is the last word
     /// a turn leaves there — a run's `done` now frees the composer without clearing a line the bank
-    /// wrote after it.
+    /// wrote after it. The line is transient: the count is news about a finished action and clears
+    /// itself after a few seconds instead of sitting under the strip for the rest of the session.
     #[test]
     fn the_page_says_what_the_memory_write_did() {
         let page = include_str!("index.html");
@@ -13229,14 +13230,26 @@ mod tests {
             "a write that did not land says so rather than nothing"
         );
         assert!(
-            page.contains("if (!retainLine && !gatewayRestarting) status.textContent = '';"),
+            page.contains("if (!gatewayRestarting) clearRunLine();"),
             "the end of the stream must not wipe a line that is newer than the run — and when the \
              gateway died mid-run that line is the one explaining the wait (`#1613`)"
+        );
+        assert!(
+            page.contains("function clearRunLine()")
+                && page.contains("flashStatus('🧠 ' + data.items"),
+            "the memory count carries its own lifetime instead of outliving the action"
         );
         assert!(
             page.contains("case 'done':"),
             "the composer is freed by `done`, not by the response closing — the write can keep it \
              open for half a minute"
+        );
+        assert!(
+            page.split("case 'done':")
+                .nth(1)
+                .and_then(|rest| rest.split("break;").next())
+                .is_some_and(|arm| arm.contains("clearRunLine();")),
+            "`done` clears the words that said the run was still working"
         );
     }
 
@@ -15686,7 +15699,7 @@ mod tests {
         let row = html
             .split("id=\"statsrow\"")
             .nth(1)
-            .and_then(|rest| rest.split("<form id=\"form\"").next())
+            .and_then(|rest| rest.split("<div id=\"status\"").next())
             .expect("the stats row");
         assert!(
             row.contains("id=\"model\""),
@@ -15761,7 +15774,7 @@ mod tests {
             "the page-load window is gone, not merely unfilled"
         );
         assert!(
-            html.contains("ctx -- · first --"),
+            html.contains(">ctx --</span>") && html.contains(">first --</span>"),
             "an unmeasured row states no denominator"
         );
         assert!(
