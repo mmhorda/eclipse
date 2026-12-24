@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.5] — 2026-12-24
+
+A feature release for voice mode: `POST /api/speak` voices any text through the `[audio] speak` route, so a dashboard or an app can speak a reply as it streams without the `speak` tool's round-trip, approval and file; the config shape does not move, and this build ships **35**.
+
+### Voice mode: `POST /api/speak` voices any reply
+
+The dashboard gains `POST /api/speak` — `{"text": "…", "voice": "…"?, "format": "wav"|"mp3"?, "session": "…"?}` — answering the audio bytes with the `Content-Type` the `[audio] speak` route named (`audio/wav`, `audio/mpeg`). It resolves the route from `config.toml` on every request (`AudioRoute::speak_from`, so an edited route needs no restart) and makes the same call the `speak` tool makes (`eclipse_core::audio::speak_audio`, now returning bytes beside the route's media type; `speak_bytes` stays a thin wrapper for the tool). Empty or over-long `text` (the tool's own 16 384-character ceiling) and a format other than wav/mp3 are 400, no configured route is 503, a route that fails is 502 with its reason; the route sits behind the same login and CSRF/origin guard as every other POST. The config shape does not move, and this build ships **35**.
+
 ## [0.38.4] — 2026-12-24
 
 A bug-fix release for long sessions of pictures: older tool pictures go out as their description once a request body passes 24 MB, and a 413 costs one retry planned against the cap the endpoint declared (`#2530`); the config shape does not move, and this build ships **35**.
