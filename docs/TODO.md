@@ -17,10 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.6**, dated **2026-12-24** — **beta**; tagged on `main`, with the crates published from the
-  tag (crates.io is the record of what is published). A feature release for voice mode: the
-  dashboard gains a mic button — hold to talk (push-to-talk) or click for hands-free, replies
-  spoken sentence by sentence through `POST /api/speak` (`#2538`). The config shape does not move:
+- **0.38.7**, dated **2026-12-24** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published). The dashboard's bottom of the page is
+  reworked: one composer card with its controls inside, the controls row above it, `effort` as its
+  own picker and stats as chips under the card (`#2544`), alongside the voice mode fixes — one
+  voice per turn, `blob:` media and the audio worklet (`#2543`). The config shape does not move:
   **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
@@ -68,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.7** | One composer card with `+`, the mic and `Send` inside it, the controls row back above it with `effort` as its own picker and stats as a chip strip under the card (`#2544`), plus the voice mode fixes — one voice per turn, `blob:` media, the audio worklet (`#2543`) |
 | **0.38.6** | The dashboard gets a voice mode: hold the mic to talk (16 kHz WAV captured in the page) or click for hands-free (VAD, 600 ms silence), replies spoken sentence by sentence via `POST /api/speak` (`#2538`) |
 | **0.38.5** | Voice mode's first core piece: `POST /api/speak` voices any text through the `[audio] speak` route (route read from `config.toml` per request, audio bytes + the route's `Content-Type`, CSRF-guarded, 400/503/502 refusals) |
 | **0.38.4** | Older tool pictures go out as their description once a request body passes 24 MB, and a 413 costs one retry planned against the cap the endpoint declared (`#2530`) |
@@ -104,10 +106,9 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.6 is released**: a feature release for voice mode — the dashboard composer gains a mic
-button: hold it to talk (16 kHz WAV captured in the page), click it for hands-free (VAD, 600 ms
-silence), and replies are spoken sentence by sentence through `POST /api/speak` (`#2538`), with the
-config shape unchanged at **35**.
+**0.38.7 is released**: the dashboard's composer card, controls row above it, its own `effort`
+menu and the stats chip strip under the card (`#2544`), with the voice mode fixes — one voice per
+turn, `blob:` media and the audio worklet (`#2543`) — config shape unchanged at **35**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
