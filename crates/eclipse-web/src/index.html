@@ -1772,6 +1772,13 @@
   const outcomes = { approved: 'Approved', allow_run: 'Allowed for this run', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
   let pinned = true;       // the reader is at the bottom, and wants to be carried along
   let unseen = 0;          // events that landed while they were not
+  // `#2547`: the offset `pin()` last put the pane at. The browser delivers that scroll as an
+  // event a frame or two later, and by then a status line can have appeared below the transcript
+  // or the answer repainted, moving the bottom by more than `JUMP_SLACK`. Reading that gap as
+  // the reader scrolling away switched following off at the start of the next turn — the first
+  // long answer ended at the bottom, and every answer after it stayed put. A scroll that is still
+  // at this offset is the page's own; only a scroll away from it is the reader's.
+  let pinnedTop = -1;
 
   function atBottom() {
     // A pane shorter than its content is at the bottom by definition, or a new session's first line
@@ -1783,6 +1790,7 @@
   // absent pins to the end. It remains the one place the pane is scrolled.
   function pin(keep) {
     log.scrollTop = typeof keep === 'number' ? keep : log.scrollHeight;
+    pinnedTop = log.scrollTop;
     unseen = 0;
   }
 
@@ -1814,8 +1822,16 @@
   }
 
   log.addEventListener('scroll', () => {
-    pinned = atBottom();
-    if (pinned) unseen = 0;
+    // `#2547`: a scroll at the offset `pin()` set is the page's own, not the reader leaving.
+    const own = pinnedTop >= 0 && Math.abs(log.scrollTop - pinnedTop) <= 1;
+    if (!own) {
+      pinned = atBottom();
+      if (pinned) unseen = 0;
+    } else if (pinned && !atBottom() && !prepending) {
+      // Still following, and the room above grew under the pane after the pin (a status line
+      // appearing, a final repaint): take the end again instead of treating it as scrolling up.
+      pin();
+    }
     if (log.scrollTop < 120) loadOlder();
     paintJump();
   }, { passive: true });

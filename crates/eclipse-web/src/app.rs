@@ -14510,6 +14510,45 @@ mod tests {
         );
     }
 
+    /// `#2547`: a scroll the page made itself does not stop the pane following.
+    ///
+    /// The browser delivers the scroll from `pin()`'s assignment a frame or two later, and by
+    /// then the layout can have moved under it — a status line appearing below the transcript
+    /// shrinks the pane by more than `JUMP_SLACK` (24 px), and the old listener read that gap as
+    /// the reader scrolling up and cleared `pinned`. So the first long answer followed and every
+    /// answer after it stayed put until the reader clicked `↓ N newer`. The listener now knows the
+    /// offset `pin()` set (`pinnedTop`) and treats a scroll at it as its own, re-pinning while
+    /// following rather than counting the reader as gone.
+    #[test]
+    fn a_scroll_the_page_made_itself_does_not_stop_the_pane_following() {
+        assert!(
+            INDEX_HTML.contains("pinnedTop = log.scrollTop;"),
+            "pin() records the offset it put the pane at"
+        );
+        let listener = INDEX_HTML
+            .split("log.addEventListener('scroll'")
+            .nth(1)
+            .expect("the scroll listener");
+        let own = listener
+            .find("const own = pinnedTop >= 0 && Math.abs(log.scrollTop - pinnedTop) <= 1;")
+            .expect("the listener tells its own scroll from the reader's");
+        let intent = listener
+            .find("pinned = atBottom();")
+            .expect("the listener still reads the reader's intent at the bottom");
+        assert!(
+            own < intent,
+            "the own-scroll check has to come before the intent is read: {listener}"
+        );
+        assert!(
+            listener.contains("else if (pinned && !atBottom() && !prepending)"),
+            "a layout change under a following pane is answered with a re-pin: {listener}"
+        );
+        assert!(
+            listener.contains("pin();"),
+            "the re-pin goes through the one place the pane is scrolled: {listener}"
+        );
+    }
+
     /// `#339`: the button that gets a reader back down exists, starts hidden, and is not a tenth
     /// place that scrolls.
     #[test]
