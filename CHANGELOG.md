@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.7] — 2026-12-24
+
+A release for the dashboard's bottom of the page and the voice fixes that landed on `develop` since 0.38.6: the composer is one card with its controls inside, the controls row returns above it with `effort` as its own picker, the stats are chips under the card, and voice mode speaks one reply once through an audio worklet; the config shape does not move, and this build ships **35**.
+
+### The dashboard's composer card, controls row, effort menu and stats strip (`#2544`)
+
+The composer is one rounded card: the `+` attach button, the borderless textarea, the mic and `Send` all live inside it, with a soft accent focus border and a thin accent→user gradient rule under the card. The controls row returns above the composer with `☰`, `gateway`, `JUDGED` (a tinted outline instead of a dashed red box), the model pill, the workspace pane toggle and the terminal toggle. Reading the model and thinking controls as different kinds of choice, `effort` is now its own button carrying the level in force and opening its own menu with the `Reasoning` switch, the route's levels, the `default` row and the note; the model menu lists providers and models only, one menu is open at a time, and `↑`/`↓`/`Home`/`End`/`Esc`/`Tab` walk and close both menus with focus returned to the opening button. The stats (`ctx`, `first`, `wall`, `↑ t/s`, `⚡ cache`, `ago`) sit in a chip strip under the card instead of one centred text line, and the transient status lines (`thinking…`, `retaining…`, the `🧠 1 fact` notice) clear when their turn ends.
+
+### Voice mode fixes: one voice per turn, `blob:` media, audio worklet (`#2543`)
+
+`media-src` now allows `blob:` so `/api/speak` sentence audio actually plays (a blocked `play()` used to be silent while tests saw a resolved promise), and a play rejection names itself on the status strip. The voice turn is voiced only after the turn is done and only when no speech card already took it — the doubled first words came from two producers of one reply — and the `[[voice]]` hint tells the model the dashboard reads the reply aloud. Capture, resample and VAD moved into the audio worklet (`static/voice-worklet.js`), one `Int16Array` per utterance, so holding the mic no longer runs a ScriptProcessor on the main thread and freezes the page; the mic button clears its state on the click that turns hands-free off.
+
 ## [0.38.6] — 2026-12-24
 
 A feature release for voice mode: the dashboard gets a mic button — hold to talk (push-to-talk) or click for hands-free, replies spoken sentence by sentence through `POST /api/speak` (`#2538`); the config shape does not move, and this build ships **35**.
