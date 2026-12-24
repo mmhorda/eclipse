@@ -6,6 +6,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.3] — 2026-12-24
+
+A bug-fix release for the dashboard: a huge session opens at its last page and reads older pages when you scroll up (`#2525`), and the flares and background sidebar buttons use the same sidebar button style as every other view (`#2526`); the config shape does not move, and this build ships **35**.
+
 ### A huge session opens at its end and pages upward (`#2525`)
 
 Opening a session now reads its newest page (50 rows) through `GET /api/sessions/:id?limit=50`
