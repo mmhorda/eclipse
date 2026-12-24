@@ -3608,6 +3608,7 @@
     pin();
     paintJump();
     markActive();
+    refreshEffort();
     // `#2148`: the number this paint claimed. A caller that has more to do with the pane
     // (`openSession`'s attachment) can compare it with `sessionSeq` and know whether a newer
     // click has taken the pane since.
@@ -3889,6 +3890,8 @@
       }
       closeModels();
       modelLabel.focus();
+      // `#2517`: another route is another dial — the strip follows the pick.
+      refreshEffort();
       status.textContent = 'the next turn uses ' + modelText(data.model, data.route);
     } catch (e) { modelNote.textContent = String(e); }
   }
@@ -3925,13 +3928,30 @@
     setEffort(data.effort, data.effort_detail, data.effort_session);
   }
 
+  // `#2517`: the effort strip follows the open session's target route — its pin, else the lane's
+  // pick, else the chain head — so a reload, a click on another session or a model pick cannot
+  // leave the configured chain's level on the row while the session's next turn carries another.
+  async function refreshEffort() {
+    const id = sessionId;
+    try {
+      const r = await fetch('/api/reasoning' + (id ? '?session=' + encodeURIComponent(id) : ''));
+      if (r.status === 401) return;
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || sessionId !== id) return;
+      applyReasoning(data);
+    } catch (e) { /* keep the last known level */ }
+  }
+
   // The last graded level a person picked in this page, so turning the switch back on asks for
   // something the route has already offered rather than a level spelled here (#293).
   let lastPicked = null;
 
   async function pickEffort(level) {
     try {
-      const r = await post('/api/reasoning', { level });
+      const body = { level };
+      // `#2517`: the dial belongs to the open session's target route, not the lane's.
+      if (sessionId) body.session = sessionId;
+      const r = await post('/api/reasoning', body);
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
@@ -4014,7 +4034,10 @@
     modelRow('reading the route…', 'dim', null, modelSub);
     const mine = ++reasoningSeq;
     let r;
-    try { r = await fetch('/api/reasoning'); }
+    try {
+      // `#2517`: the dial drawn is the open session's target route's, not the lane's.
+      r = await fetch('/api/reasoning' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''));
+    }
     catch (e) {
       if (mine === reasoningSeq) { modelSub.textContent = ''; modelNote.textContent = String(e); }
       return;
@@ -6582,7 +6605,7 @@
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
         // `#2513`: a `/model` line's answer carries the target the pick left in force, so the
         // pill moves on the command itself rather than waiting for the list tick.
-        if (data.model) setModelTarget(data.model, data.route);
+        if (data.model) { setModelTarget(data.model, data.route); refreshEffort(); }
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;

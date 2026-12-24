@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The live context bar and the effort read-out follow the session's target (`#2517`)
+
+The `stats` frame the dashboard paints during a turn carries the run's own `contextbar::Reading`
+and `reasoning::InForce` (`AgentEvent::TurnStats` gained `reading` and `report`, computed on the
+run's task with the session pin in scope), so a session pinned to `ollama-cloud` shows
+`ctx 468K/1.0M █████░░░│░░░ 45%` and `effort high` instead of the configured chain's `ctx 468K/524K`
+and `effort low`. The boot page's `{{EFFORT}}`, `GET /api/reasoning?session=` and
+`POST /api/reasoning {session, level}` read and turn the session's target route's dial, control
+and configured level; the page passes its session and repaints the strip when the session or its
+model target changes. The config shape does not move, and this build ships **35**.
+
 ## [0.38.1] — 2026-12-23
 
 A bug-fix release for the dashboard's model read-outs: the stats pill and the picker name the

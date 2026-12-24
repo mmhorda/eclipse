@@ -6941,6 +6941,15 @@ same answer. A session moved onto another route cannot show the configured model
 provider that says it is elsewhere, and a pick made on the blank pane stays on the pill once the
 new session exists.
 
+**The context bar and the effort in the same row follow that target too** (`#2517`). The live
+`stats` row painted while a turn runs is the run's own reading — the target route's window as the
+denominator and its compaction threshold as the tripwire — and its effort is the level the run
+carries, not the `[context] window_tokens` / `[provider] reasoning_effort` of the configured chain.
+The first paint of the page, the `GET /api/reasoning?session=` the submenu reads and a pick from it
+all answer for the open session's target route: a session pinned to a route with a 1M window and
+`reasoning_effort = "high"` shows `ctx …/1.0M` and `effort high` even while the chain head says
+`524K` and `low`.
+
 ### Pictures
 
 Attach one with the `+` menu's **image…** row (or a paste), and `[vision] mode` decides which model
@@ -7409,10 +7418,12 @@ add form ready and its preset picker focused). Everything in the view is backed 
   route declares the level and the file is silent, `effort not sent` when the backend takes no
   level at all — and the same row in the accent colour while `/reasoning` has overridden it for
   this process. Hovering it gives the long sentence the terminal
-  gives — `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
+  gives —  `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
   level, its origin and the field it is sent as are all in one place. It is read from the running
   dial, never from `config.toml`: `/reasoning high` in a terminal changes it mid-session, and a
-  read-out that quoted the file would be reporting the previous state as the current one.
+  read-out that quoted the file would be reporting the previous state as the current one. The dial
+  it reads is the open session's target route's (`#2517`), so opening another session or picking
+  its model repaints the strip with that route's level.
 - **The model.** The name under `eclipse` in the sidebar is a button: it lists what the endpoint
   serves (`GET <base_url>/models`), marks the one the next turn will use, and switching is one
   click. Like `/model` in the terminal this changes the next turn only — the config file is not
