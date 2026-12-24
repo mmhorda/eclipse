@@ -28,6 +28,17 @@ native grey button and had no hover/open state; they now share the `#cron, #bots
 `:hover, .on` treatment (`#tasks[hidden]` stays hidden until a background run exists). The config
 shape does not move, and this build ships **35**.
 
+### A long session of pictures no longer outgrows the request body (`#2530`)
+
+Pictures were charged a flat 900 estimated tokens and nothing for their bytes, so a session of 39
+screenshots read as 22 % of a 1 M-token window while its request was 32 MiB of base64 — and an
+endpoint with a body cap answered HTTP 413, then the same 413 on every retry and every `Continue`.
+The request body is now a second ceiling: past a 24 MB estimated body older tool pictures go out as
+their description (`[name (mime)]` and the stored description), oldest first, the newest three kept
+whole, and a picture a person attached is never rewritten. A 413 costs one retry, planned against
+70 % of the cap when the answer declared one, and the refusal itself names the size sent, the cap
+and what the send path did about it. The config shape does not move, and this build ships **35**.
+
 ## [0.38.2] — 2026-12-24
 
 A bug-fix release for the dashboard: the live context bar and effort read-out follow the session's target (`#2517`), the composer draft and its attachments stay with the session they were typed in (`#2519`), and a message carrying attachments waits in the queue for the next turn instead of being refused (`#2521`); the config shape does not move, and this build ships **35**.

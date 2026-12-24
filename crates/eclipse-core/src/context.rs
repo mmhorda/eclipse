@@ -63,6 +63,230 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
     tokens
 }
 
+/// The size a request body may reach, in estimated bytes, before older tool-result pictures are
+/// sent as their description instead of their bytes (`#2530`).
+///
+/// The token rail cannot see this ceiling: [`estimate_message_tokens`] charges a picture a flat
+/// [`PICTURE_TOKENS`] because that is what the pixels cost the model, while the wire carries the
+/// whole data URL — a 1 MB screenshot is 1.3 M characters. Thirty-nine of them are 3 % of a
+/// 1 M-token window and 32 MiB of body, and an endpoint with a body cap answers the turn with
+/// HTTP 413, which no retry can make pass because every retry sends the identical bytes. 24 MB
+/// leaves room for the system prompt and the tool definitions under the 32 MiB cap such endpoints
+/// commonly enforce.
+pub const REQUEST_BODY_BUDGET_BYTES: usize = 24_000_000;
+
+/// The newest tool-result pictures that stay whole while the byte budget is met, as long as
+/// retiring older ones is enough: the picture a turn is looking at is the live state.
+pub const PICTURE_FLOOR: usize = 3;
+
+/// How many older pictures are retired at a time. The retire count has to be a step function of
+/// the overshoot when it is recomputed on every request: a frontier that moves one picture per
+/// new picture rewrites the cached prefix on every turn, so the count advances in whole batches.
+pub const PICTURE_EVICTION_BATCH: usize = 8;
+
+/// How much of a refused body has to be pictures before a 413 is worth one retry without them: a
+/// body over the cap because of its words will be over the cap a second time, and a retry that
+/// can only send the same text spends a request to hear the same answer.
+pub const MIN_413_PICTURE_BYTES: usize = 256 * 1024;
+
+/// Per-message framing the JSON body spends on a message and on a part: the role, the keys, the
+/// separators, the `image_url` wrapper. Coarse on purpose — the budget is a rail, not a promise.
+const MESSAGE_BYTES_OVERHEAD: usize = 64;
+const PART_BYTES_OVERHEAD: usize = 64;
+
+/// Estimated wire bytes of one message: its text, its tool calls and its pictures, with framing.
+///
+/// Not a token count — [`estimate_message_tokens`] is that, and a picture's data URL is the one
+/// thing the two disagree about by three orders of magnitude. This is the other axis a request
+/// has to fit: what an endpoint's body cap counts.
+pub fn estimate_message_bytes(m: &Message) -> usize {
+    let mut bytes = MESSAGE_BYTES_OVERHEAD;
+    if let Some(text) = &m.content {
+        bytes += text.len();
+    }
+    for call in &m.tool_calls {
+        bytes += call.id.len()
+            + call.function.name.len()
+            + call.function.arguments.len()
+            + PART_BYTES_OVERHEAD;
+    }
+    bytes + picture_wire_bytes(m)
+}
+
+/// What one message's pictures put on the wire: their data URLs and names plus part framing.
+fn picture_wire_bytes(m: &Message) -> usize {
+    m.images
+        .iter()
+        .map(|p| p.url.len() + p.name.len() + PART_BYTES_OVERHEAD)
+        .sum()
+}
+
+/// Estimated wire bytes of a whole request's messages.
+pub fn estimate_body_bytes(messages: &[Message]) -> usize {
+    messages.iter().map(estimate_message_bytes).sum()
+}
+
+/// The share of [`estimate_body_bytes`] that is pictures: what retiring them can save.
+pub fn estimate_picture_bytes(messages: &[Message]) -> usize {
+    messages.iter().map(picture_wire_bytes).sum()
+}
+
+/// What [`evict_older_pictures`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Evicted {
+    /// How many pictures were sent as their description instead of their bytes.
+    pub pictures: usize,
+    /// How many messages were rewritten.
+    pub messages: usize,
+    /// Estimated bytes the request lost.
+    pub bytes: usize,
+}
+
+/// Send older tool-result pictures as their description until the request's estimated body fits
+/// `budget` bytes. Returns what it did; `Evicted::default()` when the request already fits or a
+/// `budget` of 0 means no ceiling.
+///
+/// The send-path copy only: the store keeps every picture, and the rule is the one trimming
+/// follows — what is shortened is the request's, never the transcript's. A picture a person
+/// attached (`user` messages) is reserved: it is counted against the budget and never rewritten,
+/// because the ask is what the turn is for — the same rule the count ceiling in a picture-heavy
+/// request follows. Only `tool` results are candidates, oldest first. The newest `floor` of them
+/// are sheltered while that is enough to fit, and never under hard byte pressure: the provider's
+/// answer to a body that is still too large is a 413, not a warning.
+///
+/// The rewritten message keeps its words and gains each picture's name, media type and the
+/// description it was already given ([`Message::text_with_pictures`]): the model still knows what
+/// was seen, and only its bytes are gone.
+pub fn evict_older_pictures(messages: &mut [Message], budget: usize, floor: usize) -> Evicted {
+    let total = estimate_body_bytes(messages);
+    if budget == 0 || total <= budget {
+        return Evicted::default();
+    }
+    // Oldest first; a picture a person attached is reserved and never rewritten.
+    let carriers: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Tool && !m.images.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if carriers.is_empty() {
+        return Evicted::default();
+    }
+    let saved = |retire: usize| -> usize {
+        carriers[..retire]
+            .iter()
+            .map(|&i| picture_wire_bytes(&messages[i]))
+            .sum()
+    };
+    // The most newest carriers that still fits: the window the batches must not step past.
+    let window = (0..=carriers.len())
+        .rev()
+        .find(|&keep| total - saved(carriers.len() - keep) <= budget)
+        .unwrap_or(0);
+    let floor = floor.min(carriers.len());
+    let quantum = PICTURE_EVICTION_BATCH
+        .min(window.saturating_sub(floor).max(1))
+        .max(1);
+    let mut retire = 0;
+    while retire < carriers.len() {
+        retire = (retire + quantum).min(carriers.len());
+        if total - saved(retire) <= budget {
+            break;
+        }
+    }
+    let mut evicted = Evicted::default();
+    for &i in &carriers[..retire] {
+        let message = &mut messages[i];
+        evicted.bytes += picture_wire_bytes(message);
+        evicted.pictures += message.images.len();
+        evicted.messages += 1;
+        message.content = Some(message.text_with_pictures());
+        message.images.clear();
+    }
+    evicted
+}
+
+/// Whether a 413's pictures are enough of the body that retiring them could be what makes the
+/// retry land. A declared cap decides on its own: removing the pictures has to bring the body
+/// under it. Without one, pictures have to be a real share of what was refused (`256 KB`, or
+/// `15 %` of a body past a megabyte) — a body that is over the cap because of its text would be
+/// over it again, and the retry would spend a request to hear the same answer.
+pub fn pictures_blamed_for_body(messages: &[Message], cap: Option<usize>) -> bool {
+    let pictures = estimate_picture_bytes(messages);
+    if pictures == 0 {
+        return false;
+    }
+    let body = estimate_body_bytes(messages);
+    if let Some(cap) = cap {
+        if cap <= body && body - pictures < cap {
+            return true;
+        }
+    }
+    pictures >= MIN_413_PICTURE_BYTES || (pictures >= 1024 * 1024 && pictures * 100 >= body * 15)
+}
+
+/// The body cap a 413 answer declared, when the endpoint said one — `"18.5 MB exceeds 10 MB"`
+/// leaves the smaller of the two as the cap, because a 413 fires only when what was sent is over
+/// it. `None` when no size in the body reads as a plausible cap (`64 KiB`..`512 MiB`).
+pub fn declared_body_cap(body: &str) -> Option<usize> {
+    const MIN_CAP: usize = 64 * 1024;
+    const MAX_CAP: usize = 512 * 1024 * 1024;
+    let bytes = body.as_bytes();
+    let mut best: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let number = &body[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let unit_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let multiplier = match body[unit_start..j].to_ascii_lowercase().as_str() {
+                "b" | "byte" | "bytes" => 1,
+                "kb" | "kib" => 1024,
+                "mb" | "mib" => 1024 * 1024,
+                "gb" | "gib" => 1024 * 1024 * 1024,
+                _ => 0,
+            };
+            if multiplier > 0 {
+                if let Ok(n) = number.parse::<f64>() {
+                    let size = (n * multiplier as f64) as usize;
+                    if (MIN_CAP..=MAX_CAP).contains(&size) {
+                        best = Some(best.map_or(size, |b| b.min(size)));
+                    }
+                }
+            }
+            if i == start {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+/// A byte count as a person reads it: `33.0 MB`, `640.0 KB`, `12 B`.
+pub fn human_bytes(n: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if n as f64 >= MB {
+        format!("{:.1} MB", n as f64 / MB)
+    } else if n as f64 >= KB {
+        format!("{:.1} KB", n as f64 / KB)
+    } else {
+        format!("{n} B")
+    }
+}
+
 /// What [`trim_to_budget`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Trimmed {
@@ -887,5 +1111,229 @@ mod tests {
             "no token budget must mean no demotion"
         );
         assert!(last.role == Role::Assistant);
+    }
+
+    /// A picture whose data URL is `bytes` long, so a test can aim at a byte budget without
+    /// carrying a real PNG.
+    fn wire_picture(name: &str, bytes: usize) -> crate::message::ImagePart {
+        crate::message::ImagePart::new(
+            name,
+            "image/png",
+            format!("data:image/png;base64,{}", "A".repeat(bytes)),
+        )
+    }
+
+    /// `#2530`: the token rail and the body have two different opinions about a picture — 900
+    /// tokens against a megabyte — and only the second one gets a request refused. This is the
+    /// axis the byte budget is planned on.
+    #[test]
+    fn a_picture_costs_tokens_one_way_and_bytes_another() {
+        let small = Message::tool_result_with("c1", "looked", vec![wire_picture("v1.png", 16)]);
+        let big =
+            Message::tool_result_with("c1", "looked", vec![wire_picture("v1.png", 1_000_000)]);
+        assert_eq!(
+            estimate_message_tokens(&small),
+            estimate_message_tokens(&big),
+            "a picture is a flat {PICTURE_TOKENS} tokens whatever its bytes"
+        );
+        assert!(estimate_message_bytes(&big) > estimate_message_bytes(&small) + 900_000);
+        assert!(estimate_body_bytes(std::slice::from_ref(&big)) > 1_000_000);
+        assert!(estimate_picture_bytes(&[big]) > 1_000_000);
+    }
+
+    /// `#2530`, the measured failure: a session of 39 pictures and no text to speak of was refused
+    /// by the endpoint with HTTP 413 while the token rail read 22 % of the window. The older tool
+    /// pictures go out as their description until the body fits, the newest few stay whole, and
+    /// what each rewritten message still says is what the picture showed.
+    #[test]
+    fn a_body_over_the_budget_sends_older_pictures_as_their_description() {
+        let mut h = vec![Message::user("look at the render")];
+        for i in 0..10 {
+            h.push(call(&format!("c{i}")));
+            h.push(Message::tool_result_with(
+                format!("c{i}"),
+                format!("shot {i}"),
+                vec![wire_picture(&format!("v{i}.png"), 1_000_000)
+                    .with_seen("a dark frame with a red bar")],
+            ));
+        }
+        let budget = 4_000_000;
+        let evicted = evict_older_pictures(&mut h, budget, PICTURE_FLOOR);
+
+        assert_eq!(evicted.pictures, 7, "seven of ten go: {evicted:?}");
+        assert_eq!(evicted.messages, 7);
+        assert!(
+            estimate_body_bytes(&h) <= budget,
+            "the request fits the budget: {} > {budget}",
+            estimate_body_bytes(&h)
+        );
+        let kept: Vec<&Message> = h.iter().filter(|m| !m.images.is_empty()).collect();
+        assert_eq!(
+            kept.len(),
+            PICTURE_FLOOR,
+            "the newest {PICTURE_FLOOR} stay whole"
+        );
+        assert_eq!(
+            kept.iter().filter(|m| m.role == Role::Tool).count(),
+            3,
+            "every kept picture is a tool result"
+        );
+        assert!(
+            kept.iter().all(|m| m
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| id == "c7" || id == "c8" || id == "c9")),
+            "the newest three, not any three"
+        );
+        let oldest = h
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c0"))
+            .expect("the oldest result is still sent");
+        let text = oldest.content.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("shot 0")
+                && text.contains("[v0.png (image/png)]")
+                && text.contains("a dark frame with a red bar"),
+            "the model still knows what was seen: {text}"
+        );
+        assert_eq!(
+            h[0].content.as_deref(),
+            Some("look at the render"),
+            "the ask is untouched"
+        );
+    }
+
+    /// A picture a person attached is counted against the budget and never rewritten: the ask is
+    /// what the turn is for, and its picture is the question.
+    #[test]
+    fn a_picture_a_person_attached_is_reserved_and_never_rewritten() {
+        let mut h = vec![
+            Message::user("what is this").with_image(wire_picture("poster.png", 1_000_000)),
+            call("c1"),
+            Message::tool_result_with("c1", "shot", vec![wire_picture("v1.png", 1_000_000)]),
+        ];
+        let evicted = evict_older_pictures(&mut h, 500_000, 0);
+        assert_eq!(evicted.pictures, 1, "only the tool picture goes");
+        assert_eq!(h[0].images.len(), 1, "the ask keeps its picture");
+        assert!(h[2].images.is_empty(), "the tool result is text now");
+        assert!(h[2]
+            .content
+            .as_deref()
+            .is_some_and(|t| t.contains("[v1.png (image/png)]")));
+    }
+
+    /// The retire count is a step function of the overshoot, not a frontier that moves one picture
+    /// per new picture: the send path recomputes it on every request, and a count that tracked
+    /// every new screenshot would rewrite the cached prefix on every turn.
+    #[test]
+    fn the_retired_pictures_advance_in_batches_not_one_at_a_time() {
+        let history = |n: usize| -> Vec<Message> {
+            let mut h = vec![Message::user("ask")];
+            for i in 0..n {
+                h.push(call(&format!("c{i}")));
+                h.push(Message::tool_result_with(
+                    format!("c{i}"),
+                    format!("shot {i}"),
+                    vec![wire_picture(&format!("v{i}.png"), 1_000_000)],
+                ));
+            }
+            h
+        };
+        let retired = |n: usize| -> usize {
+            let mut h = history(n);
+            evict_older_pictures(&mut h, 10_000_000, PICTURE_FLOOR);
+            h.iter()
+                .filter(|m| m.role == Role::Tool && m.images.is_empty())
+                .count()
+        };
+        let at_twenty = retired(20);
+        assert!(at_twenty >= PICTURE_EVICTION_BATCH, "{at_twenty}");
+        assert_eq!(
+            retired(21),
+            at_twenty,
+            "one more picture does not move the frontier by one: {at_twenty}"
+        );
+    }
+
+    #[test]
+    fn a_body_under_the_budget_is_sent_whole() {
+        let mut h = vec![Message::tool_result_with(
+            "c1",
+            "shot",
+            vec![wire_picture("v1.png", 1_000)],
+        )];
+        let before = h.clone();
+        assert_eq!(
+            evict_older_pictures(&mut h, REQUEST_BODY_BUDGET_BYTES, PICTURE_FLOOR),
+            Evicted::default()
+        );
+        assert_eq!(h, before);
+    }
+
+    /// What a 413 answer declared: the smaller size in the sentence is the cap, because a 413
+    /// fires only when what was sent is over it.
+    #[test]
+    fn the_declared_cap_is_the_smaller_size_the_answer_names() {
+        assert_eq!(
+            declared_body_cap(r#"{"error":{"message":"18.5 MB exceeds the 10 MB limit"}}"#),
+            Some(10 * 1024 * 1024)
+        );
+        assert_eq!(
+            declared_body_cap("Request Entity Too Large: 33554432 bytes"),
+            Some(32 * 1024 * 1024)
+        );
+        // A reference id is not a size, and neither is a count of bytes in the noise.
+        assert_eq!(
+            declared_body_cap(r#"{"message":"Request Entity Too Large (ref: 8c48b38d)"}"#),
+            None
+        );
+        assert_eq!(declared_body_cap("too large"), None);
+        assert_eq!(human_bytes(33_000_000), "31.5 MB");
+        assert_eq!(human_bytes(512), "512 B");
+    }
+
+    /// A 413 over a body that is all words will be a 413 again however many pictures are retired,
+    /// and that retry spends a request to hear the same answer — so the pictures have to be the
+    /// cause. A declared cap settles it: removing the pictures has to bring the body under it.
+    #[test]
+    fn a_413_is_only_retried_when_the_pictures_are_what_made_the_body_too_large() {
+        let words = Message::user("word ".repeat(70_000)); // ~350 KB of text
+        let small_picture =
+            Message::tool_result_with("c1", "shot", vec![wire_picture("v1.png", 1_000)]);
+        let big_picture =
+            Message::tool_result_with("c1", "shot", vec![wire_picture("v1.png", 2_000_000)]);
+
+        assert!(!pictures_blamed_for_body(
+            std::slice::from_ref(&words),
+            None
+        ));
+        assert!(
+            !pictures_blamed_for_body(&[words.clone(), small_picture.clone()], None),
+            "a 1 KB picture is not why a 350 KB body was refused"
+        );
+        assert!(pictures_blamed_for_body(
+            &[words.clone(), big_picture.clone()],
+            None
+        ));
+        assert!(
+            pictures_blamed_for_body(&[words.clone(), big_picture], Some(100_000)),
+            "a picture this large is worth the one attempt even when the text alone is over the cap"
+        );
+        // A body the cap refuses only because of the pictures it carries: the words alone fit.
+        let mut capped = vec![words, small_picture];
+        capped.push(Message::tool_result_with(
+            "c2",
+            "shot",
+            vec![wire_picture("v2.png", 50_000)],
+        ));
+        assert!(
+            pictures_blamed_for_body(&capped, Some(400_000)),
+            "the cap refuses it, the words alone are under the cap, the pictures are the reason"
+        );
+        assert!(
+            !pictures_blamed_for_body(&capped, Some(300_000)),
+            "a cap the words alone already break is not the pictures' fault, and a 51 KB share is \
+             under the floor — the retry is not spent"
+        );
     }
 }
