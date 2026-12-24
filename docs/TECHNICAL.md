@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.6`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.7`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -4318,8 +4318,10 @@ tens of seconds. So the lane waits only when no write started — it watches the
 event — and otherwise hands the block to its own task, bounded by `PROGRESS_RETAIN_TAIL`, which edits
 the message where it sits when the bank answers. An edit does not notify, so the line costs no second
 ping. On the page the same fact moves two other things: `done` frees the composer rather than the
-response closing (the write can keep the stream open), and the end of the stream no longer clears a
-status line the write wrote after the run.
+response closing (the write can keep the stream open), and the end of the stream clears only the
+run's own in-flight words (`thinking…`, `retaining…`, a wait for an approval), leaving the write's
+flashed count to its own timer. `done` clears those in-flight words too, so a run that has answered
+does not leave `thinking…` on the line the banker then writes over.
 
 **One verb writes to the bank, and the call line says which.** `present::call`'s `memory` arm gives
 each of the four bank verbs its own phrase — `Recalling facts`, with the query appended and trimmed
@@ -6368,13 +6370,18 @@ untouched, so no remote host is permitted either way. The
 `<h1>` carries the mark `aria-hidden` with `alt=""` and the version from `env!("CARGO_PKG_VERSION")`,
 so the accessible name stays the word.
 
-**The model picker moved into the stats row (#238).** It was inside the sidebar's `<h1>`, its panel
-below the title, styled like a footnote with `text-decoration:underline dotted` — for the app's
-most-changed setting. The button and its panel now live in `#statsrow` (`position:relative`), and the
-panel is `position:absolute; bottom:calc(100% + 6px); right:0`, so it opens upward over the transcript
-rather than reflowing the column it reports on. The rows are `role="menuitem"` buttons in one list, so
-`focusRow` walks exactly what Tab would reach, and `Escape` is one level at a time (submenu → list →
-closed, focus back on the button).
+**The model picker moved into the controls row above the composer (#238).** It was inside the
+sidebar's `<h1>`, its panel below the title, styled like a footnote with `text-decoration:underline
+dotted` — for the app's most-changed setting. The button and its panel now live in `#statsrow`
+(`position:relative`), the row above the composer (`#form`), and the panel is
+`position:absolute; bottom:calc(100% + 6px); right:0`, so it opens upward over the transcript
+rather than reflowing the column it reports on. The effort picker is its own button and its own
+menu (`#effort`, `#effortmenu`): the reasoning switch and the route's levels moved out of the
+model list's submenu and open from the button that carries the level in force. The composer itself
+is one card with the attach, voice and Send controls inside it, and the read-outs sit in a strip of
+chips below the card (`#statstrip`). The rows are `role="menuitem"` buttons in one list per menu,
+so `focusRow` walks exactly what Tab would reach, and `Escape` closes the menu and hands focus back
+to its button.
 
 **A menu row may redraw the menu, but nothing it does may make its own click look like a click
 outside (#731).** Emptying `#modellist` in a row's own handler detaches the very `<button>` whose
@@ -6424,7 +6431,7 @@ whose label, `aria-label`, class and `disabled` all come from `setGo('idle'|'sta
 click and race the cancel. `starting` is the gap before `run_id` arrives with the `session` event;
 the old second button was enabled through that gap and swallowed the press.
 
-**One column, one view (#235).** `main.cron` hides `#log`, `#stats`, `#status`, `#form`, `#thinkbar`,
+**One column, one view (#235).** `main.cron` hides `#log`, `#statsrow`, `#status`, `#form`, `#thinkbar`,
 `#notice` and `#open`, and it used to be a class only the cron button wrote — so a session row could
 swap the transcript in behind a pane nothing would remove. `setView(view)` is now the single writer:
 it sets the class, `cronBtn.classList.on`, `aria-expanded`, `cronPane.hidden` and `cronOpen`, and

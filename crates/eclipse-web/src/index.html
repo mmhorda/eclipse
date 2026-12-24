@@ -61,24 +61,32 @@
     color:var(--accent); }
   aside h1 #mark { display:block; width:22px; height:22px; flex:none; }
   aside h1 .version { color:var(--faint); font:11px ui-monospace, monospace; letter-spacing:0; }
-  /* The model: a control in the stats row, flush right (#238). The panel drops upward from it,
-     over the transcript, so it never reflows the column it is reporting on. */
-  #statsrow { position:relative; display:flex; align-items:baseline; gap:10px; padding:6px 20px 0; }
-  #statsrow #stats { flex:1; padding:0; }
+  /* The controls row above the composer: what the next turn will use and what this page is in.
+     Left: the rail and the gateway. Right: the modes and the two settings you change mid-session
+     — effort, model — then the two pane toggles. One pill material, one height, one gap. */
+  #statsrow { position:relative; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+    padding:4px 20px 8px; }
+  #statsrow .grow { flex:1 1 auto; }
+  /* One material for every control on this row: a bordered pill, the same height and type. */
+  #gwbtn, #statsrow #effort, #statsrow #model, #statsrow #yolo, #statsrow #judge {
+    display:inline-flex; align-items:center; gap:5px; flex:none; white-space:nowrap;
+    height:26px; padding:0 10px; border:1px solid var(--line); border-radius:999px;
+    background:transparent; font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
   /* Approvals off, in the colour the UI reserves for "pay attention to this" (#285). Shown only
      while it is on: the attribute is the server's answer, not a class the page toggles on its own. */
-  #statsrow #yolo { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
-    text-transform:uppercase; color:var(--bad); border:1px solid var(--bad);
-    border-radius:3px; padding:0 5px; }
+  #statsrow #yolo { font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--bad); border-color:var(--bad); }
   #statsrow #yolo[hidden] { display:none; }
   /* `#340`: `smart` approvals, in the same alert colour for the same reason — some calls run
-     without a card, and the row has to say so before the first one does. */
-  #statsrow #judge { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
-    text-transform:uppercase; color:var(--bad); border:1px dashed var(--bad);
-    border-radius:3px; padding:0 5px; }
+     without a card, and the row has to say so before the first one does. A tinted border rather
+     than a dashed outline: the word still carries the warning without shouting beside every other
+     pill. */
+  #statsrow #judge { font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--bad); border-color:color-mix(in srgb, var(--bad) 55%, var(--line)); }
   #statsrow #judge[hidden] { display:none; }
   /* The way back down (#339). Floated over the transcript's bottom corner like the model menu, in
-     the accent while it is only activity and in the alert colour once an approval is waiting. */
+     the accent while it is only activity and in the alert colour once an approval is waiting. It
+     hangs from this row, which is the transcript's bottom edge. */
   #jump { position:absolute; right:20px; bottom:calc(100% + 8px); z-index:19;
     background:var(--panel); color:var(--accent); border:1px solid var(--line); border-radius:999px;
     padding:5px 12px; font:600 12px/1.3 ui-monospace, monospace; cursor:pointer;
@@ -86,15 +94,18 @@
   #jump:hover { color:var(--fg); border-color:var(--accent); }
   #jump.card { color:var(--bad); border-color:var(--bad); }
   #jump[hidden] { display:none; }
-  #model { flex:none; background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
-    max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
-  /* The effort in force, quietly: faint while it is the file's level, accent while the session is
-     the reason. Colouring it always would make the ordinary case shout. */
-  #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
-    white-space:nowrap; }
-  #effort.session { color:var(--accent); }
+  /* The model is the most-changed setting, so its pill is the one control on the row written in
+     body colour; the effort stays quiet unless the session is what moved it. Both carry a small
+     caret so they read as pickers rather than as labels (#264, #238). */
+  #statsrow #model { display:inline-block; height:26px; line-height:24px; cursor:pointer;
+    color:var(--fg); max-width:38ch; overflow:hidden; text-overflow:ellipsis; }
+  #statsrow #model::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:5px; }
+  #statsrow #model:hover, #statsrow #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #statsrow #effort { cursor:pointer; color:var(--dim); }
+  #statsrow #effort::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:1px; }
+  #statsrow #effort:hover, #statsrow #effort[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #statsrow #effort.session { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 55%, var(--line)); }
+  #statsrow #effort.session:hover { color:var(--accent); }
   /* `#723`: the panel — the plan (`#657`), the background runs (`#713`), the flare runs (`#1166`),
      the words waiting for this run, and the children it delegated — one stack above the composer,
      in a fixed order, every section one line unless it has news or was clicked. It is a read-out,
@@ -127,22 +138,24 @@
     cursor:pointer; }
   .pstop:hover:not(:disabled) { color:var(--bad); border-color:var(--bad); }
   .pstop:disabled { opacity:.5; cursor:default; }
-  /* `#1010`: the menu is the pill's, so it hangs from the pill — a wrapper carries the position,
-     and the menu's right edge is the pill's right edge whatever else the row grows. */
-  #modelwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
-  #models { position:absolute; right:0; bottom:calc(100% + 6px); z-index:20; min-width:280px;
+  /* `#1010`: each menu is its button's, so it hangs from the pill — a wrapper carries the position,
+     and the menu's right edge is the pill's right edge whatever else the row grows. The effort
+     picker is the model picker's sibling in everything but what it lists (#264, #293). */
+  #modelwrap, #effortwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
+  #models, #effortmenu { position:absolute; right:0; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
-    border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
-  #models button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);
+    border:1px solid var(--line); border-radius:10px; box-shadow:0 10px 28px rgb(0 0 0 / .45); }
+  #models button, #effortmenu button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);
     border:0; border-radius:0; padding:6px 12px; font:12px/1.5 ui-monospace, monospace; cursor:pointer; }
-  #models button:hover, #models button:focus-visible { background:var(--hover); outline:none; }
-  #models button.current { color:var(--accent); }
-  #models button.dim { color:var(--dim); }
-  #models button:disabled { color:var(--faint); cursor:default; }
-  #models button.head { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; }
-  #modelnote { color:var(--dim); font-size:11px; padding:8px 12px; border-top:1px solid var(--line); }
-  #modelnote:empty { display:none; }
-  #models[hidden] { display:none; }
+  #models button:hover, #effortmenu button:hover,
+  #models button:focus-visible, #effortmenu button:focus-visible { background:var(--hover); outline:none; }
+  #models button.current, #effortmenu button.current { color:var(--accent); }
+  #models button.dim, #effortmenu button.dim { color:var(--dim); }
+  #models button:disabled, #effortmenu button:disabled { color:var(--faint); cursor:default; }
+  #models button.head, #effortmenu button.head { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; }
+  #modelnote, #effortnote { color:var(--dim); font-size:11px; padding:8px 12px; border-top:1px solid var(--line); }
+  #modelnote:empty, #effortnote:empty { display:none; }
+  #models[hidden], #effortmenu[hidden] { display:none; }
   /* The composer's `/` menu (#282): a render of the server's table, opening upward from a box that
      sits at the bottom — the same shape as the model picker, for the same reason. */
   #cmdmenu { position:absolute; left:0; bottom:calc(100% + 6px); z-index:21; min-width:340px;
@@ -157,10 +170,10 @@
   #cmdmenu button[aria-selected="true"] { background:var(--hover); }
   #cmdmenu .empty { color:var(--dim); font:12px/1.5 ui-monospace, monospace; padding:5px 8px; }
   #cmdmenu[hidden] { display:none; }
-  #modellist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
-  #modellist button:hover:not(:disabled) { background:var(--hover); }
-  #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
-  #modellist button.dim { color:var(--dim); }
+  #modellist button, #effortlist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
+  #modellist button:hover:not(:disabled), #effortlist button:hover:not(:disabled) { background:var(--hover); }
+  #modellist button.current, #effortlist button.current { border-left-color:var(--accent); color:var(--accent); }
+  #modellist button.dim, #effortlist button.dim { color:var(--dim); }
   #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:6px; padding:5px 8px; cursor:pointer; }
   #settings:hover, #settings[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
@@ -425,10 +438,10 @@
   /* The `+` menu (#239): one round control at the left of the composer, its rows above it, and a
      chip per attached item saying what it is. Disabled rows keep their place in the list — a menu
      that hides `image` today and shows it tomorrow teaches nothing. */
-  #plus { flex:0 0 auto; width:30px; height:30px; border-radius:50%; background:transparent;
-    border:1px solid var(--line); color:var(--dim); font:16px/1 inherit; cursor:pointer;
-    align-self:flex-end; margin-bottom:5px; }
-  #plus:hover, #plus[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #plus { flex:0 0 auto; width:34px; height:34px; border-radius:10px; background:transparent;
+    border:0; color:var(--dim); font:300 23px/1 inherit; cursor:pointer;
+    display:inline-flex; align-items:center; justify-content:center; }
+  #plus:hover, #plus[aria-expanded="true"] { color:var(--accent); background:var(--hover); }
   /* The reasoning switch (#293): a label that never changes its verb, and a track with a knob. */
   .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; }
   .switchrow .track { position:relative; flex:0 0 auto; width:30px; height:16px; border-radius:999px;
@@ -441,13 +454,10 @@
   .switchrow.dim .switchlabel { color:var(--dim); }
   .switchrow:disabled { cursor:default; }
   .switchrow:disabled .track { opacity:.45; }
-  /* `#1631`: this switch lives inside `#models`, whose own row rule is `#models button` — an id
-     selector, so it beat `.switchrow`'s `display:flex` and left the row a block. `span.track` then
-     stayed inline, where width and height are ignored: the pill painted nothing and only its
-     absolutely-positioned 12 px knob was still drawn — a bare dot, `--bg` when on and `--dim` when
-     off, on the panel where neither reads as a control. Naming the menu as well as the class is
-     what puts the two children back in a row, and it keeps the menu's own padding and hover. */
-  #models .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  /* `#1631`: this switch lives inside `#effortmenu`, whose row rule is `#effortmenu button` — an id
+     selector, so it beat `.switchrow`'s `display:flex` and left the row a block. Naming the menu as
+     well as the class is what puts the two children back in a row. */
+  #effortmenu .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   #attachmenu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:300px;
     background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:6px;
     box-shadow:0 16px 40px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:2px; }
@@ -459,7 +469,7 @@
   #attachmenu button:hover:not(:disabled), #attachmenu button:focus-visible { background:var(--hover); }
   #attachmenu button:disabled { color:var(--faint); cursor:default; }
   #attachmenu button:disabled b { color:var(--faint); }
-  #attached { display:flex; gap:8px; flex-wrap:wrap; padding:6px 20px 0; }
+  #attached { display:flex; gap:8px; flex-wrap:wrap; padding:0; }
   #attached[hidden] { display:none; }
   #attached .chip { display:inline-flex; align-items:center; gap:8px; background:var(--panel);
     border:1px solid var(--line); border-radius:999px; padding:3px 4px 3px 10px;
@@ -467,7 +477,6 @@
   #attached .chip .x { width:18px; height:18px; border-radius:50%; border:0; background:transparent;
     color:var(--dim); cursor:pointer; font:12px/1 inherit; }
   #attached .chip .x:hover { color:var(--bad); }
-  #composer { position:relative; }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -812,11 +821,23 @@
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
-  #form { display:flex; flex-direction:column; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  #form { display:flex; flex-direction:column; gap:8px; padding:0 20px; width:100%; }
   /* The composer under a dragged file (#963): the page says where it will land before the drop
      does, and nothing else on the page marks itself. */
   #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
-  #composer { display:flex; gap:8px; align-items:flex-start; }
+  /* The composer is one card: the attach control, the box, the voice and Send controls live inside
+     it, and the card is what grows. Focus lights the border and the thin gradient rule at the
+     card's foot — the one decoration on the page, and it belongs to the box you type in. */
+  #composer { position:relative; display:flex; gap:6px; align-items:flex-end;
+    background:color-mix(in srgb, var(--panel) 94%, var(--bg)); border:1px solid var(--line);
+    border-radius:18px; padding:7px 8px 7px 6px; box-shadow:0 12px 30px rgba(0,0,0,.32);
+    transition:border-color .12s ease, box-shadow .12s ease; }
+  #composer:focus-within { border-color:color-mix(in srgb, var(--accent) 45%, var(--line));
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent), 0 12px 30px rgba(0,0,0,.32); }
+  #composer::after { content:""; position:absolute; left:34px; right:34px; bottom:-2px; height:2px;
+    border-radius:2px; pointer-events:none; opacity:.75; transition:opacity .12s ease;
+    background:linear-gradient(90deg, transparent, var(--accent) 22%, var(--user) 78%, transparent); }
+  #composer:focus-within::after { opacity:1; }
   #pastes { display:flex; flex-wrap:wrap; gap:6px; }
   #pastes[hidden] { display:none; }
   /* A chip is a thing you can remove, so it is a button, not a label with a × painted on it. */
@@ -826,23 +847,32 @@
   .paste:hover { color:var(--fg); border-color:var(--bad); }
   .paste .x { color:var(--faint); }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
-  /* `#1303`: the composer's floor is what it always was — `rows="2"` plus the padding — and the
-     script grows it from there. `max-height` repeats the script's window cap, so a page whose
-     script has not run cannot grow the box past the screen either. */
-  #input { min-height: calc(2 * 1.4em + 22px); max-height: 40vh; }
+  /* `#1303`: the composer's floor is its one-line height and the script grows it from there.
+     `max-height` repeats the script's window cap, so a page whose script has not run cannot grow
+     the box past the screen either. Inside the card the box itself carries no border of its own. */
+  #input { min-height: 38px; max-height: 40vh; background:transparent; border:0; border-radius:0;
+    padding:8px 4px; outline:none; line-height:1.45; }
+  #input::placeholder { color:var(--dim); }
   /* Two controls now (#646). Send always sends — while a run is in flight it queues the words for
      that run instead of cancelling it — and Stop is its own button, shown only while there is
      something to stop. The one-button relabelling was what made "I have another thought"
      unexpressible: the only send control on screen was the stop control. */
-  button.go { align-self:center; height:34px; min-width:74px; padding:0 16px; border-radius:8px;
-    background:var(--accent); color:var(--ink); border:0; font-weight:600; cursor:pointer; }
+  button.go { align-self:flex-end; height:34px; min-width:74px; padding:0 16px; border-radius:10px;
+    background:var(--accent); color:var(--ink); border:0; font-weight:600; cursor:pointer;
+    box-shadow:0 2px 12px color-mix(in srgb, var(--accent) 28%, transparent); }
+  button.go:hover:not(:disabled) { background:color-mix(in srgb, var(--accent) 86%, var(--fg)); }
   button.go[data-state="starting"] { color:var(--dim); }
-  button.stop { align-self:center; height:34px; padding:0 14px; border-radius:8px; cursor:pointer;
+  button.stop { align-self:flex-end; height:34px; padding:0 14px; border-radius:10px; cursor:pointer;
     background:transparent; color:var(--dim); border:1px solid var(--line); }
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
-  #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
+  /* The transient line under the strip: what the run is doing right now, and the answer an action
+     left behind. It draws nothing when it has nothing to say, so the strip does not sit on a
+     blank row, and it never outlives the action it describes. */
+  #status { color:var(--dim); font:11px/1.5 ui-monospace, monospace; text-align:left;
+    padding:0 20px 8px; overflow-wrap:anywhere; }
+  #status:empty { display:none; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
@@ -852,13 +882,19 @@
   #openlive { color:var(--ok); font:600 10px/1.4 ui-monospace, monospace; letter-spacing:.08em;
     text-transform:uppercase; }
   #openlive[hidden] { display:none; }
-  #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* The read-outs under the composer: one chip per fact, quiet fills on the page so the row reads
+     as a strip and not a second toolbar. */
+  #statstrip { padding:12px 20px 6px; }
+  #statstrip #stats { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;
+    font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
+  #statstrip .chipstat { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 10px;
+    border:1px solid color-mix(in srgb, var(--line) 75%, transparent); border-radius:999px;
+    background:color-mix(in srgb, var(--panel) 60%, transparent); white-space:nowrap; }
+  #statstrip .chipstat.age { border-style:dashed; color:var(--faint); background:transparent; }
   /* `#1332`: the gateway's health as a dot, beside the rail toggle. `#gateway` — the line that used
      to sit over the composer — is gone: it could not wrap, it fought the readout for the row, and
      grey-on-grey it could not say "dead lane" faster than the eye could read the sentence. */
-  #gwbtn { flex:none; display:inline-flex; align-items:center; gap:6px; background:transparent;
-    border:1px solid var(--line); border-radius:5px; color:var(--dim); cursor:pointer;
-    padding:1px 7px; font:11px/1.6 ui-monospace, monospace; }
+  #gwbtn { cursor:pointer; }
   #gwbtn:hover { color:var(--fg); border-color:var(--faint); }
   #gwbtn .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
   #gwbtn.ok .dot { background:var(--ok); }
@@ -866,11 +902,10 @@
   #gwbtn.bad .dot { background:var(--bad); }
   /* The card. Same material as `#models` — panel, line, one radius, one shadow — because two
      popovers that look like two different programs is how a dashboard starts to feel assembled. */
-  /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — this row is
-     the last one above the composer, so a card hung from its bottom edge landed on the composer and
-     the bottom of the window, and the rows past `Up` (restarts, the lanes, the foot) were the ones
-     cut off. `max-height` keeps a box with many lanes inside the window at the top instead: it
-     scrolls, and a scroll is never a clip. */
+  /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — the row is
+     under the composer now, so the card hangs above the strip and over the composer rather than
+     falling off the bottom of the window; `max-height` keeps a box with many lanes inside the
+     window at the top instead: it scrolls, and a scroll is never a clip. */
   #gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px); z-index:20; min-width:300px;
     max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;
     background:var(--panel); border:1px solid var(--line);
@@ -922,7 +957,7 @@
   #tasks[hidden] { display:none; }
   #cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {
     color:var(--fg); border-color:var(--accent); }
-  main.cron #log, main.cron #statsrow, main.cron #status, main.cron #form,
+  main.cron #log, main.cron #statsrow, main.cron #statstrip, main.cron #status, main.cron #form,
   main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
   #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.cron #cronpane { display:block; }
@@ -966,7 +1001,7 @@
   #mcp { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #mcp:hover, #mcp.on { color:var(--fg); border-color:var(--accent); }
-  main.mcp #log, main.mcp #statsrow, main.mcp #status, main.mcp #form,
+  main.mcp #log, main.mcp #statsrow, main.mcp #statstrip, main.mcp #status, main.mcp #form,
   main.mcp #thinkbar, main.mcp #notice, main.mcp #open { display:none; }
   #mcppane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.mcp #mcppane { display:block; }
@@ -1010,7 +1045,7 @@
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #problems:hover, #problems.on { color:var(--fg); border-color:var(--accent); }
   #problems.has { color:var(--warn); border-color:var(--warn); }
-  main.problems #log, main.problems #statsrow, main.problems #status, main.problems #form,
+  main.problems #log, main.problems #statsrow, main.problems #statstrip, main.problems #status, main.problems #form,
   main.problems #thinkbar, main.problems #notice, main.problems #open { display:none; }
   #problemspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.problems #problemspane { display:block; }
@@ -1036,7 +1071,7 @@
   /* `#509`: the Bots tab. The same pane shape as cron and mcp — a header, one message line, a
      table — because a bot row answers the same three questions a job row does: what is it, where
      does it live, when did it last do something. */
-  main.bots #log, main.bots #statsrow, main.bots #status, main.bots #form,
+  main.bots #log, main.bots #statsrow, main.bots #statstrip, main.bots #status, main.bots #form,
   main.bots #thinkbar, main.bots #notice, main.bots #open { display:none; }
   #botspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.bots #botspane { display:block; }
@@ -1067,7 +1102,7 @@
      what it cost. A run expands *in place*: its children are a row of this same table, so the run
      stays in view while you read them. The pane is spliced into the page only when the ledger
      holds a run, so `main.flares` is never toggled on a page that has no pane. */
-  main.flares #log, main.flares #statsrow, main.flares #status, main.flares #form,
+  main.flares #log, main.flares #statsrow, main.flares #statstrip, main.flares #status, main.flares #form,
   main.flares #thinkbar, main.flares #notice, main.flares #open { display:none; }
   #flarespane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.flares #flarespane { display:block; }
@@ -1083,7 +1118,7 @@
   #flarespane button.bad:hover { color:var(--bad); border-color:var(--bad); }
   /* `#713`: the background runs, drawn like the flares pane because it is the same kind of thing —
      a table of runs with a stop on each row. */
-  main.tasks #log, main.tasks #statsrow, main.tasks #status, main.tasks #form,
+  main.tasks #log, main.tasks #statsrow, main.tasks #statstrip, main.tasks #status, main.tasks #form,
   main.tasks #thinkbar, main.tasks #notice, main.tasks #open { display:none; }
   #taskspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.tasks #taskspane { display:block; }
@@ -1138,15 +1173,16 @@
   #flaretable tr.jobs .job small.why { color:var(--warn); overflow-wrap:anywhere; }
   #flaretable tr.jobs .empty { color:var(--dim); font-size:12px; }
 
-  /* Voice mode (V4): the mic button in the composer and the strip above it. */
-  #voice { flex:0 0 auto; align-self:flex-end; width:38px; height:38px; border:1px solid var(--line);
-           border-radius:50%; background:var(--panel); color:var(--dim); font-size:16px; cursor:pointer;
-           display:flex; align-items:center; justify-content:center; user-select:none; -webkit-user-select:none;
-           touch-action:none; }
-  #voice:hover { background:var(--hover); }
-  #voice.on { color:var(--accent, #e8a33d); border-color:var(--accent, #e8a33d); }
-  #voice.rec { color:var(--bad); border-color:var(--bad); }
-  #voicestrip { padding:4px 20px 0; font-size:12px; color:var(--dim); cursor:pointer; user-select:none; }
+  /* Voice mode (#2538, #2542): the mic is a composer control inside the card like Send — same
+     height, same baseline — never a floating circle between two different rows. */
+  #voice { flex:0 0 auto; align-self:flex-end; height:34px; min-width:34px; padding:0 8px;
+           border:0; border-radius:10px; background:transparent; color:var(--dim);
+           font-size:17px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
+           user-select:none; -webkit-user-select:none; touch-action:none; }
+  #voice:hover { color:var(--fg); background:var(--hover); }
+  #voice.on { color:var(--accent); }
+  #voice.rec { color:var(--bad); }
+  #voicestrip { padding:0; font-size:12px; color:var(--dim); cursor:pointer; user-select:none; }
   #voicestrip[hidden] { display:none; }
 </style>
 </head>
@@ -1340,6 +1376,17 @@
     </form>
   </section>
   <div id="log"></div>
+  <div id="firstrun" hidden>
+    <button id="configurebtn" type="button">configure a provider</button>
+  </div>
+  <!-- `#723`: the panel, above the composer — plan, background, flares, queued and delegates, in
+       that fixed order. Rendered here by the server from `eclipse_core::panel`, the same functions
+       the terminal's region draws from, so the two cannot disagree about a count; the page repaints
+       it from `/api/sessions/:id/activity`. Each header carries its count and is `aria-expanded`; a
+       section is one line at rest and its rows are drawn when it has news or is clicked.
+       `#1166`: a row of fired work (a flare run, a background task) carries a stop control that
+       posts to the route that kind's own tab already uses. -->
+  {{PANEL}}
   <div id="statsrow">
     <!-- `#964`: the session rail's toggle. It lives in this row and not in the rail, because a
          control inside the thing it hides disappears with it — the one bug this button cannot
@@ -1347,38 +1394,36 @@
     <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
             title="the session list (Ctrl+B)">&#9776;</button>
     <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
-         toggles. It replaced a sentence over the composer that competed with the readout, could
-         not wrap, and carried no colour — so "polling 4s ago" and "retrying, getUpdates timed out"
-         were the same grey line. The dot is filled before anybody clicks (one silent read at
-         load), and the card behind it is the detail. -->
+         toggles. The dot is filled before anybody clicks (one silent read at load), and the card
+         behind it is the detail. -->
     <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
             title="the gateway behind this page — uptime, restarts, which lanes are attached">
       <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
     </button>
-    <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
-    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
-         same answer the old line read; this is a presentation change and adds no endpoint. -->
-    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
-      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
-      <dl id="gwrows"></dl>
-      <p id="gwerr"></p>
-      <p id="gwfoot"></p>
-    </section>
-    <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
-         a session can be running a level nobody chose in the file, and that was invisible here.
-         The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
-    <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on the same row as
-         the effort, in the alert colour, and it is on screen before the first card it does not
-         show. The server owns it: a reload shows what is really in force. -->
+    <span class="grow"></span>
+    <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on this row, in the
+         alert colour, and it is on screen before the first card it does not show. The server owns
+         it: a reload shows what is really in force. -->
     <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
     <!-- `#340`: the aux route decides `ask`-policy calls in `smart` mode, so some run without a
          card. Same row, same rule as `yolo`: a mode that decides without asking says so. -->
     <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">judged</span>
     <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
-         back down when they are not, and it says how much is waiting there. It sits in this row
-         (already `position:relative`) for the same reason the model menu does. -->
+         back down when they are not, and it says how much is waiting there. It hangs from this row
+         (already `position:relative`) and stays out of flow. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
-    <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
+    <!-- The effort the next turn carries, as its own menu button (#264, #293): the level in force
+         is a setting like the model, so it opens its own picker — the switch, the levels this route
+         takes, and the row back to the file — instead of hiding behind the model list. -->
+    <span id="effortwrap">
+      <button id="effort" type="button" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}"
+              title="{{EFFORT_DETAIL}}" aria-expanded="false" aria-haspopup="menu"
+              aria-controls="effortmenu">effort {{EFFORT}}</button>
+      <div id="effortmenu" hidden role="menu" aria-label="effort">
+        <div id="effortlist"></div>
+        <div id="effortnote"></div>
+      </div>
+    </span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). The
          wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
@@ -1387,7 +1432,6 @@
               title="the model the next turn uses — click to switch">{{MODEL}}</button>
       <div id="models" hidden role="menu" aria-label="model">
         <div id="modellist"></div>
-        <div id="modelsub" hidden></div>
         <div id="modelnote"></div>
       </div>
     </span>
@@ -1406,19 +1450,15 @@
     <button id="termbtn" type="button" aria-expanded="false" aria-controls="terminal"
             aria-label="the terminal"
             title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
+    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
+         same answer the old line read; this is a presentation change and adds no endpoint. -->
+    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
+      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+      <dl id="gwrows"></dl>
+      <p id="gwerr"></p>
+      <p id="gwfoot"></p>
+    </section>
   </div>
-  <div id="status">{{STATUS}}</div>
-  <div id="firstrun" hidden>
-    <button id="configurebtn" type="button">configure a provider</button>
-  </div>
-  <!-- `#723`: the panel, above the composer — plan, background, flares, queued and delegates, in
-       that fixed order. Rendered here by the server from `eclipse_core::panel`, the same functions
-       the terminal's region draws from, so the two cannot disagree about a count; the page repaints
-       it from `/api/sessions/:id/activity`. Each header carries its count and is `aria-expanded`; a
-       section is one line at rest and its rows are drawn when it has news or is clicked.
-       `#1166`: a row of fired work (a flare run, a background task) carries a stop control that
-       posts to the route that kind's own tab already uses. -->
-  {{PANEL}}
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
@@ -1447,7 +1487,7 @@
       <input id="attachfile" type="file" hidden>
       <input id="attachpicture" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
       <input id="attachaudio" type="file" accept="audio/*,.wav,.m4a,.mp3,.ogg,.opus,.flac,.webm" hidden>
-      <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+      <textarea id="input" rows="1" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
@@ -1455,6 +1495,12 @@
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
+  <!-- The cost of the last turn, as a strip of chips under the composer: one row beneath the box
+       the eye lands on after typing, and one chip per fact instead of one dense sentence. -->
+  <div id="statstrip">
+    <div id="stats" title="the same numbers the CLI prints above its prompt"><span class="chipstat">ctx --</span><span class="chipstat">first --</span><span class="chipstat">wall --</span><span class="chipstat">↑-- t/s</span><span class="chipstat">⚡--</span></div>
+  </div>
+  <div id="status">{{STATUS}}</div>
   <!-- `#813`: the terminal, the chat column's last child. It is a drawer, not an overlay: while
        it is open the transcript gives up the height and the composer sits above it, in that
        order, so nothing is covered. Closed it is 0 high and draws nothing. -->
@@ -1610,10 +1656,40 @@
   // `#1613`: a restart was queued and this page is waiting for the gateway to answer again. The
   // status line belongs to that wait, so the end of the interrupted stream must not wipe it.
   let gatewayRestarting = false;
-  // `#1485`: whether the status line was last written by the memory write rather than by the run.
-  // The write can land after the run's own `done` — a retain is handed to its own task — so the end
-  // of the stream must not clear a line that is newer than the run.
-  let retainLine = false;
+  // The status line is transient by contract: it says what the run is doing, or what the last
+  // action answered, and then it goes. `holdStatus` paints a line that lives until the run moves
+  // on, `flashStatus` paints one with a lifetime of its own (a memory write's count is news, not
+  // state), and `clearStatus` takes the line down and cancels whatever was waiting to.
+  let statusTimer = 0;
+  function holdStatus(text) {
+    clearTimeout(statusTimer);
+    statusTimer = 0;
+    status.textContent = text;
+  }
+  function flashStatus(text, ms) {
+    clearTimeout(statusTimer);
+    status.textContent = text;
+    statusTimer = setTimeout(() => {
+      statusTimer = 0;
+      if (status.textContent === text) status.textContent = '';
+    }, ms);
+  }
+  function clearStatus() {
+    clearTimeout(statusTimer);
+    statusTimer = 0;
+    status.textContent = '';
+  }
+  // The words that describe a run in flight belong to the run: `clearRunLine` takes them down when
+  // it ends. Anything else on the line (a notice, an error, a flashed count) answered something
+  // newer and keeps its own lifetime.
+  const RUN_LINES = new Set(['thinking…', 'retaining…', 'cancelling…',
+    'waiting for your approval…', 'waiting for your answer…', 'waiting for a password…',
+    'reattached — this run is still going', 'reconnected — this run is still going',
+    'reconnecting…', 'the connection is down — waiting for it…']);
+  function clearRunLine() {
+    const t = status.textContent;
+    if (RUN_LINES.has(t) || t.endsWith('still queued for this run')) clearStatus();
+  }
   // `#646`: bubbles drawn for text that has not been read by the run yet, oldest first. The server
   // confirms each read with its own `steered` event, and the text is the key: the message the model
   // read is the message that was echoed.
@@ -2280,11 +2356,21 @@
   // buffering, `Range` seeking — but it is never shown: `controls` is what borrows the browser's
   // design, and this card has its own. Video keeps `controls`, because a custom bar there would
   // have to reinvent fullscreen and volume to be worth anything.
-  function audioPlayer(source) {
+  // The card the `speak` tool's own output gets (a `speech-*.mp3` in the workspace) and nothing
+  // else: a reply's audio is heard without a second tap when it arrives in a live turn, while a
+  // recording, a delivered clip or a reloaded session stays silent until clicked. One card plays
+  // at a time — a turn that speaks twice replaces its own audio rather than stacking it.
+  let speakingCard = null;
+  // One source, one automatic start: a live turn can name the same delivered file twice (the
+  // tool's result event and the settled reply's file list), and the second card used to pause the
+  // first and start the clip over — heard as a double start. Remember what has been heard.
+  const autoHeard = new Set();
+
+  function audioPlayer(source, autoplay) {
     const wrap = document.createElement('div');
     wrap.className = 'player';
     const el = document.createElement('audio');
-    el.preload = 'metadata';
+    el.preload = autoplay ? 'auto' : 'metadata';
     el.src = source;
     el.hidden = true;
     const pp = document.createElement('button');
@@ -2364,6 +2450,20 @@
     bar.addEventListener('pointercancel', () => {
       dragging = false;
     });
+    if (autoplay && !autoHeard.has(source)) {
+      autoHeard.add(source);
+      // The model may answer with the `speak` tool's own file; the voice module was already
+      // voicing the same sentence through /api/speak, so its playback is stopped before this
+      // one starts (#2542 follow-up: heard as the clip starting twice).
+      if (window.__eclVoice && window.__eclVoice.cardStarted) window.__eclVoice.cardStarted();
+      el.addEventListener('ended', () => {
+        if (window.__eclVoice && window.__eclVoice.cardEnded) window.__eclVoice.cardEnded();
+      });
+      if (speakingCard && speakingCard !== el) { try { speakingCard.pause(); } catch (e) {} }
+      speakingCard = el;
+      const go = () => { el.play().catch(() => {}); };
+      if (el.readyState >= 2) go(); else el.addEventListener('loadedmetadata', go, { once: true });
+    }
     return wrap;
   }
 
@@ -2389,7 +2489,12 @@
   // list is exactly how a name becomes an audio file in the tree and a plain one in a call card.
   window.eclipseMediaKind = mediaKind;
 
-  function fileBox(file) {
+  function isTtsOutput(file) {
+    const base = String(file || '').split(/[\\/]/).pop() || '';
+    return /^speech-[^/]*\.(mp3|wav)$/i.test(base);
+  }
+
+  function fileBox(file, live) {
     if (!file) return document.createElement('div');
     const box = document.createElement('div');
     box.className = 'deliver';
@@ -2403,7 +2508,7 @@
     const kind = mediaKind(file);
     const source = '/api/fs/stream?path=' + encodeURIComponent(file);
     if (kind === 'audio') {
-      box.appendChild(audioPlayer(source));
+      box.appendChild(audioPlayer(source, !!live && isTtsOutput(file)));
     } else if (kind === 'video' || kind === 'image') {
       // `#1103`: `image` is what can be drawn, not a tag name. `createElement('image')` builds an
       // `HTMLUnknownElement` that holds no picture, so the card drew an empty box and the preview
@@ -2502,15 +2607,15 @@
   }
 
   // A call whose result names a file (a `write_file` argument, or a tool that says what it wrote).
-  function applyFile(row, file) {
+  function applyFile(row, file, live) {
     if (!row || !file || row.querySelector('.deliver')) return;
-    row.appendChild(fileBox(file));
+    row.appendChild(fileBox(file, live));
   }
 
   // A reply that handed a file over: `MEDIA:/…` in the answer, parsed on the server so the live run
   // and a reload draw the same cards from the same rule.
-  function drawFiles(box, files) {
-    for (const file of files || []) box.appendChild(fileBox(file));
+  function drawFiles(box, files, live) {
+    for (const file of files || []) box.appendChild(fileBox(file, live));
   }
 
   // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
@@ -2805,24 +2910,24 @@
   function paintStats(parts, age) {
     // `#2439` says every field is its own span so each can carry what it is; `#2487` — the context
     // cell is a field too, so it gets its own span (a text node cannot hold a title) and keeps the
-    // per-character colouring `ctxNodes` gives it.
-    const ctx = document.createElement('span');
-    ctx.append(...ctxNodes(parts[0].text));
-    if (parts[0].title) {
-      ctx.title = parts[0].title;
-      ctx.setAttribute('aria-label', parts[0].title);
-    }
-    const nodes = [ctx];
-    const rest = parts.slice(1);
-    const tail = rest.concat(age ? [{ text: age, title: '' }] : []);
-    for (const f of tail) {
-      nodes.push(document.createTextNode(' · '));
-      if (!f.title) { nodes.push(document.createTextNode(f.text)); continue; }
+    // per-character colouring `ctxNodes` gives it. Each field is a chip on the strip now: the chip
+    // is the separator, so the ` · ` joins are gone.
+    const nodes = parts.map((f, i) => {
       const span = document.createElement('span');
-      span.textContent = f.text;
-      span.title = f.title;
-      span.setAttribute('aria-label', f.title);
-      nodes.push(span);
+      span.className = 'chipstat';
+      if (i === 0) span.append(...ctxNodes(f.text));
+      else span.textContent = f.text;
+      if (f.title) {
+        span.title = f.title;
+        span.setAttribute('aria-label', f.title);
+      }
+      return span;
+    });
+    if (age) {
+      const a = document.createElement('span');
+      a.className = 'chipstat age';
+      a.textContent = age;
+      nodes.push(a);
     }
     stats.replaceChildren(...nodes);
   }
@@ -3916,29 +4021,39 @@
     if (e.key === 'Enter') { e.preventDefault(); clearTimeout(findTimer); runFind(); }
   });
 
-  // The model picker, in the stats row (#238). The button is a choice, not a caption: the model is
-  // the most-changed setting in the app. The list is the endpoint's own (`GET <base_url>/models`),
-  // plus one row that goes back to the name the config holds. A choice lives in this server process
-  // only: it is not written to the file, and a turn already in flight keeps the provider it started
-  // with — the rule `/model` follows in the terminal.
+  // The model picker, in the controls row above the composer (#238). The button is a choice, not a
+  // caption: the model is the most-changed setting in the app. The list is the endpoint's own
+  // (`GET <base_url>/models`), plus one row that goes back to the name the config holds. A choice
+  // lives in this server process only: it is not written to the file, and a turn already in flight
+  // keeps the provider it started with — the rule `/model` follows in the terminal.
   const modelLabel = document.getElementById('model');
   const models = document.getElementById('models');
   const modelList = document.getElementById('modellist');
-  const modelSub = document.getElementById('modelsub');
   const modelNote = document.getElementById('modelnote');
   let modelSeq = 0; // a reply to an older open is dropped rather than drawn over a newer one
-  let reasoningSeq = 0; // the same, for the submenu's `GET /api/reasoning`
+
+  // The effort picker (#264, #293) is the model picker's twin: its own button above the composer
+  // and its own menu. It carries what the model list's old reasoning row used to hide — the
+  // switch, the levels this route takes, and the row back to the file.
+  const effortMenu = document.getElementById('effortmenu');
+  const effortList = document.getElementById('effortlist');
+  const effortNote = document.getElementById('effortnote');
+  let effortSeq = 0; // the same guard as `modelSeq`, for the effort menu's fetch
 
   function closeModels() {
     modelSeq++;
-    reasoningSeq++;
     models.hidden = true;
-    modelList.hidden = false;
-    modelSub.hidden = true;
-    modelLabel.setAttribute('aria-expanded', 'false');
     modelList.textContent = '';
-    modelSub.textContent = '';
     modelNote.textContent = '';
+    modelLabel.setAttribute('aria-expanded', 'false');
+  }
+
+  function closeEffort() {
+    effortSeq++;
+    effortMenu.hidden = true;
+    effortList.textContent = '';
+    effortNote.textContent = '';
+    effortEl.setAttribute('aria-expanded', 'false');
   }
 
   // A menu row may redraw the menu, but nothing it does may make its own click look like a click
@@ -3955,7 +4070,6 @@
     setTimeout(() => {
       if (answered || mine !== modelSeq) return;
       modelList.textContent = '';
-      modelSub.textContent = '';
       modelRow(text, 'dim');
     }, 0);
     return () => { answered = true; };
@@ -3963,6 +4077,8 @@
 
   // `onClick` absent means a row that is a statement ("listing models…", a section head), not a
   // choice: it is drawn disabled, so the pointer and the keyboard agree it cannot be picked.
+  // `into` picks the menu the row joins: the model list by default, the effort list when the
+  // reasoning picker draws.
   function modelRow(text, cls, onClick, into) {
     const b = document.createElement('button');
     b.type = 'button';
@@ -3976,8 +4092,8 @@
 
   // A row that is a switch (#293). The label never changes its verb — the state is on the control,
   // where `role="switch"` and `aria-checked` make it a state rather than a phrase a reader has to
-  // interpret — and it is a `<button>` like every other row, so `modelRows()` walks it with
-  // Up/Down and Tab without a second kind of thing in the list.
+  // interpret — and it is a `<button>` like every other row, so `menuRows()` walks it with Up/Down
+  // and Tab without a second kind of thing in the list.
   function switchRow(label, on, opts, into) {
     const b = document.createElement('button');
     b.type = 'button';
@@ -3998,18 +4114,18 @@
     // No handler means no switch to offer: drawn disabled, so the pointer and the keyboard agree
     // it cannot be flipped, and its title is the policy's own sentence for why.
     if (opts.onClick) b.addEventListener('click', opts.onClick); else b.disabled = true;
-    (into || modelList).appendChild(b);
+    (into || effortList).appendChild(b);
     return b;
   }
 
-  // The rows a person can land on, in the order they are drawn — one list, so Up/Down and Tab
+  // The rows a person can land on, in the order they are drawn — per menu, so Up/Down and Tab
   // cannot disagree about what is reachable.
-  function modelRows() {
-    return Array.from(models.querySelectorAll('button:not(:disabled)'));
+  function menuRows(box) {
+    return Array.from(box.querySelectorAll('button:not(:disabled)'));
   }
 
-  function focusRow(delta) {
-    const rows = modelRows();
+  function focusRow(box, delta) {
+    const rows = menuRows(box);
     if (!rows.length) return;
     const at = rows.indexOf(document.activeElement);
     rows[(at + delta + rows.length) % rows.length].focus();
@@ -4076,15 +4192,7 @@
     thinkAll.textContent = open ? 'collapse all thinking' : 'expand all thinking';
   }
 
-  function showModelList() {
-    modelSub.hidden = true;
-    modelList.hidden = false;
-    modelNote.textContent = '';
-    const first = modelRows()[0];
-    if (first) first.focus();
-  }
-
-  // The reply to a pick and the reply to the open are the same shape, so the strip and the menu
+  // The reply to a pick and the reply to the open are the same shape, so the button and the menu
   // refresh from one answer instead of one guessing what the other did.
   function applyReasoning(data) {
     setEffort(data.effort, data.effort_detail, data.effort_session);
@@ -4116,17 +4224,17 @@
       const r = await post('/api/reasoning', body);
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      if (!r.ok) { effortNote.textContent = data.error || ('HTTP ' + r.status); return; }
       // Remember the level a person chose, but never the off word: turning the switch back on
       // should restore thinking, not re-ask for the off.
       if (level && level !== (data.off_word || 'none')) lastPicked = level;
       applyReasoning(data);
       renderReasoning(data);
-    } catch (e) { modelNote.textContent = String(e); }
+    } catch (e) { effortNote.textContent = String(e); }
   }
 
   function renderReasoning(data) {
-    modelSub.textContent = '';
+    effortList.textContent = '';
     // The switch (#293). `Reasoning` in every state, `aria-checked` carrying the state, and the
     // flip asks the route for its own off word — never a guess at `reasoning_effort: "none"` on a
     // wire that would 400 on it. A route with no off draws it disabled with the policy's sentence
@@ -4148,20 +4256,20 @@
                  : 'thinking is on for this session: press to turn it off')
         : data.off_why,
       onClick: offWord ? () => pickEffort(isOff ? restore : offWord) : null,
-    }, modelSub);
+    }, effortList);
     // The level in force, named. Below it, the words this route takes: the tick is on the one in
     // force, and each row's title is the policy's sentence — `xhigh → sends high` is the backend
     // talking, not the request echoed back. The off word is not one of these rows: it is the
     // switch above, and a level list that also contained it is how one dial came to have two
     // controls that disagreed about what "off" meant.
-    modelRow('effort · ' + effortLabel, 'head', null, modelSub);
+    modelRow('effort · ' + effortLabel, 'head', null, effortList);
     for (const word of levels) {
       if (word === offWord) continue;
       const on = !isOff && word === data.effort;
       // While it is off the levels stay visible and dimmed: they name what turning it back on
       // would send, and picking one turns thinking on at that level.
       const row = modelRow(on ? word + ' ✓' : word, on ? 'current' : (isOff ? 'dim' : ''),
-        on ? null : () => pickEffort(word), modelSub);
+        on ? null : () => pickEffort(word), effortList);
       if (said[word]) row.title = said[word];
     }
     // `default` is the word `/reasoning default` uses, and it means "the file again" — one row,
@@ -4169,46 +4277,46 @@
     // as the statement it is.
     const from = data.configured ? ' (' + data.configured + ')' : '';
     if (data.effort_session) {
-      modelRow('default · back to the file' + from, '', () => pickEffort(null), modelSub);
+      modelRow('default · back to the file' + from, '', () => pickEffort(null), effortList);
     } else {
-      modelRow('default · the file is in charge' + from, 'dim', null, modelSub);
+      modelRow('default · the file is in charge' + from, 'dim', null, effortList);
     }
-    modelRow('‹ model list', 'dim', showModelList, modelSub);
     if (levels.length === 0) {
       // Nothing to pick, and the reason is the backend's — an off-only model, a model that does
       // not reason, a backend nobody described. Six dead words is what this replaces.
-      modelNote.textContent = data.note || 'this route takes no reasoning level';
+      effortNote.textContent = data.note || 'this route takes no reasoning level';
     } else {
-      modelNote.textContent = (isOff
+      effortNote.textContent = (isOff
         ? 'off for this session — the next turn carries this route\'s off. ' : '') +
         'this dashboard only: the next turn uses it, a reload keeps it, and it is gone when ' +
         'eclipse-web restarts. config.toml is not touched — the settings page writes the file.';
     }
-    const first = modelRows()[0];
+    const first = menuRows(effortMenu)[0];
     if (first) first.focus();
   }
 
-  async function showReasoning() {
-    modelList.hidden = true;
-    modelSub.hidden = false;
-    modelSub.textContent = '';
-    modelNote.textContent = '';
-    modelRow('reading the route…', 'dim', null, modelSub);
-    const mine = ++reasoningSeq;
+  async function openEffort() {
+    if (!models.hidden) closeModels();
+    const mine = ++effortSeq;
+    effortMenu.hidden = false;
+    effortEl.setAttribute('aria-expanded', 'true');
+    effortList.textContent = '';
+    effortNote.textContent = '';
+    modelRow('reading the route…', 'dim', null, effortList);
     let r;
     try {
       // `#2517`: the dial drawn is the open session's target route's, not the lane's.
       r = await fetch('/api/reasoning' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''));
     }
     catch (e) {
-      if (mine === reasoningSeq) { modelSub.textContent = ''; modelNote.textContent = String(e); }
+      if (mine === effortSeq) { effortList.textContent = ''; effortNote.textContent = String(e); }
       return;
     }
     if (r.status === 401) return location.reload();
     const data = await r.json().catch(() => ({}));
-    if (mine !== reasoningSeq) return;
-    modelSub.textContent = '';
-    if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+    if (mine !== effortSeq) return;
+    effortList.textContent = '';
+    if (!r.ok) { effortNote.textContent = data.error || ('HTTP ' + r.status); return; }
     applyReasoning(data);
     renderReasoning(data);
   }
@@ -4218,10 +4326,9 @@
   // makes), so the two surfaces cannot disagree about names or order. One provider draws no step
   // at all: a menu with one row is a click that teaches nothing.
   async function openModels() {
+    if (!effortMenu.hidden) closeEffort();
     const mine = ++modelSeq;
     models.hidden = false;
-    modelList.hidden = false;
-    modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'true');
     modelNote.textContent = '';
     // `‹ providers` is a row inside the list it is about to replace, so the replacement waits for
@@ -4245,7 +4352,6 @@
     if (mine !== modelSeq) return;
     if (providers && providers.length > 1) {
       modelList.textContent = '';
-      modelSub.textContent = '';
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
@@ -4262,7 +4368,7 @@
       }
       modelNote.textContent = providers.length + (providers.length === 1 ? ' provider' : ' providers')
         + ' · pick where to look, then the model';
-      const first = modelRows()[0];
+      const first = menuRows(models)[0];
       if (first) first.focus();
       return;
     }
@@ -4274,8 +4380,6 @@
   async function loadModels(route, current, label) {
     const mine = ++modelSeq;
     models.hidden = false;
-    modelList.hidden = false;
-    modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'true');
     modelNote.textContent = '';
     // A provider row is inside the list this replaces, so the replacement waits for the click that
@@ -4312,14 +4416,13 @@
     if (configured && configured !== now) {
       modelRow('back to ' + configured + ' (what the config names)', 'dim', () => pickModel(null, route));
     }
-    modelRow('Reasoning ›', '', showReasoning);
     if (listed.length === 0) {
       modelNote.textContent = 'the endpoint listed no models';
     } else {
       modelNote.textContent = listed.length + (listed.length === 1 ? ' model' : ' models') +
         ' · the next turn uses the choice; it lasts until eclipse-web stops and the config is not changed';
     }
-    const first = modelRows()[0];
+    const first = menuRows(models)[0];
     if (first) first.focus();
   }
 
@@ -4333,31 +4436,41 @@
   });
 
   // The menu owns the keys while it is open: arrows walk the rows the browser would not walk on its
-  // own (they are not a native menu), Escape closes one level at a time and hands focus back.
+  // own (they are not a native menu), Escape closes it and hands focus back.
   models.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); focusRow(1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); focusRow(-1); }
-    else if (e.key === 'Home') { e.preventDefault(); const r = modelRows()[0]; if (r) r.focus(); }
-    else if (e.key === 'End') { e.preventDefault(); const r = modelRows(); const last = r[r.length - 1]; if (last) last.focus(); }
-    else if (e.key === 'Escape') {
-      e.preventDefault();
-      // One level at a time: the submenu goes back to the list, the list closes.
-      if (!modelSub.hidden) showModelList();
-      else { closeModels(); modelLabel.focus(); }
-    } else if (e.key === 'Tab') { closeModels(); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); focusRow(models, 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); focusRow(models, -1); }
+    else if (e.key === 'Home') { e.preventDefault(); const r = menuRows(models)[0]; if (r) r.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); const r = menuRows(models); const last = r[r.length - 1]; if (last) last.focus(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeModels(); modelLabel.focus(); }
+    else if (e.key === 'Tab') { closeModels(); }
+  });
+
+  // The effort button opens the effort menu the same way, with the same keys. It is a toggle like
+  // the model pill: a second click closes it.
+  effortEl.addEventListener('click', () => {
+    if (!effortMenu.hidden) return closeEffort();
+    openEffort();
+  });
+  effortEl.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' && effortMenu.hidden) { e.preventDefault(); openEffort(); }
+  });
+  effortMenu.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); focusRow(effortMenu, 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); focusRow(effortMenu, -1); }
+    else if (e.key === 'Home') { e.preventDefault(); const r = menuRows(effortMenu)[0]; if (r) r.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); const r = menuRows(effortMenu); const last = r[r.length - 1]; if (last) last.focus(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeEffort(); effortEl.focus(); }
+    else if (e.key === 'Tab') { closeEffort(); }
   });
 
   document.addEventListener('click', e => {
-    // A click anywhere but the panel and its label closes it; a click on a row keeps it open
-    // long enough to show why a choice failed.
-    if (models.hidden) return;
-    // A click on something this page has already replaced is not a click outside the panel
-    // (#731): a row's own redraw detaches its <button> mid-bubble, and `contains` is false for a
-    // node that is in neither the panel nor the document. Deciding this first is what stops a
-    // menu from shutting itself.
+    // A click on something this page has already replaced is not a click outside the panel (#731):
+    // a row's own redraw detaches its <button> mid-bubble, and `contains` is false for a node in
+    // neither the panel nor the document. Deciding this first is what stops a menu shutting itself.
     if (!document.contains(e.target)) return;
-    if (models.contains(e.target) || modelLabel.contains(e.target)) return;
-    closeModels();
+    if (!models.hidden && !models.contains(e.target) && !modelLabel.contains(e.target)) closeModels();
+    if (!effortMenu.hidden && !effortMenu.contains(e.target) && !effortEl.contains(e.target)) closeEffort();
   });
 
   // The settings panel: the same key catalogue `/settings` prints and `eclipse config keys` lists,
@@ -6289,7 +6402,7 @@
     el.append(text, note, actions);
     pendingApprovals.set(d.id, { note, actions, stop });
     log.appendChild(el);
-    status.textContent = 'waiting for your approval…';
+    holdStatus('waiting for your approval…');
     follow();
   }
 
@@ -6335,7 +6448,7 @@
     p.stop();
     p.actions.remove();
     p.note.textContent = outcomes[d.outcome] || d.outcome;
-    status.textContent = 'thinking…';
+    holdStatus('thinking…');
   }
 
   // `#714`: the model's question. The card sits at the bottom of the transcript — immediately above
@@ -6429,7 +6542,7 @@
     el.append(text, note, clock, rows, typing);
     pendingQuestions.set(d.id, pending);
     log.appendChild(el);
-    status.textContent = 'waiting for your answer…';
+    holdStatus('waiting for your answer…');
     follow();
   }
 
@@ -6451,7 +6564,7 @@
       expired: 'Expired — the run carried on without an answer.',
     }[p.outcome] || 'Resolved.';
     p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
-    status.textContent = 'thinking…';
+    holdStatus('thinking…');
   }
 
   // `#2407`: a masked prompt for a secret a shell command needs. The value stays in the field
@@ -6516,7 +6629,7 @@
     el.append(text, note, clock, row);
     pendingSecrets.set(d.id, pending);
     log.appendChild(el);
-    status.textContent = 'waiting for a password\u2026';
+    holdStatus('waiting for a password\u2026');
     follow();
   }
 
@@ -6536,7 +6649,7 @@
       expired: 'Expired \u2014 the run carried on without a password.',
     }[p.outcome] || 'Resolved.';
     p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
-    status.textContent = 'thinking\u2026';
+    holdStatus('thinking\u2026');
   }
 
   // `owner` is the stream this event arrived on (`#1509`): an event from a stream that no longer
@@ -6714,7 +6827,7 @@
         // `#1611`: a write whose before-state nobody kept shows its preview and says so, rather
         // than borrowing the diff's authority for a claim it cannot make.
         if (!data.change && row.dataset.name === 'write_file') notePreview(row);
-        if (data.file) applyFile(row, data.file);
+        if (data.file) applyFile(row, data.file, true);
         follow();
         break;
       }
@@ -6735,7 +6848,7 @@
           } else {
             box.textContent = data.text;
           }
-          drawFiles(box, data.files);
+          drawFiles(box, data.files, true);
         }
         break;
       case 'notice':
@@ -6801,9 +6914,9 @@
         const at = steerQueue.findIndex(q => q.said === data.text);
         const row = at >= 0 ? steerQueue.splice(at, 1)[0] : null;
         if (row) { row.el.classList.remove('queued'); if (row.btn) row.btn.remove(); }
-        status.textContent = data.pending
+        holdStatus(data.pending
           ? data.pending + ' message(s) still queued for this run'
-          : 'thinking…';
+          : 'thinking…');
         // `#723`: the words the run just read leave the panel's queued section at this moment,
         // because the section is read from the queue that was just drained.
         loadPanel(sessionId, true);
@@ -6839,28 +6952,29 @@
       // composer must not wait for a bank. Idempotent with the reset at the end of the stream.
       case 'done':
         if (busy) { busy = false; setGo('idle'); runId = null; paintStop(false); }
+        // The run is over: the words that described it working go with it. A line that answered
+        // something else (a notice, an error, a flashed count with its own timer) stays.
+        clearRunLine();
         break;
       // `#1486`: the turn opens with what the previous one's background recall found. It arrives
       // before the first request, so it is the first thing the status line says about a turn — and
       // the run's own `thinking…` takes the line back as soon as it starts, which is right: the
       // archive has already answered.
       case 'recall':
-        status.textContent = '🧠 recalled ' + data.facts +
-          (data.facts === 1 ? ' memory' : ' memories');
+        flashStatus('🧠 recalled ' + data.facts +
+          (data.facts === 1 ? ' memory' : ' memories'), 4000);
         break;
       // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
-      // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
-      // is the last thing the status line says about a turn.
+      // turn, and N facts — or the refusal — when it answers. Both are transient: the count is
+      // news about a finished action, not state, so it goes instead of sitting under the strip
+      // for the rest of the session.
       case 'retain':
         if (data.started) {
-          status.textContent = 'retaining…';
-          retainLine = true;
+          holdStatus('retaining…');
         } else if (data.ok) {
-          status.textContent = '🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts');
-          retainLine = true;
+          flashStatus('🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts'), 5000);
         } else {
-          status.textContent = '🧠 bank unreachable';
-          retainLine = true;
+          flashStatus('🧠 bank unreachable', 8000);
         }
         break;
     }
@@ -7766,7 +7880,6 @@
     // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the
     // tail stops until this session is opened from the store again.
     tailId = null;
-    retainLine = false;
     runStopped = false;
     endBlocks();
     clearStats();
@@ -7789,7 +7902,7 @@
     const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
     let echo = null;
     if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
-    setGo('starting'); paintStop(false); status.textContent = 'thinking…';
+    setGo('starting'); paintStop(false); holdStatus('thinking…');
     // `#1509`: this turn's token, taken before the request goes out. The `finally` below resets the
     // composer only if the pane is still this stream's to reset.
     const mine = {};
@@ -7874,7 +7987,7 @@
         status.textContent = 'the run never started — your message is back in the composer';
       }
       // `#1613`: a page watching for a restart owns the status line until the gateway answers.
-      if (!retainLine && !gatewayRestarting) status.textContent = '';
+      if (!gatewayRestarting) clearRunLine();
       input.focus();
       // `#2503`: a run the gateway ended while this page was away left only part of its frames
       // here; the store holds the whole turn, so the transcript is read back once.
@@ -9554,14 +9667,13 @@
     busy = true;
     runId = run.run_id;
     // `#2062`: the run is the pane's from here, so what a *previous* run left behind — a stopped
-    // queue, a status line the memory write owns — is not this one's. `submit()` resets both
+    // queue, a status line a previous turn owns — is not this one's. `submit()` resets both
     // before it paints its first row; the same has to happen here or the flush below reads a
     // stale `runStopped`.
-    retainLine = false;
     runStopped = false;
     setGo('idle');
     paintStop(true);
-    status.textContent = 'reattached — this run is still going';
+    holdStatus('reattached — this run is still going');
     try {
       streamStop = new AbortController();
       streamByteAt = Date.now();
@@ -9600,7 +9712,7 @@
       busy = false; setGo('idle'); runId = null;
       paintStop(false);
       document.dispatchEvent(new CustomEvent('eclipse:run-end'));
-      status.textContent = '';
+      clearStatus();
       // `#2062`: a message typed as this run settled is drawn as a `.queued` bubble, and the read
       // below starts from `clearLog()` — so it was wiped without ever being sent, while its words
       // sat in `steerQueue` for the next turn to inherit. The same bargain `submit()` strikes with
@@ -9633,7 +9745,6 @@
       // carried into the next turn as if a command had asked for them.
       steerQueue = [];
       runStopped = false;
-      retainLine = false;
       if (held) { restoreHeld(held); held = null; }
       // The pane was drawn from the run's frames, which cover only this turn. The store has the
       // whole session now that the run has written it, so the transcript is read back once.
@@ -9824,242 +9935,270 @@
   }
 
 
-  // ---------- Voice mode (V4): push-to-talk + hands-free, spoken replies via POST /api/speak ----------
-  // Hold 🎙 = push-to-talk (record while held, send on release). Click 🎙 = toggle hands-free
-  // (VAD listens, 600 ms of silence sends the turn, the reply is spoken sentence by sentence and
-  // the mic opens again when the audio ends). Click the strip to interrupt or to exit.
-  // The recording is 16 kHz mono PCM wrapped as WAV in the page: whisper refuses the webm/opus a
-  // browser recorder produces. Nothing here names a model, a voice or an endpoint — /api/speak
-  // resolves the gateway's [audio] speak route.
-  const VOICE_HINT = '[[voice]] Voice mode: reply the way you would speak it out loud — at most 2 short sentences, no lists, no code, no file paths, no tool narration unless the user asked for the work itself.';
+  // ---------- Voice mode (#2538): push-to-talk + hands-free, spoken replies via POST /api/speak ----------
+  // Hold the mic = push-to-talk (one shot: send on release, then the button is grey again).
+  // Click = toggle hands-free (yellow while on; click again turns it off). Click the strip while
+  // speaking to interrupt, while idle to leave voice mode.
+  //
+  // All capture, resampling to 16 kHz and the voice-activity check live in an AudioWorklet, on the
+  // audio thread: the page itself does nothing per audio frame (#2541 — the 0.38.6 build ran a
+  // ScriptProcessor on the main thread at a forced 16 kHz and a held mic froze the desktop app).
+  // The worklet keeps the PCM as int16-ready floats and hands over one Int16Array buffer per
+  // utterance, so the main thread only builds the 44-byte WAV header.
+  const VOICE_HINT = '[[voice]] Voice mode: reply the way you would speak it out loud — at most 2 short sentences, no lists, no code, no file paths, no tool narration unless the user asked for the work itself. Your reply is read aloud for the user by the dashboard: write plain sentences only, do not call the speak tool and do not write audio files.';
+
   (() => {
     const btn = document.getElementById('voice');
     const strip = document.getElementById('voicestrip');
     if (!btn || !strip) return;
-    const SR = 16000;
-    const SILENCE_MS = 600;
     let mode = 'off';       // off | ptt | hands
     let phase = 'idle';     // idle | rec | think | speak
-    let ctx = null, source = null, proc = null, mic = null;
-    let chunks = [];
-    let listening = false, speechActive = false, speechMs = 0, silMs = 0, noise = 80;
-    let turnText = '', emitted = 0, queue = [], playing = null, doneWaiting = false, streamTurn = false;
-    let holdTimer = null, holding = false;
+    let ctx = null, node = null, source = null, mic = null;
+    let holdTimer = null, holding = false, holdFromOff = false;
+    let recWait = null;
+    // One voice per turn. The model may answer a voice turn with the `speak` tool (a speech-*.mp3
+    // card, which plays by itself) or with plain text (which this module voices through
+    // /api/speak). Text is voiced only after the turn is done and only when no speech card took
+    // the turn — voicing sentences as they stream started the clip's first words a second time
+    // (#2542 follow-up: "Okay — Okay, here is my voice").
+    let turnText = '', turnActive = false, doneSeen = false, cardHeard = false, cardEnded = false;
+    let queue = [], playing = null, fetching = false, stopCurrent = null;
 
     function paint() {
       btn.classList.toggle('on', mode !== 'off');
       btn.classList.toggle('rec', phase === 'rec');
       btn.textContent = phase === 'rec' ? '●' : '🎙';
-      btn.title = mode === 'off' ? 'voice: hold to talk / click for hands-free'
-        : mode === 'ptt' ? 'hold to talk · click the strip to exit'
-        : 'hands-free on · hold to talk · click the strip to exit';
-      strip.hidden = mode === 'off';
-      if (mode === 'off') return;
+      btn.title = mode === 'off' ? 'voice: hold to talk, click for hands-free'
+        : mode === 'hands' ? 'hands-free on — click to turn off'
+        : 'recording — release to send';
+      const show = mode !== 'off' || phase === 'think' || phase === 'speak';
+      strip.hidden = !show;
+      if (!show) return;
       strip.textContent = phase === 'rec' ? '● recording… release to send'
         : phase === 'think' ? '◐ thinking…'
         : phase === 'speak' ? '🔊 speaking — click here to interrupt'
-        : mode === 'hands' ? '🎧 hands-free: listening… click here to stop'
-        : '🎙 hold to talk · click here to exit';
+        : '🎧 hands-free: listening… click to stop';
     }
+    function setPhase(p) { phase = p; paint(); }
+    function tell(type) { if (node) { try { node.port.postMessage({ type }); } catch (e) {} } }
 
     async function ensureMic() {
-      if (ctx) { if (ctx.state === 'suspended') await ctx.resume(); return; }
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('voice input needs https or localhost');
-      }
+      if (ctx && node) { if (ctx.state === 'suspended') await ctx.resume(); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('voice input needs https or localhost');
+      if (!window.AudioWorkletNode) throw new Error('this browser has no AudioWorklet — voice input is unavailable');
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      ctx = new Ctx({ sampleRate: SR });
-      mic = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-      });
+      ctx = new Ctx({ sampleRate: 16000 });
+      mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      // served from this origin: AudioWorklet.addModule refuses a blob: URL under the page's CSP
+      await ctx.audioWorklet.addModule('/static/voice-worklet.js');
+      node = new AudioWorkletNode(ctx, 'ecl-voice', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+      node.port.onmessage = onWorklet;
       source = ctx.createMediaStreamSource(mic);
-      proc = ctx.createScriptProcessor(1024, 1, 1);
-      proc.onaudioprocess = ev => onChunk(ev.inputBuffer.getChannelData(0));
       const mute = ctx.createGain();
       mute.gain.value = 0;
-      source.connect(proc);
-      proc.connect(mute);
+      source.connect(node);
+      node.connect(mute);
       mute.connect(ctx.destination);
       if (ctx.state === 'suspended') await ctx.resume();
     }
 
-    function onChunk(f32) {
-      if (phase === 'rec') { chunks.push(new Float32Array(f32)); return; }
-      if (!listening) return;
-      let sum = 0;
-      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
-      const rms = Math.sqrt(sum / f32.length) * 32768;
-      const ms = (f32.length * 1000) / ctx.sampleRate;
-      const loud = rms > Math.max(noise * 3, 300);
-      if (!loud) noise = noise * 0.98 + rms * 0.02; else if (rms < noise * 4) noise = noise * 0.995 + rms * 0.005;
-      if (loud) {
-        if (!speechActive) { speechActive = true; speechMs = 0; chunks = []; silMs = 0; }
-        speechMs += ms;
-        silMs = 0;
-      } else if (speechActive) {
-        silMs += ms;
-      }
-      if (speechActive) {
-        chunks.push(new Float32Array(f32));
-        if (silMs >= SILENCE_MS) {
-          speechActive = false;
-          const ok = speechMs >= 250;
-          speechMs = 0; silMs = 0;
-          if (ok) { const f = finishWav(); if (f) sendWav(f); } else chunks = [];
-        }
-      }
-    }
-
-    function finishWav() {
-      const total = chunks.reduce((n, c) => n + c.length, 0);
-      if (total < ctx.sampleRate * 0.25) return null;
-      const rate = ctx.sampleRate;
-      const buf = new ArrayBuffer(44 + total * 2);
+    function wavFromInt16(pcm) {
+      const rate = 16000;
+      const buf = new ArrayBuffer(44 + pcm.length * 2);
       const v = new DataView(buf);
-      const wstr = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
-      wstr(0, 'RIFF'); v.setUint32(4, 36 + total * 2, true); wstr(8, 'WAVE');
-      wstr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE');
+      w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
       v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-      wstr(36, 'data'); v.setUint32(40, total * 2, true);
-      let o = 44;
-      for (const c of chunks) {
-        for (let i = 0; i < c.length; i++) {
-          const s = Math.max(-1, Math.min(1, c[i]));
-          v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-          o += 2;
-        }
-      }
-      chunks = [];
+      w(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+      new Int16Array(buf, 44).set(pcm);
       return new File([buf], 'voice.wav', { type: 'audio/wav' });
     }
 
+    function onWorklet(ev) {
+      const m = ev.data || {};
+      if (m.type !== 'utterance') return;
+      const pcm = new Int16Array(m.pcm);
+      const ok = pcm.length >= 16000 * 0.25;
+      if (recWait) {
+        const r = recWait;
+        recWait = null;
+        r(ok ? pcm : null);
+        return;
+      }
+      if (!ok) { if (mode === 'hands') tell('listen'); return; }
+      sendWav(wavFromInt16(pcm));
+    }
+
     async function sendWav(file) {
-      listening = false;
+      if (mode === 'hands') tell('idle');
       let url;
-      try { url = await readDataUrl(file); } catch (e) { status.textContent = 'voice: ' + (e || 'could not read the recording'); setPhase('idle'); return; }
+      try { url = await readDataUrl(file); }
+      catch (e) { status.textContent = 'voice: ' + (e || 'could not read the recording'); setPhase('idle'); return; }
       attached.push({ kind: 'audio', name: 'voice.wav', value: url });
       renderAttached();
-      turnText = ''; emitted = 0; queue = []; doneWaiting = false; streamTurn = true;
+      turnText = ''; turnActive = true; doneSeen = false; cardHeard = false; cardEnded = false;
+      queue = [];
       setPhase('think');
       input.value = VOICE_HINT;
       try { await submit(); } catch (e) { status.textContent = 'voice: ' + (e && e.message ? e.message : e); }
-      if (!busy && streamTurn) { streamTurn = false; setPhase('idle'); if (mode === 'hands') listening = true; }
+      // submit() resolves when the whole run ends, so a turn with no `done` event (a refused
+      // request) is closed here — but never one whose reply is still being voiced.
+      if (turnActive && !doneSeen) finishTurn();
     }
 
-    function setPhase(p) { phase = p; paint(); }
+    async function startHands() {
+      try { await ensureMic(); } catch (e) { status.textContent = 'voice: ' + (e && e.message ? e.message : e); return; }
+      mode = 'hands';
+      tell('listen');
+      setPhase('idle');
+    }
+
+    function stopPlayback() {
+      queue = [];
+      if (playing) { try { playing.pause(); } catch (e) {} playing = null; }
+      if (stopCurrent) { const r = stopCurrent; stopCurrent = null; r(); }
+    }
+
+    function exitVoice() {
+      turnActive = false;
+      stopPlayback();
+      tell('idle');
+      if (mic) { try { mic.getTracks().forEach(t => t.stop()); } catch (e) {} mic = null; }
+      if (source) { try { source.disconnect(); } catch (e) {} source = null; }
+      if (node) { try { node.disconnect(); } catch (e) {} node = null; }
+      if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+      mode = 'off';
+      setPhase('idle');
+    }
 
     function startPtt() {
       if (holding) return;
       holding = true;
       ensureMic().then(() => {
-        if (!holding) return;         // released while the permission prompt was open
-        mode = mode === 'off' ? 'ptt' : mode;
-        chunks = [];
-        listening = false;
+        if (!holding) return;          // released while the permission prompt was open
+        holdFromOff = mode === 'off';
+        if (holdFromOff) mode = 'ptt';
+        else if (mode === 'hands') tell('idle');
+        tell('rec');
         setPhase('rec');
-      }).catch(e => { holding = false; status.textContent = 'voice: ' + (e && e.message ? e.message : e); mode = 'off'; paint(); });
+      }).catch(e => {
+        holding = false;
+        status.textContent = 'voice: ' + (e && e.message ? e.message : e);
+        mode = 'off';
+        paint();
+      });
     }
 
     function stopPtt() {
       if (!holding) return;
       holding = false;
       if (phase !== 'rec') { paint(); return; }
-      const file = finishWav();
-      if (file) sendWav(file); else { setPhase('idle'); if (mode === 'hands') listening = true; }
-    }
-
-    function toggleHands() {
-      if (mode === 'hands') { mode = mode === 'hands' ? 'ptt' : mode; listening = false; paint(); return; }
-      ensureMic().then(() => {
-        mode = 'hands';
-        listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = [];
-        setPhase('idle');
-      }).catch(e => { status.textContent = 'voice: ' + (e && e.message ? e.message : e); });
+      const done = new Promise(res => { recWait = res; });
+      tell('stop');
+      done.then(pcm => {
+        if (holdFromOff) exitVoice(); else if (mode === 'hands') tell('listen');
+        if (pcm) { sendWav(wavFromInt16(pcm)); }
+        else { setPhase('idle'); }
+      });
     }
 
     function plain(t) {
       return String(t || '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
     }
 
-    function feedSentences() {
-      while (true) {
-        const rest = turnText.slice(emitted);
-        const m = rest.match(/[.!?…](?=\s|$)|\n\n/);
-        if (!m) break;
-        const cut = emitted + m.index + 1;
-        const raw = turnText.slice(emitted, cut);
-        emitted = cut;
-        const t = plain(raw);
-        if (t.length >= 12) enqueue(t);
-        else if (t) emitted = emitted - raw.length; // keep short fragments with the next sentence
+    // The reply as sentences, in one pass (the turn is already complete when this runs — no
+    // incremental boundary scan, so nothing can be voiced twice).
+    function sentences(text) {
+      const out = [];
+      let from = 0;
+      const re = /[.!?…](?=\s|$)|\n\n/g;
+      let m;
+      while ((m = re.exec(text))) {
+        const end = m.index + 1;
+        const t = plain(text.slice(from, end));
+        if (t.length >= 12) { out.push(t); from = end; }
       }
+      const tail = plain(text.slice(from));
+      if (tail) out.push(tail);
+      return out;
     }
 
-    function flushSentences() {
-      const t = plain(turnText.slice(emitted));
-      emitted = turnText.length;
-      if (t) enqueue(t);
-    }
-
-    function enqueue(t) {
-      queue.push(t);
-      if (!playing) playNext();
+    function finishTurn() {
+      turnActive = false;
+      doneSeen = false;
+      cardHeard = false;
+      cardEnded = false;
+      queue = [];
+      setPhase('idle');
+      if (mode === 'hands') tell('listen');
     }
 
     async function playNext() {
-      if (!queue.length) {
-        if (doneWaiting) turnFinished();
-        return;
-      }
-      if (!streamTurn) { queue = []; return; }
+      if (fetching) return;
+      if (!queue.length) { finishTurn(); return; }
       const text = queue.shift();
+      fetching = true;
       setPhase('speak');
       try {
         const r = await post('/api/speak', { text });
-        if (!r.ok || !streamTurn) { playNext(); return; }
+        if (!r.ok || !turnActive) { fetching = false; playNext(); return; }
         const blob = await r.blob();
         const url = URL.createObjectURL(blob);
         const a = new Audio(url);
         playing = a;
-        a.onended = () => { URL.revokeObjectURL(url); if (playing === a) playing = null; playNext(); };
-        a.onerror = () => { URL.revokeObjectURL(url); if (playing === a) playing = null; playNext(); };
-        await a.play();
+        await new Promise(res => {
+          stopCurrent = res;
+          a.onended = () => { URL.revokeObjectURL(url); res(); };
+          a.onerror = () => { URL.revokeObjectURL(url); res(); };
+          a.play().catch(e => {
+            // a blocked player must not look like a silent success: name it on the status line
+            status.textContent = 'voice: playback blocked (' + (e && e.name ? e.name : e) + ')';
+            res();
+          });
+        });
+        stopCurrent = null;
+        if (playing === a) playing = null;
       } catch (e) {
-        if (playing) { playing = null; }
-        playNext();
+        if (playing) playing = null;
       }
+      fetching = false;
+      if (!turnActive) { finishTurn(); return; }
+      playNext();
     }
 
-    function stopSpeak() {
-      streamTurn = false;
-      doneWaiting = false;
-      queue = [];
-      if (playing) { try { playing.pause(); } catch (e) {} playing = null; }
-      setPhase('idle');
-      if (mode === 'hands') { listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = []; }
-      paint();
-    }
-
-    function turnFinished() {
-      doneWaiting = false;
-      streamTurn = false;
-      setPhase('idle');
-      if (mode === 'hands') { listening = true; speechActive = false; speechMs = 0; silMs = 0; chunks = []; }
-      paint();
+    function voiceText() {
+      const parts = sentences(turnText);
+      if (!parts.length) return;
+      queue = parts;
+      playNext();
     }
 
     window.__eclVoice = {
       onEvent(event, data) {
-        if (!streamTurn) return;
+        if (!turnActive) return;
         if (event === 'delta' || event === 'md') {
-          if (typeof data.text === 'string' && data.text) { turnText += data.text; feedSentences(); }
+          if (typeof data.text === 'string' && data.text) turnText += data.text;
         } else if (event === 'done') {
-          flushSentences();
-          doneWaiting = true;
-          if (!playing && !queue.length) turnFinished();
+          doneSeen = true;
+          if (!cardHeard) {
+            voiceText();                    // no speech file in this turn: voice the text
+          } else if (cardEnded) {
+            finishTurn();
+          }
         } else if (event === 'cancelled' || event === 'error') {
-          stopSpeak();
+          stopPlayback();
+          finishTurn();
         }
+      },
+      // the reply's own speech file (`speak` tool) started playing: it has the voice for this turn
+      cardStarted() {
+        cardHeard = true;
+        stopPlayback();
+      },
+      cardEnded() {
+        cardEnded = true;
+        if (doneSeen) finishTurn();
       },
     };
 
@@ -10072,9 +10211,7 @@
       if (holdTimer) {
         clearTimeout(holdTimer);
         holdTimer = null;
-        // a short click: toggle hands-free (or leave it)
-        if (mode === 'off' || phase === 'idle') toggleHands();
-        else paint();
+        if (mode === 'hands') exitVoice(); else startHands();
         return;
       }
       stopPtt();
@@ -10082,20 +10219,13 @@
     btn.addEventListener('pointerup', ev => { ev.preventDefault(); release(); });
     btn.addEventListener('pointercancel', () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } stopPtt(); });
     strip.addEventListener('click', () => {
-      if (phase === 'speak' || phase === 'think') { stopSpeak(); return; }
-      // idle: leave the mode (close the mic)
-      mode = 'off'; listening = false; voiceOff();
+      if (phase === 'speak' || phase === 'think') {
+        stopPlayback();
+        finishTurn();
+        return;
+      }
+      if (mode !== 'off') exitVoice();
     });
-
-    function voiceOff() {
-      stopSpeak();
-      if (mic) { mic.getTracks().forEach(t => { try { t.stop(); } catch (e) {} }); mic = null; }
-      if (source) { try { source.disconnect(); } catch (e) {} source = null; }
-      if (proc) { try { proc.disconnect(); } catch (e) {} proc = null; }
-      if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
-      mode = 'off';
-      setPhase('idle');
-    }
 
     paint();
   })();

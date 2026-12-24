@@ -136,14 +136,18 @@ const FAVICON_ICO: &[u8] = include_bytes!("../static/eclipse.ico");
 const XTERM_JS: &str = include_str!("../static/terminal/xterm.js");
 const XTERM_CSS: &str = include_str!("../static/terminal/xterm.css");
 const ADDON_FIT_JS: &str = include_str!("../static/terminal/addon-fit.js");
+/// The dashboard's voice-mode capture processor (`#2538`): an AudioWorklet, which a page cannot
+/// load from a blob: URL under this CSP, so it is served from the page's own origin.
+const VOICE_WORKLET_JS: &str = include_str!("../static/voice-worklet.js");
 
 /// The paths those three are served under. One list, because two rules read it: they are public
 /// (see [`public_path`]) and they are the only responses in this process allowed to be cached
 /// (see [`guard_local_origin`]).
-const TERMINAL_ASSETS: [&str; 3] = [
+const TERMINAL_ASSETS: [&str; 4] = [
     "/static/terminal/xterm.js",
     "/static/terminal/xterm.css",
     "/static/terminal/addon-fit.js",
+    "/static/voice-worklet.js",
 ];
 
 /// `GET /logo.svg`: the mark in this build's colours.
@@ -1545,6 +1549,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/static/terminal/xterm.js", get(xterm_js))
         .route("/static/terminal/xterm.css", get(xterm_css))
         .route("/static/terminal/addon-fit.js", get(addon_fit_js))
+        .route("/static/voice-worklet.js", get(voice_worklet_js))
         // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
         // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
         // routes with no per-handler ceremony.
@@ -2191,11 +2196,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
             //
-            // `media-src 'self'` is what makes a player possible at all: `default-src 'none'` is a
-            // blank refusal, so an `<audio>`/`<video>` source was blocked before it was fetched —
-            // the element sat at 0:00 with no error a page could see, and Chrome reported only a
-            // CSP violation. `'self'` is the streaming route of this same origin: still no remote
-            // host, and no `blob:` either, because the bytes are served, not assembled in the page.
+            // `media-src 'self' blob:` is what makes a player possible at all: `default-src 'none'`
+            // is a blank refusal, so an `<audio>`/`<video>` source was blocked before it was
+            // fetched — the element sat at 0:00 and Chrome reported only a CSP violation.
+            // `'self'` is the streaming route of this same origin. `blob:` is the reply voice:
+            // `/api/speak` returns the spoken sentence to the page, which hands it to the player as
+            // an object URL, and `media-src 'self'` alone blocked that with a CSP refusal Chrome
+            // only logged (voice mode was silent in a real browser, `#2542`). A blob URL carries
+            // no address and no remote host, so the isolation these directives make still holds.
             //
             // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
             // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
@@ -2204,7 +2212,7 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // directives still make.
             "default-src 'none'; script-src 'self' 'unsafe-inline'; \
              style-src 'self' 'unsafe-inline'; \
-             img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; \
+             img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; \
              form-action 'self'; frame-ancestors 'none'",
         ),
     );
@@ -2778,6 +2786,12 @@ async fn xterm_css() -> impl IntoResponse {
 /// pane. Without it the terminal is 80x24 whatever shape the drawer is.
 async fn addon_fit_js() -> impl IntoResponse {
     asset("text/javascript; charset=utf-8", ADDON_FIT_JS)
+}
+
+/// `GET /static/voice-worklet.js` — the voice-mode capture processor, served from this origin
+/// because `AudioWorklet.addModule` refuses a blob: URL under the page's CSP.
+async fn voice_worklet_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", VOICE_WORKLET_JS)
 }
 
 /// `GET /api/status` — what this gateway is, and what is attached to it (`#1324`).
@@ -9723,7 +9737,7 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                 // already pending (which the ring read will see anyway). Its own handle, so the
                 // registration does not keep `hub` from moving into the state below.
                 let waker_hub = hub.clone();
-                let mut waiter = Box::pin(waker_hub.notified());
+                let mut waiter = std::pin::pin!(waker_hub.notified());
                 let woken = waiter.as_mut().enable();
                 let read = hub.after(next, REPLAY_BATCH);
                 if !told && read.evicted_through >= next && read.evicted_through > 0 {
@@ -10211,7 +10225,7 @@ mod tests {
         assert!(INDEX_HTML.contains("staleCards('the ' + verb + ' went ahead"));
         assert!(INDEX_HTML.contains("for (const [id, p] of pendingQuestions)"));
         // And the end of the dead stream must not wipe the line that explains the wait.
-        assert!(INDEX_HTML.contains("!retainLine && !gatewayRestarting"));
+        assert!(INDEX_HTML.contains("if (!gatewayRestarting) clearRunLine();"));
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
@@ -13197,7 +13211,8 @@ mod tests {
 
     /// `#1485`: the page draws the settled memory write on the status line, and it is the last word
     /// a turn leaves there — a run's `done` now frees the composer without clearing a line the bank
-    /// wrote after it.
+    /// wrote after it. The line is transient: the count is news about a finished action and clears
+    /// itself after a few seconds instead of sitting under the strip for the rest of the session.
     #[test]
     fn the_page_says_what_the_memory_write_did() {
         let page = include_str!("index.html");
@@ -13215,14 +13230,26 @@ mod tests {
             "a write that did not land says so rather than nothing"
         );
         assert!(
-            page.contains("if (!retainLine && !gatewayRestarting) status.textContent = '';"),
+            page.contains("if (!gatewayRestarting) clearRunLine();"),
             "the end of the stream must not wipe a line that is newer than the run — and when the \
              gateway died mid-run that line is the one explaining the wait (`#1613`)"
+        );
+        assert!(
+            page.contains("function clearRunLine()")
+                && page.contains("flashStatus('🧠 ' + data.items"),
+            "the memory count carries its own lifetime instead of outliving the action"
         );
         assert!(
             page.contains("case 'done':"),
             "the composer is freed by `done`, not by the response closing — the write can keep it \
              open for half a minute"
+        );
+        assert!(
+            page.split("case 'done':")
+                .nth(1)
+                .and_then(|rest| rest.split("break;").next())
+                .is_some_and(|arm| arm.contains("clearRunLine();")),
+            "`done` clears the words that said the run was still working"
         );
     }
 
@@ -14991,6 +15018,7 @@ mod tests {
             ("/static/terminal/xterm.js", "javascript", "!function"),
             ("/static/terminal/addon-fit.js", "javascript", "!function"),
             ("/static/terminal/xterm.css", "css", "xterm"),
+            ("/static/voice-worklet.js", "javascript", "// The dashboard"),
         ] {
             let r = app
                 .clone()
@@ -15683,10 +15711,16 @@ mod tests {
         );
         assert!(row.contains("role=\"menu\""), "a menu, not a panel");
 
-        // The submenu exists and its rows are live: the level list comes from the route's policy
-        // (`GET /api/reasoning`), a pick posts to `/api/reasoning`, and the note says what a pick
-        // lasts for (`#275`) — no hardcoded union of levels anywhere in the page.
-        assert!(html.contains("showReasoning"), "the reasoning submenu");
+        // The effort picker is its own menu now: the button carries the level in force and opens
+        // the switch and the route's levels; the model list names models and nothing else.
+        assert!(
+            html.contains("function openEffort()") && html.contains("id=\"effortmenu\""),
+            "the reasoning picker has its own menu"
+        );
+        assert!(
+            !html.contains("Reasoning ›"),
+            "the model list no longer hides the effort picker behind a submenu"
+        );
         assert!(
             html.contains("fetch('/api/reasoning' + (sessionId ? '?session='")
                 && html.contains("fetch('/api/reasoning' + (id ? '?session='"),
@@ -15715,7 +15749,7 @@ mod tests {
             html.contains("id=\"effort\""),
             "the row carries the effort the next turn will ask for"
         );
-        assert!(html.contains(">effort not sent</span>"), "{html:.0}");
+        assert!(html.contains(">effort not sent</button>"), "{html:.0}");
         assert!(
             !html.contains("{{EFFORT}}"),
             "every placeholder is filled on the way out"
@@ -15746,18 +15780,18 @@ mod tests {
             "the page-load window is gone, not merely unfilled"
         );
         assert!(
-            html.contains("ctx -- · first --"),
+            html.contains(">ctx --</span>") && html.contains(">first --</span>"),
             "an unmeasured row states no denominator"
         );
         assert!(
             html.contains("li.dataset.cost = s.cost"),
             "the sidebar's rows carry what the session last cost, so a click needs no request"
         );
-        // Keyboard: one level at a time, and focus goes back where it came from.
+        // Keyboard: one menu per button, and escape closes it and returns focus to its button.
         assert!(html.contains("focusRow"), "arrows walk the rows");
         assert!(
-            html.contains("if (!modelSub.hidden) showModelList();"),
-            "esc is one level"
+            html.contains("else if (e.key === 'Escape') { e.preventDefault(); closeEffort(); effortEl.focus(); }"),
+            "esc closes the effort menu and hands focus back"
         );
         assert!(html.contains("modelLabel.focus()"), "and focus returns");
 
@@ -15962,21 +15996,21 @@ mod tests {
         );
         assert!(!html.contains("id=\"send\""), "one send control, not two");
 
-        // Both are buttons, not edges of the textarea.
+        // Both are buttons inside the card, bottom-aligned with it, not edges of the textarea.
         let styles = html.split("</style>").next().unwrap_or_default();
         let go = styles
             .split("button.go {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .unwrap_or_default();
-        assert!(go.contains("align-self:center"), "{go}");
+        assert!(go.contains("align-self:flex-end"), "{go}");
         assert!(go.contains("height:34px"), "{go}");
         let stop = styles
             .split("button.stop {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .unwrap_or_default();
-        assert!(stop.contains("align-self:center"), "{stop}");
+        assert!(stop.contains("align-self:flex-end"), "{stop}");
 
         // Send is Send in every state; the press is acknowledged, and the control comes back.
         assert!(
@@ -16368,10 +16402,12 @@ mod tests {
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
         // A player cannot load under `default-src 'none'`: `media-src` is the permission, and
-        // `'self'` is the streaming route, not a remote host.
+        // `'self'` is the streaming route, not a remote host. `blob:` is the reply voice: the
+        // page voices `/api/speak` sentences through an object URL, and without it Chrome blocked
+        // the audio with a CSP refusal that only the console saw (`#2542`).
         assert!(
-            csp.contains("media-src 'self'"),
-            "media is allowed, from this origin"
+            csp.contains("media-src 'self' blob:"),
+            "media is allowed, from this origin and from a page-made blob: {csp}"
         );
         // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
         // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
@@ -16651,7 +16687,7 @@ mod tests {
     fn a_delivered_file_is_a_card_with_a_player() {
         assert!(INDEX_HTML.contains("function fileBox("), "one card builder");
         assert!(
-            INDEX_HTML.contains("drawFiles(box, data.files)"),
+            INDEX_HTML.contains("drawFiles(box, data.files, true)"),
             "a reply's files are drawn as it lands"
         );
         assert!(
@@ -16667,12 +16703,20 @@ mod tests {
             "video is a player, not a link"
         );
         assert!(
-            INDEX_HTML.contains("box.appendChild(audioPlayer(source))"),
+            INDEX_HTML.contains("box.appendChild(audioPlayer(source, "),
             "audio is the page's own player, not the browser's chrome"
         );
         assert!(
-            INDEX_HTML.contains("function audioPlayer(source)"),
+            INDEX_HTML.contains("function audioPlayer(source, autoplay)"),
             "and it drives the element that does the work"
+        );
+        assert!(
+            INDEX_HTML.contains("isTtsOutput(") && INDEX_HTML.contains("speech-"),
+            "only the speak tool's own file plays by itself"
+        );
+        assert!(
+            INDEX_HTML.contains("applyFile(row, data.file, true)"),
+            "a live tool file card is the one that can autoplay"
         );
     }
 
@@ -19609,7 +19653,7 @@ mod tests {
         )
         .await;
         assert!(
-            page.contains("data-label=\"high\"") && page.contains(">effort high</span>"),
+            page.contains("data-label=\"high\"") && page.contains(">effort high</button>"),
             "the boot page paints the session's target effort"
         );
 
@@ -20261,21 +20305,22 @@ mod tests {
         );
     }
 
-    /// `#1631`: the switch is drawn inside `#models`, whose row rule is `#models button` — an id
-    /// selector, so it beat `.switchrow`'s `display:flex`. The row went back to a block, `span.track`
-    /// stayed inline, a browser ignores width and height on an inline box, and the switch painted as
-    /// a bare 12 px knob in its own colour — `--bg` on, `--dim` off — with no pill behind it. Both
-    /// states looked wrong for one reason: the track that carries the state was never drawn. The
-    /// rule that fixes it has to name the menu as well as the class, or it loses the same fight.
+    /// `#1631`: the switch is drawn inside `#effortmenu`, whose row rule is `#effortmenu button` —
+    /// an id selector, so it beat `.switchrow`'s `display:flex`. The row went back to a block,
+    /// `span.track` stayed inline, a browser ignores width and height on an inline box, and the
+    /// switch painted as a bare 12 px knob in its own colour — `--bg` on, `--dim` off — with no
+    /// pill behind it. Both states looked wrong for one reason: the track that carries the state
+    /// was never drawn. The rule that fixes it has to name the menu as well as the class, or it
+    /// loses the same fight.
     #[test]
-    fn the_reasoning_switch_keeps_its_track_inside_the_model_menu() {
+    fn the_reasoning_switch_keeps_its_track_inside_the_effort_menu() {
         let styles = INDEX_HTML.split("</style>").next().unwrap_or_default();
         assert!(
-            styles.contains("#models button {"),
-            "the menu's row rule is what the switch has to out-weigh"
+            styles.contains("#effortmenu button"),
+            "the effort menu's row rule is what the switch has to out-weigh"
         );
         let rule = styles
-            .split("#models .switchrow")
+            .split("#effortmenu .switchrow")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .expect("a .switchrow rule that names the menu as well as the class");
@@ -20636,13 +20681,14 @@ mod tests {
             "the menu is still anchored to the row's right edge, which is the toggle's now"
         );
         assert!(
-            INDEX_HTML.contains("#modelwrap { position:relative;"),
+            INDEX_HTML.contains("#modelwrap, #effortwrap { position:relative;"),
             "nothing carries the position the menu hangs from"
         );
-        // The row itself is unchanged in every other way.
+        // The read-outs live under the composer in their own strip, so the controls row is what
+        // carries the toggles and the stats have a row of their own.
         assert!(
-            INDEX_HTML.contains("#statsrow #stats { flex:1;"),
-            "the stats column stopped taking the free space"
+            INDEX_HTML.contains("#statstrip #stats { display:flex;"),
+            "the stats strip is the chip row under the composer"
         );
     }
 
@@ -20717,13 +20763,23 @@ mod tests {
         // 1. The dismissal ignores a target the page has already replaced, and it decides that
         //    before it decides the click was outside the panel.
         let dismissal = html
-            .split("models.contains(e.target) || modelLabel.contains(e.target)")
-            .next()
-            .expect("the document-level dismissal that shuts the menu");
-        let just_before = &dismissal[dismissal.len().saturating_sub(240)..];
+            .split("document.addEventListener('click', e => {")
+            .nth(1)
+            .expect("the document-level dismissal that shuts the menus");
+        let guard = dismissal
+            .find("if (!document.contains(e.target)) return;")
+            .expect("the dismissal returns on a detached target");
+        let panel = dismissal
+            .find("!models.contains(e.target)")
+            .expect("it tests the panel");
         assert!(
-            just_before.contains("if (!document.contains(e.target)) return;"),
-            "the dismissal returns on a detached target before it tests the panel: {just_before}"
+            guard < panel,
+            "the dismissal returns on a detached target before it tests the panel: {dismissal}"
+        );
+        assert!(
+            dismissal.contains("!effortMenu.contains(e.target)")
+                && dismissal.contains("!effortEl.contains(e.target)"),
+            "the effort menu is dismissed the same way: {dismissal}"
         );
 
         // 2. Neither handler empties the list it is drawn in before its first await.

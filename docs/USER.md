@@ -1251,9 +1251,10 @@ a file or a flag somebody can find later.
 **In the dashboard.** `/yolo` works there too, and it is the one place where the state belongs to
 the *server* rather than to the tab that typed it: `eclipse-web` is one process serving every open
 tab, so the switch is read per run when the approval card would be built, and a reload shows what is
-actually in force instead of forgetting a mode that is still on. While it is on, the stats row
-carries a `YOLO` chip in the alert colour with the sentence above as its tooltip — before the first
-card it does not show, which is the whole point. Turning it off brings the cards back; nothing is
+actually in force instead of forgetting a mode that is still on. While it is on, the controls row
+above the composer carries a `YOLO` chip in the alert colour with the sentence above as its
+tooltip — before the first card it does not show, which is the whole point. Turning it off brings
+the cards back; nothing is
 ever written to `config.toml` from the browser either. The chip disappears on `/yolo off` and
 `yolo` never survives a restart, only a reload.
 
@@ -2162,10 +2163,11 @@ run returns and the write finishes behind it.
 **And the write says what it did** (`#1485`). The block that a Telegram turn paints gains one last
 line where you read the tool calls: `🧠 retaining…` while the bank has the turn, then `🧠 N facts`,
 or `🧠 bank unreachable` if it could not be reached — a write that stored nothing and a bank that was
-down used to look identical from a chat. The dashboard says the same on its status line, and the
-terminal puts the start on its status row and the count one line under it. The line cannot come
-before the answer: a retain stores a finished turn, so there is nothing to store until the answer
-exists.
+down used to look identical from a chat. The dashboard says the same on its status line under the
+strip, and the line is transient there: the count clears itself a few seconds after the write
+answers, and the words `thinking…` go away when the run ends instead of staying on screen under a
+finished answer. The line cannot come before the answer: a retain stores a finished turn, so there
+is nothing to store until the answer exists.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
@@ -6871,18 +6873,30 @@ the words brings the height with them, and a paste that becomes a chip never shr
 
 ### Voice mode: hold the mic to talk
 
-The 🎙 button in the composer records in the page and sends the clip as an audio attachment, the
+The 🎙 button in the composer records in the page as an audio attachment and sends the clip the
 same way an attached audio file is transcribed (`[audio] transcribe`). **Hold** it to talk —
-recording runs only while the button is held, releasing sends the turn. **Click** it to toggle
-hands-free: the microphone stays open, a spoken question is sent after 600 ms of silence, and
-the reply is spoken sentence by sentence as it streams, through `POST /api/speak` — the same
-`[audio] speak` route the agent's `speak` tool uses, so the voice, model and endpoint are whatever
-the gateway config names. The strip above the composer shows what is happening
-(`● recording…`, `◐ thinking…`, `🔊 speaking…`): click it while speaking to interrupt, or while
-idle to close the microphone and leave voice mode. The recording is captured as 16 kHz mono PCM
-and wrapped as WAV in the page because the transcribe route refuses `webm/opus`. Voice input
-needs an https page (or localhost); the button answers with that sentence rather than failing
-silently when the browser has no microphone API.
+recording runs only while the button is held, releasing sends the turn, and the button is grey
+again afterwards. **Click** it to toggle hands-free on or off: while it is yellow the microphone
+stays open and a spoken question is sent after 600 ms of silence. The page is the voice of a voice
+turn: the hidden `[[voice]]` hint asks the model for plain spoken sentences and says the dashboard
+reads the reply aloud, so it does not reach for the `speak` tool as well (that is how Hermes'
+voice chat works — the transport speaks, the agent writes text). The finished reply is voiced
+sentence by sentence through `POST /api/speak` — the same `[audio] speak` route the `speak` tool
+uses, so the voice, model and endpoint are whatever the gateway config names. The spoken sentence
+arrives as a `blob:` URL, so the page's CSP has to permit it (`media-src 'self' blob:`); with
+`'self'` alone Chrome blocked the player and the voice was silent in a real browser while every
+test that only called `play()` saw a resolved promise. If the model calls `speak` anyway, its
+`speech-*.mp3` card plays by itself and the page voices nothing for that turn. The
+strip above the composer says what is happening (`● recording…`, `◐ thinking…`, `🔊 speaking…`):
+click it while speaking to interrupt, or while idle to close the microphone and leave voice
+mode. Capture, the 16 kHz downsample and the voice-activity check run in an AudioWorklet on the
+audio thread; the page only builds the WAV header from the worklet's int16 buffer, so a held mic
+costs the UI nothing. Voice input needs an https page (or localhost); the button answers with that
+sentence rather than failing silently when the browser has no microphone API.
+
+A reply's audio is heard without a second tap: when a live turn delivers a `speech-*.mp3` (what the
+`speak` tool writes into the workspace), its card plays by itself, one card at a time. A recording,
+any other delivered audio and anything redrawn from a saved session stay silent until clicked.
 
 ### Typing while a run is in progress
 
@@ -7356,7 +7370,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   deduplicates what it later learns against what is in there, so a stale line you leave behind gets
   refused as a duplicate when it tries to write the same thing again.
 - **`/yolo` is here, and it says so.** The switch is server-side — one `eclipse-web` serves every
-  open tab — so the stats row carries a `YOLO` chip in the alert colour while it is on, and a reload
+  open tab — so the controls row above the composer carries a `YOLO` chip in the alert colour while
+  it is on, and a reload
   shows what is actually in force rather than forgetting a mode that still is. The chip is the
   promise the terminal keeps with its amber word: approvals off *visibly*, or not at all (#285).
 - **One palette, two surfaces.** The dashboard is the terminal's amber, not a blue of its own:
@@ -7366,7 +7381,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
-- **The session rail closes, and on a phone it floats.** The `☰` in the stats row (`Ctrl+B`) hides
+- **The session rail closes, and on a phone it floats.** The `☰` in the controls row above the
+  composer (`Ctrl+B`) hides
   and shows the session list; the button sits in the *main* column rather than in the rail, because
   a control inside the thing it hides goes away with it. The choice is remembered per browser, a
   first visit follows the viewport — open on a wide screen, closed under 720 px — and below that
@@ -7563,12 +7579,14 @@ add form ready and its preset picker focused). Everything in the view is backed 
   program. The picture is decorative (`aria-hidden`); the accessible name is the word. The tab gets
   the mark as its icon, on the sign-in page too, which is served without a login because a browser
   asks for a favicon before anyone has signed in and a mark is not a secret.
-- **The model is a control in the stats row**, at the right end of `ctx · first · wall · ↑ t/s · ⚡`,
-  not a footnote under the wordmark: it is the most-changed setting in the app. Its menu opens
-  upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
-  a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
-- **The Reasoning submenu** is where thinking is turned on, off and up, and the rows are live. It
-  opens with one switch, labelled `Reasoning`, and that switch is the off: on means the level in
+- **The model is a control in the controls row above the composer**, beside the `effort` button
+  and the workspace and terminal toggles, not a footnote under the wordmark: it is the
+  most-changed setting in the app. Its menu opens
+  upward over the transcript and lists the endpoint's models (with `· current` on the one in force)
+  and a `back to <configured>` row when a runtime choice is in force.
+- **The effort menu** is where thinking is turned on, off and up, and the rows are live. It opens
+  from the `effort` button beside the model pill, and carries its own switch, labelled
+  `Reasoning`, which is the off: on means the level in
   force is asked for, off means this session asks the route for its own off (on llama.cpp that is
   `reasoning_effort: "none"`, and what it is on any other route is that route's business, never a
   word this page invented). Off is a session state like every other thing in this menu — the next
@@ -7587,10 +7605,10 @@ add form ready and its preset picker focused). Everything in the view is backed 
   never written: the durable write is the settings page, and it takes effect on the next start. A
   level this route cannot take is refused with the policy's own sentence rather than accepted and
   quietly dropped.
-- **Keyboard, in the picker.** Enter or Space opens it, `↑`/`↓` (and `Home`/`End`) walk the rows,
-  `Reasoning ›` opens its submenu, `Escape` closes one level at a time and hands focus back to the
-  button that opened it, and `Tab` leaves. Picking a model keeps the rule `/model` follows: the
-  choice lasts until `eclipse-web` stops and the config file is not written.
+- **Keyboard, in the pickers.** Enter or Space opens a picker, `↑`/`↓` (and `Home`/`End`) walk the
+  rows, `Escape` closes the menu and hands focus back to the button that opened it, and `Tab`
+  leaves. Picking a model keeps the rule `/model` follows: the choice lasts until `eclipse-web`
+  stops and the config file is not written.
 - **The column is the pane.** The transcript and the composer run edge to edge inside the main
   pane — one 20px gutter, no maximum width — so a wide window is a wide answer. Only your own turn
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
@@ -7650,8 +7668,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   from here can read.
 - Every response (including 401/403) carries a `Content-Security-Policy`
   (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
-  img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self';
-  frame-ancestors 'none'`),
+  img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none';
+  form-action 'self'; frame-ancestors 'none'` — `media-src`'s `blob:` lets the page play the
+  voice it got from `POST /api/speak`),
   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
   `Referrer-Policy: no-referrer`. The CSP permits inline script and style because the
   page is a single self-contained file, so it limits where data can go but does not
