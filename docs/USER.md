@@ -7014,6 +7014,15 @@ for again. A message whose send failed before any frame arrived first checks whe
 started for the session: if one did the page attaches to it, and if not the words go back into the
 composer instead of being lost.
 
+**A run does not lock the sidebar** (`#2551`). The page follows one run at a time, but a turn
+belongs to the gateway, not to the pane: pressing `+ New session` or clicking another session while
+a reply streams lets the page stop following that run instead of ignoring the click. The run keeps
+going — a quiet reader holds it open, so the gateway's unread grace (two minutes with nobody
+attached) does not end it while you are elsewhere in the dashboard — and its row keeps the live
+mark. Open its session again and the page attaches to the same run and replays it from the first
+frame, the way a reload does. Words you had already queued for the run were sent to it as steers and
+go with its pane; what you had typed but not sent stays with the session it was typed in.
+
 **The model in the stats row is what the session's next turn uses.** The server resolves it —
 the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
 lane (made on the blank pane, or in a terminal), else the first route in the configured chain —

@@ -17589,6 +17589,32 @@ mod tests {
         );
     }
 
+    /// `#2551`: the reader that holds a run open while the page is looking elsewhere takes no
+    /// frames and is still counted — the run's watchdog reads `readers()`, and this is the one
+    /// thing that keeps a backgrounded run from being stopped after the unread grace.
+    #[tokio::test]
+    async fn a_quiet_reader_counts_as_a_reader_and_replays_nothing() {
+        let hub = Arc::new(crate::runhub::Hub::new("r".into(), "s".into(), 0));
+        hub.push(crate::runhub::Frame::new(
+            "md",
+            serde_json::json!({ "text": "a" }),
+        ));
+        let resp = attach_stream(hub.clone(), u64::MAX).into_response();
+        assert_eq!(
+            hub.readers(),
+            1,
+            "the quiet reader is counted from the moment it asks"
+        );
+        let mut body = resp.into_body().into_data_stream();
+        let early = tokio::time::timeout(Duration::from_millis(200), body.next()).await;
+        assert!(
+            early.is_err(),
+            "a reader that asked for the end of the log is sent no frame: {early:?}"
+        );
+        drop(body);
+        assert_eq!(hub.readers(), 0, "and the count goes back when it leaves");
+    }
+
     /// `#1963`: two turns of one session can be in `st.hubs` at once — the turn that has just sent
     /// `done` keeps its hub while the retain sink holds the ring open, and `is_finished()` is only
     /// true once the last sender is gone. `HashMap::values` order is arbitrary, so a reattaching
@@ -26478,6 +26504,61 @@ model = \"small\"
         assert!(
             INDEX_HTML.matches("disownRead()").count() >= 4,
             "the helper plus the three takeovers"
+        );
+    }
+
+    /// `#2551`: a run in flight no longer locks the sidebar.
+    ///
+    /// The page follows one run; `+ New session` and a click on another session let it go instead
+    /// of dropping the click — the pane is cleared of the run, the stream it was reading is
+    /// aborted, and a quiet reader keeps the run open on the gateway while nothing on screen
+    /// follows it. Coming back to that session reattaches (`openSession` → `liveRun` →
+    /// `attachRun`) and puts the quiet reader down first, so the run has one reader again.
+    #[test]
+    fn a_run_in_flight_is_let_go_of_instead_of_locking_the_sidebar() {
+        let new_btn = INDEX_HTML
+            .split("document.getElementById('new').addEventListener")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  });").next())
+            .expect("the + New session handler");
+        assert!(
+            !new_btn.contains("if (busy) return;"),
+            "the button is not refused while a run streams: {new_btn}"
+        );
+        assert!(new_btn.contains("if (busy) detachRun();"), "{new_btn}");
+
+        let open = function_body(INDEX_HTML, "openSession").expect("openSession");
+        assert!(
+            !open.contains("if (busy) return;"),
+            "a session row is not refused while a run streams: {open}"
+        );
+        assert!(open.contains("if (busy) detachRun();"), "{open}");
+
+        let detach = function_body(INDEX_HTML, "detachRun").expect("detachRun");
+        for bit in [
+            "streaming = null;",
+            "busy = false;",
+            "watchRun(id)",
+            "streamStop.abort()",
+        ] {
+            assert!(
+                detach.contains(bit),
+                "detaching lets the pane go with `{bit}`: {detach}"
+            );
+        }
+
+        // The quiet reader asks past the end of the log: it counts as a reader — which is what
+        // holds the run open against the unread grace — and it replays nothing.
+        let watch = function_body(INDEX_HTML, "watchRun").expect("watchRun");
+        assert!(
+            watch.contains("/stream?since=18446744073709551615"),
+            "the quiet reader asks for the end of the log: {watch}"
+        );
+        // And an attach takes the run over from it before reading the same run itself.
+        let attach = function_body(INDEX_HTML, "attachRun").expect("attachRun");
+        assert!(
+            attach.contains("unwatchRun(run.run_id)"),
+            "the attach puts the quiet reader down: {attach}"
         );
     }
 
