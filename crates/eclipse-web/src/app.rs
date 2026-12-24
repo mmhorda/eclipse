@@ -4651,13 +4651,24 @@ pub(crate) fn apply_reasoning_on_target(
     Ok(reasoning_json(agent, session))
 }
 
-/// What `GET /api/sessions/:id` may be asked for beyond the whole transcript: the rows from one a
-/// reader already has on, by the store's own row number (`#1595`). Absent means the transcript,
-/// exactly as it was before this existed.
+/// What `GET /api/sessions/:id` may be asked for beyond the whole transcript:
+/// - `since=N`: the rows from one a reader already has on, by the store's own row number (`#1595`);
+/// - `limit=N`: the newest N rows, a page from the end (`#2525`);
+/// - `before=<seq>&limit=N`: the page older than a row the reader already has on (`#2525`).
+///
+/// Absent means the transcript, exactly as it was before these existed. `since` is the live tail
+/// and cannot be combined with a page.
 #[derive(Deserialize)]
 struct TailQuery {
     since: Option<u64>,
+    before: Option<u64>,
+    limit: Option<usize>,
 }
+
+/// Rows in a paged transcript read when `limit` is absent from a `before` read, and the ceiling on
+/// any page (`#2525`).
+const SESSION_PAGE_DEFAULT: usize = 50;
+const SESSION_PAGE_MAX: usize = 200;
 
 async fn get_session(
     State(st): State<Shared>,
@@ -4668,7 +4679,23 @@ async fn get_session(
         return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
     let store = st.store.clone();
-    let since = tail.since;
+    let (since, before, limit) = (tail.since, tail.before, tail.limit);
+    if since.is_some() && (before.is_some() || limit.is_some()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "since cannot be combined with before or limit",
+        )
+        .into_response();
+    }
+    if let Some(n) = limit {
+        if n == 0 || n > SESSION_PAGE_MAX {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be between 1 and {SESSION_PAGE_MAX}"),
+            )
+            .into_response();
+        }
+    }
     let Some(loaded) = blocking(move || {
         if !store.exists(&id) {
             return Err(None::<eclipse_core::Error>);
@@ -4678,20 +4705,36 @@ async fn get_session(
         // redrawing a session a terminal is running asks this every few seconds, and it asks from
         // the first row it has not drawn (a bounded window of two or three rows, never the
         // transcript).
-        let msgs = match since {
-            Some(after) => store
-                .load_records_since(&id, after)
-                .map_err(Some)?
-                .into_iter()
-                .map(|r| r.message)
-                .collect(),
-            None => store.load(&id).map_err(Some)?,
+        let (msgs, has_older) = match since {
+            Some(after) => (
+                store
+                    .load_records_since(&id, after)
+                    .map_err(Some)?
+                    .into_iter()
+                    .map(|r| r.message)
+                    .collect(),
+                false,
+            ),
+            // `#2525`: a big transcript opens at its end — `?limit=N` reads the newest N rows, and
+            // `?before=<seq>&limit=N` the page above them, both bounded in SQL. The body stays the
+            // same array as the whole transcript, so every reader keeps its shape; one response
+            // header says whether a page older than the window exists.
+            None if before.is_some() || limit.is_some() => {
+                let page = limit.unwrap_or(SESSION_PAGE_DEFAULT);
+                let rows = store.load_records_page(&id, before, page).map_err(Some)?;
+                let older = match rows.first().and_then(|r| r.message.seq) {
+                    Some(seq) => store.has_records_before(&id, seq).unwrap_or(false),
+                    None => false,
+                };
+                (rows.into_iter().map(|r| r.message).collect(), older)
+            }
+            None => (store.load(&id).map_err(Some)?, false),
         };
         // `#447`: how each call ended, recorded beside the message when the result was appended.
         // A session written before that table existed answers with an empty map, which reads as
         // "no verdict on record" and falls back to the text.
         let marks = store.tool_outcomes(&id).map_err(Some)?;
-        Ok((msgs, marks))
+        Ok((msgs, marks, has_older))
     })
     .await
     else {
@@ -4702,7 +4745,7 @@ async fn get_session(
         .into_response();
     };
     match loaded {
-        Ok((msgs, marks)) => {
+        Ok((msgs, marks, has_older)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -4822,7 +4865,14 @@ async fn get_session(
                     Some(v)
                 })
                 .collect();
-            Json(shown).into_response()
+            let mut response = Json(shown).into_response();
+            // `#2525`: a header rather than a wrapper object — the array body is every existing
+            // reader's shape. `1` means the store has a row older than the window's first row.
+            response.headers_mut().insert(
+                "x-eclipse-has-older",
+                HeaderValue::from_static(if has_older { "1" } else { "0" }),
+            );
+            response
         }
         Err(None) => error(StatusCode::NOT_FOUND, "no such session").into_response(),
         Err(Some(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -10063,7 +10113,9 @@ mod tests {
     /// silently empty here, which reads as "the server said nothing" rather than "the test was
     /// too small".
     async fn body_text(r: Response) -> String {
-        let bytes = axum::body::to_bytes(r.into_body(), 512 * 1024)
+        // The page is ~530 KB now (`#2525`): the 512 KiB cap silently turned every served page
+        // into an empty string in these tests.
+        let bytes = axum::body::to_bytes(r.into_body(), 4 * 1024 * 1024)
             .await
             .unwrap_or_default();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -13900,6 +13952,111 @@ mod tests {
         assert_eq!(tail[0]["seq"], 2);
     }
 
+    /// `#2525`: a huge session opens at its last page, not at the top of the store. The first
+    /// read asks for a bounded window; the server answers the newest N rows with a header saying
+    /// whether a page older than the window exists; the page asks for that page by row number,
+    /// inserts it above the viewport and holds the reader's scroll offset.
+    #[tokio::test]
+    async fn a_huge_transcript_opens_at_its_end_and_pages_upward() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        for i in 0..5 {
+            st.store
+                .append("s1", &Message::user(format!("m{i}")))
+                .unwrap();
+        }
+        let resp = router(st.clone())
+            .oneshot(get_req("/api/sessions/s1?limit=2", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-eclipse-has-older")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "the window has rows before it"
+        );
+        let page: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        let page = page.as_array().expect("a list");
+        assert_eq!(
+            page.len(),
+            2,
+            "a bounded window, not the transcript: {page:?}"
+        );
+        assert_eq!(page[0]["seq"], 3);
+        assert_eq!(page[1]["seq"], 4, "oldest first inside the window");
+
+        let resp = router(st.clone())
+            .oneshot(get_req(
+                "/api/sessions/s1?before=3&limit=2",
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("x-eclipse-has-older")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let older: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        let seqs: Vec<u64> = older
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![1, 2], "the page above the window");
+
+        let resp = router(st.clone())
+            .oneshot(get_req(
+                "/api/sessions/s1?before=1&limit=2",
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("x-eclipse-has-older")
+                .and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "the first row reached, nothing older"
+        );
+        let oldest: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(oldest.as_array().unwrap().len(), 1);
+
+        // A live tail cannot also be a page; a zero or oversized page is refused.
+        for uri in [
+            "/api/sessions/s1?since=0&limit=2",
+            "/api/sessions/s1?since=0&before=3",
+            "/api/sessions/s1?limit=0",
+            "/api/sessions/s1?limit=999",
+        ] {
+            let resp = router(st.clone())
+                .oneshot(get_req(uri, "127.0.0.1:8787"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        // The page's side of the contract, structurally (there is no JS harness here).
+        for needle in [
+            "'?limit=' + SESSION_PAGE_ROWS",
+            "r.headers.get('x-eclipse-has-older') === '1'",
+            "?before=' + before + '&limit=' + SESSION_PAGE_ROWS",
+            "function paintOlderRow()",
+            "async function loadOlder()",
+            "if (log.scrollTop < 120) loadOlder();",
+            "if (prepending) return;",
+            "const at = olderRow && olderRow.parentNode === log ? olderRow.nextSibling : log.firstChild;",
+            "pin(anchorTop + (log.scrollHeight - anchorHeight));",
+            "#older[hidden] { display:none; }",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "missing page paging rule: {needle:?}");
+        }
+    }
+
     /// `#1595`: a hidden tab asks for nothing. The check is `document.hidden` itself, at the top of
     /// the tick, before any read — not a promise made once at load — and one timer carries the list,
     /// the locks, the tail and `#723`'s panel, because two timers against related facts drift apart.
@@ -14179,13 +14336,14 @@ mod tests {
         );
         // …and `pin()` is the one that holds it.
         let pin = INDEX_HTML
-            .split("function pin()")
+            .split("function pin(")
             .nth(1)
             .expect("the page has a `pin()`");
         let body = pin.split("\n  }").next().unwrap_or_default();
         assert!(
-            body.contains("log.scrollTop = log.scrollHeight"),
-            "the single assignment lives in `pin()`: {body:?}"
+            body.contains("log.scrollTop = typeof keep === 'number' ? keep : log.scrollHeight"),
+            "the single assignment lives in `pin()` (an explicit offset restores a scroll anchor \
+             under a page inserted above): {body:?}"
         );
         // The reader's own intent is read from the pane, not inferred.
         assert!(
@@ -19531,6 +19689,30 @@ mod tests {
             !INDEX_HTML
                 .contains("attached.length) {\n      status.textContent = 'a run is in flight"),
             "a busy Send with attachments is no longer refused"
+        );
+    }
+
+    /// `#2526`: the flares tab and the background button are sidebar view buttons like the rest —
+    /// the shared rule names both, the hover/open state covers them, and `hidden` still hides the
+    /// background button until a run exists.
+    #[test]
+    fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
+        let rule = INDEX_HTML
+            .split("#cron, #bots, #flares, #tasks {")
+            .nth(1)
+            .expect("the sidebar button rule names flares and tasks");
+        assert!(rule.contains("background:transparent"), "{rule}");
+        assert!(rule.contains("color:var(--dim)"), "{rule}");
+        assert!(rule.contains("border:1px solid var(--line)"), "{rule}");
+        assert!(
+            INDEX_HTML.contains(
+                "#cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {"
+            ),
+            "the flares and background buttons have the hover/open state the rest have"
+        );
+        assert!(
+            INDEX_HTML.contains("#tasks[hidden] { display:none; }"),
+            "hidden still hides the background button: display:block would otherwise show it"
         );
     }
 

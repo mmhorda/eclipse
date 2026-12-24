@@ -899,6 +899,13 @@
   /* The read-out's tripwire, in the two colours the terminal gives it: `│` is the column where
      compaction begins and `▓` is a fill that has already reached it. Both characters come from
      `eclipse_core::contextbar`; the page's whole share is this colour (#264). */
+  /* `#2525`: the top row of a windowed transcript — hidden when the whole session fits one page,
+     a click asks for the page above the oldest row drawn (as does scrolling near the top). */
+  #older { margin:0 0 10px; padding:5px 0; text-align:center; color:var(--dim);
+    font:11px ui-monospace, monospace; border:1px dashed var(--line); border-radius:8px;
+    cursor:pointer; user-select:none; }
+  #older:hover { color:var(--fg); border-color:var(--accent); }
+  #older[hidden] { display:none; }
   #stats .trip { color:var(--bad); }
   #stats .past { color:var(--warn); }
   /* A row describing a turn nobody is watching (#344): the suffix says so in words, and the
@@ -906,9 +913,15 @@
   #stats.last { opacity:.72; }
   /* `#509`: `#bots` is the same button as `#cron`, because it is the same kind of thing — a view
      that takes the column — and a second set of four declarations would drift from the first. */
-  #cron, #bots { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
-    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
-  #cron:hover, #cron.on, #bots:hover, #bots.on { color:var(--fg); border-color:var(--accent); }
+  /* `#2526`: `#flares` and `#tasks` are the same sidebar view button as `#cron`/`#bots`. Without
+     these selectors the flares button had no rule of its own and fell back to the browser's native
+     grey button. `hidden` stays hidden for the background button, which is in the document from
+     the first paint and only appears once a run exists. */
+  #cron, #bots, #flares, #tasks { display:block; width:100%; margin:0 0 8px; background:transparent;
+    color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #tasks[hidden] { display:none; }
+  #cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {
+    color:var(--fg); border-color:var(--accent); }
   main.cron #log, main.cron #statsrow, main.cron #status, main.cron #form,
   main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
   #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
@@ -1677,8 +1690,10 @@
     return log.scrollHeight - log.scrollTop - log.clientHeight <= JUMP_SLACK;
   }
 
-  function pin() {
-    log.scrollTop = log.scrollHeight;
+  // `#2525`: `keep` is the scroll offset to hold after rows are inserted above the viewport;
+  // absent pins to the end. It remains the one place the pane is scrolled.
+  function pin(keep) {
+    log.scrollTop = typeof keep === 'number' ? keep : log.scrollHeight;
     unseen = 0;
   }
 
@@ -1697,6 +1712,9 @@
 
   // Called once after anything that made the transcript taller. One rule, one place.
   function follow() {
+    // `#2525`: a page inserted above the viewport is not growth at the end: it must not prune or
+    // scroll the pane (the caller restores the scroll anchor itself).
+    if (prepending) return;
     // Every growth of the pane comes through here, so this is where the window slides — and only
     // while the reader is following along, because dropping rows above a reader who is scrolled up
     // would drag the page under them.
@@ -1709,6 +1727,7 @@
   log.addEventListener('scroll', () => {
     pinned = atBottom();
     if (pinned) unseen = 0;
+    if (log.scrollTop < 120) loadOlder();
     paintJump();
   }, { passive: true });
 
@@ -1865,6 +1884,15 @@
   function clearLog() {
     stopMedia(log);
     log.textContent = '';
+    // `#2525`: the older-page cursor, the row above the transcript and any read in flight belong
+    // to the pane being emptied; the epoch is what drops a read that answers after this.
+    olderRow = null;
+    historyHasOlder = false;
+    historyOldest = null;
+    historyUntil = null;
+    historyEpoch += 1;
+    loadingOlder = false;
+    prepending = false;
     // `#1611`: the pointers name nodes that no longer exist. A `composing` left over from a run
     // this pane stopped watching would be `replaceWith`'d by the next `tool_call` — on a detached
     // node, so the new call would never appear.
@@ -3419,8 +3447,21 @@
   // scroll and every fold they opened.
   let tailId = null;          // the session the rows in the pane came from
   let tailSeq = -1;           // the last store row drawn from it (-1: nothing yet)
-  let tailCount = 0;          // how many messages this pane has drawn for it
+  let tailCount = 0;          // the store's row count for this pane (newest row number + 1)
   const callRows = new Map(); // call id -> {row, seq}, so a resent call updates instead of doubling
+  // `#2525`: a big transcript opens at its last page, not from the top of the store. The pane
+  // draws the newest `SESSION_PAGE_ROWS` rows, says whether the store has rows older than the
+  // oldest one drawn, and asks for the page above them when the reader nears the top (the same
+  // page the `#older` row asks for on click). The cursor is the store's row number, so the same
+  // `?before=<seq>&limit=` read works for every page and never depends on what is on screen.
+  const SESSION_PAGE_ROWS = 50;
+  let historyHasOlder = false; // the store has a row older than what this pane has drawn
+  let historyOldest = null;    // the oldest store row number this pane has drawn
+  let loadingOlder = false;    // an older-page read is in flight
+  let olderRow = null;         // the row above the transcript that asks for the older page
+  let historyEpoch = 0;        // bumps whenever the pane is emptied, so a stale page read is dropped
+  let prepending = false;      // rows are being inserted above the viewport, not appended below
+  let historyUntil = null;     // reattached run: only rows up to this one are drawn (`#1601`)
 
   // One stored record, drawn the way both the replay and the tail draw it — a row a terminal
   // appended has to look like the row a reload would draw, or the page has two transcripts.
@@ -3551,6 +3592,80 @@
   // `opts.untilSeq` draws the transcript only up to a store row (`#1601`): a reattached pane paints
   // everything before the live run's own message and takes the rest from the run's frames, so no
   // row is drawn twice and the turns before it are still there.
+  // `#2525`: the row above the oldest message drawn. It is the visible promise that the transcript
+  // is a window from the end — hidden when the whole transcript fits one page, and a click is the
+  // same read the scroll listener makes near the top.
+  function paintOlderRow() {
+    if (!olderRow || olderRow.parentNode !== log) {
+      olderRow = document.createElement('div');
+      olderRow.id = 'older';
+      olderRow.addEventListener('click', () => { loadOlder(); });
+      log.prepend(olderRow);
+    }
+    olderRow.hidden = !historyHasOlder && !loadingOlder;
+    olderRow.textContent = loadingOlder ? 'loading earlier messages…' : '↑ load earlier messages';
+    olderRow.title = 'the transcript opens at its end; older rows are read when you scroll up';
+  }
+
+  // `#2525`: the page above the window. Reads `?before=<oldest seq>&limit=` — one bounded query,
+  // the same array body as the first page — and inserts the rows above the viewport while holding
+  // the reader's scroll offset. A stale read (the pane was emptied or reloaded, or a run took it)
+  // is dropped by the epoch, the same ownership rule the first page uses.
+  async function loadOlder() {
+    if (loadingOlder || busy || !historyHasOlder || historyOldest === null
+        || sessionId === null || tailId !== sessionId) return;
+    const id = sessionId;
+    const epoch = historyEpoch;
+    const before = historyOldest;
+    loadingOlder = true;
+    paintOlderRow();
+    let r, rows;
+    try {
+      r = await fetch('/api/sessions/' + encodeURIComponent(id) + '?before=' + before + '&limit=' + SESSION_PAGE_ROWS, { signal: liveSignal() });
+    } catch (e) { if (epoch === historyEpoch) { loadingOlder = false; paintOlderRow(); } return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) { if (epoch === historyEpoch) { loadingOlder = false; paintOlderRow(); } return; }
+    const older = r.headers.get('x-eclipse-has-older') === '1';
+    try { rows = await r.json(); }
+    catch (e) { if (epoch === historyEpoch) { loadingOlder = false; paintOlderRow(); } return; }
+    // The pane can have been emptied, reloaded or started a run while this read was in flight.
+    if (epoch !== historyEpoch || id !== sessionId || tailId !== id || busy) {
+      if (epoch === historyEpoch) loadingOlder = false;
+      return;
+    }
+    const page = (rows || []).filter(m => typeof m.seq === 'number' && m.seq < before);
+    const anchorHeight = log.scrollHeight;
+    const anchorTop = log.scrollTop;
+    const beforeCount = log.childNodes.length;
+    prepending = true;
+    for (const m of page) {
+      // A reattached pane draws only the rows before the run's own message; the newer ones ride
+      // the run's frames (`#1601`) — the cursor still walks past them toward the history.
+      if (historyUntil !== null && m.seq > historyUntil) continue;
+      paintStored(m);
+    }
+    prepending = false;
+    // `paintStored` appends through `add`; the freshly drawn nodes are the tail of `childNodes`.
+    // Move them, in order, just below the `#older` row so the row stays the top of the transcript.
+    const fresh = Array.from(log.childNodes).slice(beforeCount);
+    const frag = document.createDocumentFragment();
+    for (const node of fresh) frag.appendChild(node);
+    const at = olderRow && olderRow.parentNode === log ? olderRow.nextSibling : log.firstChild;
+    log.insertBefore(frag, at);
+    for (const m of page) {
+      if (m.seq < historyOldest) historyOldest = m.seq;
+    }
+    historyHasOlder = older && page.length > 0;
+    loadingOlder = false;
+    paintOlderRow();
+    // Keep the reader where they were: rows were inserted above the viewport, so shift by their
+    // height. The reader is up in history now, not following the end.
+    pin(anchorTop + (log.scrollHeight - anchorHeight));
+    pinned = false;
+    paintJump();
+    if (historyHasOlder && log.scrollHeight <= log.clientHeight + JUMP_SLACK) setTimeout(loadOlder, 0);
+  }
+
   async function loadSession(id, opts) {
     if (busy) return;
     const until = opts && typeof opts.untilSeq === 'number' ? opts.untilSeq : null;
@@ -3561,11 +3676,15 @@
     await displayReady;
     if (!owner()) return;
     let r;
-    try { r = await fetch('/api/sessions/' + encodeURIComponent(id)); }
+    // `#2525`: the newest page, not the whole transcript — a huge session opened from the sidebar
+    // no longer waits for every row (and every inline picture) before the end is shown.
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '?limit=' + SESSION_PAGE_ROWS); }
     catch (e) { if (owner()) add('error', String(e)); return; }
     if (r.status === 401) return location.reload();
     if (!owner()) return;
     if (!r.ok) return add('error', 'Could not load session');
+    // Read before the body is consumed: whether the store has a page older than this window.
+    const hasOlder = r.headers.get('x-eclipse-has-older') === '1';
     const rows = await r.json();
     if (!owner()) return;
     // A stored transcript is the session view: the pane must not stay in front of it.
@@ -3587,10 +3706,14 @@
     // to the call above it, so it goes behind that row. A turn with three calls is three lines,
     // which is what the terminal prints and what this page is now matching.
     callRows.clear();
+    let oldest = null;
     for (const m of rows) {
       // A newer click can land mid-replay, which is the whole window a long transcript gives it:
       // stop before drawing a row for a session nobody is looking at any more.
       if (!owner()) return;
+      // `#2525`: the cursor is the window's first row even when `#1601` skips drawing the rows a
+      // live run will redraw — otherwise a reattached run with a long history could not page.
+      if (typeof m.seq === 'number' && (oldest === null || m.seq < oldest)) oldest = m.seq;
       // `#1601`: the rows a live run will redraw from its own frames go unpainted here.
       if (until !== null && typeof m.seq === 'number' && m.seq > until) continue;
       paintStored(m);
@@ -3601,8 +3724,14 @@
     // A pane that is attached to a run has its tail from the run, not from the store poller: two
     // readers appending the same rows would draw them twice.
     tailId = until === null ? id : null;
-    tailCount = rows.length;
     tailSeq = rows.reduce((last, m) => Math.max(last, m.seq || 0), -1);
+    // `#2525`: the pane holds a window from the end, so the sidebar's row count cannot be compared
+    // with the number of rows on screen; the newest row number plus one is the store's count (row
+    // numbers start at zero and grow by one per appended row), which is what `pollTail` gates on.
+    tailCount = tailSeq + 1;
+    historyOldest = oldest;
+    historyUntil = until;
+    historyHasOlder = hasOlder && oldest !== null;
     // `#643`: the session that is on screen is the URL's — the same session the next reload,
     // bookmark or second tab lands on. After the replay, so a URL that named a session that was
     // not replayed yet is never written.
@@ -3611,12 +3740,17 @@
     // followed along by itself while the pane fit; this is the one place that promises it either
     // way, because opening a session and landing halfway up it would look like a lost place.
     pinned = true;
+    paintOlderRow();
     pin();
     paintJump();
     markActive();
     refreshEffort();
     paintTurnQueue(id);
     if (!busy) scheduleTurnQueueDrain();
+    // `#2525`: a window too short to fill the pane leaves nothing to scroll, so the top of the
+    // transcript would never come into view — ask for the page above it at once, and `loadOlder`
+    // asks again after each page until the pane scrolls or the store has no older row.
+    if (historyHasOlder && log.scrollHeight <= log.clientHeight + JUMP_SLACK) setTimeout(loadOlder, 0);
     // `#2148`: the number this paint claimed. A caller that has more to do with the pane
     // (`openSession`'s attachment) can compare it with `sessionSeq` and know whether a newer
     // click has taken the pane since.
