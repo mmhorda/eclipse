@@ -6845,6 +6845,14 @@ and the run reads it at its next step — after the tool call it is in the middl
 model request — so the mark disappears exactly when the model has seen the words. Nothing is lost
 and nothing arrives too late to matter.
 
+**A message with attachments waits for the next turn** (`#2521`). Attachments cannot ride the run
+in flight — a steered message lands just after tool results, where image parts are not carried — so
+**Send** with any chip attached does not steer and is not refused: the whole draft (its text and its
+picture, file, audio, path or link chips) is queued for the next turn, the way Hermes Desktop does.
+It is drawn as `· queued for the next turn` with its attachment names and a ✖ to take it back; the
+queue is per session, survives a reload of the page, and starts automatically when the run in
+flight settles or the session is opened idle. Words alone still steer the run as above.
+
 **Stop is its own button**, next to Send, and it appears only while there is something to stop. Send
 never turns into Stop: a control that changes what it does is how "I have another thought" became
 unexpressible in the first place.

@@ -6159,6 +6159,20 @@ next session's first message, was stored under that session's attachment directo
 model as part of it; scoping the draft the way Hermes Desktop does closes that path without
 discarding a draft on a glance at another session.
 
+**A busy Send carrying attachments queues the next turn** (`#2521`). `turnQueues` maps a session id
+(`''` for the blank pane) to `[{id, text, said, attachments}]`, persisted in
+`localStorage['eclipse.turnqueue.<id>']` (a payload over the browser quota stays in memory for the
+page). `submit()` with `busy` and `attached.length` calls `queueTurnForNext` instead of `steer` —
+the steer queue is words-only (`Steer` is `VecDeque<String>`, `POST /api/runs/:id/steer` takes
+`{message}`), and a steered message joins as a mid-turn `user` row after tool results, where image
+parts are not carried (Hermes Desktop states the same reason). The entry is drawn as a
+`queued next` bubble with its attachment names and a ✖ (`removeTurnQueueEntry`); `adoptTurnQueue`
+moves the blank scope onto the id a new run's `session` frame names; `forgetTurnQueue` drops the
+stored queue when the session is deleted. `drainTurnQueue` shifts the head into the composer and
+calls `submit()` — the ordinary `POST /api/chat` path with `attachments`, so `compose_turn` stores
+the picture, transcodes audio and enforces the per-turn budgets — scheduled when the in-flight run
+settles and when `loadSession` opens an idle session.
+
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
 `Credentials` from the environment and `.env` and refuses to start on a hash it cannot parse;

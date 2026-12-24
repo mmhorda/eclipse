@@ -19504,6 +19504,36 @@ mod tests {
         );
     }
 
+    /// `#2521`: a busy Send carrying attachments queues the whole payload for the next turn
+    /// instead of refusing or steering it; the queue is per session, persisted, and drained
+    /// through `submit()` (the ordinary `/api/chat` path with attachments).
+    #[test]
+    fn the_attachment_queue_waits_for_the_next_turn() {
+        for needle in [
+            "const turnQueues = new Map();",
+            "function queueTurnForNext(text, said, carrying)",
+            "function drainTurnQueue()",
+            "function adoptTurnQueue(fromId, toId)",
+            "function forgetTurnQueue(id)",
+            "localStorage.setItem('eclipse.turnqueue.' + key, JSON.stringify(list));",
+            "queueTurnForNext(text, said, queued);",
+            "if (!busy) scheduleTurnQueueDrain();",
+            "scheduleTurnQueueDrain();",
+            "bubble.classList.add('queued', 'next');",
+            ".msg.user.queued.next::after { content:\" · queued for the next turn\";",
+        ] {
+            assert!(
+                INDEX_HTML.contains(needle),
+                "the attachment turn queue is missing {needle:?}"
+            );
+        }
+        assert!(
+            !INDEX_HTML
+                .contains("attached.length) {\n      status.textContent = 'a run is in flight"),
+            "a busy Send with attachments is no longer refused"
+        );
+    }
+
     fn reasoning_req(body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post("/api/reasoning")
             .header("host", "127.0.0.1:8787")
