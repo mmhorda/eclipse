@@ -7063,6 +7063,24 @@ arrive at the same string. The wire shape is built where the wire is built.
   overcharge by three orders of magnitude; counting nothing — which is what it did — let a native
   turn pass the window with no compaction planned, so the request was refused where a drop should
   have happened.
+- **The request body has a second ceiling, and it is in bytes** (`#2530`). The token charge is right
+  about the pixels and blind about the wire: a session measured here had 39 screenshots — 35 100
+  estimated tokens, 3 % of a 1 M window — and 32 MiB of base64, and an endpoint with a body cap
+  answered every turn, and every retry of it, with the same 413. `estimate_message_bytes` is the
+  other axis, `REQUEST_BODY_BUDGET_BYTES` (24 000 000) is the rail it is measured against — on the
+  assembled request, after the note, the hook's patch and the describe pass, in the turn loop — and
+  `evict_older_pictures` retires older `tool` pictures until it fits by sending them as
+  `Message::text_with_pictures`: `[name (mime)]` and the stored description, so the model still
+  knows what the picture showed. Send-path only, the rule trimming already follows. A picture a
+  person attached is counted and never rewritten; the newest `PICTURE_FLOOR` (3) are sheltered
+  while that is enough to fit and never under hard byte pressure; retirement advances in whole
+  `PICTURE_EVICTION_BATCH` (8) quanta so one more screenshot does not move the frontier by one and
+  rewrite the cached prefix on every turn. A 413 costs **one** retry, and only when the pictures are
+  the cause (`pictures_blamed_for_body`: `256 KB` or `15 %` of the body, or removing them fits a cap
+  the answer declared — `declared_body_cap` parses the smaller size out of `"18.5 MB exceeds 10 MB"`,
+  and the retry plans against 70 % of it; no cap declared gives the whole picture share up). The
+  refusal itself is no longer the server's JSON alone: `OpenAiProvider::explain` names the size sent,
+  the cap when one was stated, and what the send path does about it.
 - **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
   `messages_fts` row are one decision (a crash between them left a hit whose content no longer
   matched the message it names), the FTS write sits behind `db.fts` like every other one in this
