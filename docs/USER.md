@@ -6860,6 +6860,14 @@ the count.
 the composer rather than sent: a message is never started as the first turn of a session it was not
 typed in.
 
+**And the whole draft belongs to the session on screen** (`#2519`): the text, every attachment chip
+and every pasted-text chip. Switching sessions, `+ New session`, `/new` and deleting the open
+session stash the draft under the session it was typed in and give the composer the new session's
+own draft (an empty one for a new session). An attachment left behind by a refused steer in one
+session can no longer ride the next session's `Hello :)` to the model or into that session's store;
+come back to the first session and the chip is still there. Sending or steering drops that session's
+saved draft.
+
 **A queued message can be taken back on its own.** Each bubble waiting for the run carries a small
 ✖ at the end of it: press it and that one message is dropped — the run keeps working, reads
 everything else you queued, and never sees the line you withdrew. The bubble stays in the transcript

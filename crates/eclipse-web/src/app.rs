@@ -19472,6 +19472,38 @@ mod tests {
         )
     }
 
+    /// `#2519`: the composer's draft — text, attachment chips and paste chips — is scoped to the
+    /// session on screen, and every path that changes the session moves that scope. The arrays
+    /// used to be page-global and were emptied only on a send, so a chip left behind by a refused
+    /// steer in one session rode the next session's first message to the model.
+    #[test]
+    fn the_composer_draft_belongs_to_the_session_on_screen() {
+        for needle in [
+            "const drafts = new Map();",
+            "let draftKey = '';",
+            "function stashDraft()",
+            "function loadDraft(key)",
+            "function enterDraft(key)",
+            "function adoptDraft(id)",
+            "function forgetDraft()",
+            "attached: attached.slice(),",
+            "pastes: pastes.slice(),",
+            "sessionId = id;\n    enterDraft(id);",
+            "sessionId = null; enterDraft(null);",
+            "runId = null; enterDraft(null);",
+            "adoptDraft(data.session_id);",
+        ] {
+            assert!(
+                INDEX_HTML.contains(needle),
+                "the draft scope is missing {needle:?}"
+            );
+        }
+        assert!(
+            INDEX_HTML.matches("forgetDraft();").count() >= 3,
+            "a sent turn and a steer drop the saved draft"
+        );
+    }
+
     fn reasoning_req(body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post("/api/reasoning")
             .header("host", "127.0.0.1:8787")

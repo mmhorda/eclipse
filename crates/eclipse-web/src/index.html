@@ -3566,6 +3566,7 @@
     // A stored transcript is the session view: the pane must not stay in front of it.
     setView('session');
     sessionId = id;
+    enterDraft(id);
     clearLog();
     clearStats();
     // `#657`: the panel belongs to the session, not to the pane. Cleared here so a session with no
@@ -3678,7 +3679,7 @@
         // `#1156`: the list is rebuilt from the store below, and a read that started before this
         // delete must not paint the pane afterwards.
         disownRead();
-        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); writeUrl(null); }
+        if (sessionId === id) { sessionId = null; enterDraft(null); clearLog(); clearStats(); writeUrl(null); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
       }
@@ -3689,7 +3690,7 @@
     // `#1156`: an empty pane is a takeover — a read in flight must not paint over it.
     disownRead();
     setView('session');
-    sessionId = null; clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); input.focus();
+    sessionId = null; enterDraft(null); clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -6396,6 +6397,7 @@
           writeUrl(data.session_id);
         }
         sessionId = data.session_id;
+        adoptDraft(data.session_id);
         runId = data.run_id || null;
         if (runId && busy) {
           // The run has named itself, so both verbs are addressable: Send is Send again (enabled,
@@ -6599,7 +6601,7 @@
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one. The URL goes with it, so a reload lands on the same blank pane.
-        if (data.clear_session) { sessionId = null; runId = null; markActive(); paintPanel(null); writeUrl(null); }
+        if (data.clear_session) { sessionId = null; runId = null; enterDraft(null); markActive(); paintPanel(null); writeUrl(null); }
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
@@ -6818,6 +6820,65 @@
     'cfg', 'conf', 'log', 'rs', 'py', 'js', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'sh', 'bash',
     'sql', 'xml', 'go', 'c', 'h', 'cpp', 'hpp', 'java', 'rb', 'php', 'lua', 'zig', 'nix', 'diff',
     'patch', 'srt', 'vtt'];
+  // `#2519`: the composer draft is the conversation's, not the page's — the text, the attachment
+  // chips and the paste chips. The two arrays used to be page-global and were emptied only when a
+  // turn was sent, so a picture attached in one session (for example one left behind by a
+  // refused steer while a run was in flight) rode the next session's `Hello :)` to the model and
+  // into that session's store. Hermes Desktop scopes its draft per session the same way: leaving
+  // stashes, entering restores, and the blank pane `+ New session` leaves has a key of its own.
+  const drafts = new Map();   // session id ('' = the blank pane) -> { text, attached, pastes }
+  let draftKey = '';          // the scope whose draft the composer shows now
+
+  function stashDraft() {
+    drafts.set(draftKey, {
+      text: input.value,
+      attached: attached.slice(),
+      pastes: pastes.slice(),
+    });
+  }
+
+  // Drop what was stashed for the draft on screen: the paths that empty the composer call this
+  // (a sent turn, a steer), so a sent draft cannot come back on the next visit to the session.
+  function forgetDraft() { drafts.delete(draftKey); }
+
+  function loadDraft(key) {
+    draftKey = key || '';
+    const d = drafts.get(draftKey);
+    input.value = d ? d.text : '';
+    attached.length = 0;
+    attached.push(...(d ? d.attached : []));
+    pastes.length = 0;
+    pastes.push(...(d ? d.pastes : []));
+    renderAttached();
+    renderPastes();
+    sizeComposer();
+  }
+
+  // Move the composer to `key`'s draft: stash what is on screen under the scope it belongs to
+  // first, so a draft is neither lost on a glance at another session nor carried into it.
+  function enterDraft(key) {
+    const next = key || '';
+    if (next === draftKey) return;
+    stashDraft();
+    loadDraft(next);
+  }
+
+  // A run that opens a session takes the blank pane's scope over to the new id, so whatever was
+  // left on the blank pane is not filed under the blank key for the next new session.
+  function adoptDraft(id) {
+    if (!id || draftKey === id) return;
+    if (draftKey === '') {
+      const held = drafts.get('');
+      drafts.delete('');
+      draftKey = id;
+      if (held && (held.text.trim() || held.attached.length || held.pastes.length)) {
+        drafts.set(id, held);
+      }
+    } else {
+      enterDraft(id);
+    }
+  }
+
   const attached = [];
   const attachFile = document.getElementById('attachfile');
   const pictureInput = document.getElementById('attachpicture');
@@ -7160,6 +7221,7 @@
         input.value = '';
         pastes.length = 0;
         renderPastes();
+        forgetDraft();
         sizeComposer();
       }
       status.textContent = 'starting — the message will join the run as it begins';
@@ -7182,6 +7244,7 @@
       input.value = '';
       pastes.length = 0;
       renderPastes();
+      forgetDraft();
       sizeComposer();
     }
     status.textContent = 'queued for this run — it reads the message at its next step';
@@ -7392,6 +7455,7 @@
     renderPastes();
     attached.length = 0;
     renderAttached();
+    forgetDraft();
     // `#1303`: emptied, the box goes back to its floor rather than keeping the height the long
     // message needed.
     sizeComposer();
