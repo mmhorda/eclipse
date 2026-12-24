@@ -11838,6 +11838,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_dashboard_carries_the_voice_mode_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        // V4: the mic button, the status strip, the event hook and the speak route — no model,
+        // voice or endpoint is named in the page (the route resolves [audio] speak server-side).
+        assert!(page.contains("id=\"voice\""), "the mic button");
+        assert!(page.contains("id=\"voicestrip\""), "the status strip");
+        assert!(page.contains("window.__eclVoice"), "the stream hook");
+        assert!(page.contains("post('/api/speak'"), "the speak call");
+        assert!(
+            !page.contains("omnivoice"),
+            "no voice model name in the page"
+        );
+    }
+
+    #[tokio::test]
     async fn the_page_hands_the_token_to_every_request_it_makes() {
         let dir = tempfile::tempdir().unwrap();
         let app = router(state(dir.path(), true));
@@ -11863,7 +11886,7 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            23,
+            24,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
