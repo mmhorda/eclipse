@@ -136,14 +136,18 @@ const FAVICON_ICO: &[u8] = include_bytes!("../static/eclipse.ico");
 const XTERM_JS: &str = include_str!("../static/terminal/xterm.js");
 const XTERM_CSS: &str = include_str!("../static/terminal/xterm.css");
 const ADDON_FIT_JS: &str = include_str!("../static/terminal/addon-fit.js");
+/// The dashboard's voice-mode capture processor (`#2538`): an AudioWorklet, which a page cannot
+/// load from a blob: URL under this CSP, so it is served from the page's own origin.
+const VOICE_WORKLET_JS: &str = include_str!("../static/voice-worklet.js");
 
 /// The paths those three are served under. One list, because two rules read it: they are public
 /// (see [`public_path`]) and they are the only responses in this process allowed to be cached
 /// (see [`guard_local_origin`]).
-const TERMINAL_ASSETS: [&str; 3] = [
+const TERMINAL_ASSETS: [&str; 4] = [
     "/static/terminal/xterm.js",
     "/static/terminal/xterm.css",
     "/static/terminal/addon-fit.js",
+    "/static/voice-worklet.js",
 ];
 
 /// `GET /logo.svg`: the mark in this build's colours.
@@ -1545,6 +1549,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/static/terminal/xterm.js", get(xterm_js))
         .route("/static/terminal/xterm.css", get(xterm_css))
         .route("/static/terminal/addon-fit.js", get(addon_fit_js))
+        .route("/static/voice-worklet.js", get(voice_worklet_js))
         // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
         // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
         // routes with no per-handler ceremony.
@@ -2191,11 +2196,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
             //
-            // `media-src 'self'` is what makes a player possible at all: `default-src 'none'` is a
-            // blank refusal, so an `<audio>`/`<video>` source was blocked before it was fetched —
-            // the element sat at 0:00 with no error a page could see, and Chrome reported only a
-            // CSP violation. `'self'` is the streaming route of this same origin: still no remote
-            // host, and no `blob:` either, because the bytes are served, not assembled in the page.
+            // `media-src 'self' blob:` is what makes a player possible at all: `default-src 'none'`
+            // is a blank refusal, so an `<audio>`/`<video>` source was blocked before it was
+            // fetched — the element sat at 0:00 and Chrome reported only a CSP violation.
+            // `'self'` is the streaming route of this same origin. `blob:` is the reply voice:
+            // `/api/speak` returns the spoken sentence to the page, which hands it to the player as
+            // an object URL, and `media-src 'self'` alone blocked that with a CSP refusal Chrome
+            // only logged (voice mode was silent in a real browser, `#2542`). A blob URL carries
+            // no address and no remote host, so the isolation these directives make still holds.
             //
             // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
             // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
@@ -2204,7 +2212,7 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // directives still make.
             "default-src 'none'; script-src 'self' 'unsafe-inline'; \
              style-src 'self' 'unsafe-inline'; \
-             img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; \
+             img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; \
              form-action 'self'; frame-ancestors 'none'",
         ),
     );
@@ -2778,6 +2786,12 @@ async fn xterm_css() -> impl IntoResponse {
 /// pane. Without it the terminal is 80x24 whatever shape the drawer is.
 async fn addon_fit_js() -> impl IntoResponse {
     asset("text/javascript; charset=utf-8", ADDON_FIT_JS)
+}
+
+/// `GET /static/voice-worklet.js` — the voice-mode capture processor, served from this origin
+/// because `AudioWorklet.addModule` refuses a blob: URL under the page's CSP.
+async fn voice_worklet_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", VOICE_WORKLET_JS)
 }
 
 /// `GET /api/status` — what this gateway is, and what is attached to it (`#1324`).
@@ -14991,6 +15005,7 @@ mod tests {
             ("/static/terminal/xterm.js", "javascript", "!function"),
             ("/static/terminal/addon-fit.js", "javascript", "!function"),
             ("/static/terminal/xterm.css", "css", "xterm"),
+            ("/static/voice-worklet.js", "javascript", "// The dashboard"),
         ] {
             let r = app
                 .clone()
@@ -16368,10 +16383,12 @@ mod tests {
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
         // A player cannot load under `default-src 'none'`: `media-src` is the permission, and
-        // `'self'` is the streaming route, not a remote host.
+        // `'self'` is the streaming route, not a remote host. `blob:` is the reply voice: the
+        // page voices `/api/speak` sentences through an object URL, and without it Chrome blocked
+        // the audio with a CSP refusal that only the console saw (`#2542`).
         assert!(
-            csp.contains("media-src 'self'"),
-            "media is allowed, from this origin"
+            csp.contains("media-src 'self' blob:"),
+            "media is allowed, from this origin and from a page-made blob: {csp}"
         );
         // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
         // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
@@ -16651,7 +16668,7 @@ mod tests {
     fn a_delivered_file_is_a_card_with_a_player() {
         assert!(INDEX_HTML.contains("function fileBox("), "one card builder");
         assert!(
-            INDEX_HTML.contains("drawFiles(box, data.files)"),
+            INDEX_HTML.contains("drawFiles(box, data.files, true)"),
             "a reply's files are drawn as it lands"
         );
         assert!(
@@ -16667,12 +16684,20 @@ mod tests {
             "video is a player, not a link"
         );
         assert!(
-            INDEX_HTML.contains("box.appendChild(audioPlayer(source))"),
+            INDEX_HTML.contains("box.appendChild(audioPlayer(source, "),
             "audio is the page's own player, not the browser's chrome"
         );
         assert!(
-            INDEX_HTML.contains("function audioPlayer(source)"),
+            INDEX_HTML.contains("function audioPlayer(source, autoplay)"),
             "and it drives the element that does the work"
+        );
+        assert!(
+            INDEX_HTML.contains("isTtsOutput(") && INDEX_HTML.contains("speech-"),
+            "only the speak tool's own file plays by itself"
+        );
+        assert!(
+            INDEX_HTML.contains("applyFile(row, data.file, true)"),
+            "a live tool file card is the one that can autoplay"
         );
     }
 
