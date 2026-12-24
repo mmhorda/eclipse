@@ -608,6 +608,10 @@ pub struct Agent {
     window_tokens: usize,
     /// Hard cap on the compiled handoff that stands in for the dropped middle.
     handoff_chars: usize,
+    /// The size one request body may reach, in estimated bytes, before older tool-result pictures
+    /// are sent as their description instead of their bytes (`#2530`). Defaults to
+    /// [`crate::context::REQUEST_BODY_BUDGET_BYTES`]; 0 turns it off.
+    body_budget: usize,
     /// What the endpoint said it can hold, or 0 for "it did not say". Written by whoever
     /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
     /// the rail and the readout can never disagree.
@@ -1321,6 +1325,7 @@ impl Agent {
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
             handoff_chars: 6_000,
+            body_budget: crate::context::REQUEST_BODY_BUDGET_BYTES,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             advertised_visions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2425,6 +2430,15 @@ impl Agent {
     /// Where a tool's picture goes on the wire (`#1190`).
     pub fn with_tool_images(mut self, mode: crate::config::ToolImages) -> Self {
         self.tool_images = mode;
+        self
+    }
+
+    /// The ceiling one request body may reach, in estimated bytes, before older tool-result
+    /// pictures go out as their description instead of their bytes (`#2530`). 0 turns it off.
+    /// A hand-built agent gets [`crate::context::REQUEST_BODY_BUDGET_BYTES`]; tests set a small
+    /// one so a picture that is worth a few kilobytes can prove the pass.
+    pub fn with_body_budget(mut self, bytes: usize) -> Self {
+        self.body_budget = bytes;
         self
     }
 
@@ -5966,6 +5980,26 @@ impl Agent {
                 refits += 1;
                 sent = request_tokens(&messages, spec_tokens);
             }
+            // `#2530`: the other ceiling a request has to fit — bytes. `plan_windows` measures
+            // tokens, and a picture is 900 of them against a megabyte of body, so a long session
+            // of screenshots reaches an endpoint's body cap at a fifth of its window and is
+            // refused with a 413 no retry can pass. Here the request is measured as bytes, after
+            // every edit to it, and the older tool pictures go out as their description until it
+            // fits. Send-path only: the store keeps every picture.
+            let evicted = crate::context::evict_older_pictures(
+                &mut messages,
+                self.body_budget,
+                crate::context::PICTURE_FLOOR,
+            );
+            if evicted.pictures > 0 {
+                tracing::info!(
+                    session = %session_id,
+                    turn = turn + 1,
+                    pictures = evicted.pictures,
+                    bytes = evicted.bytes,
+                    "older pictures sent as their description to fit the request body budget"
+                );
+            }
             if trimmed != last_trimmed && trimmed.turns > 0 {
                 on_event(AgentEvent::ContextTrimmed {
                     turns: trimmed.turns,
@@ -6033,6 +6067,8 @@ impl Agent {
             // picture in a `user` message too — was unreachable: the run errored instead.
             let mut moved_tool_images = false;
             let mut described_fallback = false;
+            // `#2530`: one retry after a 413, with older pictures retired.
+            let mut retried_too_large = false;
             let reply = loop {
                 let reply = async {
                 let reply = tokio::select! {
@@ -6063,6 +6099,46 @@ impl Agent {
                 // uploads?") answers a 400 that names `image`, `image_url` or `multimodal`. The
                 // retry then re-sent the identical request, because `sight` finds no picture to
                 // describe, and the user saw the retry's error instead of the real one.
+                // `#2530`: the endpoint refused the body as too large. The pictures the budget
+                // kept go out as their description too and the turn is sent once more — one
+                // retry, because a second 413 over a body that is already its own text is a turn
+                // a person has to shorten, not something a loop can fix. A cap the answer named
+                // is what the retry plans against; one it did not falls back to a small picture
+                // budget beside the same text.
+                let too_large = reply
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.provider_failure())
+                    .filter(|f| f.status() == Some(413))
+                    .map(|f| f.body().unwrap_or_default().to_string());
+                if let (Some(claimed), false) = (too_large, retried_too_large) {
+                    retried_too_large = true;
+                    let cap = crate::context::declared_body_cap(&claimed);
+                    if crate::context::pictures_blamed_for_body(&messages, cap) {
+                        let body = crate::context::estimate_body_bytes(&messages);
+                        let non_picture =
+                            body.saturating_sub(crate::context::estimate_picture_bytes(&messages));
+                        // A declared cap leaves 30 % for the system prompt, the tool specs and the
+                        // JSON framing; one the answer did not declare gives the whole picture
+                        // share up, because nothing smaller is known to fit under the cap.
+                        let budget = match cap {
+                            Some(cap) => (cap * 7 / 10).max(non_picture),
+                            None => non_picture.max(1),
+                        };
+                        let evicted =
+                            crate::context::evict_older_pictures(&mut messages, budget, 0);
+                        if evicted.pictures > 0 {
+                            tracing::info!(
+                                session = %session_id,
+                                turn = turn + 1,
+                                pictures = evicted.pictures,
+                                bytes = evicted.bytes,
+                                "a 413 retired older pictures and the turn is sent again"
+                            );
+                            continue;
+                        }
+                    }
+                }
                 // `#1190`: `native` puts a tool's picture inside the `tool` message. A backend
                 // that refuses that shape is not necessarily blind — the same picture in a `user`
                 // message often works — so the retry moves the picture instead of paying for a
@@ -16925,6 +17001,202 @@ memory = {memory:?}
             seen.1.is_none(),
             "and a run that scopes no pin reads none, not its parent's: {:?}",
             seen.1
+        );
+    }
+
+    /// `#2530`: a picture a tool returns, big enough for a byte budget to notice.
+    struct BigShot;
+
+    #[async_trait]
+    impl crate::tools::Tool for BigShot {
+        fn name(&self) -> &str {
+            "shot"
+        }
+        fn description(&self) -> &str {
+            "take a picture"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            Ok(String::new())
+        }
+        async fn call_output(
+            &self,
+            _args: serde_json::Value,
+            _scope: &crate::tools::CallScope<'_>,
+        ) -> std::result::Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok(crate::tools::ToolOutput {
+                text: "a shot".into(),
+                images: vec![crate::message::ImagePart::new(
+                    "shot.png",
+                    "image/png",
+                    format!("data:image/png;base64,{}", "A".repeat(400_000)),
+                )],
+            })
+        }
+    }
+
+    /// `#2530`: the token rail counted the picture as 900 tokens while the request carrying it
+    /// was 400 KB of body. The byte budget is the second ceiling, and a request over it sends the
+    /// older picture as its description before it leaves.
+    #[tokio::test]
+    async fn a_request_over_the_body_budget_sends_the_older_picture_as_its_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        let cfg = ToolsConfig::default();
+        let mut reg = ToolRegistry::from_config(&cfg, home.join("ws"));
+        reg.register(Arc::new(BigShot), Policy::Allow);
+
+        let provider = Scripted::seeing(vec![
+            tool_call("c1", "shot", "{}"),
+            Message::assistant("answered"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_body_budget(10_000);
+
+        let run = a
+            .run(None, "take a picture", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the ask, then the turn carrying the picture");
+        let tool = seen[1]
+            .iter()
+            .find(|m| m.role == crate::message::Role::Tool)
+            .expect("the tool result is in the request");
+        assert!(
+            tool.images.is_empty(),
+            "the picture went out as its description, not its bytes"
+        );
+        let text = tool.content.as_deref().unwrap_or_default();
+        assert!(text.contains("[shot.png (image/png)]"), "{text}");
+    }
+
+    /// `#2530`: the endpoint answers 413 for the body, the retry sends the picture as its
+    /// description, and the turn lands — the session that used to be stuck for good answers.
+    #[tokio::test]
+    async fn a_413_retires_the_picture_and_answers_on_the_retry() {
+        use crate::config::ToolImages;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const ASK: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"shot","arguments":"{}"}}]}}]}"#;
+        const TOO_LARGE: &str =
+            r#"{"error":{"message":"Request Entity Too Large","type":"api_error"}}"#;
+        const ANSWERED: &str =
+            r#"{"choices":[{"message":{"role":"assistant","content":"answered"}}]}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let request = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                seen.lock().unwrap().push(request);
+                let (status, body) = match n {
+                    0 => (200, ASK),
+                    1 => (413, TOO_LARGE),
+                    _ => (200, ANSWERED),
+                };
+                n += 1;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cfg = crate::config::Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"stub\"\napi_key = \"none\"\ntool_images = \"native\"\nvision = true\n"
+        ))
+        .unwrap();
+
+        let mut reg = ToolRegistry::from_config(&cfg.tools, home.join("ws"));
+        reg.register(Arc::new(BigShot), Policy::Allow);
+
+        let a = Agent::new(
+            Arc::new(crate::provider::OpenAiProvider::new(&cfg.provider).unwrap()),
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_images(ToolImages::Native);
+
+        let id = a.store().new_id();
+        let run = a
+            .run_with(
+                Some(&id),
+                "take a picture",
+                &AllowAll,
+                &|_| {},
+                &Default::default(),
+            )
+            .await
+            .expect("the turn completes after the 413 retry");
+        assert!(run.reply.contains("answered"), "{}", run.reply);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "ask, 413, retry: {bodies:#?}");
+        let refused: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            refused["messages"].to_string().contains("image_url"),
+            "the refused request carried the picture"
+        );
+        let retried: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        let messages = retried["messages"].to_string();
+        assert!(
+            !messages.contains("image_url"),
+            "the retry sends it as its description, not its bytes: {messages:.400}"
+        );
+        assert!(
+            messages.contains("[shot.png (image/png)]"),
+            "the retry names the picture the model was shown: {messages:.400}"
         );
     }
 }

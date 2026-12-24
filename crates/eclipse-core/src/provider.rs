@@ -1150,6 +1150,28 @@ impl OpenAiProvider {
                 self.model
             ));
         }
+        if status == 413 {
+            // `#2530`: the body was over what this endpoint takes. The size is ours to measure —
+            // the answer rarely says it — and the cap is the server's to state, when it does.
+            let sent = serde_json::to_vec(sent)
+                .map(|b| crate::context::human_bytes(b.len()))
+                .unwrap_or_else(|_| "an unknown size".to_string());
+            return Some(match crate::context::declared_body_cap(body) {
+                Some(cap) => format!(
+                    "this endpoint refuses a request body over {} and this one was {sent} — \
+                     pictures are the usual reason; older ones are sent as their description once \
+                     the body passes the budget, so what is left is text: shorten the turn, or \
+                     start a new session",
+                    crate::context::human_bytes(cap)
+                ),
+                None => format!(
+                    "this endpoint refuses this request body ({sent}) as too large — pictures \
+                     are the usual reason; older ones are sent as their description once the body \
+                     passes the budget, so what is left is text: shorten the turn, or start a new \
+                     session"
+                ),
+            });
+        }
         if !matches!(status, 400 | 422) {
             return None;
         }
@@ -5092,5 +5114,43 @@ mod tests {
         assert!(!OpenAiProvider::with_profiles(&c, &profiles)
             .unwrap()
             .can_see());
+    }
+
+    /// `#2530`: a 413 used to be the server's JSON and nothing else — no size, no advice, and the
+    /// next turn sent the identical body. The hint names the size that left, the cap when the
+    /// answer declared one, and what the send path does about it.
+    #[test]
+    fn a_413_names_the_body_size_the_cap_and_what_the_send_path_does_about_it() {
+        let c = cfg("http://h/v1");
+        let p = OpenAiProvider::new(&c).unwrap();
+        let sent = p.request_body(&[Message::user("hi")], &[]);
+
+        let hint = p
+            .explain(
+                413,
+                r#"{"error":{"message":"Request Entity Too Large","type":"api_error"}}"#,
+                &sent,
+                None,
+            )
+            .expect("a 413 carries a hint");
+        assert!(
+            hint.contains("older ones are sent as their description"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("this request body ("),
+            "names what was sent: {hint}"
+        );
+        assert!(hint.contains("start a new session"), "{hint}");
+
+        let capped = p
+            .explain(
+                413,
+                "request body 18.5 MB exceeds the 10 MB limit",
+                &sent,
+                None,
+            )
+            .expect("a 413 carries a hint");
+        assert!(capped.contains("over 10.0 MB"), "{capped}");
     }
 }

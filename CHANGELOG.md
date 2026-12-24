@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.4] — 2026-12-24
+
+A bug-fix release for long sessions of pictures: older tool pictures go out as their description once a request body passes 24 MB, and a 413 costs one retry planned against the cap the endpoint declared (`#2530`); the config shape does not move, and this build ships **35**.
+
+### A long session of pictures no longer outgrows the request body (`#2530`)
+
+Pictures were charged a flat 900 estimated tokens and nothing for their bytes, so a session of 39
+screenshots read as 22 % of a 1 M-token window while its request was 32 MiB of base64 — and an
+endpoint with a body cap answered HTTP 413, then the same 413 on every retry and every `Continue`.
+The request body is now a second ceiling: past a 24 MB estimated body older tool pictures go out as
+their description (`[name (mime)]` and the stored description), oldest first, the newest three kept
+whole, and a picture a person attached is never rewritten. A 413 costs one retry, planned against
+70 % of the cap when the answer declared one, and the refusal itself names the size sent, the cap
+and what the send path did about it. The config shape does not move, and this build ships **35**.
+
 ## [0.38.3] — 2026-12-24
 
 A bug-fix release for the dashboard: a huge session opens at its last page and reads older pages when you scroll up (`#2525`), and the flares and background sidebar buttons use the same sidebar button style as every other view (`#2526`); the config shape does not move, and this build ships **35**.
