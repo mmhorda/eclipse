@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A message with attachments waits in the queue for the next turn (`#2521`)
+
+While a run is in flight, **Send** with attachment chips queues the whole draft (text and picture,
+file, audio, path or link chips) as the next turn instead of refusing it — the steer path is
+words-only and attachments cannot ride the running turn. The queued entry is drawn as
+`· queued for the next turn` with its attachment names and a ✖ to take it back; the queue is per
+session, persisted across a reload, and drained through the ordinary `/api/chat` path when the run
+settles or the session is opened idle. The config shape does not move, and this build ships **35**.
+
 ### The composer draft and its attachments belong to the session on screen (`#2519`)
 
 The composer's text, attachment chips and paste chips are scoped per session (`drafts` /

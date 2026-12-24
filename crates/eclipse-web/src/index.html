@@ -682,6 +682,11 @@
      staying as a permanent label, because after the boundary it is an ordinary user row. */
   .msg.user.queued { opacity:.8; }
   .msg.user.queued::after { content:" · queued for this run"; color:var(--dim); font-size:11px; }
+  /* `#2521`: a message with attachments cannot join the running turn — it waits for the next
+     turn. Same shape as the steer mark, a different promise: the run in flight is not reading
+     it. */
+  .msg.user.queued.next::after { content:" · queued for the next turn"; color:var(--dim); font-size:11px; }
+  .msg.user .qfiles { color:var(--dim); font-size:11px; }
   .msg.user.dropped::after { content:" · not read: the run was stopped"; color:var(--bad); font-size:11px; }
   /* `#1633`: a message the person took back themselves. Same fact as `dropped` — the model never
      read it — with the hand that did it named, because "the run was stopped" would be a lie here
@@ -3610,6 +3615,8 @@
     paintJump();
     markActive();
     refreshEffort();
+    paintTurnQueue(id);
+    if (!busy) scheduleTurnQueueDrain();
     // `#2148`: the number this paint claimed. A caller that has more to do with the pane
     // (`openSession`'s attachment) can compare it with `sessionSeq` and know whether a newer
     // click has taken the pane since.
@@ -3679,6 +3686,7 @@
         // `#1156`: the list is rebuilt from the store below, and a read that started before this
         // delete must not paint the pane afterwards.
         disownRead();
+        forgetTurnQueue(id);
         if (sessionId === id) { sessionId = null; enterDraft(null); clearLog(); clearStats(); writeUrl(null); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
@@ -3690,7 +3698,7 @@
     // `#1156`: an empty pane is a takeover — a read in flight must not paint over it.
     disownRead();
     setView('session');
-    sessionId = null; enterDraft(null); clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); input.focus();
+    sessionId = null; enterDraft(null); clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); paintTurnQueue(null); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -6392,12 +6400,14 @@
         // session's list. A run continuing the session already on screen keeps what it shows.
         // `#2296`: `+ New session` and `/new` clear `?session=`, so the id a run creates has to be
         // written here — the address names the session on screen, and a reload must land on it.
+        const wasSession = sessionId;
         if (sessionId !== data.session_id) {
           paintPanel(null);
           writeUrl(data.session_id);
         }
         sessionId = data.session_id;
         adoptDraft(data.session_id);
+        adoptTurnQueue(wasSession, data.session_id);
         runId = data.run_id || null;
         if (runId && busy) {
           // The run has named itself, so both verbs are addressable: Send is Send again (enabled,
@@ -6879,6 +6889,159 @@
     }
   }
 
+  // `#2521`: a message carrying attachments cannot ride the run that is working — a steer joins
+  // as a mid-turn user row right after tool results, where several backends do not carry image
+  // parts — so it waits for the next turn, the way Hermes Desktop queues the whole payload
+  // ("Attachments can't ride a redirect — queue the whole payload for the next turn"). Words-only
+  // still steer the run. The queue is per session, persisted in `localStorage` so a reload before
+  // the turn settles keeps the payload, drawn in the transcript as queued-for-the-next-turn
+  // bubbles, and drained through `submit()` (the same `POST /api/chat` with attachments) once the
+  // in-flight run settles or the session is opened idle.
+  const turnQueues = new Map();  // session id ('' = blank pane) -> [{id, text, said, attachments}]
+  let queueEls = [];
+  let turnQueueSeq = 0;
+  let drainingQueue = false;
+
+  function turnQueueKey(id) { return id || ''; }
+  function turnQueueOf(id) { return turnQueues.get(turnQueueKey(id)) || []; }
+
+  function persistTurnQueue(id) {
+    const key = turnQueueKey(id);
+    const list = turnQueues.get(key) || [];
+    try {
+      if (list.length) localStorage.setItem('eclipse.turnqueue.' + key, JSON.stringify(list));
+      else localStorage.removeItem('eclipse.turnqueue.' + key);
+    } catch (e) { /* too big to store: the payload stays in memory for this page */ }
+  }
+
+  function restoreTurnQueue(id) {
+    const key = turnQueueKey(id);
+    if (turnQueues.has(key)) return;
+    let list = [];
+    try {
+      const raw = localStorage.getItem('eclipse.turnqueue.' + key);
+      if (raw) list = JSON.parse(raw);
+    } catch (e) { list = []; }
+    if (Array.isArray(list) && list.length) turnQueues.set(key, list);
+  }
+
+  function forgetTurnQueue(id) {
+    const key = turnQueueKey(id);
+    turnQueues.delete(key);
+    try { localStorage.removeItem('eclipse.turnqueue.' + key); } catch (e) { /* nothing stored */ }
+  }
+
+  // A message queued while a blank turn was still `starting` was filed under the blank key; the
+  // run's `session` frame moves it onto the id the session actually got.
+  function adoptTurnQueue(fromId, toId) {
+    const from = turnQueueKey(fromId), to = turnQueueKey(toId);
+    if (from === to) return;
+    const held = turnQueues.get(from);
+    if (!held || !held.length) return;
+    turnQueues.delete(from);
+    try { localStorage.removeItem('eclipse.turnqueue.' + from); } catch (e) { /* nothing stored */ }
+    turnQueues.set(to, (turnQueues.get(to) || []).concat(held));
+    persistTurnQueue(to);
+  }
+
+  function paintTurnQueue(id) {
+    for (const el of queueEls) el.remove();
+    queueEls = [];
+    restoreTurnQueue(id);
+    for (const entry of turnQueueOf(id)) {
+      const said = entry.said || entry.text || '(' + (entry.attachments || []).length + ' attached)';
+      const bubble = userMessage(said);
+      bubble.classList.add('queued', 'next');
+      const head = bubble.tagName === 'DETAILS' ? bubble.querySelector('summary') : bubble;
+      const names = (entry.attachments || []).map(a =>
+        a.kind === 'image' ? 'picture: ' + a.name
+        : a.kind === 'audio' ? 'audio: ' + a.name
+        : a.kind === 'file' ? 'file: ' + a.name
+        : a.kind === 'path' ? 'path: ' + a.value : a.kind === 'url' ? 'link: ' + a.value
+        : a.name || a.kind).join(', ');
+      if (names) {
+        const note = document.createElement('span');
+        note.className = 'qfiles';
+        note.textContent = ' · ' + names;
+        head.appendChild(note);
+      }
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'unqueued';
+      x.textContent = '✖';
+      x.title = 'take this message out of the queue — the run in flight never sees it';
+      x.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        removeTurnQueueEntry(entry.id);
+      });
+      head.appendChild(x);
+      queueEls.push(bubble);
+    }
+    follow();
+  }
+
+  function removeTurnQueueEntry(entryId) {
+    const key = turnQueueKey(sessionId);
+    const list = (turnQueues.get(key) || []).filter(e => e.id !== entryId);
+    if (list.length) turnQueues.set(key, list); else turnQueues.delete(key);
+    persistTurnQueue(sessionId);
+    paintTurnQueue(sessionId);
+  }
+
+  // Hold the draft — its text and its attachment chips — for the next turn of this session and
+  // clear the composer. Nothing was sent; the run in flight never sees it.
+  function queueTurnForNext(text, said, carrying) {
+    const key = turnQueueKey(sessionId);
+    const entry = {
+      id: 'q' + (++turnQueueSeq) + '-' + Date.now(),
+      text,
+      said: said || text,
+      attachments: carrying,
+    };
+    const list = turnQueues.get(key) || [];
+    list.push(entry);
+    turnQueues.set(key, list);
+    persistTurnQueue(sessionId);
+    input.value = '';
+    pastes.length = 0;
+    renderPastes();
+    attached.length = 0;
+    renderAttached();
+    forgetDraft();
+    sizeComposer();
+    paintTurnQueue(sessionId);
+    status.textContent = 'queued for the next turn — the run in flight finishes first';
+  }
+
+  function scheduleTurnQueueDrain() {
+    if (drainingQueue) return;
+    setTimeout(drainTurnQueue, 0);
+  }
+
+  // Start the head of the queue as the next turn through the one path that starts a turn: its
+  // text and chips go into the composer and `submit()` echoes it and clears it.
+  function drainTurnQueue() {
+    if (busy || submitting || drainingQueue) return;
+    restoreTurnQueue(sessionId);
+    const key = turnQueueKey(sessionId);
+    const list = turnQueues.get(key) || [];
+    if (!list.length) return;
+    const entry = list.shift();
+    if (list.length) turnQueues.set(key, list); else turnQueues.delete(key);
+    persistTurnQueue(sessionId);
+    input.value = entry.text || '';
+    pastes.length = 0;
+    renderPastes();
+    attached.length = 0;
+    attached.push(...(entry.attachments || []));
+    renderAttached();
+    sizeComposer();
+    paintTurnQueue(sessionId);
+    drainingQueue = true;
+    Promise.resolve(submit()).finally(() => { drainingQueue = false; });
+  }
+
   const attached = [];
   const attachFile = document.getElementById('attachfile');
   const pictureInput = document.getElementById('attachpicture');
@@ -7196,11 +7359,8 @@
   // the composer: the ones replayed from `held` were taken out of it when they were held, so the
   // box is a newer draft's and is neither cleared nor put back (`#2368`).
   async function steer(typed, said, fromBox = true) {
-    if (attached.length) {
-      status.textContent = 'a run is in flight — a message typed now carries words only; ' +
-        'attach after it settles';
-      return false;
-    }
+    // `#2521`: a busy Send carrying attachments never reaches here — `submit()` queues that
+    // payload for the next turn (`queueTurnForNext`); the steer queue is words-only.
     if (!runId) {
       // `starting`: the server has not named the run yet. Hold the words, and the `session` event
       // will send them — a press that is a few hundred milliseconds early is not a lost message.
@@ -7404,6 +7564,14 @@
     // send control no longer turns into the stop control — one button, two verbs was the bug.
     if (busy) {
       const said = text || ('(' + attached.length + ' attached)');
+      // `#2521`: attachments cannot ride the running turn (a steer joins after tool results, where
+      // image parts are not carried) — queue the whole payload for the next turn, as Hermes does.
+      // Words-only still steer.
+      if (attached.length) {
+        const queued = attached.map(a => ({ kind: a.kind, name: a.name || '', value: a.value }));
+        queueTurnForNext(text, said, queued);
+        return;
+      }
       await steer(input.value, said);
       return;
     }
@@ -7573,6 +7741,9 @@
         return;
       }
       steerQueue = [];
+      // `#2521`: a message with attachments queued for the next turn starts now that this run is
+      // over — the same drain a reloaded page runs when the session is opened idle.
+      scheduleTurnQueueDrain();
       // The store now has the reply, and with it the preview or title the row should show. A
       // session named by a model gets its name from a call that runs beside this turn, so one more
       // read a few seconds later is what makes that name appear without the user doing anything.
