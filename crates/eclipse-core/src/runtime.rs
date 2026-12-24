@@ -1579,7 +1579,7 @@ impl Agent {
         // the read-out to name at the bar's end. The old shape fell back to the rail as the axis,
         // which drew `87%` of a number the model was never told and lost the tripwire entirely.
         let marker =
-            (window > 0 && budget > 0 && budget < window).then(|| budget as f64 / window as f64);
+            (window > 0 && budget > 0 && budget < window).then_some(budget as f64 / window as f64);
         let reading = crate::contextbar::Reading::new(used, window, marker);
         reading.with_rail(self.context_budget_tokens)
     }

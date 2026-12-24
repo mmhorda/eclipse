@@ -9737,7 +9737,7 @@ fn attach_stream(hub: Arc<Hub>, since: u64) -> EventStream {
                 // already pending (which the ring read will see anyway). Its own handle, so the
                 // registration does not keep `hub` from moving into the state below.
                 let waker_hub = hub.clone();
-                let mut waiter = Box::pin(waker_hub.notified());
+                let mut waiter = std::pin::pin!(waker_hub.notified());
                 let woken = waiter.as_mut().enable();
                 let read = hub.after(next, REPLAY_BATCH);
                 if !told && read.evicted_through >= next && read.evicted_through > 0 {
