@@ -15791,9 +15791,10 @@ mod tests {
         );
     }
 
-    /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
+    /// `#238`: the model is a control in the chat column's header, not a footnote under the
+    /// wordmark — the phone client's place for it, beside the effort it will ask for.
     #[tokio::test]
-    async fn the_model_picker_lives_in_the_stats_row() {
+    async fn the_model_picker_lives_in_the_header() {
         let dir = tempfile::tempdir().unwrap();
         let html = text(
             router(state(dir.path(), true))
@@ -15813,20 +15814,20 @@ mod tests {
             !aside.contains("id=\"model\""),
             "the sidebar no longer carries a model control: {aside:.0}"
         );
-        let row = html
-            .split("id=\"statsrow\"")
+        let header = html
+            .split("id=\"thinkbar\"")
             .nth(1)
-            .and_then(|rest| rest.split("<form id=\"form\"").next())
-            .expect("the stats row");
+            .and_then(|rest| rest.split("<div id=\"notice\"").next())
+            .expect("the header");
         assert!(
-            row.contains("id=\"model\""),
-            "the button is in the row: {row}"
+            header.contains("id=\"model\""),
+            "the button is in the header: {header}"
         );
         assert!(
-            row.contains("id=\"models\""),
+            header.contains("id=\"models\""),
             "and its panel is anchored to it"
         );
-        assert!(row.contains("role=\"menu\""), "a menu, not a panel");
+        assert!(header.contains("role=\"menu\""), "a menu, not a panel");
 
         // The effort picker is its own menu now: the button carries the level in force and opens
         // the switch and the route's levels; the model list names models and nothing else.
@@ -15964,13 +15965,22 @@ mod tests {
             "one gutter, on the box that scrolls"
         );
 
-        // The model's answer, the reasoning and tool rows carry no frame; the user's turn does.
+        // The model's answer, the reasoning and tool rows carry no frame; the user's turn is a
+        // bubble on the right edge of the column, in a wash of the user colour.
         let assistant = rule(".msg.assistant {");
         assert!(!assistant.contains("background"), "{assistant}");
         assert!(!assistant.contains("border"), "{assistant}");
         let user = rule(".msg.user {");
-        assert!(user.contains("background:var(--panel)"), "{user}");
-        assert!(user.contains("border-left:3px solid var(--user)"), "{user}");
+        assert!(
+            user.contains("background:color-mix(in srgb, var(--user) 13%, transparent)"),
+            "{user}"
+        );
+        assert!(
+            user.contains("border:1px solid color-mix(in srgb, var(--user) 28%, transparent)"),
+            "{user}"
+        );
+        assert!(user.contains("margin-left:auto"), "{user}");
+        assert!(user.contains("border-radius:14px 14px 5px 14px"), "{user}");
         // A framing turn still gets its padding back, now that `.msg` carries none.
         assert!(user.contains("padding"), "{user}");
         assert!(
@@ -20801,13 +20811,18 @@ mod tests {
         let bar_at = INDEX_HTML.find("id=\"thinkbar\"").expect("the header row");
         let gw_at = INDEX_HTML.find("id=\"gwbtn\"").expect("the gateway button");
         let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
+        let effort_at = INDEX_HTML.find("id=\"effort\"").expect("the effort pill");
         assert!(
             files > bar_at && files > gw_at,
             "the pane toggle is not the header's last control"
         );
         assert!(
-            files < model_at,
-            "the pane toggle is below the settings row again: it belongs in the header"
+            model_at > bar_at && effort_at > bar_at && model_at < effort_at,
+            "the model and the effort sit in the header, model first"
+        );
+        assert!(
+            files > effort_at,
+            "the pane toggle is still the header's last control"
         );
         // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
         assert!(
@@ -20921,19 +20936,28 @@ mod tests {
                 "{id} is in the controls row as well as the header"
             );
         }
-        // The controls the issue explicitly left on the row are still there, and the terminal's
-        // toggle — the one glyph box the move did not take — is the row's last control.
-        for id in [
-            "id=\"judge\"",
-            "id=\"effort\"",
-            "id=\"model\"",
-            "id=\"termbtn\"",
-        ] {
+        // The model and the effort joined the header, between the gateway pill and the pane
+        // toggles — model then effort, the order the picker row reads in. The controls row keeps
+        // the modes and the terminal's toggle, which is its last control.
+        for id in ["id=\"effort\"", "id=\"model\""] {
+            assert!(header.contains(id), "{id} did not join the header");
+        }
+        assert!(
+            header.find("id=\"model\"").unwrap() < header.find("id=\"effort\"").unwrap(),
+            "the effort pill comes after the model it qualifies"
+        );
+        for id in ["id=\"judge\"", "id=\"termbtn\""] {
             assert!(row.contains(id), "{id} left the controls row");
+        }
+        for id in ["id=\"effort\"", "id=\"model\""] {
+            assert!(
+                !row.contains(id),
+                "{id} is in the header and the controls row"
+            );
         }
         assert!(
             row.contains("id=\"termbtn\"")
-                && row.find("id=\"termbtn\"").unwrap() > row.find("id=\"model\"").unwrap(),
+                && row.find("id=\"termbtn\"").unwrap() > row.find("id=\"judge\"").unwrap(),
             "the terminal toggle is not the row's last control"
         );
 

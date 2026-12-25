@@ -7049,7 +7049,7 @@ reads as a missing control rather than as "nothing to expand here". On a phone t
 instead of scrolling sideways, and the gateway card drops from its button rather than opening
 upward into a row it no longer sits in.
 
-**The model in the stats row is what the session's next turn uses.** The server resolves it —
+**The model pill in the header is what the session's next turn uses.** The server resolves it —
 the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
 lane (made on the blank pane, or in a terminal), else the first route in the configured chain —
 and the pill, the provider step's `current` row and the model list's `current` row all read that
@@ -7102,6 +7102,28 @@ limit that disagrees with them.
 **Privacy.** A description route that is not on this machine is refused unless
 `[vision] allow_cloud = true`. A screenshot is the most private thing this agent touches, and one
 that went to somebody's API cannot be un-sent by reading a log.
+
+### The page's surfaces, and what each one carries
+
+The header row above the transcript carries the rail's toggle, `expand all thinking`, the gateway
+pill and the open session's name — with the ember and the lock's holder while a process holds it —
+then, at the right, the model and the effort pills (the two settings you change mid-session, in
+the order the picker row reads them) and the workspace toggle. The controls row under the
+transcript keeps the run's status line, the `yolo` / `judged` modes and the terminal toggle.
+
+The transcript is one column, centred when the window is wide and the pane's width on a phone, with
+the composer and the read-outs under it aligned to the same edges. Your own turns are bubbles on
+the right, in a wash of the user colour; the model's answers are unframed text; a call and a
+reasoning fold are quiet glass cards with a hairline frame and the state colour down the left edge.
+
+**Send is a glyph.** The square accent button at the card's right is an arrow; while a press is
+being acknowledged it dims. `Stop` stays a separate quiet button that appears only while a run is
+in flight.
+
+The views that replace the column — `flares`, bots, `scheduled jobs`, `mcp servers`, `problems`,
+and background runs — are one page shape: a title with the file or state as a chip, pill buttons,
+one table card, and the form card that opens under it. `settings` is the same material in a
+dialog: sections down the left with the open one marked in the accent, one glass card per route.
 
 ### The row above the composer
 

@@ -6446,14 +6446,25 @@ the dashboard and not about a conversation; a reload keeps the pick because the 
 `from_config_with_env` does. It did not, and a hand-built agent holding `reasoning_effort = "low"`
 sent the route default instead — the split `#276` exists to close, one layer down.
 
-**The transcript column is the pane (#237).** `.msg` and `#form` carried `max-width:800px/840px`
-with `margin:0 auto`, which made the conversation a ribbon between two gutters while the sidebar ran
-to its own edge. Both caps are gone; `#log`'s `padding:20px` is the only gutter, so there is no
-breakpoint and nothing to jump on a resize. Only `.msg.user` keeps a fill and the `--user` left rule
-— the model's turn, `details.reasoning` and `details.tool` are the page talking and carry no fill and
-no frame — and every framed variant (`.msg.user`, `.msg.approval`, `.msg.error`) now states its own
-padding, because `.msg` no longer has any. Re-adding a cap looks like a tidy-up, so a test asserts
-the *absence* of `max-width` and `margin:0 auto` in both rules rather than the presence of anything.
+**The transcript column is the pane, centred once as a gutter (#237, redrawn 0.38.13).** `#237`
+removed `max-width:800px/840px` with `margin:0 auto` from `.msg` and `#form` because that made the
+conversation a ribbon between two gutters while the sidebar ran to its own edge. The page was then
+redrawn in one material (the header, cards and panes): the column is centred again, but as one
+computed gutter rather than a cap on each block — `#log`, `#form`, `#statsrow`, `#statstrip` and
+`#panel` carry `padding-inline: max(20px, calc((100% - 840px) / 2))`, so there is still no
+`max-width` or `margin:0 auto` on `.msg` or `#form` (the test still asserts their absence), one
+gutter on the box that scrolls, and the composer and the transcript edges line up at 840 px on a
+wide window and collapse to 20 px on a phone with no breakpoint. The person's turn is a bubble on
+the right (`width:fit-content; margin-left:auto`) washed in `--user` at 13 % with a 28 % hairline
+and a squared right corner; the model's turn is unframed; `details.tool` and `details.reasoning`
+are glass cards (hairline frame, the state colour on the left edge, the row radius) because that is
+what the column's calls looked like in the approved design, while `.msg.approval` keeps its accent
+frame and padding. The model and effort pills moved from the controls row to the header (model
+then effort, after the gateway pill and the title, before the workspace toggle); their menus open
+downward from the header now, not upward from the row under the composer. The panes that take the
+column share one set of rules — the same 1000 px gutter, a 21 px title with a path chip, pill
+buttons, one table card and one form card — and hide `#panel` along with the rest of the chat
+column.
 
 **One control, three states (#236).** `#send` and `#stop` were two buttons for one job — `submit()`
 disabled one and enabled the other, so a dead button was always on screen — and neither had a height,

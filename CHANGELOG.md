@@ -18,6 +18,18 @@ bloom under it), the mic and attach controls are glyphs, the stats chips sit on 
 workspace and terminal toggles share one drawn-box material. The config shape does not move, and
 this build ships **35**.
 
+### The chat column and the views redrawn in the same material
+The rail's redesign stopped halfway: the approved layout also had the chat column and the panes in
+it. The header now carries the session title and the model and effort pills (with `expand all
+thinking` at the left and the workspace toggle last); the controls row keeps the run's status line,
+the modes and the terminal toggle. The transcript is one centred column — 840 px on a wide window,
+the pane on a phone — with the person's turn as a right-aligned bubble in the user colour, the
+model's answer unframed, and calls and reasoning folds as quiet glass cards. Send is a glyph in the
+accent square, `Stop` stays its own quiet button. The views that replace the column (`flares`, bots,
+`scheduled jobs`, `mcp servers`, `problems`, background runs) share one page shape — a title with a
+path chip, pill buttons, one table card, one form card — and `settings` is the same material in a
+dialog. The config shape does not move, and this build ships **35**.
+
 ## [0.38.12] — 2026-12-25
 
 A bug-fix release for the full-screen interface: `folded` is folded on the terminal as it is on the page, a `/model` pick before the first turn pins the session it was made for and repaints at once, the tracing log leaves the frame, and a committed block scrolls the rows above the live region instead of clearing it; the config shape does not move, and this build ships **35**.
