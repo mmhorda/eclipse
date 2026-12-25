@@ -17,14 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.12**, dated **2026-12-25** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). A bug-fix release for the full-screen
-  interface: `folded` is folded on the terminal as on the page — reasoning is one summary row and a
-  call is its phrase row with the command clipped onto it (`#2569`); a `/model` or `/route` pick
-  before the first turn pins the session instead of failing with `no such session` (`#2567`) and
-  repaints on Enter (`#2568`); tracing records go to `<state>/log/tui.log` while the interface owns
-  the terminal (`#2566`); and a committed block scrolls the rows above the live region instead of
-  clearing it (`#2570`). The config shape does not move: **35**.
+- **0.38.13**, dated **2026-12-25** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A design release for the dashboard: the
+  session rail, the transcript and the views that replace the column share one glass material; the
+  chat runs edge to edge; a call card is the tool's name and the argument it touched with a state
+  light (`calls::subject`); the crescent mark, `⌘N`/`/` shortcut chips and capitalised dock rows;
+  and the header pills (gateway, model, effort, version) are live read-outs. The config shape does
+  not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -71,6 +70,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.13** | The dashboard redrawn in one glass material: the session rail (ember gutter, accent row, glyph dock, switch for `Archived`), a full-width transcript with right-aligned bubbles, call cards naming the tool and the one argument it touched with a state light, the crescent mark and `⌘N`/`/` keys, the views that replace the column sharing one page shape, and header pills that follow the process without a reload |
 | **0.38.12** | The terminal's `folded` is one summary row for reasoning and the phrase row for a tool call, with the command block and arguments under `full`/`^T` (`#2569`); a pick before the first turn pins its session (`#2567`) and repaints on Enter (`#2568`); tracing records go to `<state>/log/tui.log` while the frame owns the terminal (`#2566`); a block insert scrolls instead of clearing the live region (`#2570`) |
 | **0.38.11** | The cache field's glyph is `↺` on every surface (`#2559`); the context bar is one continuous line again (`#2560`); the chat column's header carries the rail's toggle, the gateway's dot and the workspace toggle like the phone client, with the run's line on the controls row and `expand all thinking` disabled rather than gone (`#2561`, `#2563`) |
 | **0.38.10** | The run's own line (`thinking…`, the approval wait, the steer count, ⚑ notices) moves out from under the stats strip to a reserved accent row right above the message box — the composer never moves when a turn starts or ends (`#2552`) |
@@ -113,12 +113,15 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.12 is released**: the terminal's `folded` is one summary row for reasoning and the phrase
-row with its command clipped onto it for a tool call, with the command block and the arguments under
-`full`/`^T` (`#2569`); a `/model` or `/route` pick before the first turn pins the session it was made
-for and repaints at once (`#2567`, `#2568`); tracing records go to `<state>/log/tui.log` while the
-interface owns the terminal (`#2566`); and a committed block scrolls the rows above the live region
-instead of clearing it (`#2570`) — config shape unchanged at **35**.
+**0.38.13 is released**: the dashboard wears one material from the rail to the composer — the
+session rail redrawn (glass header, one accented `New session`, `⌘N` and `/` as real keys, an
+`Archived` switch, an ember gutter for a running session, a glyph dock), the chat column edge to
+edge with right-aligned user bubbles, a call card that names the tool and the one argument it
+touched with a state light and the tool's own count, reasoning folds as the same glass card, the
+views that replace the column (`flares`, bots, scheduled jobs, MCP servers, problems, background
+runs) and the settings dialog sharing one page shape, the mark redrawn as a crescent in the SVG
+masters and `build_logo.py`, and the header pills (gateway dot, version, effort, model) live
+read-outs the dashboard's own tick refreshes — config shape unchanged at **35**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work

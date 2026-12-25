@@ -6,6 +6,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.13] — 2026-12-25
+
+A design release for the dashboard: the session rail, the transcript and the panes all wear one
+glass material, the chat runs edge to edge, a call card names the tool and its argument, the mark
+is a crescent, and the header pills are live read-outs; the config shape does not move, and this
+build ships **35**.
+
 ### A new face for the session rail
 The dashboard's sidebar was redrawn in the chat column's own material: a glass brand header with
 a collapse chevron, `New session` as the one accented control, an inset find box, a switch for the
@@ -15,8 +22,7 @@ session is no longer marked with the word `running`: it carries a breathing embe
 row reserves and a slow glint on the row's left edge, and the bar above the transcript shows the
 same ember beside the lock's holder. The composer keeps its accent-to-user gradient (with a soft
 bloom under it), the mic and attach controls are glyphs, the stats chips sit on glass, and the
-workspace and terminal toggles share one drawn-box material. The config shape does not move, and
-this build ships **35**.
+workspace and terminal toggles share one drawn-box material.
 
 ### The chat column and the views redrawn in the same material
 The rail's redesign stopped halfway: the approved layout also had the chat column and the panes in
