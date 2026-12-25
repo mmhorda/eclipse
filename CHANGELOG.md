@@ -6,6 +6,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.14] — 2026-12-25
+
+A one-fix release: the dashboard's model pill now says when a fallback route, not the session's
+target, answered the last turn — and names it; the config shape does not move, and this build
+ships **35**.
+
 ### The model pill names the route that actually answered (`#2425`)
 
 `turn_routes` recorded what served each turn, but no surface read it, so after a fallback hop the
