@@ -867,12 +867,12 @@
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
-  /* The transient line under the strip: what the run is doing right now, and the answer an action
-     left behind. It draws nothing when it has nothing to say, so the strip does not sit on a
-     blank row, and it never outlives the action it describes. */
-  #status { color:var(--dim); font:11px/1.5 ui-monospace, monospace; text-align:left;
-    padding:0 20px 8px; overflow-wrap:anywhere; }
-  #status:empty { display:none; }
+  /* `#2552`: the run's line, right above the box it describes. A row that is always there: when
+     it has nothing to say it draws nothing but still holds one line, so starting a turn, an
+     approval card arriving or the turn ending never moves the composer by a pixel. It speaks in
+     the accent — the colour the phone client paints its working line — not in the dim body text. */
+  #status { color:var(--accent); font:11px/1.5 ui-monospace, monospace; text-align:left;
+    padding:0 20px 4px; min-height:calc(1.5em + 4px); overflow-wrap:anywhere; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
@@ -1459,6 +1459,8 @@
       <p id="gwfoot"></p>
     </section>
   </div>
+  <!-- `#2552`: the run's own line, above the composer and in a row that is always reserved. -->
+  <div id="status">{{STATUS}}</div>
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
@@ -1500,7 +1502,6 @@
   <div id="statstrip">
     <div id="stats" title="the same numbers the CLI prints above its prompt"><span class="chipstat">ctx --</span><span class="chipstat">first --</span><span class="chipstat">wall --</span><span class="chipstat">↑-- t/s</span><span class="chipstat">⚡--</span></div>
   </div>
-  <div id="status">{{STATUS}}</div>
   <!-- `#813`: the terminal, the chat column's last child. It is a drawer, not an overlay: while
        it is open the transcript gives up the height and the composer sits above it, in that
        order, so nothing is covered. Closed it is 0 high and draws nothing. -->
