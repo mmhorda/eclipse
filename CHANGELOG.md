@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.10] — 2026-12-25
+
+A bug-fix release for the dashboard's bottom of the page: the run's own line (`thinking…`, the approval wait, the steer count, every ⚑ notice) moves out from under the stats strip to a reserved row right above the message box, in the accent; the config shape does not move, and this build ships **35**.
+
+### The run's line sits above the composer in a reserved accent row (`#2552`)
+
+`#status` was the last row of the column — under the stats strip — and `#status:empty { display:none; }` took the row away whenever it had nothing to say, so the composer jumped each time a turn started, waited for an approval, or ended. The row now sits between the controls row and the message box, painted in `var(--accent)` (the palette amber the phone client paints its working line in), and holds one reserved line (`min-height:calc(1.5em + 4px)`) whether or not it has text; a longer notice wraps and grows it. The stats strip (`ctx`, `first`, `wall`, `↑ t/s`, `⚡`) keeps its place under the composer. Measured in the built dashboard: the composer's top is the same with the row empty and with `thinking…` in it.
+
 ## [0.38.9] — 2026-12-25
 
 A bug-fix release for the dashboard's sidebar: a run in flight no longer freezes it, so `+ New session` and every session row answer a click while a reply streams; the config shape does not move, and this build ships **35**.
