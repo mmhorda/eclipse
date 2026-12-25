@@ -16,7 +16,14 @@
      on-screen keyboard taken off (#964); `100vh` stays as the fallback, and it is the height
      that puts the composer under the chrome on the one surface that can serve a phone. */
   body { margin:0; height:100vh; height:100dvh; display:flex; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
-  aside { width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
+  /* The session rail: brand, the one primary action, search, the list, the view dock. It wears the
+     chat column's own material — hairline borders, glass rows, the accent only where the eye
+     should land first — so both halves read as one page. */
+  aside { width:292px; background:
+      radial-gradient(120% 55% at 0% 0%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 62%),
+      linear-gradient(180deg, color-mix(in srgb, var(--panel) 88%, var(--line)) 0%, var(--panel) 52%, color-mix(in srgb, var(--panel) 86%, var(--bg)) 100%);
+    border-right:1px solid var(--line); display:flex; flex-direction:column; position:relative; min-height:0;
+    box-shadow:inset -1px 0 0 color-mix(in srgb, var(--fg) 3%, transparent); }
   /* `#964`: `aside { display:flex }` is an author rule and beats the user agent's `[hidden]`,
      so the attribute needs a rule of its own — the same one `aside.files` already carries.
      One attribute is the whole layout: `main { flex:1 }` grows into the space it already
@@ -27,14 +34,16 @@
      icon that inherits that colour so the `[aria-expanded="true"]` rule below turns it accent with
      no second rule. `align-self:center` because a flex item's baseline is its content's, and an
      icon's is its bottom edge: baseline alignment would hang the folder over the row. */
-  #railtoggle, #filesbtn, #termbtn { background:transparent; border:1px solid var(--line);
+  #railtoggle, #filesbtn, #termbtn { background:color-mix(in srgb, var(--panel) 55%, transparent);
+    border:1px solid var(--line);
     color:var(--dim);
-    border-radius:6px; padding:0 7px; font:inherit; line-height:20px; height:22px;
+    border-radius:9px; padding:0 7px; font:inherit; line-height:20px; height:26px;
     box-sizing:border-box; cursor:pointer; display:inline-flex; align-items:center;
-    align-self:center; }
+    align-self:center; transition:color .13s ease, border-color .13s ease, background .13s ease; }
   #railtoggle:hover, #railtoggle:focus-visible,
   #filesbtn:hover, #filesbtn:focus-visible,
-  #termbtn:hover, #termbtn:focus-visible { color:var(--fg); }
+  #termbtn:hover, #termbtn:focus-visible { color:var(--fg);
+    border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
   #filesbtn svg, #termbtn svg { display:block; }
   /* `#1350`: one close control, everywhere. It used to be two — a faint glyph on the gateway card
      and a browser-default box on the workspace pane, because that button had no rule at all — and
@@ -52,15 +61,28 @@
       box-shadow:0 0 24px rgba(0,0,0,.45); }
     #railtoggle { line-height:24px; }
   }
-  aside h1 { font-size:16px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
   aside small { display:block; color:var(--dim); font-weight:normal; margin-top:2px; }
   #model { background:transparent; border:0; padding:0; font:inherit; color:var(--dim); cursor:pointer; text-align:left; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  /* The header: the mark, the word in the accent, the version faint — one mark, drawn from the
-     palette, not a second copy of the brand (#247). */
-  aside h1 { display:flex; align-items:center; gap:8px; font-size:17px; letter-spacing:.02em;
-    color:var(--accent); }
-  aside h1 #mark { display:block; width:22px; height:22px; flex:none; }
-  aside h1 .version { color:var(--faint); font:11px ui-monospace, monospace; letter-spacing:0; }
+  /* The header: the mark in a glass tile, the word in the accent, the version faint beneath it —
+     one mark, drawn from the palette, not a second copy of the brand (#247). */
+  aside h1 { display:flex; align-items:center; gap:11px; margin:0; padding:16px 14px 10px;
+    flex:none; font-size:18px; letter-spacing:.01em; color:var(--accent); }
+  aside h1 .brandmark { width:38px; height:38px; flex:none; border-radius:12px; display:grid;
+    place-items:center;
+    background:radial-gradient(120% 120% at 25% 15%, color-mix(in srgb, var(--panel) 82%, var(--fg) 8%), var(--panel) 72%);
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--fg) 7%, transparent), 0 6px 18px -8px color-mix(in srgb, var(--accent) 55%, transparent); }
+  aside h1 #mark { display:block; width:24px; height:24px; flex:none;
+    filter:drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 45%, transparent)); }
+  aside h1 .brandword { display:flex; flex-direction:column; gap:3px; min-width:0; line-height:1.1;
+    font-weight:600;
+    background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 60%, var(--fg)), var(--accent));
+    -webkit-background-clip:text; background-clip:text; color:transparent; }
+  aside h1 .version { color:var(--faint); font:10.5px/1 ui-monospace, monospace; letter-spacing:.04em;
+    font-weight:400; -webkit-text-fill-color:var(--faint); }
+  aside h1 #railclose { margin-left:auto; width:26px; height:26px; border-radius:8px; border:0;
+    background:transparent; color:var(--faint); display:grid; place-items:center; cursor:pointer; flex:none; }
+  aside h1 #railclose:hover { color:var(--fg); background:color-mix(in srgb, var(--fg) 6%, transparent); }
   /* The controls row above the composer: what the next turn will use and what this page is in.
      Left: the rail and the gateway. Right: the modes and the two settings you change mid-session
      — effort, model — then the two pane toggles. One pill material, one height, one gap. */
@@ -71,7 +93,9 @@
   #gwbtn, #statsrow #effort, #statsrow #model, #statsrow #yolo, #statsrow #judge {
     display:inline-flex; align-items:center; gap:5px; flex:none; white-space:nowrap;
     height:26px; padding:0 10px; border:1px solid var(--line); border-radius:999px;
-    background:transparent; font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
+    background:color-mix(in srgb, var(--panel) 55%, transparent);
+    font:11px/1.4 ui-monospace, monospace; color:var(--dim);
+    transition:border-color .13s ease, color .13s ease; }
   /* `#2561`: `#gwbtn` is the one pill that left this row, for the header. It keeps its own rule
      above (it is still the same pill), and `align-self:center` is what a flex item's baseline would
      not give it beside the two glyph boxes on either side. */
@@ -178,9 +202,6 @@
   #modellist button:hover:not(:disabled), #effortlist button:hover:not(:disabled) { background:var(--hover); }
   #modellist button.current, #effortlist button.current { border-left-color:var(--accent); color:var(--accent); }
   #modellist button.dim, #effortlist button.dim { color:var(--dim); }
-  #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
-    border:1px solid var(--line); border-radius:6px; padding:5px 8px; cursor:pointer; }
-  #settings:hover, #settings[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
   /* The settings window (#267, reframed in #297): a dialog, because settings are not a sidebar.
      Sections down the left, one row per key on the right, and the row's words and type come from
      the server.
@@ -372,63 +393,186 @@
     border-color:var(--line); }
   #setnote { color:var(--dim); font-size:11px; padding:8px 14px; border-top:1px solid var(--line); }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
-  #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
-  #logout { margin:10px; }
-  #logout button { width:100%; padding:6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
-  #sessions { list-style:none; margin:0; padding:0; overflow-y:auto; flex:1; }
-  #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
-  #sessions li.group, #sessions li.session { border-bottom:0; }
-  #sessions li:hover, #sessions li.active { background:var(--hover); }
-  #sessions .meta { color:var(--dim); font-size:11px; }
-  /* `#1595`: a row a live process holds says so before its name — a mark and the word, not a colour
-     on the name: the name already carries `★` for a pin, the subagent and bot brackets and the
-     archive flag, and a sixth meaning in it is noise. The row stays one line; the name gives up the
-     width, which is what its ellipsis is for. */
-  #sessions .live { flex:none; color:var(--ok); font:600 9px/1.6 ui-monospace, monospace;
-    letter-spacing:.06em; text-transform:uppercase; white-space:nowrap; }
+  /* The one loud control in the rail: warm glass fill, accent hairline, a shortcut hint. Everything
+     else here stays quiet so the eye goes to it first. */
+  #new { display:flex; align-items:center; gap:10px; margin:4px 14px 12px; height:42px;
+    padding:0 12px; flex:none; border-radius:12px; cursor:pointer; text-align:left;
+    font:500 13.5px/1 inherit; letter-spacing:.01em;
+    color:color-mix(in srgb, var(--accent) 62%, var(--fg));
+    background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
+    border:1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--fg) 8%, transparent), 0 10px 28px -16px color-mix(in srgb, var(--accent) 80%, transparent);
+    transition:border-color .16s ease, box-shadow .16s ease, background .16s ease, transform .12s ease; }
+  #new:hover { border-color:color-mix(in srgb, var(--accent) 60%, transparent);
+    background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 28%, transparent), color-mix(in srgb, var(--accent) 11%, transparent));
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--fg) 9%, transparent), 0 12px 32px -14px color-mix(in srgb, var(--accent) 85%, transparent); }
+  #new:active { transform:translateY(1px); }
+  #new .plus { width:22px; height:22px; flex:none; border-radius:7px; display:grid; place-items:center;
+    background:color-mix(in srgb, var(--accent) 22%, transparent);
+    border:1px solid color-mix(in srgb, var(--accent) 28%, transparent); }
+  #new .plus svg { display:block; width:12px; height:12px; }
+  #new kbd { margin-left:auto; font:10px/1 ui-monospace, monospace;
+    color:color-mix(in srgb, var(--accent) 55%, var(--dim));
+    padding:3px 6px; border-radius:5px; border:1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+    background:color-mix(in srgb, var(--bg) 45%, transparent); }
+  /* The find box: an inset field with its glyph and a hint; focus rings it in the accent. */
+  .searchwrap { position:relative; margin:0 14px 10px; flex:none; }
+  .searchwrap .ic { position:absolute; left:11px; top:50%; transform:translateY(-50%); width:14px;
+    height:14px; color:var(--faint); pointer-events:none; transition:color .15s ease; }
+  .searchwrap:focus-within .ic { color:var(--accent); }
+  #find { width:100%; height:34px; margin:0; padding:0 8px 0 32px; border-radius:10px;
+    background:color-mix(in srgb, var(--bg) 70%, transparent); color:var(--fg);
+    border:1px solid color-mix(in srgb, var(--fg) 6%, transparent); font:12.5px/1 inherit; outline:none;
+    box-shadow:inset 0 1px 3px rgb(0 0 0 / .35);
+    transition:border-color .16s ease, box-shadow .16s ease, background .16s ease; }
+  #find::placeholder { color:var(--faint); }
+  #find:focus { background:color-mix(in srgb, var(--bg) 92%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow:inset 0 1px 3px rgb(0 0 0 / .35), 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent); }
+  #findinfo { color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:0 16px 6px; min-height:0; }
+  #findinfo:empty { display:none; }
+  /* `#240`: the archive filter is a switch now — position, not a tick in a box. */
+  #archtoggle { display:flex; align-items:center; gap:9px; margin:0; padding:2px 16px 8px;
+    flex:none; color:var(--dim); font:11.5px/1 inherit; cursor:pointer; user-select:none;
+    transition:color .15s ease; }
+  #archtoggle:hover { color:var(--fg); }
+  #archtoggle input { position:absolute; width:1px; height:1px; margin:0; overflow:hidden;
+    clip:rect(0 0 0 0); }
+  #archtoggle .track { width:28px; height:16px; border-radius:999px; position:relative; flex:none;
+    background:color-mix(in srgb, var(--fg) 13%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 18%, transparent);
+    box-shadow:inset 0 1px 2px rgb(0 0 0 / .4); transition:background .18s ease, border-color .18s ease; }
+  #archtoggle .track::after { content:''; position:absolute; top:2px; left:2px; width:10px; height:10px;
+    border-radius:50%; background:var(--dim);
+    transition:left .18s cubic-bezier(.4,0,.2,1), background .18s ease; }
+  #archtoggle input:checked + .track { background:color-mix(in srgb, var(--accent) 32%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 42%, transparent); }
+  #archtoggle input:checked + .track::after { left:13px;
+    background:color-mix(in srgb, var(--accent) 70%, var(--fg));
+    box-shadow:0 0 8px color-mix(in srgb, var(--accent) 70%, transparent); }
+  #archtoggle input:focus-visible + .track { outline:2px solid var(--accent); outline-offset:2px; }
+
+  /* The session list: a scroll column that fades into its own edges, glass rows, the accent only on
+     the row being read and on the ember of a row a live process holds. */
+  #sessions { list-style:none; margin:0; padding:2px 0 22px; overflow-y:auto; flex:1 1 auto;
+    min-height:0; scrollbar-width:thin;
+    scrollbar-color:color-mix(in srgb, var(--fg) 14%, transparent) transparent;
+    -webkit-mask-image:linear-gradient(180deg, transparent 0, black 8px, black calc(100% - 22px), transparent 100%);
+            mask-image:linear-gradient(180deg, transparent 0, black 8px, black calc(100% - 22px), transparent 100%); }
+  #sessions::-webkit-scrollbar { width:8px; }
+  #sessions::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--fg) 12%, transparent);
+    border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
+  #sessions::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb, var(--fg) 22%, transparent);
+    background-clip:padding-box; border:2px solid transparent; }
+  #sessions li { cursor:pointer; font-size:13px; }
+  /* A find hit (#240's search): two lines — the session and the line that matched it. */
+  #sessions li:not(.session):not(.group) { padding:8px 16px;
+    border-bottom:1px solid color-mix(in srgb, var(--fg) 5%, transparent); }
+  #sessions li:not(.session):not(.group):hover { background:var(--hover); }
+  #sessions .meta { display:block; color:var(--dim); font-size:11px; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }
+  /* Rows are one line, 34 px tall, rounded — the same row material as a file row in the workspace
+     pane. The 24 px left inset is the ember's gutter, reserved on every row so a run starting or
+     ending never moves a title. */
+  #sessions li.session { display:flex; align-items:center; gap:8px; position:relative;
+    height:34px; margin:1px 8px; padding:0 4px 0 24px; border-radius:10px;
+    border:1px solid transparent;
+    transition:background .14s ease, border-color .14s ease; }
+  #sessions li.session:hover { background:color-mix(in srgb, var(--fg) 4%, transparent); }
+  /* `#1595`: a row a live process holds, without the word: a breathing ember in the gutter and a
+     slow travelling glint on the row's left edge. No label, no badge, no colour on the title. */
+  #sessions li.running {
+    background-image:linear-gradient(90deg, color-mix(in srgb, var(--accent) 8%, transparent) 0%, color-mix(in srgb, var(--accent) 2%, transparent) 60%, transparent 100%);
+    border-color:color-mix(in srgb, var(--accent) 13%, transparent); }
+  #sessions li.running::after { content:''; position:absolute; left:-1px; top:5px; bottom:5px;
+    width:2px; border-radius:2px; pointer-events:none;
+    background:linear-gradient(180deg, transparent, var(--accent), transparent);
+    background-size:100% 200%; animation:rail-sweep 2.1s linear infinite; }
+  @keyframes rail-sweep {
+    0% { background-position:0 -100%; }
+    100% { background-position:0 100%; }
+  }
+  #sessions .live { position:absolute; left:9px; top:50%; margin-top:-3.5px; width:7px; height:7px;
+    border-radius:50%; flex:none;
+    background:color-mix(in srgb, var(--accent) 68%, var(--fg));
+    box-shadow:0 0 8px color-mix(in srgb, var(--accent) 85%, transparent); }
+  #sessions .live::before, #sessions .live::after { content:''; position:absolute; inset:-1px;
+    border-radius:50%; border:1px solid color-mix(in srgb, var(--accent) 65%, var(--fg));
+    animation:rail-ping 2.2s cubic-bezier(0,0,.25,1) infinite; }
+  #sessions .live::after { animation-delay:1.1s; }
+  @keyframes rail-ping {
+    0% { transform:scale(1); opacity:.85; }
+    70%, 100% { transform:scale(3.4); opacity:0; }
+  }
   #sessions .live[hidden] { display:none; }
+  @media (prefers-reduced-motion: reduce) {
+    #sessions .live::before, #sessions .live::after, #sessions li.running::after { animation:none; }
+  }
   /* `#1323`: one line per session, always. A title is a sentence and a session list is a list: a
      row three lines tall while its neighbours are one makes the rail unscannable, and pushes the
      ⋮ three rows away from the name it belongs to. The tail is hidden; `title=` carries the whole
      title, on the first paint and after every refresh, so nothing is lost. */
   #sessions .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  /* One control per row. The four buttons this replaces were forty controls on screen at ten
-     sessions, with the irreversible one at the same weight as the rest. The menu exists in the DOM
-     whether or not it is open — a node built on hover cannot be reached by Tab — and the ⋮ stays
-     faint until the row is hovered, focused, or the menu is open. */
-  #sessions li.session { display:flex; align-items:flex-start; gap:6px; position:relative; }
-  #sessions li.session .name { flex:1; min-width:0; }
+  #sessions li.session .name { flex:1 1 auto; min-width:0; color:color-mix(in srgb, var(--fg) 82%, transparent);
+    transition:color .14s ease; }
+  #sessions li.session:hover .name, #sessions li.session.active .name { color:var(--fg); }
+  #sessions li.session.active .name { font-weight:500; }
   /* `#2426`: the model a session pinned, beside its name — dim, one line, and cut by the row's
      own overflow rather than wrapping it to two. */
-  #sessions .pinmodel { color:var(--dim); font-size:11px; white-space:nowrap; }
-  #sessions .dots { flex:none; background:transparent; border:0; color:var(--dim);
-    font:14px/1 inherit; padding:0 2px; cursor:pointer; opacity:.35; }
+  #sessions .pinmodel { flex:none; max-width:104px; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; color:var(--dim); opacity:.65; font:10.5px/1 ui-monospace, monospace;
+    transition:opacity .14s ease; }
+  #sessions li.session:hover .pinmodel { opacity:.9; }
+  #sessions li.session.active .pinmodel { color:var(--accent); opacity:.62; }
+  /* One control per row. The menu exists in the DOM whether or not it is open — a node built on
+     hover cannot be reached by Tab — and the ⋮ stays invisible until the row is hovered, focused,
+     or the menu is open. */
+  #sessions .dots { flex:none; width:24px; height:24px; border-radius:7px; background:transparent;
+    border:0; color:var(--dim); font:14px/1 inherit; padding:0; cursor:pointer; opacity:0;
+    display:grid; place-items:center;
+    transition:opacity .13s ease, background .13s ease, color .13s ease; }
   #sessions li.session:hover .dots, #sessions li.session:focus-within .dots,
   #sessions li.session.active .dots, #sessions .dots[aria-expanded="true"] { opacity:1; }
-  #sessions .dots:hover { color:var(--fg); }
-  #sessions .menu { position:absolute; right:8px; top:4px; z-index:6; min-width:150px;
-    background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:4px;
-    box-shadow:0 10px 30px rgba(0,0,0,.45); }
+  #sessions .dots:hover { color:var(--fg); background:color-mix(in srgb, var(--fg) 7%, transparent); }
+  #sessions .menu { position:absolute; right:6px; top:32px; z-index:30; min-width:156px;
+    background:linear-gradient(180deg, color-mix(in srgb, var(--panel) 92%, var(--fg) 5%), var(--panel));
+    border:1px solid color-mix(in srgb, var(--fg) 10%, transparent); border-radius:11px; padding:5px;
+    box-shadow:0 18px 44px -8px rgb(0 0 0 / .7), inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent); }
   #sessions .menu[hidden] { display:none; }
   #sessions .menu button { display:block; width:100%; text-align:left; background:transparent;
-    border:0; border-radius:5px; color:var(--fg); font:12px/1.5 inherit; padding:5px 9px;
+    border:0; border-radius:7px; color:var(--fg); font:12.5px/1.5 inherit; padding:6px 9px;
     cursor:pointer; }
-  #sessions .menu button:hover, #sessions .menu button:focus-visible { background:var(--hover); }
+  #sessions .menu button:hover, #sessions .menu button:focus-visible { background:color-mix(in srgb, var(--fg) 7%, transparent); }
+  #sessions .menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #sessions .menu button.danger { color:var(--bad); }
+  /* The row being read: the accent glass fill and a lit hairline at its left edge — the same
+     "this is the one" material the workspace pane gives a hovered file row. */
+  #sessions li.active {
+    background:var(--hover);
+    background-image:linear-gradient(90deg, color-mix(in srgb, var(--accent) 16%, transparent) 0%, color-mix(in srgb, var(--accent) 5%, transparent) 55%, transparent 100%);
+    border-color:color-mix(in srgb, var(--accent) 20%, transparent);
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--fg) 5%, transparent); }
+  #sessions li.active::before { content:''; position:absolute; left:-1px; top:8px; bottom:8px;
+    width:2px; border-radius:2px;
+    background:linear-gradient(180deg, transparent, var(--accent) 22%, color-mix(in srgb, var(--accent) 70%, var(--fg)) 50%, var(--accent) 78%, transparent);
+    box-shadow:0 0 10px color-mix(in srgb, var(--accent) 75%, transparent); }
   /* A section label: the day's name, the count, and a hairline running out to the edge of the list.
      The label is a button (#345) — it opens and closes the section — so the whole row is the
      control and the hairline lives on it, which keeps the row reading as "label - rule - edge". */
   #sessions li.group { display:flex; align-items:center; padding:0; border:0; }
   #sessions li.group > button { display:flex; align-items:center; gap:8px; flex:1; width:100%;
-    padding:10px 16px 4px; border:0; background:transparent; cursor:pointer;
-    font:10px/1.4 ui-monospace, monospace; letter-spacing:.12em; text-transform:uppercase;
+    padding:14px 16px 5px; border:0; background:transparent; cursor:pointer;
+    font:500 10px/1 ui-monospace, monospace; letter-spacing:.16em; text-transform:uppercase;
     color:var(--dim); text-align:left; }
-  #sessions li.group > button::after { content:''; flex:1; height:1px; background:var(--line); }
+  #sessions li.group > button::after { content:''; flex:1; height:1px;
+    background:linear-gradient(90deg, color-mix(in srgb, var(--fg) 10%, transparent), transparent); }
   #sessions li.group > button:hover { color:var(--fg); }
+  #sessions li.group > button:hover::after {
+    background:linear-gradient(90deg, color-mix(in srgb, var(--fg) 18%, transparent), transparent); }
   #sessions li.group > button:focus-visible { outline:2px solid var(--accent); outline-offset:-3px;
     border-radius:6px; }
-  #sessions li.group .chev { width:9px; flex:0 0 9px; }
-  #sessions li.group .gcount { color:var(--dim); opacity:.7; letter-spacing:.06em; }
+  #sessions li.group .chev { width:9px; flex:0 0 9px; color:var(--faint); }
+  #sessions li.group .gcount { color:var(--faint); letter-spacing:.06em; }
   /* The section holding the session being read, when that row is not on screen: the heading is the
      only place left to answer "where am I" (#345). */
   #sessions li.group > button.here .chev { color:var(--accent); }
@@ -436,15 +580,15 @@
   /* An archived row is only here because the filter asked for it (#240): the same row, quieter,
      so the list a person reads and the list they asked to see are still told apart at a glance. */
   #sessions li.session[data-archived="1"] .name { color:var(--dim); }
-  #archtoggle { display:flex; align-items:center; gap:6px; margin:0 10px 6px; color:var(--dim);
-    font:11px/1.4 ui-monospace, monospace; cursor:pointer; }
-  #archtoggle input { margin:0; accent-color:var(--accent); }
+
   /* The `+` menu (#239): one round control at the left of the composer, its rows above it, and a
      chip per attached item saying what it is. Disabled rows keep their place in the list — a menu
      that hides `image` today and shows it tomorrow teaches nothing. */
   #plus { flex:0 0 auto; width:34px; height:34px; border-radius:10px; background:transparent;
-    border:0; color:var(--dim); font:300 23px/1 inherit; cursor:pointer;
-    display:inline-flex; align-items:center; justify-content:center; }
+    border:0; color:var(--dim); cursor:pointer;
+    display:inline-flex; align-items:center; justify-content:center;
+    transition:color .13s ease, background .13s ease; }
+  #plus svg { display:block; }
   #plus:hover, #plus[aria-expanded="true"] { color:var(--accent); background:var(--hover); }
   /* The reasoning switch (#293): a label that never changes its verb, and a track with a knob. */
   .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; }
@@ -481,8 +625,6 @@
   #attached .chip .x { width:18px; height:18px; border-radius:50%; border:0; background:transparent;
     color:var(--dim); cursor:pointer; font:12px/1 inherit; }
   #attached .chip .x:hover { color:var(--bad); }
-  #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
-  #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
   /* `#811`, `#1350`: the workspace pane. A right-hand column, collapsed by default, toggled from the
      stats row. Its width is a suggestion a person can overrule: it opens at `clamp(320px, 26vw,
@@ -824,7 +966,7 @@
      right. `position:relative` because the gateway card still hangs from whichever control the
      person clicked — `#gwbtnwrap` carries that position, and the card is anchored to the button
      rather than to the column's edge (it was `left:20px` when the button sat in the stats row). */
-  #thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 20px 0; }
+  #thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:12px 20px 0; }
   #thinkbar[hidden] { display:none; }
   #thinkbar .grow { flex:1 1 auto; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -848,15 +990,23 @@
      it, and the card is what grows. Focus lights the border and the thin gradient rule at the
      card's foot — the one decoration on the page, and it belongs to the box you type in. */
   #composer { position:relative; display:flex; gap:6px; align-items:flex-end;
-    background:color-mix(in srgb, var(--panel) 94%, var(--bg)); border:1px solid var(--line);
-    border-radius:18px; padding:7px 8px 7px 6px; box-shadow:0 12px 30px rgba(0,0,0,.32);
+    background:linear-gradient(180deg, color-mix(in srgb, var(--panel) 88%, var(--fg) 4%), color-mix(in srgb, var(--panel) 92%, var(--bg)));
+    border:1px solid color-mix(in srgb, var(--fg) 8%, var(--line));
+    border-radius:18px; padding:7px 8px 7px 6px;
+    box-shadow:0 16px 40px -18px rgb(0 0 0 / .8), inset 0 1px 0 color-mix(in srgb, var(--fg) 4%, transparent);
     transition:border-color .12s ease, box-shadow .12s ease; }
   #composer:focus-within { border-color:color-mix(in srgb, var(--accent) 45%, var(--line));
-    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent), 0 12px 30px rgba(0,0,0,.32); }
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent), 0 16px 40px -18px rgb(0 0 0 / .8), inset 0 1px 0 color-mix(in srgb, var(--fg) 4%, transparent); }
+  /* The one decoration on the page: the warm-to-cool rule at the card's foot, and a soft bloom
+     beneath it so the gradient reads as light rather than as a line. */
+  #composer::before { content:""; position:absolute; left:44px; right:44px; bottom:-5px; height:8px;
+    border-radius:999px; pointer-events:none; opacity:.28; filter:blur(6px); transition:opacity .12s ease;
+    background:linear-gradient(90deg, transparent, var(--accent) 22%, var(--user) 78%, transparent); }
   #composer::after { content:""; position:absolute; left:34px; right:34px; bottom:-2px; height:2px;
-    border-radius:2px; pointer-events:none; opacity:.75; transition:opacity .12s ease;
+    border-radius:2px; pointer-events:none; opacity:.8; transition:opacity .12s ease;
     background:linear-gradient(90deg, transparent, var(--accent) 22%, var(--user) 78%, transparent); }
   #composer:focus-within::after { opacity:1; }
+  #composer:focus-within::before { opacity:.45; }
   #pastes { display:flex; flex-wrap:wrap; gap:6px; }
   #pastes[hidden] { display:none; }
   /* A chip is a thing you can remove, so it is a button, not a label with a × painted on it. */
@@ -876,12 +1026,13 @@
      that run instead of cancelling it — and Stop is its own button, shown only while there is
      something to stop. The one-button relabelling was what made "I have another thought"
      unexpressible: the only send control on screen was the stop control. */
-  button.go { align-self:flex-end; height:34px; min-width:74px; padding:0 16px; border-radius:10px;
-    background:var(--accent); color:var(--ink); border:0; font-weight:600; cursor:pointer;
-    box-shadow:0 2px 12px color-mix(in srgb, var(--accent) 28%, transparent); }
-  button.go:hover:not(:disabled) { background:color-mix(in srgb, var(--accent) 86%, var(--fg)); }
+  button.go { align-self:flex-end; height:34px; min-width:74px; padding:0 16px; border-radius:11px;
+    background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 62%, var(--fg)), var(--accent));
+    color:var(--ink); border:0; font-weight:600; cursor:pointer;
+    box-shadow:0 8px 18px -8px color-mix(in srgb, var(--accent) 80%, transparent), inset 0 1px 0 color-mix(in srgb, var(--fg) 35%, transparent); }
+  button.go:hover:not(:disabled) { background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 75%, var(--fg)), color-mix(in srgb, var(--accent) 86%, var(--fg))); }
   button.go[data-state="starting"] { color:var(--dim); }
-  button.stop { align-self:flex-end; height:34px; padding:0 14px; border-radius:10px; cursor:pointer;
+  button.stop { align-self:flex-end; height:34px; padding:0 14px; border-radius:11px; cursor:pointer;
     background:transparent; color:var(--dim); border:1px solid var(--line); }
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
@@ -899,23 +1050,29 @@
   #status { color:var(--accent); font:11px/1.5 ui-monospace, monospace; text-align:left;
     flex:0 1 auto; min-width:0; padding:0; white-space:nowrap; overflow:hidden;
     text-overflow:ellipsis; }
-  #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
+  #open { display:flex; gap:10px; align-items:center; padding:2px 20px 8px; font-size:14px;
+    color:var(--fg); }
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   /* `#1595`: the one header left when the rail is collapsed, so it is where "is this still going"
-     has to be answerable — the same word the row carries, with the kernel's own `pid N`. */
-  #openlive { color:var(--ok); font:600 10px/1.4 ui-monospace, monospace; letter-spacing:.08em;
-    text-transform:uppercase; }
+     has to be answerable — the same ember the rail's row carries, with the kernel's own holder. */
+  #openlive { display:inline-flex; align-items:center; gap:6px; color:var(--accent);
+    font:600 10.5px/1.4 ui-monospace, monospace; letter-spacing:.02em; white-space:nowrap; }
+  #openlive::before { content:''; width:7px; height:7px; border-radius:50%; flex:none;
+    background:color-mix(in srgb, var(--accent) 68%, var(--fg));
+    box-shadow:0 0 8px color-mix(in srgb, var(--accent) 85%, transparent);
+    animation:rail-ping 2.2s cubic-bezier(0,0,.25,1) infinite; }
   #openlive[hidden] { display:none; }
+  @media (prefers-reduced-motion: reduce) { #openlive::before { animation:none; } }
   /* The read-outs under the composer: one chip per fact, quiet fills on the page so the row reads
      as a strip and not a second toolbar. */
   #statstrip { padding:12px 20px 6px; }
   #statstrip #stats { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;
     font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
   #statstrip .chipstat { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 10px;
-    border:1px solid color-mix(in srgb, var(--line) 75%, transparent); border-radius:999px;
-    background:color-mix(in srgb, var(--panel) 60%, transparent); white-space:nowrap; }
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:999px;
+    background:color-mix(in srgb, var(--panel) 45%, transparent); white-space:nowrap; }
   /* `#2560`: the context cell is one line of text, not a row of fields. `.chipstat` is a flex box
      with a 4 px gap, which is right for a chip whose parts are a glyph and a number — and wrong
      for the context cell, whose parts are the fragments of one bar: `ctxNodes` splits the string
@@ -990,11 +1147,56 @@
      these selectors the flares button had no rule of its own and fell back to the browser's native
      grey button. `hidden` stays hidden for the background button, which is in the document from
      the first paint and only appears once a run exists. */
-  #cron, #bots, #flares, #tasks { display:block; width:100%; margin:0 0 8px; background:transparent;
-    color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  /* The view dock at the foot of the rail: one compact icon row per view, the count as a chip on
+     the right, a hairline between the views and the things that change the install. */
+  #dock { flex:none; display:flex; flex-direction:column; gap:1px; padding:8px 8px 10px;
+    border-top:1px solid color-mix(in srgb, var(--fg) 6%, transparent);
+    background:linear-gradient(180deg, transparent, color-mix(in srgb, var(--bg) 55%, transparent)); }
+  #dock .docksep { height:1px; margin:6px 10px; background:color-mix(in srgb, var(--fg) 6%, transparent); }
+  #cron, #bots, #flares, #tasks, #mcp, #problems, #settings, #logout button {
+    display:flex; align-items:center; gap:10px; width:100%; height:32px; margin:0; padding:0 10px;
+    background:transparent; color:var(--dim); border:0; border-radius:9px; cursor:pointer;
+    font:12.75px/1 inherit; text-align:left;
+    transition:background .13s ease, color .13s ease; }
+  #cron:hover, #bots:hover, #flares:hover, #tasks:hover, #mcp:hover, #problems:hover,
+  #settings:hover, #logout button:hover { color:var(--fg);
+    background:color-mix(in srgb, var(--fg) 5%, transparent); }
+  #cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on,
+  #settings[aria-expanded="true"] { color:var(--fg);
+    background:color-mix(in srgb, var(--accent) 12%, transparent); }
+  #problems.has { color:var(--warn); }
+  #logout { margin:0; }
   #tasks[hidden] { display:none; }
-  #cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {
-    color:var(--fg); border-color:var(--accent); }
+  #dock .cnt { margin-left:auto; font:600 10px/1 ui-monospace, monospace; padding:3px 6px;
+    border-radius:999px; color:color-mix(in srgb, var(--accent) 62%, var(--fg));
+    background:color-mix(in srgb, var(--accent) 16%, transparent);
+    border:1px solid color-mix(in srgb, var(--accent) 24%, transparent); }
+  #problems.has .cnt { color:var(--warn); background:color-mix(in srgb, var(--warn) 16%, transparent);
+    border-color:color-mix(in srgb, var(--warn) 26%, transparent); }
+  /* One glyph per dock item, drawn by a mask so it inherits the row's colour like an inline icon. */
+  #cron::before, #bots::before, #flares::before, #tasks::before, #mcp::before, #problems::before,
+  #settings::before, #logout button::before { content:''; width:15px; height:15px; flex:none;
+    background-color:var(--faint);
+    -webkit-mask-position:center; mask-position:center;
+    -webkit-mask-size:contain; mask-size:contain;
+    -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat;
+    transition:background-color .13s ease; }
+  #cron:hover::before, #bots:hover::before, #flares:hover::before, #tasks:hover::before,
+  #mcp:hover::before, #problems:hover::before, #settings:hover::before, #logout button:hover::before {
+    background-color:var(--accent); }
+  #cron.on::before, #bots.on::before, #flares.on::before, #tasks.on::before, #mcp.on::before,
+  #problems.on::before, #settings[aria-expanded="true"]::before { background-color:var(--accent); }
+  #problems.has::before { background-color:var(--warn); }
+  #bots::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='10' height='8' rx='2'/%3E%3Cpath d='M8 5V3.2M6.5 8.5h.01M9.5 8.5h.01M3 9.5H1.6M13 9.5h1.4'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='10' height='8' rx='2'/%3E%3Cpath d='M8 5V3.2M6.5 8.5h.01M9.5 8.5h.01M3 9.5H1.6M13 9.5h1.4'/%3E%3C/svg%3E"); }
+  #flares::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'/%3E%3C/svg%3E"); }
+  #tasks::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4h11M2.5 8h11M2.5 12h6'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4h11M2.5 8h11M2.5 12h6'/%3E%3C/svg%3E"); }
+  #cron::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M8 5v3.2l2.2 1.3'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M8 5v3.2l2.2 1.3'/%3E%3C/svg%3E"); }
+  #mcp::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3v4M10 3v4M4.5 7h7v2a3.5 3.5 0 0 1-7 0zM8 12.5V14'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3v4M10 3v4M4.5 7h7v2a3.5 3.5 0 0 1-7 0zM8 12.5V14'/%3E%3C/svg%3E"); }
+  #problems::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2 1.8 13h12.4z'/%3E%3Cpath d='M8 6.5v3M8 11.2h.01'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2 1.8 13h12.4z'/%3E%3Cpath d='M8 6.5v3M8 11.2h.01'/%3E%3C/svg%3E"); }
+  #settings::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='2.2'/%3E%3Cpath d='M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='2.2'/%3E%3Cpath d='M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1'/%3E%3C/svg%3E"); }
+  #logout button::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); }
+  #logout button:hover { color:var(--bad); }
+  #logout button:hover::before { background-color:var(--bad); }
   main.cron #log, main.cron #statsrow, main.cron #statstrip, main.cron #status, main.cron #form,
   main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
   #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
@@ -1036,9 +1238,6 @@
   #cronlogs pre { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere;
     font:12px/1.5 ui-monospace, monospace; color:var(--fg); }
   #cronlogs .more { color:var(--warn); font-size:11px; }
-  #mcp { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
-    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
-  #mcp:hover, #mcp.on { color:var(--fg); border-color:var(--accent); }
   main.mcp #log, main.mcp #statsrow, main.mcp #statstrip, main.mcp #status, main.mcp #form,
   main.mcp #thinkbar, main.mcp #notice, main.mcp #open { display:none; }
   #mcppane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
@@ -1079,10 +1278,6 @@
   #mcpform input:focus, #mcpform select:focus { outline:1px solid var(--accent); }
   #mcpform .row { display:flex; gap:8px; margin-top:8px; }
   /* `#505`: the problems pane. One row per complaint, grouped by which loader said it. */
-  #problems { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
-    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
-  #problems:hover, #problems.on { color:var(--fg); border-color:var(--accent); }
-  #problems.has { color:var(--warn); border-color:var(--warn); }
   main.problems #log, main.problems #statsrow, main.problems #statstrip, main.problems #status, main.problems #form,
   main.problems #thinkbar, main.problems #notice, main.problems #open { display:none; }
   #problemspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
@@ -1213,10 +1408,12 @@
 
   /* Voice mode (#2538, #2542): the mic is a composer control inside the card like Send — same
      height, same baseline — never a floating circle between two different rows. */
-  #voice { flex:0 0 auto; align-self:flex-end; height:34px; min-width:34px; padding:0 8px;
+  #voice { flex:0 0 auto; align-self:flex-end; height:34px; width:34px; padding:0;
            border:0; border-radius:10px; background:transparent; color:var(--dim);
-           font-size:17px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
-           user-select:none; -webkit-user-select:none; touch-action:none; }
+           cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
+           user-select:none; -webkit-user-select:none; touch-action:none;
+           transition:color .13s ease, background .13s ease; }
+  #voice svg { display:block; }
   #voice:hover { color:var(--fg); background:var(--hover); }
   #voice.on { color:var(--accent); }
   #voice.rec { color:var(--bad); }
@@ -1230,33 +1427,37 @@
        `aria-hidden` on the picture, because the accessible name is the word beside it — a screen
        reader should not be read a picture. The model moved out of here into the stats row, where
        the rest of "what is this doing" lives (#238). -->
-  <h1><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="22" height="22">eclipse
-    <small class="version">v{{VERSION}}</small></h1>
-  <button id="new">+ New session</button>
-  <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
-         aria-label="search the transcripts">
+  <h1><span class="brandmark"><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="24" height="24"></span><span class="brandword">eclipse<small class="version">v{{VERSION}}</small></span><button id="railclose" type="button" title="hide the session list (Ctrl+B)" aria-label="hide the session list"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3 5 8l5 5"/></svg></button></h1>
+  <button id="new"><span class="plus" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 1.5v9M1.5 6h9"/></svg></span>New session</button>
+  <div class="searchwrap">
+    <svg class="ic" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+    <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
+           aria-label="search the transcripts">
+  </div>
   <div id="findinfo"></div>
   <!-- `#240`: the archive filter. Off is the list a person reads; on is the same list with the
        filed-away rows back in it, under their own heading and marked. The server answers both
        forms from one store call, so this is a filter and not a second ordering rule. -->
   <label id="archtoggle" title="sessions filed away: out of the list, still in the find box">
-    <input id="showarchived" type="checkbox"> show archived
+    <input id="showarchived" type="checkbox"><span class="track" aria-hidden="true"></span>show archived
   </label>
   <ul id="sessions">{{SESSIONS}}</ul>
-  <!-- `#509`: the Bots tab. The server writes this line only when `[bots]` declared something, so
-       a config with no bots renders exactly the sidebar it rendered before there were bots. -->
-  {{BOTS_BUTTON}}
-  <!-- `#171`: the Flares tab, written the same way — the server puts this line in only when the
-       run ledger holds a run, so somebody who has never fanned one out sees no button. -->
-  {{FLARES_BUTTON}}
-  <!-- `#713`: background runs. Unlike the bots and flares buttons this one is always in the
-       document and carries `hidden` while the registry is empty — a run can start while the page
-       is open, and a button that had to be fetched into existence would leave the first run
-       invisible until a reload. Empty still means empty: the rows are drawn server-side, so a
-       page served at zero carries no count and no pane content. -->
-  {{TASKS_BUTTON}}
-  <button id="settings" type="button" aria-expanded="false"
-          title="every key this build reads, as the file says it">settings</button>
+  <!-- The dock: the views that take the column, then the things that change the install. Each is
+       a compact row with a glyph and its count as a chip; the server writes the Bots, Flares and
+       Background lines only when they exist (#509, #171, #713). -->
+  <div id="dock">
+    {{BOTS_BUTTON}}
+    {{FLARES_BUTTON}}
+    {{TASKS_BUTTON}}
+    <button id="cron" type="button" aria-expanded="false"
+            title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
+    <button id="mcp" type="button" aria-expanded="false"
+            title="the MCP servers — the same ones `eclipse mcp list` shows">mcp servers</button>
+    <button id="problems" type="button" aria-expanded="false"
+            title="what the loaders complained about — the same warnings the CLI prints">problems</button>
+    <div class="docksep" aria-hidden="true"></div>
+    <button id="settings" type="button" aria-expanded="false"
+            title="every key this build reads, as the file says it">settings</button>
   <!-- The settings window (#267): a dialog rather than a sidebar box. Every row it draws — the
        type that picks the control, the words beside it, the choices a closed set offers — arrives
        from `GET /api/settings`; this file names no key and no legal value. -->
@@ -1279,13 +1480,8 @@
     </div>
     <div id="setnote"></div>
   </dialog>
-  <button id="cron" type="button" aria-expanded="false"
-          title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
-  <button id="mcp" type="button" aria-expanded="false"
-          title="the MCP servers — the same ones `eclipse mcp list` shows">mcp servers</button>
-  <button id="problems" type="button" aria-expanded="false"
-          title="what the loaders complained about — the same warnings the CLI prints">problems</button>
-  <form id="logout"><button type="submit">Sign out</button></form>
+    <form id="logout"><button type="submit">Sign out</button></form>
+  </div>
 </aside>
 <main>
   <div id="thinkbar">
@@ -1525,7 +1721,7 @@
            the row what has to land first, because a picture that arrives as a filename is a lie
            the model then answers around. -->
       <button id="plus" type="button" aria-haspopup="menu" aria-expanded="false"
-              aria-label="Attach a file, a path or a link" title="attach: file, path or link">+</button>
+              aria-label="Attach a file, a path or a link" title="attach: file, path or link"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg></button>
       <div id="attachmenu" role="menu" aria-label="Attach" hidden>
         <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>text is read here; a document or a video is stored and sent by path</span></button>
         <button type="button" role="menuitem" data-attach="path"><b>path…</b><span>a file on this machine: the agent reads it</span></button>
@@ -1542,7 +1738,7 @@
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
-      <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free">🎙</button>
+      <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M3.8 7.5a4.2 4.2 0 0 0 8.4 0M8 11.7V14M5.8 14h4.4"/></svg></button>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
@@ -1677,6 +1873,16 @@
   // a person with something to add always has somewhere to put it — and `stop` is its own button,
   // shown while a run is in flight. `starting` is the gap between the press and the run's id
   // arriving: it says what is happening rather than swallowing the press.
+  // A dock button that carries a number keeps its label and puts the number in a chip at the right
+  // edge, like every other count in the rail — the glyph comes from CSS, so the label stays text.
+  function dockCount(btn, label, n) {
+    btn.textContent = label;
+    if (!n) return;
+    const cnt = document.createElement('span');
+    cnt.className = 'cnt';
+    cnt.textContent = String(n);
+    btn.append(cnt);
+  }
   function setGo(state) {
     go.dataset.state = state;
     go.textContent = state === 'idle' ? 'Send' : 'Starting…';
@@ -3573,19 +3779,19 @@
       const holder = running.get(li.dataset.id);
       let mark = li.querySelector('.live');
       if (!holder) {
+        li.classList.remove('running');
         if (mark) mark.remove();
         continue;
       }
+      li.classList.add('running');
       if (!mark) {
         mark = document.createElement('span');
         mark.className = 'live';
-        const dot = document.createElement('span');
-        dot.setAttribute('aria-hidden', 'true');
-        dot.textContent = '●';
-        mark.append(dot, 'running');
+        mark.setAttribute('role', 'img');
         li.insertBefore(mark, li.querySelector('.name'));
       }
       mark.title = 'a live process holds this session — ' + holder;
+      mark.setAttribute('aria-label', 'running — ' + holder);
     }
     paintOpenLive();
   }
@@ -3595,7 +3801,8 @@
   function paintOpenLive() {
     const holder = sessionId ? running.get(sessionId) : null;
     openlive.hidden = !holder;
-    openlive.textContent = holder ? 'running · ' + holder : '';
+    openlive.textContent = holder ? holder : '';
+    openlive.title = holder ? 'a live process holds this session — ' + holder : '';
   }
 
   // The archive filter (#240): a checkbox because it filters and does nothing. Turning it on
@@ -8911,7 +9118,7 @@
   /// while there is something to fix, and it goes quiet again when the list is empty.
   function problemsBadge(count) {
     problemsCount = count;
-    problemsBtn.textContent = count ? 'problems (' + count + ')' : 'problems';
+    dockCount(problemsBtn, 'problems', count);
     problemsBtn.classList.toggle('has', count > 0);
   }
 
@@ -9424,7 +9631,7 @@
     // is open, and a button fetched into existence would leave that run invisible until a reload.
     tasksBtn.hidden = rows.length === 0;
     if (rows.length) {
-      tasksBtn.textContent = live ? 'background (' + live + ')' : 'background (' + rows.length + ')';
+      dockCount(tasksBtn, 'background', live || rows.length);
       // `#713`'s rule: the count reads live rows. With none alive the row count is still the truth
       // about what is in the registry, so the button says that instead of disappearing under a
       // person who is looking at a task that just died.
@@ -10122,7 +10329,6 @@
     function paint() {
       btn.classList.toggle('on', mode !== 'off');
       btn.classList.toggle('rec', phase === 'rec');
-      btn.textContent = phase === 'rec' ? '●' : '🎙';
       btn.title = mode === 'off' ? 'voice: hold to talk, click for hands-free'
         : mode === 'hands' ? 'hands-free on — click to turn off'
         : 'recording — release to send';
@@ -10700,6 +10906,10 @@
   };
   if (rail && railBtn) {
     railBtn.addEventListener('click', () => railSet(rail.hidden));
+    // The header's own chevron closes the rail too and hands focus back to the button that brings
+    // it back, so a pointer path into a hidden column still leaves the keyboard somewhere live.
+    const railClose = document.getElementById('railclose');
+    if (railClose) railClose.addEventListener('click', () => { railSet(false); railBtn.focus(); });
     // `Escape` closes the overlay and leaves focus on the button that closed it, so the keyboard
     // path back into the page does not start from the top of the document. Only the overlay is
     // Escape's to close: on a wide screen the rail is a persistent column, and Escape belongs to the

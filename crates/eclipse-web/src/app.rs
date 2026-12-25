@@ -2654,7 +2654,7 @@ async fn index(
                 } else {
                     format!(
                         "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
-title=\"the bots this config declared — open one and talk to it in its own conversation\">bots ({})</button>",
+title=\"the bots this config declared — open one and talk to it in its own conversation\">bots<span class=\"cnt\">{}</span></button>",
                         bots.declared().count()
                     )
                 },
@@ -2692,7 +2692,7 @@ title=\"background runs: start one with /bg in a terminal, watch it and stop it 
                 } else {
                     format!(
                         "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" \
-title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background ({task_count})</button>"
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background<span class=\"cnt\">{task_count}</span></button>"
                     )
                 },
             ),
@@ -20022,24 +20022,30 @@ mod tests {
         );
     }
 
-    /// `#2526`: the flares tab and the background button are sidebar view buttons like the rest —
-    /// the shared rule names both, the hover/open state covers them, and `hidden` still hides the
-    /// background button until a run exists.
+    /// `#2526`: the flares tab and the background button are dock rows like the rest — the shared
+    /// rule names both, the hover/open state covers them, and `hidden` still hides the background
+    /// button until a run exists.
     #[test]
     fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
         let rule = INDEX_HTML
-            .split("#cron, #bots, #flares, #tasks {")
+            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #settings, #logout button {")
             .nth(1)
-            .expect("the sidebar button rule names flares and tasks");
+            .expect("the dock row rule names flares and tasks");
         assert!(rule.contains("background:transparent"), "{rule}");
         assert!(rule.contains("color:var(--dim)"), "{rule}");
-        assert!(rule.contains("border:1px solid var(--line)"), "{rule}");
+        assert!(rule.contains("border:0"), "{rule}");
+        assert!(rule.contains("border-radius:9px"), "{rule}");
         assert!(
-            INDEX_HTML.contains(
-                "#cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {"
-            ),
-            "the flares and background buttons have the hover/open state the rest have"
+            INDEX_HTML
+                .contains("#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on,"),
+            "the flares and background buttons have the open state the rest have"
         );
+        for view in ["cron", "bots", "flares", "tasks", "mcp", "problems"] {
+            assert!(
+                INDEX_HTML.contains(&format!("#{view}:hover")),
+                "the {view} row has the hover state the rest have"
+            );
+        }
         assert!(
             INDEX_HTML.contains("#tasks[hidden] { display:none; }"),
             "hidden still hides the background button: display:block would otherwise show it"

@@ -7439,11 +7439,13 @@ add form ready and its preset picker focused). Everything in the view is backed 
   seconds, so a session a terminal, a cron job, a bot or another tab created appears without a
   reload, and one that was renamed or deleted elsewhere changes the same way; the page compares the
   list it fetched with the one on screen and paints only when they differ, so an open row menu and
-  the rail's scroll position survive the clock. A session a live process holds says `● running`
-  before its name, and the bar above the transcript — the only header left when the rail is
-  collapsed — says `running · pid 2145` with the holder the process wrote into its lock. It clears
-  within a tick of the process ending, including a `kill -9`: the answer is the kernel's lock, not a
-  timestamp, so nothing has to notice a death. And an open transcript of a session you are not
+  the rail's scroll position survive the clock. A session a live process holds carries a small
+  breathing ember at the left edge of its row, in a gutter every row reserves so nothing moves when
+  a run starts or ends, and a glint travels down that edge while it is held — no word, no badge and
+  no colour on the title. The bar above the transcript — the only header left when the rail is
+  collapsed — carries the same ember beside the holder the process wrote into its lock (`pid
+  2145`). It clears within a tick of the process ending, including a `kill -9`: the answer is the
+  kernel's lock, not a timestamp, so nothing has to notice a death. And an open transcript of a session you are not
   running here grows as the other process writes: the new rows are appended (never a replay), the
   pane follows only while you are at the bottom, and scrolled up you get the usual `↓ N newer` chip
   instead of being yanked away.
