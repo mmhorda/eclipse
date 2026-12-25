@@ -6,6 +6,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.11] — 2026-12-25
+
+A bug-fix release for the dashboard's header and stats strip: the cache field's glyph is `↺` on every surface, the context bar is one continuous line again, and the chat column's top row now carries the rail's toggle, the gateway's dot and the workspace toggle the way the phone client does — with the run's own line sharing the row under it; the config shape does not move, and this build ships **35**.
+
+### The cache field's glyph, the context bar and the phone client's header (`#2559`, `#2560`, `#2561`)
+
+The cache share printed `⚡` on every surface — the dashboard chip and its tooltip, the terminal's read-out above the prompt, the status line, the `/status` and `/help` legend. It is `↺` now, on the decision recorded for `#2439`: one cell where `⚡` is two, so the read-out no longer pays a column of padding for it, and no reader takes a share for a speed. The gateway's Telegram reaction is untouched — `REACT_ACCEPTED` is still `⚡`, a different fact on a different transport.
+
+A turn's context bar had come apart. The server's `ctx 121K/262K ██▓▓░░░░│░ 46%` is split into a text node and a span per `│` and `▓` so the tripwire can be red and the fill past it amber, and the chip holding it was a flex box with a 4 px gap — every fragment a flex item, every gap between them 4 px, the yellow and the red floating apart instead of drawing one line. The context cell carries `.ctxcell` and is an inline block now: measured in the built dashboard, 0 px between its fragments where the old rule measured 4.
+
+The chat column's header is the phone client's arrangement. The session rail's `☰` and `expand all thinking` sit at its left, the gateway's dot and the workspace pane's toggle at its right, and the settings — `judged`, `effort`, the model pill — with the terminal's toggle stay on the controls row below. The header could not keep hiding itself when a transcript held no reasoning block, because that took the rail's own toggle off the page; `expand all thinking` is what changes state now.
+
+### The run's line on the controls row, and a fold button that stays put (`#2563`)
+
+The two regressions that move surfaced, repaired. The run's own line — `thinking…`, the approval wait, the steer count, every ⚑ notice — had been on a row of its own between the controls and the composer, so after the header moved it sat on the line *under* `judged effort model` instead of beside them. It is a field of the controls row now, its first child: its vertical midpoint measures the same as the effort pill, the model pill and the terminal's toggle.
+
+And `expand all thinking` no longer disappears. It hid whenever the transcript carried no `details.reasoning`, which on a model that stores no reasoning — `deepseek-v4.1-flash` writes none — meant the control was missing for the whole session. It is `disabled` instead, and served `disabled`, so the button is in the header and says by being grey that there is nothing to expand.
+
 ## [0.38.10] — 2026-12-25
 
 A bug-fix release for the dashboard's bottom of the page: the run's own line (`thinking…`, the approval wait, the steer count, every ⚑ notice) moves out from under the stats strip to a reserved row right above the message box, in the accent; the config shape does not move, and this build ships **35**.
