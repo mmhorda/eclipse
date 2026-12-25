@@ -87,10 +87,10 @@
      Left: the rail and the gateway. Right: the modes and the two settings you change mid-session
      — effort, model — then the two pane toggles. One pill material, one height, one gap. */
   #statsrow { position:relative; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
-    padding:4px 20px 8px; }
+    padding:4px max(20px, calc((100% - 840px) / 2)) 8px; }
   #statsrow .grow { flex:1 1 auto; }
   /* One material for every control on this row: a bordered pill, the same height and type. */
-  #gwbtn, #statsrow #effort, #statsrow #model, #statsrow #yolo, #statsrow #judge {
+  #gwbtn, #effort, #model, #statsrow #yolo, #statsrow #judge {
     display:inline-flex; align-items:center; gap:5px; flex:none; white-space:nowrap;
     height:26px; padding:0 10px; border:1px solid var(--line); border-radius:999px;
     background:color-mix(in srgb, var(--panel) 55%, transparent);
@@ -125,22 +125,22 @@
   /* The model is the most-changed setting, so its pill is the one control on the row written in
      body colour; the effort stays quiet unless the session is what moved it. Both carry a small
      caret so they read as pickers rather than as labels (#264, #238). */
-  #statsrow #model { display:inline-block; height:26px; line-height:24px; cursor:pointer;
+  #model { display:inline-block; height:26px; line-height:24px; cursor:pointer;
     color:var(--fg); max-width:38ch; overflow:hidden; text-overflow:ellipsis; }
-  #statsrow #model::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:5px; }
-  #statsrow #model:hover, #statsrow #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
-  #statsrow #effort { cursor:pointer; color:var(--dim); }
-  #statsrow #effort::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:1px; }
-  #statsrow #effort:hover, #statsrow #effort[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
-  #statsrow #effort.session { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 55%, var(--line)); }
-  #statsrow #effort.session:hover { color:var(--accent); }
+  #model::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:5px; }
+  #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #effort { cursor:pointer; color:var(--dim); }
+  #effort::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:1px; }
+  #effort:hover, #effort[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #effort.session { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 55%, var(--line)); }
+  #effort.session:hover { color:var(--accent); }
   /* `#723`: the panel — the plan (`#657`), the background runs (`#713`), the flare runs (`#1166`),
      the words waiting for this run, and the children it delegated — one stack above the composer,
      in a fixed order, every section one line unless it has news or was clicked. It is a read-out,
      not a transcript: the `plan` call's own row stays one line, and the list is drawn here so it
      does not scroll away and grow a second copy of itself. An empty section draws nothing, because
      an empty list is not news — the server does not send it. */
-  #panel { flex:none; padding:5px 20px 0; font:12px/1.5 ui-monospace, monospace; }
+  #panel { flex:none; padding:5px max(20px, calc((100% - 840px) / 2)) 0; font:12px/1.5 ui-monospace, monospace; }
   #panel[hidden] { display:none; }
   .psection { margin:0; }
   .phead { display:block; width:100%; text-align:left; background:transparent; border:0;
@@ -170,9 +170,9 @@
      and the menu's right edge is the pill's right edge whatever else the row grows. The effort
      picker is the model picker's sibling in everything but what it lists (#264, #293). */
   #modelwrap, #effortwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
-  #models, #effortmenu { position:absolute; right:0; bottom:calc(100% + 6px); z-index:20; min-width:280px;
+  #models, #effortmenu { position:absolute; right:0; top:calc(100% + 6px); z-index:30; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
-    border:1px solid var(--line); border-radius:10px; box-shadow:0 10px 28px rgb(0 0 0 / .45); }
+    border:1px solid var(--line); border-radius:12px; box-shadow:0 16px 40px rgb(0 0 0 / .5); }
   #models button, #effortmenu button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);
     border:0; border-radius:0; padding:6px 12px; font:12px/1.5 ui-monospace, monospace; cursor:pointer; }
   #models button:hover, #effortmenu button:hover,
@@ -187,8 +187,8 @@
   /* The composer's `/` menu (#282): a render of the server's table, opening upward from a box that
      sits at the bottom — the same shape as the model picker, for the same reason. */
   #cmdmenu { position:absolute; left:0; bottom:calc(100% + 6px); z-index:21; min-width:340px;
-    max-width:min(560px, 100%); max-height:280px; overflow-y:auto; background:var(--bg);
-    border:1px solid var(--line); border-radius:10px; padding:5px; box-shadow:0 10px 28px rgba(0,0,0,.45); }
+    max-width:min(560px, 100%); max-height:280px; overflow-y:auto; background:var(--panel);
+    border:1px solid var(--line); border-radius:12px; padding:5px; box-shadow:0 16px 40px rgb(0 0 0 / .5); }
   #cmdmenu button { display:flex; gap:10px; align-items:baseline; width:100%; text-align:left;
     background:transparent; color:var(--fg); border:0; border-radius:6px; padding:5px 8px; cursor:pointer;
     font:12px/1.4 ui-monospace, monospace; }
@@ -209,20 +209,26 @@
      `all` and shrank for a six-row section read as a page reload, which is the one thing a dialog
      must not do. The rest of it is room — a row carries a key, a sentence, a control and what the
      value is now, and those used to sit 12px apart with a hairline as the only grouping. */
-  #settingswindow { width:min(1040px, 94vw); height:min(760px, 84vh); padding:0; background:var(--bg);
-    color:var(--fg); border:1px solid var(--line); border-radius:12px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
+  #settingswindow { width:min(1040px, 94vw); height:min(760px, 84vh); padding:0;
+    background:linear-gradient(180deg, color-mix(in srgb, var(--panel) 55%, var(--bg)), var(--bg));
+    color:var(--fg); border:1px solid color-mix(in srgb, var(--fg) 9%, transparent);
+    border-radius:16px;
+    box-shadow:0 30px 80px rgb(0 0 0 / .6), inset 0 1px 0 color-mix(in srgb, var(--fg) 6%, transparent); }
   /* `[open]` because a bare `display:flex` would draw the dialog before it is opened. */
   #settingswindow[open] { display:flex; flex-direction:column; }
   #settingswindow::backdrop { background:rgba(0,0,0,.55); }
-  #settingswindow header { display:flex; gap:10px; align-items:center; padding:14px 18px;
-    border-bottom:1px solid var(--line); flex:0 0 auto; }
-  #settingswindow h2 { margin:0; font-size:13px; font-weight:600; letter-spacing:.06em;
-    text-transform:uppercase; color:var(--dim); }
+  #settingswindow header { display:flex; gap:10px; align-items:center; padding:16px 20px;
+    border-bottom:1px solid color-mix(in srgb, var(--fg) 7%, transparent); flex:0 0 auto; }
+  #settingswindow h2 { margin:0; font-size:16px; font-weight:600; letter-spacing:0;
+    color:var(--fg); }
   #settingswindow header .grow { flex:1; }
   #setpath { color:var(--faint); font:11px ui-monospace, monospace; overflow:hidden;
     text-overflow:ellipsis; white-space:nowrap; max-width:260px; }
-  #setfind { width:220px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
-    border-radius:6px; padding:6px 9px; font:inherit; font-size:13px; }
+  #setfind { width:230px; background:color-mix(in srgb, var(--bg) 70%, transparent); color:var(--fg);
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+    border-radius:10px; padding:7px 11px; font:inherit; font-size:13px; outline:none; }
+  #setfind:focus { border-color:color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent); }
   #setchangedwrap { display:inline-flex; align-items:center; gap:5px; color:var(--dim);
     font-size:12px; white-space:nowrap; cursor:pointer; user-select:none; }
   #setchanged { accent-color:var(--accent); cursor:pointer; }
@@ -230,17 +236,21 @@
     font-size:11.5px; flex:0 0 auto; }
   /* The settings panel's close is `.x` too (`#1350`); it had a 28 px bordered box of its own. */
   #setbody { display:flex; gap:0; flex:1; min-height:0; }
-  #setsections { width:200px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
-    padding:12px 8px; }
+  #setsections { width:208px; flex:0 0 auto;
+    border-right:1px solid color-mix(in srgb, var(--fg) 7%, transparent); overflow-y:auto;
+    padding:14px 10px; }
   #setsections button { display:flex; justify-content:space-between; gap:8px; width:100%;
-    background:transparent; border:0; color:var(--dim); border-radius:6px; padding:7px 10px; cursor:pointer;
-    font:inherit; font-size:13px; text-align:left; min-height:32px; align-items:center; }
-  #setsections button:hover { background:var(--hover); color:var(--fg); }
-  #setsections button[aria-current="true"] { background:var(--hover); color:var(--fg); }
+    background:transparent; border:0; color:var(--dim); border-radius:9px; padding:8px 11px; cursor:pointer;
+    font:inherit; font-size:13px; text-align:left; min-height:34px; align-items:center;
+    transition:background .13s ease, color .13s ease; }
+  #setsections button:hover { background:color-mix(in srgb, var(--fg) 5%, transparent); color:var(--fg); }
+  #setsections button[aria-current="true"] { color:var(--fg);
+    background:color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow:inset 2px 0 0 var(--accent); }
   #setsections .count { color:var(--faint); font-size:12px; }
   /* `scrollbar-gutter` so a long section does not shove the rows sideways: the same "it must not
      move" rule as the frame itself. */
-  #setrows { flex:1; min-width:0; overflow-y:auto; scrollbar-gutter:stable; padding:18px 24px 28px; }
+  #setrows { flex:1; min-width:0; overflow-y:auto; scrollbar-gutter:stable; padding:22px 28px 32px; }
   #setrows h3 { margin:24px 0 2px; font:11px/1.4 ui-monospace, monospace; color:var(--dim);
     letter-spacing:.08em; text-transform:uppercase; }
   #setrows h3:first-child { margin-top:0; }
@@ -284,8 +294,8 @@
   .routeshead { display:flex; align-items:center; justify-content:space-between; gap:10px;
     flex-wrap:wrap; margin-bottom:4px; }
   .routeshead h3 { margin:0; }
-  .routecard { border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-bottom:10px;
-    background:var(--panel); }
+  .routecard { border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:12px;
+    padding:12px 14px; margin-bottom:10px; background:color-mix(in srgb, var(--panel) 55%, transparent); }
   .routecard .top { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }
   .routecard .rname { font:13.5px/1.4 ui-monospace, monospace; font-weight:600; color:var(--fg); }
   .routecard .rlabel { color:var(--dim); font-size:12.5px; }
@@ -318,8 +328,8 @@
   .routecard .rconfirm { margin-top:8px; padding-top:8px; border-top:1px solid var(--line);
     display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--warn); }
   .routecard .rconfirm code { font:11.5px/1.4 ui-monospace, monospace; color:var(--fg); }
-  #routeform { border:1px solid var(--line); border-radius:8px; padding:14px; margin:12px 0 16px;
-    background:var(--panel); }
+  #routeform { border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:12px;
+    padding:14px; margin:12px 0 16px; background:color-mix(in srgb, var(--panel) 55%, transparent); }
   #routeform .editing { color:var(--accent); font-size:12.5px; font-weight:600; margin:0 0 10px; }
   #routeform label { display:block; color:var(--dim); font-size:12px; margin-bottom:9px; }
   #routeform input[type=text], #routeform input[type=url], #routeform input[type=password],
@@ -345,7 +355,8 @@
   #routeform .testmodels button { font:12px/1.3 ui-monospace, monospace; padding:3px 7px; }
   #routeform .err, .rolescard .err { color:var(--bad); font-size:12px; margin-top:8px; }
   #routeform .err:empty, .rolescard .err:empty { display:none; }
-  .rolescard { border:1px solid var(--line); border-radius:8px; padding:14px; margin-top:18px; }
+  .rolescard { border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:12px;
+    padding:14px; margin-top:18px; background:color-mix(in srgb, var(--panel) 45%, transparent); }
   .rolescard h3 { margin:0 0 4px; }
   .rolerow { padding:10px 0; border-bottom:1px solid var(--line); }
   .rolerow:last-of-type { border-bottom:0; }
@@ -481,9 +492,6 @@
   #sessions li.session:hover { background:color-mix(in srgb, var(--fg) 4%, transparent); }
   /* `#1595`: a row a live process holds, without the word: a breathing ember in the gutter and a
      slow travelling glint on the row's left edge. No label, no badge, no colour on the title. */
-  #sessions li.running {
-    background-image:linear-gradient(90deg, color-mix(in srgb, var(--accent) 8%, transparent) 0%, color-mix(in srgb, var(--accent) 2%, transparent) 60%, transparent 100%);
-    border-color:color-mix(in srgb, var(--accent) 13%, transparent); }
   #sessions li.running::after { content:''; position:absolute; left:-1px; top:5px; bottom:5px;
     width:2px; border-radius:2px; pointer-events:none;
     background:linear-gradient(180deg, transparent, var(--accent), transparent);
@@ -607,8 +615,8 @@
      well as the class is what puts the two children back in a row. */
   #effortmenu .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   #attachmenu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:300px;
-    background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:6px;
-    box-shadow:0 16px 40px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:2px; }
+    background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:6px;
+    box-shadow:0 16px 40px rgb(0 0 0 / .5); display:flex; flex-direction:column; gap:2px; }
   #attachmenu[hidden] { display:none; }
   #attachmenu button { display:flex; flex-direction:column; gap:1px; align-items:flex-start;
     background:transparent; border:0; border-radius:6px; padding:7px 10px; cursor:pointer;
@@ -648,8 +656,8 @@
   }
   aside.files header { display:flex; align-items:flex-start; gap:8px; padding:11px 12px 10px 14px;
     border-bottom:1px solid var(--line); }
-  aside.files header h2 { font-size:13px; margin:0; letter-spacing:.04em; text-transform:uppercase;
-    color:var(--dim); }
+  aside.files header h2 { font-size:14px; margin:0; letter-spacing:0; text-transform:none;
+    color:var(--fg); font-weight:600; }
   aside.files header .grow { flex:1; }
   /* What the pane is looking at, and how much of it: the header used to be the word "workspace" and
      nothing else, so a person could not tell one root from another or how much was there. */
@@ -719,14 +727,14 @@
     color:var(--warn); font:12px/1.4 ui-monospace, monospace; padding:2px 10px; cursor:pointer; }
   #updatebadge:hover, #updatebadge[aria-expanded="true"] { border-color:var(--warn); }
   #updatepop { position:absolute; right:20px; top:32px; z-index:5; width:min(340px, 86vw);
-    background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px;
-    box-shadow:0 10px 30px rgba(0,0,0,.45); }
+    background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 14px;
+    box-shadow:0 16px 40px rgb(0 0 0 / .5); }
   #updatepop[hidden] { display:none; }
   #updatepop p { margin:0 0 8px; }
   #updatepop code { display:block; font:12px/1.5 ui-monospace, monospace; background:var(--bg);
     border:1px solid var(--line); border-radius:4px; padding:5px 8px; margin-bottom:6px; }
   #updatepop .why { color:var(--dim); font-size:12px; margin:8px 0 0; }
-  #log { flex:1; overflow-y:auto; padding:20px; }
+  #log { flex:1; overflow-y:auto; padding:20px max(20px, calc((100% - 840px) / 2)); }
   /* `#813`: the terminal is the chat column's last child, so opening it takes height from the
      transcript — the composer and the chat move up rather than being covered. Closed is 0 and
      draws nothing, which is today's layout to the pixel. Esc belongs to the shell, so the header's
@@ -831,7 +839,13 @@
      max-height rather than a fixed size so a tall shot and a wide one both read. */
   .msg img.sent { display:block; margin-top:8px; max-width:100%; max-height:340px;
                   border:1px solid var(--line); border-radius:8px; }
-  .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; padding:10px 14px; }
+  /* The person's turn is a bubble on the right of the column: a wash of the user colour, one
+     hairline of it, and the corner nearest the edge squared off — the same shape a phone client
+     draws, so the two halves are read as one conversation and not as form rows. */
+  .msg.user { width:fit-content; max-width:78%; margin-left:auto; color:var(--fg);
+    background:color-mix(in srgb, var(--user) 13%, transparent);
+    border:1px solid color-mix(in srgb, var(--user) 28%, transparent);
+    border-radius:14px 14px 5px 14px; padding:9px 14px; }
   /* `#646`: a message queued for the run in flight, and the same message once the run read it.
      The marker is a status for a message the model has not seen yet; it goes away rather than
      staying as a permanent label, because after the boundary it is an ordinary user row. */
@@ -860,9 +874,10 @@
   /* The line that was a command (#254): the person's own words, unboxed — it is not a turn, so
      it does not wear a turn's panel. */
   .msg.command { font:12px/1.5 ui-monospace, monospace; color:var(--dim); padding:2px 0; }
-  .msg.assistant { padding:2px 0; }
+  .msg.assistant { padding:2px 0; font-size:14.5px; line-height:1.62; }
   .msg.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:4px 10px; }
-  .msg.approval { border:1px solid var(--accent); background:var(--panel); border-radius:8px; padding:10px 14px; }
+  .msg.approval { border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    background:color-mix(in srgb, var(--accent) 6%, var(--panel)); border-radius:14px; padding:12px 16px; }
   .msg.approval .meta { color:var(--dim); font-size:12px; margin-top:4px; }
   .msg.approval .actions { margin-top:8px; display:flex; gap:8px; }
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
@@ -871,7 +886,7 @@
   .msg.approval input { flex:1; min-width:160px; border:1px solid var(--line); border-radius:6px;
     padding:4px 10px; background:transparent; color:var(--fg); font:inherit; }
   .msg.approval input:focus { outline:none; border-color:var(--accent); }
-  .msg.error { color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:10px 14px; }
+  .msg.error { color:var(--bad); border:1px solid var(--bad); border-radius:12px; padding:10px 14px; }
   /* A command's answer (#254): the app talking, in columns that have to keep their alignment. */
   .msg.notice { font:12px/1.55 ui-monospace, monospace; color:var(--fg); background:transparent;
     border-left:3px solid var(--accent); border-radius:0; padding:6px 10px; white-space:pre-wrap;
@@ -886,7 +901,10 @@
      that shows the first line, says how big the rest is, and keeps the text inside the fold rather
      than in the page. `#1339`: the peek is the point — a fold that says only `84 lines · 4200 chars`
      hides the one thing that tells a reader whether they need to open it. */
-  details.msg.user.big { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; }
+  details.msg.user.big { width:fit-content; max-width:78%; margin-left:auto; color:var(--fg);
+    background:color-mix(in srgb, var(--user) 13%, transparent);
+    border:1px solid color-mix(in srgb, var(--user) 28%, transparent);
+    border-radius:14px 14px 5px 14px; }
   details.msg.user.big > summary { display:flex; align-items:baseline; gap:0; color:var(--dim);
     font:12px/1.5 ui-monospace, monospace; padding:8px 14px; }
   details.msg.user.big > summary .peek { min-width:0; color:var(--fg); white-space:nowrap;
@@ -906,22 +924,34 @@
   details.msg > summary:hover .caret { color:var(--dim); }
   details.msg > summary .head { white-space:nowrap; }
   details.msg > summary:hover { color:var(--fg); }
-  details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
+  details.reasoning { font-size:13px; font-style:italic; color:var(--dim);
+    border:1px solid color-mix(in srgb, var(--fg) 5%, transparent);
+    border-left:3px solid var(--rule); border-radius:10px;
+    background:color-mix(in srgb, var(--panel) 35%, transparent);
+    margin:0 0 8px; }
   details.reasoning > summary { font-style:normal; }
   details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
   /* A call is a card (#1179): a rule down its left that tells you how it went, the phrase on the
      heading, and the one argument worth reading — a command — in a block under it. The words come
      from `eclipse_core::present`, the same ones the chat lane and the terminal put on the call. */
-  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; padding:2px 0 4px; }
+  /* A call is a card on the column's glass: the hairline frame, the state colour on the left
+     edge, and the same radius the rail's rows use. */
+  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim);
+    border:1px solid color-mix(in srgb, var(--fg) 6%, transparent);
+    border-left:3px solid var(--rule); border-radius:10px;
+    background:color-mix(in srgb, var(--panel) 55%, transparent);
+    padding:4px 0 5px; margin:0 0 8px; }
   /* `#1095`: a turn with fifteen calls is fifteen cards, not fifteen panels. The margin and the
      padding were between the row and the reader; the rule down the left is the structure. */
-  .msg.tool, details.msg.tool { margin:0; }
-  details.tool > summary { display:flex; align-items:baseline; gap:6px; overflow-wrap:anywhere; padding:2px 12px 2px 10px; }
-  details.tool > summary .face { opacity:.85; }
-  details.tool .phrase { color:var(--fg); }
+  .msg.tool, details.msg.tool { margin:0 0 8px; }
+  details.tool > summary { display:flex; align-items:baseline; gap:6px; padding:4px 12px 4px 10px; }
+  details.tool > summary .face { opacity:.85; flex:none; }
+  details.tool > summary .mark { flex:none; }
+  details.tool .phrase { color:var(--fg); flex:0 1 auto; min-width:0; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }
   /* The verdict is the count the tool itself reported (`exit 0 · 14 lines`), not a second mark:
      the mark says whether, this says how much. Pushed right so a column of cards scans. */
-  details.tool .verdict { margin-left:auto; color:var(--dim); font-size:11px; white-space:nowrap; padding-left:8px; }
+  details.tool .verdict { margin-left:auto; color:var(--dim); font-size:11px; white-space:nowrap; padding-left:8px; flex:none; }
   details.tool.ok .verdict { color:var(--ok); }
   details.tool.failed .verdict { color:var(--bad); }
   details.tool.refused .verdict { color:var(--warn); }
@@ -966,7 +996,7 @@
      right. `position:relative` because the gateway card still hangs from whichever control the
      person clicked — `#gwbtnwrap` carries that position, and the card is anchored to the button
      rather than to the column's edge (it was `left:20px` when the button sat in the stats row). */
-  #thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:12px 20px 0; }
+  #thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:12px 20px 8px; }
   #thinkbar[hidden] { display:none; }
   #thinkbar .grow { flex:1 1 auto; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -982,7 +1012,7 @@
     cursor:default; }
   #gwbtnwrap { position:relative; display:inline-flex; align-items:center; flex:none; }
   .msg.composing { opacity:.7; }
-  #form { display:flex; flex-direction:column; gap:8px; padding:0 20px; width:100%; }
+  #form { display:flex; flex-direction:column; gap:8px; padding:0 max(20px, calc((100% - 840px) / 2)); width:100%; }
   /* The composer under a dragged file (#963): the page says where it will land before the drop
      does, and nothing else on the page marks itself. */
   #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
@@ -1032,6 +1062,11 @@
     box-shadow:0 8px 18px -8px color-mix(in srgb, var(--accent) 80%, transparent), inset 0 1px 0 color-mix(in srgb, var(--fg) 35%, transparent); }
   button.go:hover:not(:disabled) { background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 75%, var(--fg)), color-mix(in srgb, var(--accent) 86%, var(--fg))); }
   button.go[data-state="starting"] { color:var(--dim); }
+  /* The composer's send is the one accented square in the card: a glyph, not a word, so it reads
+     as the arrow the phone client draws; the word stays in `aria-label` and `title`. */
+  #composer #go { display:grid; place-items:center; width:36px; min-width:0; padding:0; }
+  #composer #go svg { display:block; }
+  #composer #go[data-state="starting"] { opacity:.6; }
   button.stop { align-self:flex-end; height:34px; padding:0 14px; border-radius:11px; cursor:pointer;
     background:transparent; color:var(--dim); border:1px solid var(--line); }
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
@@ -1050,11 +1085,12 @@
   #status { color:var(--accent); font:11px/1.5 ui-monospace, monospace; text-align:left;
     flex:0 1 auto; min-width:0; padding:0; white-space:nowrap; overflow:hidden;
     text-overflow:ellipsis; }
-  #open { display:flex; gap:10px; align-items:center; padding:2px 20px 8px; font-size:14px;
-    color:var(--fg); }
+  #open { display:flex; gap:8px; align-items:center; padding:0; font-size:13.5px;
+    color:var(--fg); min-width:0; }
   #open[hidden] { display:none; }
-  #openname { font-weight:600; overflow-wrap:anywhere; }
+  #openname { font-weight:500; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
+  #openid:empty { display:none; }
   /* `#1595`: the one header left when the rail is collapsed, so it is where "is this still going"
      has to be answerable — the same ember the rail's row carries, with the kernel's own holder. */
   #openlive { display:inline-flex; align-items:center; gap:6px; color:var(--accent);
@@ -1067,7 +1103,7 @@
   @media (prefers-reduced-motion: reduce) { #openlive::before { animation:none; } }
   /* The read-outs under the composer: one chip per fact, quiet fills on the page so the row reads
      as a strip and not a second toolbar. */
-  #statstrip { padding:12px 20px 6px; }
+  #statstrip { padding:12px max(20px, calc((100% - 840px) / 2)) 6px; }
   #statstrip #stats { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;
     font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
   #statstrip .chipstat { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 10px;
@@ -1101,10 +1137,10 @@
      `#2561`: the button moved to the header's right edge, so the card is anchored to `#gwbtnwrap`
      instead of to the column's left padding — the same rule as `#models`, one wrapper, and the
      card opens inward from the button's right edge so it cannot fall off the window's right side. */
-  #gwpanel { position:absolute; right:0; top:calc(100% + 6px); z-index:20; min-width:300px;
+  #gwpanel { position:absolute; right:0; top:calc(100% + 6px); z-index:30; min-width:300px;
     max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;
     background:var(--panel); border:1px solid var(--line);
-    border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); padding:12px 14px; }
+    border-radius:12px; box-shadow:0 16px 40px rgb(0 0 0 / .5); padding:12px 14px; }
   #gwpanel[hidden] { display:none; }
   #gwpanel h2 { margin:0 0 10px; font:600 13px/1.4 system-ui, sans-serif; color:var(--fg);
     display:flex; align-items:center; justify-content:space-between; gap:12px; }
@@ -1197,203 +1233,110 @@
   #logout button::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); }
   #logout button:hover { color:var(--bad); }
   #logout button:hover::before { background-color:var(--bad); }
+  /* ── the views that take the column (cron, mcp, problems, bots, flares, background) ────────
+     Each one is the same page: a title row with its chip buttons, one message line, a table
+     card, and a form card that opens under it. They wear the chat column's material — hairline
+     frames, glass fills, the accent only on the one primary control — so switching views does
+     not switch programs. */
   main.cron #log, main.cron #statsrow, main.cron #statstrip, main.cron #status, main.cron #form,
-  main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
-  #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.cron #cronpane { display:block; }
-  #cronpane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #cronpane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #cronpane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
-  #cronpane header .grow { flex:1; }
-  #cronpane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
-  #cronpane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
-  #cronpane button:disabled { opacity:.45; cursor:default; }
-  #cronpane button.go { color:var(--accent); }
-  #cronpane button.bad:hover { color:var(--bad); border-color:var(--bad); }
-  #crontable { width:100%; border-collapse:collapse; font-size:13px; }
-  #crontable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
-    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
-  #crontable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
-  #crontable td.name { font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
-  #crontable td.when { color:var(--dim); white-space:nowrap; }
-  #crontable td.acts { text-align:right; white-space:nowrap; }
-  #crontable td.acts button { margin-left:4px; padding:2px 7px; }
-  #crontable tr.off td.name, #crontable tr.off td.when { color:var(--dim); text-decoration:line-through; }
-  #crontable td.last.ok { color:var(--ok); }
-  #crontable td.last.failed { color:var(--bad); }
-  #cronmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
-  #cronmsg.bad { color:var(--bad); }
-  #cronform { border:1px solid var(--line); border-radius:8px; padding:12px; margin:14px 0; }
-  #cronform label { display:block; color:var(--dim); font-size:12px; margin-bottom:8px; }
-  #cronform input, #cronform textarea { display:block; width:100%; margin-top:3px; background:var(--bg);
-    color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px;
-    font:13px/1.5 ui-monospace, monospace; }
-  #cronform input:focus, #cronform textarea:focus { outline:1px solid var(--accent); }
-  #cronform .row { display:flex; gap:8px; margin-top:8px; }
-  #cronlogs { margin-top:16px; }
-  #cronlogs h3 { font-size:13px; margin:0 0 6px; }
-  #cronlogs article { border-left:2px solid var(--line); padding:2px 0 2px 10px; margin-bottom:10px; }
-  #cronlogs .at { color:var(--dim); font:11px ui-monospace, monospace; }
-  #cronlogs pre { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere;
-    font:12px/1.5 ui-monospace, monospace; color:var(--fg); }
-  #cronlogs .more { color:var(--warn); font-size:11px; }
+  main.cron #thinkbar, main.cron #notice, main.cron #open, main.cron #panel { display:none; }
   main.mcp #log, main.mcp #statsrow, main.mcp #statstrip, main.mcp #status, main.mcp #form,
-  main.mcp #thinkbar, main.mcp #notice, main.mcp #open { display:none; }
-  #mcppane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.mcp #mcppane { display:block; }
-  #mcppane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #mcppane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #mcppane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
-  #mcppane header .grow { flex:1; }
-  #mcppane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
-  #mcppane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
-  #mcppane button:disabled { opacity:.45; cursor:default; }
-  #mcppane button.go { color:var(--accent); }
-  #mcppane button.bad:hover { color:var(--bad); border-color:var(--bad); }
-  #mcptable { width:100%; border-collapse:collapse; font-size:13px; }
-  #mcptable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
-    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
-  #mcptable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
-  #mcptable td.name { font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
-  #mcptable td.when { color:var(--dim); white-space:nowrap; }
+  main.mcp #thinkbar, main.mcp #notice, main.mcp #open, main.mcp #panel { display:none; }
+  main.problems #log, main.problems #statsrow, main.problems #statstrip, main.problems #status, main.problems #form,
+  main.problems #thinkbar, main.problems #notice, main.problems #open, main.problems #panel { display:none; }
+  main.bots #log, main.bots #statsrow, main.bots #statstrip, main.bots #status, main.bots #form,
+  main.bots #thinkbar, main.bots #notice, main.bots #open, main.bots #panel { display:none; }
+  main.flares #log, main.flares #statsrow, main.flares #statstrip, main.flares #status, main.flares #form,
+  main.flares #thinkbar, main.flares #notice, main.flares #open, main.flares #panel { display:none; }
+  main.tasks #log, main.tasks #statsrow, main.tasks #statstrip, main.tasks #status, main.tasks #form,
+  main.tasks #thinkbar, main.tasks #notice, main.tasks #open, main.tasks #panel { display:none; }
+  #cronpane, #mcppane, #problemspane, #botspane, #flarespane, #taskspane {
+    display:none; flex:1; overflow-y:auto; padding:22px max(20px, calc((100% - 1000px) / 2)) 40px; }
+  main.cron #cronpane, main.mcp #mcppane, main.problems #problemspane,
+  main.bots #botspane, main.flares #flarespane, main.tasks #taskspane { display:block; }
+  #cronpane header, #mcppane header, #problemspane header, #botspane header,
+  #flarespane header, #taskspane header { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+    margin:0 0 18px; }
+  #cronpane h2, #mcppane h2, #problemspane h2, #botspane h2, #flarespane h2, #taskspane h2 {
+    margin:0; font-size:21px; font-weight:600; letter-spacing:-.01em; color:var(--fg); }
+  #cronpane header small, #mcppane header small, #problemspane header small,
+  #botspane header small, #flarespane header small, #taskspane header small {
+    color:var(--faint); font:11px/1.4 ui-monospace, monospace; padding:3px 10px;
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:999px;
+    background:color-mix(in srgb, var(--panel) 45%, transparent);
+    max-width:44ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #cronpane header .grow, #mcppane header .grow, #problemspane header .grow,
+  #botspane header .grow, #flarespane header .grow, #taskspane header .grow { flex:1 1 auto; }
+  #cronpane button, #mcppane button, #problemspane button, #botspane button,
+  #flarespane button, #taskspane button {
+    height:30px; padding:0 13px; border-radius:999px; cursor:pointer;
+    background:color-mix(in srgb, var(--panel) 50%, transparent); color:var(--dim);
+    border:1px solid var(--line); font:12px/1 inherit; white-space:nowrap;
+    transition:color .13s ease, border-color .13s ease, background .13s ease; }
+  #cronpane button:hover:not(:disabled), #mcppane button:hover:not(:disabled),
+  #problemspane button:hover:not(:disabled), #botspane button:hover:not(:disabled),
+  #flarespane button:hover:not(:disabled), #taskspane button:hover:not(:disabled) {
+    color:var(--fg); border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  #cronpane button:disabled, #mcppane button:disabled, #botspane button:disabled,
+  #flarespane button:disabled, #taskspane button:disabled { opacity:.45; cursor:default; }
+  #cronpane button.go, #mcppane button.go, #botspane button.go, #flarespane button.go,
+  #taskspane button.go { color:var(--ink); font-weight:600; border:0; min-width:0;
+    background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 62%, var(--fg)), var(--accent)); }
+  #cronpane button.bad:hover, #mcppane button.bad:hover, #botspane button.bad:hover,
+  #flarespane button.bad:hover, #taskspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  /* The one accented control a pane's header carries is the one that makes a row. */
+  #cronnew, #mcpnew { color:color-mix(in srgb, var(--accent) 72%, var(--fg));
+    border-color:color-mix(in srgb, var(--accent) 40%, var(--line));
+    background:color-mix(in srgb, var(--accent) 12%, transparent); }
+  #cronmsg, #mcpmsg, #problemsmsg, #botsmsg, #flaresmsg, #tasksmsg {
+    font-size:12px; min-height:1.2em; margin:0 0 12px; color:var(--dim); }
+  #cronmsg.bad, #mcpmsg.bad, #problemsmsg.bad, #botsmsg.bad, #flaresmsg.bad, #tasksmsg.bad {
+    color:var(--bad); }
+  /* One table card: the frame is the table, so the rows cannot float out of its radius. */
+  #crontable, #mcptable, #problemstable, #botstable, #flaretable, #taskstable {
+    width:100%; border-collapse:separate; border-spacing:0; font-size:13px;
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:14px;
+    background:color-mix(in srgb, var(--panel) 50%, transparent); overflow:hidden; }
+  #crontable th, #mcptable th, #problemstable th, #botstable th, #flaretable th, #taskstable th {
+    text-align:left; color:var(--faint); font:600 10px/1.4 ui-monospace, monospace;
+    letter-spacing:.09em; text-transform:uppercase; padding:10px 12px; white-space:nowrap;
+    border-bottom:1px solid color-mix(in srgb, var(--fg) 7%, transparent);
+    background:color-mix(in srgb, var(--panel) 35%, transparent); }
+  #crontable td, #mcptable td, #problemstable td, #botstable td, #flaretable td, #taskstable td {
+    border-bottom:1px solid color-mix(in srgb, var(--fg) 5%, transparent);
+    padding:10px 12px; vertical-align:top; color:var(--fg); }
+  #crontable tr:last-child td, #mcptable tr:last-child td, #problemstable tr:last-child td,
+  #botstable tr:last-child td, #flaretable tr:last-child td, #taskstable tr:last-child td {
+    border-bottom:0; }
+  #crontable tbody tr:hover td, #mcptable tbody tr:hover td, #problemstable tbody tr:hover td,
+  #botstable tbody tr:hover td, #flaretable tbody tr:hover td, #taskstable tbody tr:hover td {
+    background:color-mix(in srgb, var(--fg) 3%, transparent); }
+  /* per-table fields */
+  #crontable td.name, #mcptable td.name, #botstable td.name {
+    font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
+  #crontable td.when, #mcptable td.when, #flaretable td.age, #flaretable td.jobs,
+  #flaretable td.cost { color:var(--dim); white-space:nowrap; }
   #mcptable td.cmd { font-family:ui-monospace, monospace; overflow-wrap:anywhere; color:var(--dim); }
-  #mcptable td.acts { text-align:right; white-space:nowrap; }
-  #mcptable td.acts button { margin-left:4px; padding:2px 7px; }
-  #mcptable tr.off td.name, #mcptable tr.off td.when { color:var(--dim); text-decoration:line-through; }
-  #mcptable td.state.ok { color:var(--ok); }
-  #mcptable td.state.failed { color:var(--bad); }
   #mcptable td.token { color:var(--dim); font-family:ui-monospace, monospace; }
   #mcptable td.token.unset { color:var(--bad); }
-  #mcpform .editing { color:var(--accent); font-size:12px; margin:0 0 8px; }
-  #mcpform .editing:empty { display:none; }
-  #mcpmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
-  #mcpmsg.bad { color:var(--bad); }
-  #mcpform { border:1px solid var(--line); border-radius:8px; padding:12px; margin:14px 0; }
-  #mcpform label { display:block; color:var(--dim); font-size:12px; margin-bottom:8px; }
-  #mcpform input, #mcpform select { display:block; width:100%; margin-top:3px; background:var(--bg);
-    color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px;
-    font:13px/1.5 ui-monospace, monospace; }
-  #mcpform input:focus, #mcpform select:focus { outline:1px solid var(--accent); }
-  #mcpform .row { display:flex; gap:8px; margin-top:8px; }
-  /* `#505`: the problems pane. One row per complaint, grouped by which loader said it. */
-  main.problems #log, main.problems #statsrow, main.problems #statstrip, main.problems #status, main.problems #form,
-  main.problems #thinkbar, main.problems #notice, main.problems #open { display:none; }
-  #problemspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.problems #problemspane { display:block; }
-  #problemspane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #problemspane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #problemspane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
-  #problemspane header .grow { flex:1; }
-  #problemspane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
-  #problemspane button:hover { color:var(--fg); border-color:var(--accent); }
-  #problemsmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
-  #problemsmsg.bad { color:var(--bad); }
-  #problemstable { width:100%; border-collapse:collapse; font-size:13px; }
-  #problemstable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
-    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
-  #problemstable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
-  #problemstable td.kind { color:var(--warn); white-space:nowrap; font-family:ui-monospace, monospace; }
-  #problemstable td.what { overflow-wrap:anywhere; }
-  #problemstable td.path { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
-  #problemstable td.none { color:var(--ok); }
-  #problemschecked { color:var(--dim); font:11px ui-monospace, monospace; white-space:pre-wrap;
-    margin-top:14px; overflow-wrap:anywhere; }
-  /* `#509`: the Bots tab. The same pane shape as cron and mcp — a header, one message line, a
-     table — because a bot row answers the same three questions a job row does: what is it, where
-     does it live, when did it last do something. */
-  main.bots #log, main.bots #statsrow, main.bots #statstrip, main.bots #status, main.bots #form,
-  main.bots #thinkbar, main.bots #notice, main.bots #open { display:none; }
-  #botspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.bots #botspane { display:block; }
-  #botspane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #botspane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #botspane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
-  #botspane header .grow { flex:1; }
-  #botspane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:4px; padding:3px 9px; cursor:pointer; font-size:11px; font-family:inherit; }
-  #botspane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
-  #botspane button.go { color:var(--accent); }
-  #botspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
-  #botstable { width:100%; border-collapse:collapse; font-size:12px; }
-  #botstable th { text-align:left; color:var(--dim); font-weight:600; font-size:10px;
-    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
-  #botstable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
-  #botstable td.name { color:var(--fg); font-weight:600; white-space:nowrap; }
-  #botstable td.acts { white-space:nowrap; text-align:right; }
-  #botstable td.acts button { margin-left:4px; }
-  #botsmsg { color:var(--dim); font-size:12px; min-height:16px; margin-bottom:8px; }
-  #botsmsg.bad { color:var(--bad); }
-  #botsprompt { margin-top:16px; border-top:1px solid var(--rule); padding-top:12px; }
-  #botsprompt h3 { font-size:12px; margin:0 0 6px; color:var(--dim); font-weight:600; }
-  #botsprompt pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.5 ui-monospace, monospace;
-    color:var(--fg); background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:10px; }
-  /* `#171`: the Flares tab. The Bots pane's shape again — a header, one message line, a table —
-     because a run row answers the same questions a job row does: what was asked, how far it got,
-     what it cost. A run expands *in place*: its children are a row of this same table, so the run
-     stays in view while you read them. The pane is spliced into the page only when the ledger
-     holds a run, so `main.flares` is never toggled on a page that has no pane. */
-  main.flares #log, main.flares #statsrow, main.flares #statstrip, main.flares #status, main.flares #form,
-  main.flares #thinkbar, main.flares #notice, main.flares #open { display:none; }
-  #flarespane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.flares #flarespane { display:block; }
-  #flarespane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #flarespane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #flarespane header small { color:var(--dim); font:11px ui-monospace, monospace; }
-  #flarespane header .grow { flex:1; }
-  #flarespane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:4px; padding:3px 9px; cursor:pointer; font-size:11px; font-family:inherit; }
-  #flarespane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
-  #flarespane button:disabled { opacity:.5; cursor:default; }
-  #flarespane button.go { color:var(--accent); }
-  #flarespane button.bad:hover { color:var(--bad); border-color:var(--bad); }
-  /* `#713`: the background runs, drawn like the flares pane because it is the same kind of thing —
-     a table of runs with a stop on each row. */
-  main.tasks #log, main.tasks #statsrow, main.tasks #statstrip, main.tasks #status, main.tasks #form,
-  main.tasks #thinkbar, main.tasks #notice, main.tasks #open { display:none; }
-  #taskspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
-  main.tasks #taskspane { display:block; }
-  #taskspane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
-  #taskspane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
-  #taskspane header small { color:var(--dim); font:11px ui-monospace, monospace; }
-  #taskspane header .grow { flex:1; }
-  #taskspane button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:4px; padding:1px 8px; font:inherit; font-size:11px; cursor:pointer; }
-  #taskspane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
-  #taskspane button:disabled { opacity:.5; cursor:default; }
-  #taskspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
-  #taskstable { width:100%; border-collapse:collapse; font-size:12px; }
-  #taskstable th { text-align:left; color:var(--dim); font-weight:600; font-size:10px;
-    text-transform:uppercase; letter-spacing:.04em; border-bottom:1px solid var(--line); padding:0 8px 4px 0; }
-  #taskstable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
-  #taskstable td.id { color:var(--dim); font:11px ui-monospace, monospace; white-space:nowrap; }
-  #taskstable td.prompt { color:var(--fg); overflow-wrap:anywhere; }
-  #taskstable td.acts { text-align:right; white-space:nowrap; }
-  #tasksmsg { color:var(--dim); font-size:12px; min-height:16px; margin-bottom:8px; }
-  #tasksmsg.bad { color:var(--bad); }
-  #flaresmsg { color:var(--dim); font-size:12px; min-height:16px; margin-bottom:8px; }
-  #flaresmsg.bad { color:var(--bad); }
-  #flaretable { width:100%; border-collapse:collapse; font-size:12px; }
-  #flaretable th { text-align:left; color:var(--dim); font-weight:600; font-size:10px;
-    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
-  #flaretable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #crontable td.acts, #mcptable td.acts, #botstable td.acts, #flaretable td.acts, #taskstable td.acts {
+    text-align:right; white-space:nowrap; }
+  #crontable td.acts button, #mcptable td.acts button, #botstable td.acts button,
+  #flaretable td.acts button { margin-left:4px; height:26px; padding:0 10px; }
+  #crontable tr.off td.name, #crontable tr.off td.when,
+  #mcptable tr.off td.name, #mcptable tr.off td.when { color:var(--dim); text-decoration:line-through; }
+  #crontable td.last.ok, #mcptable td.state.ok, #flaretable td.state.done { color:var(--ok); }
+  #crontable td.last.failed, #mcptable td.state.failed { color:var(--bad); }
   #flaretable td.run { color:var(--fg); font-family:ui-monospace, monospace; white-space:nowrap; }
   #flaretable td.run .task { display:block; color:var(--dim); font-family:inherit; font-weight:normal;
     font-size:11px; max-width:46ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #flaretable td.state { white-space:nowrap; font-family:ui-monospace, monospace; }
-  #flaretable td.state.done { color:var(--ok); }
   #flaretable td.state.running { color:var(--accent); }
   #flaretable td.state.failed, #flaretable td.state.cancelled { color:var(--warn); }
-  #flaretable td.age, #flaretable td.jobs { white-space:nowrap; color:var(--dim); }
   #flaretable td.routes { color:var(--dim); font-family:ui-monospace, monospace; font-size:11px;
     overflow-wrap:anywhere; }
-  #flaretable td.cost { color:var(--dim); font-family:ui-monospace, monospace; font-size:11px;
-    white-space:nowrap; }
-  #flaretable td.acts { text-align:right; white-space:nowrap; }
-  #flaretable td.acts button { margin-left:4px; }
-  #flaretable tr.jobs td { background:var(--panel); padding:8px 8px 10px 18px; }
+  #flaretable tr.jobs td { background:color-mix(in srgb, var(--panel) 70%, transparent);
+    padding:8px 12px 12px 26px; }
   #flaretable tr.jobs .job { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; padding:3px 0; }
   #flaretable tr.jobs .job .n { width:2.5ch; color:var(--faint); font-family:ui-monospace, monospace; }
   #flaretable tr.jobs .job .state { font-family:ui-monospace, monospace; }
@@ -1405,6 +1348,41 @@
   #flaretable tr.jobs .job small { color:var(--dim); font:11px ui-monospace, monospace; }
   #flaretable tr.jobs .job small.why { color:var(--warn); overflow-wrap:anywhere; }
   #flaretable tr.jobs .empty { color:var(--dim); font-size:12px; }
+  #problemstable td.kind { color:var(--warn); white-space:nowrap; font-family:ui-monospace, monospace; }
+  #problemstable td.what { overflow-wrap:anywhere; }
+  #problemstable td.path { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #problemstable td.none { color:var(--ok); }
+  #problemschecked { color:var(--dim); font:11px ui-monospace, monospace; white-space:pre-wrap;
+    margin-top:14px; overflow-wrap:anywhere; }
+  #taskstable td.id { color:var(--dim); font:11px ui-monospace, monospace; white-space:nowrap; }
+  #taskstable td.prompt { color:var(--fg); overflow-wrap:anywhere; }
+  /* Forms open under the table as one glass card. */
+  #cronform, #mcpform { border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:14px;
+    padding:16px 18px; margin:16px 0; background:color-mix(in srgb, var(--panel) 50%, transparent); }
+  #cronform label, #mcpform label { display:block; color:var(--dim); font-size:12px; margin-bottom:10px; }
+  #cronform input, #cronform textarea, #mcpform input, #mcpform select {
+    display:block; width:100%; margin-top:4px; background:var(--bg); color:var(--fg);
+    border:1px solid var(--line); border-radius:8px; padding:7px 10px;
+    font:13px/1.5 ui-monospace, monospace; }
+  #cronform input:focus, #cronform textarea:focus, #mcpform input:focus, #mcpform select:focus {
+    outline:none; border-color:color-mix(in srgb, var(--accent) 55%, var(--line));
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent); }
+  #cronform .row, #mcpform .row { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  #mcpform .editing { color:var(--accent); font-size:12px; margin:0 0 10px; }
+  #mcpform .editing:empty { display:none; }
+  #cronlogs { margin-top:18px; }
+  #cronlogs h3 { font-size:13px; margin:0 0 8px; color:var(--dim); }
+  #cronlogs article { border:1px solid color-mix(in srgb, var(--fg) 6%, transparent); border-radius:12px;
+    background:color-mix(in srgb, var(--panel) 45%, transparent); padding:10px 12px; margin-bottom:10px; }
+  #cronlogs .at { color:var(--dim); font:11px ui-monospace, monospace; }
+  #cronlogs pre { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere;
+    font:12px/1.5 ui-monospace, monospace; color:var(--fg); }
+  #cronlogs .more { color:var(--warn); font-size:11px; }
+  #botsprompt { margin-top:18px; border-top:1px solid var(--rule); padding-top:14px; }
+  #botsprompt h3 { font-size:12px; margin:0 0 6px; color:var(--dim); font-weight:600; }
+  #botsprompt pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.5 ui-monospace, monospace;
+    color:var(--fg); background:color-mix(in srgb, var(--panel) 50%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:12px; padding:12px; }
 
   /* Voice mode (#2538, #2542): the mic is a composer control inside the card like Send — same
      height, same baseline — never a floating circle between two different rows. */
@@ -1494,7 +1472,6 @@
     <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
             title="the session list (Ctrl+B)">&#9776;</button>
     <button id="thinkall" type="button" disabled title="every reasoning block in this transcript">expand all thinking</button>
-    <span class="grow"></span>
     <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
          toggles. The dot is filled before anybody clicks (one silent read at load), and the card
          behind it is the detail. Moved to the header's right edge (`#2561`); the card still hangs
@@ -1512,6 +1489,33 @@
         <p id="gwerr"></p>
         <p id="gwfoot"></p>
       </section>
+    </span>
+    <!-- `#1595`: the open session is the header's title, with the ember when a process holds
+         it — the same bar the phone client puts beside the rail's toggle. -->
+  <div id="open" hidden><span id="openname"></span><span id="openlive" hidden></span><small id="openid"></small></div>
+    <span class="grow"></span>
+    <!-- The model is the most-changed setting in the app, so it sits in the row that already
+         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
+         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
+    <span id="modelwrap">
+      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
+              title="the model the next turn uses — click to switch">{{MODEL}}</button>
+      <div id="models" hidden role="menu" aria-label="model">
+        <div id="modellist"></div>
+        <div id="modelnote"></div>
+      </div>
+    </span>
+    <!-- The effort the next turn carries, as its own menu button (#264, #293): the level in force
+         is a setting like the model, so it opens its own picker — the switch, the levels this route
+         takes, and the row back to the file — instead of hiding behind the model list. -->
+    <span id="effortwrap">
+      <button id="effort" type="button" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}"
+              title="{{EFFORT_DETAIL}}" aria-expanded="false" aria-haspopup="menu"
+              aria-controls="effortmenu">effort {{EFFORT}}</button>
+      <div id="effortmenu" hidden role="menu" aria-label="effort">
+        <div id="effortlist"></div>
+        <div id="effortnote"></div>
+      </div>
     </span>
     <!-- `#811`, `#1010`: the workspace pane's toggle, now the header's last control (`#2561`). It
          opens a pane, so it comes after the settings the row reports rather than between them, and
@@ -1536,7 +1540,6 @@
       process you are reading this in on the old binary.</p>
     </div>
   </div>
-  <div id="open" hidden><span id="openname"></span><span id="openlive" hidden></span><small id="openid"></small></div>
   {{BOTS_PANE}}
   {{FLARES_PANE}}
   {{TASKS_PANE}}
@@ -1674,29 +1677,6 @@
          back down when they are not, and it says how much is waiting there. It hangs from this row
          (already `position:relative`) and stays out of flow. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
-    <!-- The effort the next turn carries, as its own menu button (#264, #293): the level in force
-         is a setting like the model, so it opens its own picker — the switch, the levels this route
-         takes, and the row back to the file — instead of hiding behind the model list. -->
-    <span id="effortwrap">
-      <button id="effort" type="button" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}"
-              title="{{EFFORT_DETAIL}}" aria-expanded="false" aria-haspopup="menu"
-              aria-controls="effortmenu">effort {{EFFORT}}</button>
-      <div id="effortmenu" hidden role="menu" aria-label="effort">
-        <div id="effortlist"></div>
-        <div id="effortnote"></div>
-      </div>
-    </span>
-    <!-- The model is the most-changed setting in the app, so it sits in the row that already
-         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
-         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
-    <span id="modelwrap">
-      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
-              title="the model the next turn uses — click to switch">{{MODEL}}</button>
-      <div id="models" hidden role="menu" aria-label="model">
-        <div id="modellist"></div>
-        <div id="modelnote"></div>
-      </div>
-    </span>
     <!-- `#813`: the terminal's toggle, the row's last control (`#2561` moved the folder's up to
          the header, so this is the one glyph box left on the row). The two are the same kind of
          control — a pane in the chat column — so they keep the shared drawn box: a bordered box
@@ -1739,7 +1719,8 @@
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
       <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M3.8 7.5a4.2 4.2 0 0 0 8.4 0M8 11.7V14M5.8 14h4.4"/></svg></button>
-      <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
+      <button class="go" id="go" type="button" data-state="idle" aria-label="Send"
+              title="send — while a run is working this joins it"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
     </div>
   </form>
   <!-- The cost of the last turn, as a strip of chips under the composer: one row beneath the box
@@ -1885,7 +1866,6 @@
   }
   function setGo(state) {
     go.dataset.state = state;
-    go.textContent = state === 'idle' ? 'Send' : 'Starting…';
     go.setAttribute('aria-label',
       state === 'idle' ? 'Send (while a run is working this joins it)'
         : 'Starting — nothing to steer or stop yet');
