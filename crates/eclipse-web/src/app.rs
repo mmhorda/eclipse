@@ -2926,7 +2926,16 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         // `#2426`: which sessions are pinned and to what, so the sidebar can say "this session
         // answers on <model>" and distinguish a session pin from the lane default. One query for
         // the whole list, not one per row.
-        rows.map(|list| (list, store.all_session_pins().unwrap_or_default()))
+        // `#2425`: which route actually answered each session's newest turn — one query for the
+        // whole list, like the pins beside it. The header pill must not claim a local target
+        // while a fallback route is what served the turn (and what the bill is for).
+        rows.map(|list| {
+            (
+                list,
+                store.all_session_pins().unwrap_or_default(),
+                store.last_turn_routes().unwrap_or_default(),
+            )
+        })
     })
     .await
     else {
@@ -2937,7 +2946,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok((list, pins)) => Json(
+        Ok((list, pins, served)) => Json(
             list.into_iter()
                 .map(|s| {
                     // `#2426`: `None` here means the session answers on the lane default — the
@@ -2969,6 +2978,29 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                             "route": p.route, "model": p.model, "at_ms": p.at_ms,
                         })),
                         "target": target,
+                        // `#2425`: what served the newest turn, when it is not the target: the route
+                        // in force, the model asked for, `served_by` (`primary` or the fallback route
+                        // that answered) and — for a hop — the name of the model on that route, so
+                        // the pill can print the model that earned the tokens. `null` for a session
+                        // with no recorded turn.
+                        "served": served.get(&s.id).map(|t| {
+                            let hopped = t.served_by != "primary";
+                            let answered = if hopped { t.served_by.as_str() } else { t.route.as_str() };
+                            let model = if hopped {
+                                agent
+                                    .as_ref()
+                                    .and_then(|a| a.route_model(&t.served_by))
+                                    .unwrap_or_else(|| t.served_by.clone())
+                            } else {
+                                t.model.clone()
+                            };
+                            json!({
+                                "turn": t.turn, "at_ms": t.at_ms, "hopped": hopped,
+                                "route": answered, "model": model,
+                                "target_route": t.route, "target_model": t.model,
+                                "served_by": t.served_by,
+                            })
+                        }),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -14324,9 +14356,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the four facts a row draws plus the target the pill paints (#2513)"
+            "the signature is the four facts a row draws plus the target and any hop the pill paints (#2513, #2425)"
         );
         let compare = body
             .lines()
@@ -15507,6 +15539,128 @@ mod tests {
         assert!(
             models.contains("qs.push('session=' + encodeURIComponent(sessionId))"),
             "the model list asks about the open session: {models}"
+        );
+    }
+
+    /// `#2425`: the list says which route actually answered each session's newest turn, so the
+    /// header pill can stop at naming the target when the last turn hopped to another provider —
+    /// the route's own model resolved from its config, `hopped` a boolean, `null` with no turn.
+    #[tokio::test]
+    async fn the_session_list_carries_the_route_that_answered_the_newest_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = serve_models(&[("main-model", None)]).await;
+        let cloud = serve_models(&[("deepseek-v4.1-flash:1214", None)]).await;
+        let route = |name: &str, base: &str, model: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                label: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.append("hop", &Message::user("hi")).unwrap();
+        store.append("plain", &Message::user("hi")).unwrap();
+        store.append("fresh", &Message::user("hi")).unwrap();
+        let turn = |turn: usize, at_ms: u64, served_by: &str| eclipse_core::session::TurnRoute {
+            turn,
+            at_ms,
+            route: "default".into(),
+            model: "main-model".into(),
+            served_by: served_by.into(),
+            ..Default::default()
+        };
+        store
+            .record_turn_route("hop", &turn(1, 1_000, "primary"))
+            .unwrap();
+        store
+            .record_turn_route("hop", &turn(2, 2_000, "ollama-cloud"))
+            .unwrap();
+        store
+            .record_turn_route("plain", &turn(1, 1_000, "primary"))
+            .unwrap();
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![
+                    route("default", &main, "main-model"),
+                    route("ollama-cloud", &cloud, "deepseek-v4.1-flash:1214"),
+                ],
+                eclipse_core::config::ChainSource::Fallback,
+            ),
+        );
+        let app = router(Arc::new(authed(
+            Some(agent),
+            store.clone(),
+            "main-model",
+            None,
+        )));
+        let r = app
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|r| r["id"] == id)
+                .unwrap_or_else(|| panic!("no row {id}"))
+        };
+        assert_eq!(row("hop")["served"]["hopped"], true);
+        assert_eq!(row("hop")["served"]["route"], "ollama-cloud");
+        assert_eq!(
+            row("hop")["served"]["model"],
+            "deepseek-v4.1-flash:1214",
+            "the model on the route that answered, from its config"
+        );
+        assert_eq!(row("hop")["served"]["turn"], 2);
+        assert_eq!(row("hop")["served"]["target_model"], "main-model");
+        assert_eq!(row("plain")["served"]["hopped"], false);
+        assert_eq!(row("plain")["served"]["route"], "default");
+        assert!(
+            row("fresh")["served"].is_null(),
+            "a session that never ran has nothing to report"
+        );
+    }
+
+    /// `#2425`: the model pill names the route and model that served the last turn when it was a
+    /// fallback hop, in the warn colour, and a pick takes the mark off for the next turn.
+    #[test]
+    fn the_model_pill_names_the_route_that_answered_when_a_turn_hopped() {
+        let paint = function_body(INDEX_HTML, "paintModel").expect("paintModel");
+        assert!(
+            paint.contains("modelLabel.classList.toggle('hopped', hopped)"),
+            "{paint}"
+        );
+        assert!(
+            paint.contains("modelText(served.model || served.route, served.route)"),
+            "{paint}"
+        );
+        assert!(
+            paint.contains("after a fallback hop"),
+            "the title says both facts: {paint}"
+        );
+        let pick = function_body(INDEX_HTML, "setModelTarget").expect("setModelTarget");
+        assert!(
+            pick.contains("modelLabel.classList.remove('hopped')"),
+            "a pick is the next turn's answer, not the last one's: {pick}"
+        );
+        assert!(INDEX_HTML.contains("li.dataset.served = s.served ? JSON.stringify(s.served) : ''"));
+        assert!(INDEX_HTML.contains("#model.hopped { color:var(--warn)"));
+        assert!(
+            INDEX_HTML.contains("s.served && s.served.hopped ? (s.served.route || '')"),
+            "a hop changes the list's signature so the pill repaints"
         );
     }
 

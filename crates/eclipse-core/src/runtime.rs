@@ -3009,8 +3009,9 @@ impl Agent {
         self.target_for_pin(pin.as_ref())
     }
 
-    /// The model a route this agent offers is configured with.
-    fn route_model(&self, name: &str) -> Option<String> {
+    /// The model a route this agent offers is configured with — the dashboard's read of which
+    /// model a fallback route answered with (`#2425`).
+    pub fn route_model(&self, name: &str) -> Option<String> {
         if let Some(route) = self.routes.iter().find(|r| r.name == name) {
             return Some(route.config.model.clone());
         }
