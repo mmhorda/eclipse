@@ -20757,6 +20757,42 @@ mod tests {
         );
     }
 
+    /// `#2552`: the status line is a row of its own above the message box — not a line under the
+    /// stats that appears and disappears — and it speaks in the accent.
+    #[test]
+    fn the_status_line_sits_above_the_composer_in_a_reserved_row() {
+        let status = INDEX_HTML
+            .find("<div id=\"status\">")
+            .expect("the status row");
+        let form = INDEX_HTML
+            .find("<form id=\"form\"")
+            .expect("the composer form");
+        let statstrip = INDEX_HTML
+            .find("<div id=\"statstrip\">")
+            .expect("the stats strip");
+        assert!(
+            status < form,
+            "the status row is above the composer: {status} vs {form}"
+        );
+        assert!(
+            statstrip > form,
+            "the stats strip stays under the composer: {statstrip} vs {form}"
+        );
+        for needle in [
+            "#status { color:var(--accent);",
+            "padding:0 20px 4px; min-height:calc(1.5em + 4px);",
+        ] {
+            assert!(
+                INDEX_HTML.contains(needle),
+                "the status row carries {needle}"
+            );
+        }
+        assert!(
+            !INDEX_HTML.contains("#status:empty { display:none; }"),
+            "an empty row still holds its line — the composer must not move when a turn starts"
+        );
+    }
+
     #[test]
     fn the_page_has_a_model_picker_wired_to_its_routes() {
         assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");

@@ -7023,6 +7023,14 @@ mark. Open its session again and the page attaches to the same run and replays i
 frame, the way a reload does. Words you had already queued for the run were sent to it as steers and
 go with its pane; what you had typed but not sent stays with the session it was typed in.
 
+**The run's own line sits above the message box in a row that never moves** (`#2552`). `thinking…`,
+`waiting for your approval…`, `retaining…`, the pending-steer count and every ⚑ notice share one
+row between the controls row and the composer, painted in the accent — the phone client's amber.
+The row is reserved whether or not it has something to say: an empty one draws nothing but still
+holds its line, so a turn starting, an approval card arriving or the turn ending never moves the
+composer. A longer notice wraps and grows the row; the reservation is a floor, not a cap. The stats
+strip (`ctx`, `first`, `wall`, `↑ t/s`, `⚡`) keeps its place under the composer.
+
 **The model in the stats row is what the session's next turn uses.** The server resolves it —
 the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
 lane (made on the blank pane, or in a terminal), else the first route in the configured chain —
