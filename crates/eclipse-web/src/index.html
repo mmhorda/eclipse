@@ -830,9 +830,14 @@
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
-  /* A transcript with no reasoning blocks has nothing for this button to fold, so the button is
-     what hides — never the header around it, which now also carries the rail's toggle (`#2561`). */
+  /* `#2561`, `#2563`: the button stays in the header (never the header around it — it also
+     carries the rail's toggle), and when a transcript has no reasoning blocks it is `disabled`
+     rather than hidden: a control that disappears reads as a bug, where a grey one says "nothing
+     to expand here". It is served `disabled` for the same reason — a session's first paint has no
+     blocks until the transcript loads, so the grey state is the honest one from the start. */
   #thinkall[hidden] { display:none; }
+  #thinkall:disabled { color:var(--faint); border-color:color-mix(in srgb, var(--line) 55%, transparent);
+    cursor:default; }
   #gwbtnwrap { position:relative; display:inline-flex; align-items:center; flex:none; }
   .msg.composing { opacity:.7; }
   #form { display:flex; flex-direction:column; gap:8px; padding:0 20px; width:100%; }
@@ -881,12 +886,19 @@
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
-  /* `#2552`: the run's line, right above the box it describes. A row that is always there: when
-     it has nothing to say it draws nothing but still holds one line, so starting a turn, an
-     approval card arriving or the turn ending never moves the composer by a pixel. It speaks in
-     the accent — the colour the phone client paints its working line — not in the dim body text. */
+  /* `#2552`: the run's line, right above the box it describes. It speaks in the accent — the
+     colour the phone client paints its working line — not in the dim body text.
+     `#2563`: it is a field of the controls row now, not a row of its own. `#2552` gave it a row
+     of its own between the controls and the composer, so `thinking…` sat on the line under
+     `JUDGED effort model` — a separate line from the controls it reports on, where the phone
+     client has them in one row. `flex:0 1 auto` is what keeps the reserved height without
+     reserving a column: an empty line is zero wide and the `.grow` spacer still puts the
+     controls against the right edge, and a long notice shrinks (`min-width:0`) into an ellipsis
+     instead of wrapping — a wrapped notice would take the row to two lines and move the
+     composer, which is the thing `#2552` set out to prevent. */
   #status { color:var(--accent); font:11px/1.5 ui-monospace, monospace; text-align:left;
-    padding:0 20px 4px; min-height:calc(1.5em + 4px); overflow-wrap:anywhere; }
+    flex:0 1 auto; min-width:0; padding:0; white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
@@ -1285,7 +1297,7 @@
          now, so what it holds is `hidden` per control instead (`#thinkingonly`). -->
     <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
             title="the session list (Ctrl+B)">&#9776;</button>
-    <button id="thinkall" type="button" title="every reasoning block in this transcript">expand all thinking</button>
+    <button id="thinkall" type="button" disabled title="every reasoning block in this transcript">expand all thinking</button>
     <span class="grow"></span>
     <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
          toggles. The dot is filled before anybody clicks (one silent read at load), and the card
@@ -1449,6 +1461,11 @@
        posts to the route that kind's own tab already uses. -->
   {{PANEL}}
   <div id="statsrow">
+    <!-- `#2563`: the run's own line is the row's first field, so `thinking…` and the controls it
+         belongs with are on one line — the way the phone client puts them. It is a flex item with
+         `min-width:0` and `flex:0 1 auto`, so a long notice ellipsises and the composer does not
+         move; the row's own height (26 px pills, `align-items:center`) is what is reserved. -->
+    <div id="status">{{STATUS}}</div>
     <span class="grow"></span>
     <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on this row, in the
          alert colour, and it is on screen before the first card it does not show. The server owns
@@ -1493,8 +1510,6 @@
             aria-label="the terminal"
             title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
   </div>
-  <!-- `#2552`: the run's own line, above the composer and in a row that is always reserved. -->
-  <div id="status">{{STATUS}}</div>
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
@@ -2000,7 +2015,13 @@
     // be `#thinkbar` that hid — a bar holding only this button. The bar now heads the column and
     // carries the rail's toggle, the gateway's dot and the workspace toggle too, so hiding it took
     // the session list's own control off the page for every ordinary turn.
-    thinkAll.hidden = thinkingBlocks().length === 0;
+    //
+    // `#2563`: hiding the button was the next thing to go: in the header it reads as a control that
+    // vanished, and on a session whose replies carry no reasoning (`deepseek-v4.1-flash` writes
+    // none, and a *reloaded* transcript only shows what the store kept) there is nothing to fold
+    // for the whole session. It stays in the header and is `disabled` instead — the control is
+    // there, and it says by being grey that there is nothing to expand, rather than not existing.
+    thinkAll.disabled = thinkingBlocks().length === 0;
   }
 
   // `#1105`: a player is not part of the transcript's text, so emptying the pane used to leave

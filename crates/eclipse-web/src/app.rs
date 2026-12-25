@@ -20894,11 +20894,13 @@ mod tests {
         );
 
         // And out of the controls row: nothing of the four is served inside `#statsrow` any more.
+        // `#2563`: the row now also holds `#status` as its first field, so the slice runs to the
+        // composer form rather than to `#status` — the latter is no longer the row's far edge.
         let row_start = INDEX_HTML
             .find("<div id=\"statsrow\">")
             .expect("the controls row");
         let row_end = INDEX_HTML[row_start..]
-            .find("<div id=\"status\">")
+            .find("<form id=\"form\"")
             .map(|n| n + row_start)
             .expect("the controls row closes");
         let row = &INDEX_HTML[row_start..row_end];
@@ -20929,12 +20931,21 @@ mod tests {
             "the terminal toggle is not the row's last control"
         );
 
-        // `#2561`: the bar is no longer hidden when nothing has been thought, so `#thinkall` is
-        // what hides. `#964`'s rule — a control must not hide inside the thing it hides — still
-        // holds for the rail's toggle, which is why it is in the header and not in the rail.
+        // `#2561`: the bar is no longer hidden when nothing has been thought. `#964`'s rule — a
+        // control must not hide inside the thing it hides — still holds for the rail's toggle,
+        // which is why it is in the header and not in the rail.
+        //
+        // `#2563`: and the fold button does not hide either — it goes `disabled`. Measured on the
+        // reporting install: `deepseek-v4.1-flash` stores no reasoning at all (0 of 297 assistant
+        // rows in the live session), so a session that never thinks is the ordinary case, and a
+        // control that vanishes from a permanent header reads as a bug rather than as an answer.
         assert!(
-            INDEX_HTML.contains("thinkAll.hidden = thinkingBlocks().length === 0;"),
-            "the fold button does not hide on an empty transcript"
+            INDEX_HTML.contains("thinkAll.disabled = thinkingBlocks().length === 0;"),
+            "the fold button does not disable itself on an empty transcript"
+        );
+        assert!(
+            !INDEX_HTML.contains("thinkAll.hidden = thinkingBlocks().length === 0;"),
+            "the fold button hides again, so a session with no reasoning has no control at all"
         );
         assert!(
             !INDEX_HTML.contains("thinkBar.hidden = thinkingBlocks().length === 0;"),
@@ -20942,8 +20953,13 @@ mod tests {
              toggle with it"
         );
         assert!(
-            INDEX_HTML.contains("#thinkall[hidden] { display:none; }"),
-            "the hidden fold button has no rule and the browser's own wins over the chip's"
+            INDEX_HTML.contains("#thinkall:disabled {"),
+            "the disabled fold button is not drawn differently, so it reads as a live control"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"thinkall\" type=\"button\" disabled"),
+            "the served button is not disabled from the first paint — a page whose transcript has \
+             not loaded yet would look clickable"
         );
         assert!(
             !INDEX_HTML.contains("<div id=\"thinkbar\" hidden>"),
@@ -20976,39 +20992,58 @@ mod tests {
         );
     }
 
-    /// `#2552`: the status line is a row of its own above the message box — not a line under the
-    /// stats that appears and disappears — and it speaks in the accent.
+    /// `#2552`, `#2563`: the run's line is a field of the controls row, above the composer.
+    ///
+    /// `#2552` gave it a row of its own between the controls and the message box, so `thinking…`
+    /// sat under `JUDGED effort model` on a separate line. `#2563`: the phone client has the
+    /// working line and the controls in one row, and a person reading "thinking…" wants the model
+    /// and the effort that is thinking beside it. The line is still above the composer, and the
+    /// row still reserves the height, so nothing moves when it comes and goes.
     #[test]
     fn the_status_line_sits_above_the_composer_in_a_reserved_row() {
         let status = INDEX_HTML
             .find("<div id=\"status\">")
-            .expect("the status row");
+            .expect("the status line");
         let form = INDEX_HTML
             .find("<form id=\"form\"")
             .expect("the composer form");
         let statstrip = INDEX_HTML
             .find("<div id=\"statstrip\">")
             .expect("the stats strip");
+        let row = INDEX_HTML
+            .find("<div id=\"statsrow\">")
+            .expect("the controls row");
         assert!(
             status < form,
-            "the status row is above the composer: {status} vs {form}"
+            "the status line is above the composer: {status} vs {form}"
         );
         assert!(
             statstrip > form,
             "the stats strip stays under the composer: {statstrip} vs {form}"
         );
+        // `#2563`: it is a field of the controls row, so the two are one line.
+        assert!(
+            status > row,
+            "the status line is not inside the controls row"
+        );
+        assert!(
+            !INDEX_HTML.contains("min-height:calc(1.5em + 4px);"),
+            "the line still reserves its own row, so it sits on a line of its own"
+        );
         for needle in [
             "#status { color:var(--accent);",
-            "padding:0 20px 4px; min-height:calc(1.5em + 4px);",
+            // one line: a long notice ellipsises rather than wrapping the row to two lines
+            "flex:0 1 auto; min-width:0; padding:0; white-space:nowrap; overflow:hidden;",
         ] {
             assert!(
                 INDEX_HTML.contains(needle),
-                "the status row carries {needle}"
+                "the status line carries {needle}"
             );
         }
         assert!(
             !INDEX_HTML.contains("#status:empty { display:none; }"),
-            "an empty row still holds its line — the composer must not move when a turn starts"
+            "an empty line must not collapse the row — the composer must not move when a turn \
+             starts"
         );
     }
 
