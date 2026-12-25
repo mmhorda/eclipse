@@ -17,13 +17,14 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.11**, dated **2026-12-25** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). A bug-fix release for the dashboard's
-  header and stats strip: the cache field's glyph is `↺` on every surface (`#2559`), the context
-  bar is one continuous line again (`#2560`), and the chat column's header carries the rail's
-  toggle, the gateway's dot and the workspace toggle the way the phone client does — with the run's
-  own line sharing the controls row under it and `expand all thinking` disabled rather than gone
-  (`#2561`, `#2563`). The config shape does not move: **35**.
+- **0.38.12**, dated **2026-12-25** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A bug-fix release for the full-screen
+  interface: `folded` is folded on the terminal as on the page — reasoning is one summary row and a
+  call is its phrase row with the command clipped onto it (`#2569`); a `/model` or `/route` pick
+  before the first turn pins the session instead of failing with `no such session` (`#2567`) and
+  repaints on Enter (`#2568`); tracing records go to `<state>/log/tui.log` while the interface owns
+  the terminal (`#2566`); and a committed block scrolls the rows above the live region instead of
+  clearing it (`#2570`). The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -70,6 +71,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.12** | The terminal's `folded` is one summary row for reasoning and the phrase row for a tool call, with the command block and arguments under `full`/`^T` (`#2569`); a pick before the first turn pins its session (`#2567`) and repaints on Enter (`#2568`); tracing records go to `<state>/log/tui.log` while the frame owns the terminal (`#2566`); a block insert scrolls instead of clearing the live region (`#2570`) |
 | **0.38.11** | The cache field's glyph is `↺` on every surface (`#2559`); the context bar is one continuous line again (`#2560`); the chat column's header carries the rail's toggle, the gateway's dot and the workspace toggle like the phone client, with the run's line on the controls row and `expand all thinking` disabled rather than gone (`#2561`, `#2563`) |
 | **0.38.10** | The run's own line (`thinking…`, the approval wait, the steer count, ⚑ notices) moves out from under the stats strip to a reserved accent row right above the message box — the composer never moves when a turn starts or ends (`#2552`) |
 | **0.38.9** | A run in flight no longer locks the dashboard's sidebar: `+ New session` and any session row answer while a reply streams, the run keeps going on the gateway and opening its session reattaches to the same log (`#2551`) |
@@ -111,11 +113,12 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.11 is released**: the dashboard's header is the phone client's arrangement — the rail's
-toggle, `expand all thinking`, the gateway's dot and the workspace toggle across the top, the run's
-own line sharing the controls row under them — the cache field prints `↺` on every surface, and the
-context bar draws as one continuous line (`#2559`, `#2560`, `#2561`, `#2563`) — config shape
-unchanged at **35**.
+**0.38.12 is released**: the terminal's `folded` is one summary row for reasoning and the phrase
+row with its command clipped onto it for a tool call, with the command block and the arguments under
+`full`/`^T` (`#2569`); a `/model` or `/route` pick before the first turn pins the session it was made
+for and repaints at once (`#2567`, `#2568`); tracing records go to `<state>/log/tui.log` while the
+interface owns the terminal (`#2566`); and a committed block scrolls the rows above the live region
+instead of clearing it (`#2570`) — config shape unchanged at **35**.
 
 What is left is the open queue on GitHub — `gh issue list -R mmhorda/eclipse --state open` — plus the
 tails each milestone in [HISTORY.md](HISTORY.md) records; nothing in this file is a plan for work
