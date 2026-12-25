@@ -1466,6 +1466,27 @@ impl SessionStore {
         self.try_exists(id).unwrap_or(false)
     }
 
+    /// `#2567`: make sure a session row exists for `id`, creating an empty one when it does not.
+    ///
+    /// A `/model` or `/route` pick in the welcome pane mints the id the first turn will use and
+    /// writes that session's pin, and `save_session_pin` refuses an id with no row. This is the
+    /// same insert a first message makes, and a no-op once the row is there.
+    pub fn ensure_row(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let now = now_ms() as i64;
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                     VALUES (?1, ?2, ?2, 0, 'native')
+                     ON CONFLICT(id) DO NOTHING",
+                    params![id, now],
+                )
+                .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
+            Ok(())
+        })
+    }
+
     /// Record the calls of one assistant message as waiting for an answer.
     ///
     /// A row that already exists keeps its decision: the same call recorded twice has the same
@@ -7977,6 +7998,57 @@ mod tests {
         assert_eq!(pin.model.as_deref(), Some("deepseek-v4.1-flash:1214"));
         // `save_session_pin` stamps the write, so the row says when the pick happened.
         assert!(pin.at_ms > 0, "the write is stamped: {}", pin.at_ms);
+    }
+
+    /// `#2567`: a pin written before the first turn needs a row to sit on. `ensure_row` creates
+    /// the empty row a first message would, so the pin lands, and it is a no-op on a session that
+    /// already has one. `save_session_pin` itself still refuses an unknown id — the fix is the
+    /// caller making the row, not the store accepting a pin for nothing.
+    #[test]
+    fn ensure_row_lets_a_pin_be_written_before_the_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = "1798223919676-414385-0";
+        assert!(!store.exists(id), "nothing has created the session yet");
+
+        // Without the row the pin is refused — the failure the TUI used to report.
+        let refused = store.save_session_pin(
+            id,
+            &SessionPin {
+                route: None,
+                model: Some("pc1/mistral-5-nano".into()),
+                at_ms: 0,
+            },
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| format!("{e}").contains("no such session")),
+            "{refused:?}"
+        );
+
+        store.ensure_row(id).unwrap();
+        assert!(store.exists(id), "the row is there now");
+        store
+            .save_session_pin(
+                id,
+                &SessionPin {
+                    route: None,
+                    model: Some("pc1/mistral-5-nano".into()),
+                    at_ms: 0,
+                },
+            )
+            .unwrap();
+        let pin = store.session_pin(id).unwrap().expect("the pin");
+        assert_eq!(pin.model.as_deref(), Some("pc1/mistral-5-nano"));
+
+        // A second call keeps the row and whatever the session has written since.
+        store.ensure_row(id).unwrap();
+        assert_eq!(
+            store.last_seq(id).unwrap(),
+            -1,
+            "the row is still the empty one, not a second row"
+        );
     }
 
     /// `#2426`: a fresh session has no row and therefore no pin — the reset `/new` relies on. And

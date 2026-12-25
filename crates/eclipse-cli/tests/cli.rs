@@ -10244,3 +10244,197 @@ fn plugins_update_all_json_with_nothing_installed_is_an_empty_array() {
         "a --json caller gets an array, not prose"
     );
 }
+
+/// `#2566`, `#2567`, `#2568`: one `/model` pick in the full-screen interface, driven through a pty
+/// against the real binary and a fresh home with no session yet.
+///
+/// A pick before the first turn must pin *that* session (`#2567`: the row was only created by the
+/// first message, so `save_session_pin` refused the minted id with "no such session" and the pick
+/// was lost), the frame must repaint the moment Enter lands and with no further keystroke (`#2568`:
+/// nothing marked the screen dirty, so the picker stayed up until the next key), and the
+/// `route pick:` record the pin writes at info must not be painted into the frame (`#2566`: the
+/// subscriber wrote to the terminal the frame is drawn on).
+#[cfg(unix)]
+#[test]
+fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
+    use std::os::unix::io::FromRawFd;
+
+    // An endpoint that answers `GET /v1/models` every time it is asked, with two models. The
+    // configured one is `beta-model`, so the picker opens on it and Up lands on `alpha-model`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = serde_json::json!({
+        "object": "list",
+        "data": [{"id": "alpha-model"}, {"id": "beta-model"}],
+    })
+    .to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let out = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(out.as_bytes());
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"beta-model\"\n\
+             [context]\nwindow_tokens = 327680\n"
+        ),
+    );
+
+    let (master, slave) = pty();
+    // A pty has no window of its own, and ratatui draws nothing into a 0x0 area.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 45;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "beta-model")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut answered = 0usize;
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let mut full = screen.lock().unwrap();
+                full.push_str(&chunk);
+                // ratatui asks where the cursor is at init (`ESC[6n`) and refuses to start
+                // without an answer. A pty is not a terminal, so this test has to be one.
+                let queries = full.matches("\u{1b}[6n").count();
+                let asking = queries > answered;
+                if asking {
+                    answered = queries;
+                }
+                drop(full);
+                if asking {
+                    let reply = "\u{1b}[1;1R";
+                    let reply = reply.as_bytes();
+                    // SAFETY: one write of a fixed buffer to a descriptor this thread owns.
+                    unsafe { libc::write(master, reply.as_ptr() as *const _, reply.len()) };
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    let type_keys = |text: &str| {
+        // SAFETY: one write of the bytes given to a descriptor this thread owns.
+        let n = unsafe { libc::write(master, text.as_ptr() as *const _, text.len()) };
+        assert_eq!(n, text.len() as isize, "the pty took the keystrokes");
+    };
+    let wait_for = |want: &str, secs: u64| -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(secs) {
+            if screen.lock().unwrap().contains(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+
+    // The welcome pane first: nothing is meaningful before the interface drew it.
+    let mut drew = false;
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(30) {
+        let text = screen.lock().unwrap().clone();
+        if text.contains("/ commands") || text.contains("new session") {
+            drew = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        drew,
+        "the welcome pane never drew: {:?}",
+        screen.lock().unwrap()
+    );
+
+    type_keys("/model\r");
+    assert!(
+        wait_for("alpha-model", 15),
+        "the model picker never listed what the endpoint serves: {:?}",
+        screen.lock().unwrap()
+    );
+    // Up to `alpha-model`, Enter to pick it — and then nothing: the note has to reach the screen
+    // on its own (`#2568`).
+    type_keys("\u{1b}[A\r");
+    let repainted = wait_for("this session only", 6);
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = screen.lock().unwrap().clone();
+
+    assert!(
+        repainted,
+        "the pick never repainted: no note on screen before the next keystroke: {text:?}"
+    );
+    assert!(
+        text.contains("model: alpha-model"),
+        "the note names the picked model: {text:?}"
+    );
+    assert!(
+        !text.contains("no such session"),
+        "the pick before the first turn was refused by the store: {text:?}"
+    );
+    assert!(
+        !text.contains("route pick:"),
+        "the pin's info record was painted into the frame: {text:?}"
+    );
+    // `#2570`: everything this run printed above the live region was inserted by a scroll region
+    // (`DECSTBM` — `ESC[<top>;<bottom>r` — then SU/SD), not by the fallback `insert_before`, which
+    // ends every insert with `clear()` and so sends `ESC[J` over the whole live region. Nothing in
+    // this test types `/clear`, so a `ESC[J` here is that clear→repaint cycle.
+    assert!(
+        !text.contains("\u{1b}[J"),
+        "a block insert cleared the live region instead of scrolling it: {text:?}"
+    );
+    assert!(
+        text.contains("r\u{1b}["),
+        "no scroll region was ever set, so insert_before took the fallback: {text:?}"
+    );
+}
