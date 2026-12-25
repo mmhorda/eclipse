@@ -7049,7 +7049,7 @@ reads as a missing control rather than as "nothing to expand here". On a phone t
 instead of scrolling sideways, and the gateway card drops from its button rather than opening
 upward into a row it no longer sits in.
 
-**The model in the stats row is what the session's next turn uses.** The server resolves it —
+**The model pill in the header is what the session's next turn uses.** The server resolves it —
 the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
 lane (made on the blank pane, or in a terminal), else the first route in the configured chain —
 and the pill, the provider step's `current` row and the model list's `current` row all read that
@@ -7102,6 +7102,42 @@ limit that disagrees with them.
 **Privacy.** A description route that is not on this machine is refused unless
 `[vision] allow_cloud = true`. A screenshot is the most private thing this agent touches, and one
 that went to somebody's API cannot be un-sent by reading a log.
+
+### The page's surfaces, and what each one carries
+
+The header row above the transcript carries the rail's toggle, `expand all thinking`, the gateway
+pill and the open session's name — with the ember and the lock's holder while a process holds it —
+then, at the right, the model and the effort pills (the two settings you change mid-session, in
+the order the picker row reads them) and the workspace toggle. The controls row under the
+transcript keeps the run's status line, the `yolo` / `judged` modes and the terminal toggle.
+
+The transcript runs the full width of the pane — one gutter of `clamp(16px, 2.4vw, 40px)` on the
+scroll box, the composer and the read-outs under it aligned to the same edges; there is no centred
+column and no maximum. Your own turns are bubbles on the right, in a wash of the user colour; the
+model's answers are unframed text; a call and a reasoning fold are quiet glass cards.
+
+**A call is its own name and its argument.** The card reads `shell cargo check -p eclipse-web` or
+`read_file crates/eclipse-web/src/index.html`: a state light at the left (green when it worked,
+ember with a ping while it runs, amber when declined, red when it broke), the tool's name, the one
+argument that says what it touched, and the count the tool reported at the right (`exit 0 · 37
+lines`). The sentence the CLI and the terminal print for the same call is the row's `title`, and the
+whole command is in the block under the row. There is no face glyph on the card: at 24 px it was
+decoration, and a state light plus the verdict word says the same thing in the card's own material.
+
+**Send is a glyph.** The square accent button at the card's right is an arrow; while a press is
+being acknowledged it dims. `Stop` stays a separate quiet button that appears only while a run is
+in flight.
+
+**The pills are live read-outs.** The gateway pill's dot, the model pill, the effort pill and the
+version under the wordmark follow the process without a reload: the gateway's health and version,
+the effort in force and the session's model target are re-read on the dashboard's own clock (a
+model pick made in a terminal or another tab lands on the pill by itself). The one thing the page
+does not do is reload itself — a run's transcript is never replaced under the cursor.
+
+The views that replace the column — `flares`, bots, `scheduled jobs`, `mcp servers`, `problems`,
+and background runs — are one page shape: a title with the file or state as a chip, pill buttons,
+one table card, and the form card that opens under it. `settings` is the same material in a
+dialog: sections down the left with the open one marked in the accent, one glass card per route.
 
 ### The row above the composer
 
@@ -7429,6 +7465,16 @@ add form ready and its preset picker focused). Everything in the view is backed 
   by its own button. The page measures nothing to do this: `hidden` on the aside is the whole
   layout, and a page served closed paints closed. `100dvh` (with `100vh` as the fallback) keeps the
   composer above a phone's address bar and keyboard (#964).
+- **The rail's controls are the mockup's, and its two chips are keys.** The header is the crescent
+  mark in a glass tile, the wordmark in the accent and the version under it; `+ New session` is the
+  one control with a warm fill and it carries `⌘N`; the find box says `Search transcripts` and carries
+  `/`; the archive filter is a switch labelled `Archived`; day sections are buttons with a chevron,
+  their count and a hairline; and the dock is glyph-and-count rows with the capitalised words the rest
+  of the page uses (`Flares`, `Scheduled jobs`, `MCP servers`, `Problems`, `Settings`, `Sign out`).
+  `/` focuses the find box and `Cmd/Ctrl+N` is `New session`, neither while a field has focus — a
+  browser that reserves the chord simply never lets the page see it, and the button is one click
+  away. The rail casts a shadow onto the chat and has a warm hairline along its top edge, so it reads
+  as a surface in front of the page rather than a column painted on it.
 - **The pane says which session you are reading.** Above the transcript, the session's name with
   its id in small grey type — the sidebar scrolls away from the row you clicked, and "which session
   am I in" is not a question the list can answer once it has scrolled. It is the same `title` the
@@ -7439,11 +7485,13 @@ add form ready and its preset picker focused). Everything in the view is backed 
   seconds, so a session a terminal, a cron job, a bot or another tab created appears without a
   reload, and one that was renamed or deleted elsewhere changes the same way; the page compares the
   list it fetched with the one on screen and paints only when they differ, so an open row menu and
-  the rail's scroll position survive the clock. A session a live process holds says `● running`
-  before its name, and the bar above the transcript — the only header left when the rail is
-  collapsed — says `running · pid 2145` with the holder the process wrote into its lock. It clears
-  within a tick of the process ending, including a `kill -9`: the answer is the kernel's lock, not a
-  timestamp, so nothing has to notice a death. And an open transcript of a session you are not
+  the rail's scroll position survive the clock. A session a live process holds carries a small
+  breathing ember at the left edge of its row, in a gutter every row reserves so nothing moves when
+  a run starts or ends, and a glint travels down that edge while it is held — no word, no badge and
+  no colour on the title. The bar above the transcript — the only header left when the rail is
+  collapsed — carries the same ember beside the holder the process wrote into its lock (`pid
+  2145`). It clears within a tick of the process ending, including a `kill -9`: the answer is the
+  kernel's lock, not a timestamp, so nothing has to notice a death. And an open transcript of a session you are not
   running here grows as the other process writes: the new rows are appended (never a replay), the
   pane follows only while you are at the bottom, and scrolled up you get the usual `↓ N newer` chip
   instead of being yanked away.

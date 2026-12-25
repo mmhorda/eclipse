@@ -6,6 +6,46 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.13] — 2026-12-25
+
+A design release for the dashboard: the session rail, the transcript and the panes all wear one
+glass material, the chat runs edge to edge, a call card names the tool and its argument, the mark
+is a crescent, and the header pills are live read-outs; the config shape does not move, and this
+build ships **35**.
+
+### A new face for the session rail
+The dashboard's sidebar was redrawn in the chat column's own material: a glass brand header with
+a collapse chevron, `New session` as the one accented control, an inset find box, a switch for the
+archive filter, 34 px glass rows with an accent hairline on the row being read, a menu that
+carries the accent glass, and a dock of glyph rows with the view counts as chips. A running
+session is no longer marked with the word `running`: it carries a breathing ember in a gutter every
+row reserves and a slow glint on the row's left edge, and the bar above the transcript shows the
+same ember beside the lock's holder. The composer keeps its accent-to-user gradient (with a soft
+bloom under it), the mic and attach controls are glyphs, the stats chips sit on glass, and the
+workspace and terminal toggles share one drawn-box material.
+
+### The chat column and the views redrawn in the same material
+The rail's redesign stopped halfway: the approved layout also had the chat column and the panes in
+it. The header now carries the session title and the model and effort pills (with `expand all
+thinking` at the left and the workspace toggle last); the controls row keeps the run's status line,
+the modes and the terminal toggle. The transcript runs the full width of the pane — one gutter of
+`clamp(16px, 2.4vw, 40px)`, no centred column — with the person's turn as a right-aligned bubble in
+the user colour, the model's answer unframed, and reasoning folds as quiet glass cards. A call is a
+card that names the tool and the one argument it touched (`shell cargo check -p eclipse-web`,
+`read_file crates/…`) with a state light at the left and the tool's own count at the right; the
+face glyph and the left rule are gone, and the argument is chosen on the server (`calls::subject`)
+on both the live and the replayed row. Send is a glyph in the accent square, `Stop` stays its own
+quiet button. The rail gains the mockup's last details: the crescent mark redrawn (`build_logo.py`
+and both SVG masters), `⌘N` and `/` chips that are real keys, the find box's `Search transcripts`
+placeholder, `Archived` as the filter's label, capitalised dock rows, a shadow onto the chat and a
+warm top hairline. The gateway pill's dot, the version under the wordmark, the effort pill and the
+model pill are live read-outs: the dashboard's tick now re-reads `/api/status` and
+`/api/reasoning`, so a lane that failed, a restart on a new build, or an effort changed from a
+terminal lands on the page without a reload. The views that replace the column (`flares`, bots,
+`scheduled jobs`, `mcp servers`, `problems`, background runs) share one page shape — a title with a
+path chip, pill buttons, one table card, one form card — and `settings` is the same material in a
+dialog. The config shape does not move, and this build ships **35**.
+
 ## [0.38.12] — 2026-12-25
 
 A bug-fix release for the full-screen interface: `folded` is folded on the terminal as it is on the page, a `/model` pick before the first turn pins the session it was made for and repaints at once, the tracing log leaves the frame, and a committed block scrolls the rows above the live region instead of clearing it; the config shape does not move, and this build ships **35**.

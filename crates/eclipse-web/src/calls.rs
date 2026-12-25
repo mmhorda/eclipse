@@ -93,6 +93,42 @@ fn exit_code(result: &str) -> Option<i32> {
     rest.parse().ok()
 }
 
+/// The one argument a call's row prints beside the tool's own name.
+///
+/// The card the approved design draws is `read_file crates/x` / `shell cargo check …` with the
+/// state as a light and the count at the right — a row that names the tool and the thing it
+/// touched. `present::call` answers the same fact as a sentence (`Reading crates/x`, `Running`
+/// plus a block), and the page may not read an argument to get it back: the argument is chosen
+/// here, once, beside the phrase every surface shares. `None` for a tool with nothing of its own
+/// to say — the row then falls back to the phrase, so an unfamiliar tool still reads as a
+/// sentence rather than as an empty name.
+pub fn subject(name: &str, arguments: &str) -> Option<String> {
+    let Value::Object(args) = serde_json::from_str::<Value>(arguments).ok()? else {
+        return None;
+    };
+    let text = |key: &str| -> Option<String> {
+        let s = args.get(key)?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    let one_line = |s: String| -> String {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    match name {
+        // The command is the call; the whole of it stays in the block under the row.
+        "shell" => text("command").map(one_line),
+        "read_file" | "view_image" | "write_file" | "patch" => text("path"),
+        "search_files" => text("pattern"),
+        "fetch" => text("url"),
+        "skill_view" | "skill_manage" | "script" => text("name"),
+        "session_search" => text("query"),
+        _ => None,
+    }
+}
+
 /// The phrase a call reads as, and the argument that belongs in its own block (`#1179`).
 ///
 /// `described` is a stranger's own sentence about the call — a plugin's, an MCP server's
@@ -490,5 +526,35 @@ mod tests {
         assert_eq!(Outcome::Ok.as_str(), "ok");
         assert_eq!(Outcome::Refused.as_str(), "refused");
         assert_eq!(Outcome::Failed.as_str(), "failed");
+    }
+
+    /// The row prints the tool's own name and the one argument it touched; a multi-line shell call
+    /// reads as its first line there, because the command itself is the block under it.
+    #[test]
+    fn a_call_names_the_one_argument_it_touched() {
+        assert_eq!(
+            subject("read_file", r#"{"path":"crates/x.rs"}"#).as_deref(),
+            Some("crates/x.rs")
+        );
+        assert_eq!(
+            subject(
+                "shell",
+                r#"{"command":"  cargo check -p eclipse-web\n  && echo ok"}"#
+            )
+            .as_deref(),
+            Some("cargo check -p eclipse-web")
+        );
+        assert_eq!(
+            subject(
+                "search_files",
+                r#"{"pattern":"subject","target":"content"}"#
+            )
+            .as_deref(),
+            Some("subject")
+        );
+        // A tool with nothing of its own to say falls back to the phrase on the page.
+        assert_eq!(subject("plan", r#"{"steps":["a"]}"#), None);
+        assert_eq!(subject("read_file", "{}"), None);
+        assert_eq!(subject("read_file", "not json"), None);
     }
 }

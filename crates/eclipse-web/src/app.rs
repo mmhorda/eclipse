@@ -2654,7 +2654,7 @@ async fn index(
                 } else {
                     format!(
                         "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
-title=\"the bots this config declared — open one and talk to it in its own conversation\">bots ({})</button>",
+title=\"the bots this config declared — open one and talk to it in its own conversation\">Bots<span class=\"cnt\">{}</span></button>",
                         bots.declared().count()
                     )
                 },
@@ -2669,7 +2669,7 @@ title=\"the bots this config declared — open one and talk to it in its own con
                 "FLARES_BUTTON",
                 if has_flares {
                     "  <button id=\"flares\" type=\"button\" aria-expanded=\"false\" \
-title=\"the flare runs this install has started — one task split across N read-only agents\">flares</button>"
+title=\"the flare runs this install has started — one task split across N read-only agents\">Flares</button>"
                         .to_string()
                 } else {
                     String::new()
@@ -2687,12 +2687,12 @@ title=\"the flare runs this install has started — one task split across N read
                 "TASKS_BUTTON",
                 if task_count == 0 {
                     "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden \
-title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background</button>"
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">Background</button>"
                         .to_string()
                 } else {
                     format!(
                         "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" \
-title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background ({task_count})</button>"
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">Background<span class=\"cnt\">{task_count}</span></button>"
                     )
                 },
             ),
@@ -4822,6 +4822,9 @@ async fn get_session(
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
                             let mut row = serde_json::json!({
                                 "phrase": phrase.words,
+                                // The one argument the card prints beside the tool's name —
+                                // the same choice the live row makes (`calls::subject`).
+                                "subject": calls::subject(&c.function.name, &c.function.arguments),
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
                                 // `#1611`: the file a write is writing, or the code a program is
@@ -9464,6 +9467,8 @@ impl RenderCtx {
                         "name": name,
                         "arguments": arguments,
                         "phrase": phrase.words,
+                        // The one argument the card prints beside the tool's name.
+                        "subject": calls::subject(&name, &arguments),
                         "block": phrase.block,
                         "preview": phrase.preview,
                         "icon": phrase.icon,
@@ -10392,6 +10397,10 @@ mod tests {
         assert_eq!(
             body[1]["calls"][0]["phrase"], "Writing crates/x/src/session.rs",
             "the statement the page puts on the row"
+        );
+        assert_eq!(
+            body[1]["calls"][0]["subject"], "crates/x/src/session.rs",
+            "the argument the card prints beside the tool's name"
         );
         assert_eq!(
             body[1]["calls"][0]["state"], "ok",
@@ -15791,9 +15800,10 @@ mod tests {
         );
     }
 
-    /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
+    /// `#238`: the model is a control in the chat column's header, not a footnote under the
+    /// wordmark — the phone client's place for it, beside the effort it will ask for.
     #[tokio::test]
-    async fn the_model_picker_lives_in_the_stats_row() {
+    async fn the_model_picker_lives_in_the_header() {
         let dir = tempfile::tempdir().unwrap();
         let html = text(
             router(state(dir.path(), true))
@@ -15813,20 +15823,20 @@ mod tests {
             !aside.contains("id=\"model\""),
             "the sidebar no longer carries a model control: {aside:.0}"
         );
-        let row = html
-            .split("id=\"statsrow\"")
+        let header = html
+            .split("id=\"thinkbar\"")
             .nth(1)
-            .and_then(|rest| rest.split("<form id=\"form\"").next())
-            .expect("the stats row");
+            .and_then(|rest| rest.split("<div id=\"notice\"").next())
+            .expect("the header");
         assert!(
-            row.contains("id=\"model\""),
-            "the button is in the row: {row}"
+            header.contains("id=\"model\""),
+            "the button is in the header: {header}"
         );
         assert!(
-            row.contains("id=\"models\""),
+            header.contains("id=\"models\""),
             "and its panel is anchored to it"
         );
-        assert!(row.contains("role=\"menu\""), "a menu, not a panel");
+        assert!(header.contains("role=\"menu\""), "a menu, not a panel");
 
         // The effort picker is its own menu now: the button carries the level in force and opens
         // the switch and the route's levels; the model list names models and nothing else.
@@ -15964,13 +15974,22 @@ mod tests {
             "one gutter, on the box that scrolls"
         );
 
-        // The model's answer, the reasoning and tool rows carry no frame; the user's turn does.
+        // The model's answer, the reasoning and tool rows carry no frame; the user's turn is a
+        // bubble on the right edge of the column, in a wash of the user colour.
         let assistant = rule(".msg.assistant {");
         assert!(!assistant.contains("background"), "{assistant}");
         assert!(!assistant.contains("border"), "{assistant}");
         let user = rule(".msg.user {");
-        assert!(user.contains("background:var(--panel)"), "{user}");
-        assert!(user.contains("border-left:3px solid var(--user)"), "{user}");
+        assert!(
+            user.contains("background:color-mix(in srgb, var(--user) 13%, transparent)"),
+            "{user}"
+        );
+        assert!(
+            user.contains("border:1px solid color-mix(in srgb, var(--user) 28%, transparent)"),
+            "{user}"
+        );
+        assert!(user.contains("margin-left:auto"), "{user}");
+        assert!(user.contains("border-radius:14px 14px 5px 14px"), "{user}");
         // A framing turn still gets its padding back, now that `.msg` carries none.
         assert!(user.contains("padding"), "{user}");
         assert!(
@@ -16231,11 +16250,7 @@ mod tests {
             loads.contains("setView('session')"),
             "opening a session closes the pane: {loads}"
         );
-        let new_session = html
-            .split("getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_session = function_body(&html, "newSession").expect("the + New session handler");
         assert!(new_session.contains("setView('session')"), "{new_session}");
         let stream = html
             .split("case 'session':")
@@ -16374,11 +16389,7 @@ mod tests {
             session.contains("writeUrl(id)"),
             "opening a session writes the URL: {session}"
         );
-        let new_handler = html
-            .split("getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_handler = function_body(&html, "newSession").expect("the + New session handler");
         assert!(
             new_handler.contains("writeUrl(null)"),
             "New clears the URL: {new_handler}"
@@ -17310,7 +17321,7 @@ mod tests {
             "function caretSpan",
             "function syncCaret",
             "caret.textContent = el.open ? '▾' : '▸'",
-            "line.append(caretSpan(), mark, face, phrase, verdict, count)",
+            "line.append(caretSpan(), mark, toolname, cmd, verdict, count)",
             "summary.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
             "function openNewest",
@@ -17796,7 +17807,11 @@ mod tests {
         // pointless.
         assert!(
             events.contains(r#""phrase":"Writing o.txt""#),
-            "the call's phrase travels with it: {events}"
+            "the phrase every surface shares"
+        );
+        assert!(
+            events.contains(r#""subject":"o.txt""#),
+            "and the argument the card prints beside the tool's name"
         );
     }
 
@@ -20022,24 +20037,30 @@ mod tests {
         );
     }
 
-    /// `#2526`: the flares tab and the background button are sidebar view buttons like the rest —
-    /// the shared rule names both, the hover/open state covers them, and `hidden` still hides the
-    /// background button until a run exists.
+    /// `#2526`: the flares tab and the background button are dock rows like the rest — the shared
+    /// rule names both, the hover/open state covers them, and `hidden` still hides the background
+    /// button until a run exists.
     #[test]
     fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
         let rule = INDEX_HTML
-            .split("#cron, #bots, #flares, #tasks {")
+            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #settings, #logout button {")
             .nth(1)
-            .expect("the sidebar button rule names flares and tasks");
+            .expect("the dock row rule names flares and tasks");
         assert!(rule.contains("background:transparent"), "{rule}");
         assert!(rule.contains("color:var(--dim)"), "{rule}");
-        assert!(rule.contains("border:1px solid var(--line)"), "{rule}");
+        assert!(rule.contains("border:0"), "{rule}");
+        assert!(rule.contains("border-radius:9px"), "{rule}");
         assert!(
-            INDEX_HTML.contains(
-                "#cron:hover, #cron.on, #bots:hover, #bots.on, #flares:hover, #flares.on, #tasks:hover, #tasks.on {"
-            ),
-            "the flares and background buttons have the hover/open state the rest have"
+            INDEX_HTML
+                .contains("#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on,"),
+            "the flares and background buttons have the open state the rest have"
         );
+        for view in ["cron", "bots", "flares", "tasks", "mcp", "problems"] {
+            assert!(
+                INDEX_HTML.contains(&format!("#{view}:hover")),
+                "the {view} row has the hover state the rest have"
+            );
+        }
         assert!(
             INDEX_HTML.contains("#tasks[hidden] { display:none; }"),
             "hidden still hides the background button: display:block would otherwise show it"
@@ -20795,13 +20816,18 @@ mod tests {
         let bar_at = INDEX_HTML.find("id=\"thinkbar\"").expect("the header row");
         let gw_at = INDEX_HTML.find("id=\"gwbtn\"").expect("the gateway button");
         let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
+        let effort_at = INDEX_HTML.find("id=\"effort\"").expect("the effort pill");
         assert!(
             files > bar_at && files > gw_at,
             "the pane toggle is not the header's last control"
         );
         assert!(
-            files < model_at,
-            "the pane toggle is below the settings row again: it belongs in the header"
+            model_at > bar_at && effort_at > bar_at && model_at < effort_at,
+            "the model and the effort sit in the header, model first"
+        );
+        assert!(
+            files > effort_at,
+            "the pane toggle is still the header's last control"
         );
         // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
         assert!(
@@ -20858,6 +20884,117 @@ mod tests {
     /// `#2561`: the chat column's header is the phone client's — the rail's toggle before
     /// `expand all thinking`, the workspace toggle at the far right — and the settings stay on
     /// the controls row below.
+    /// The chat column runs the full width of the pane: the gutter is padding on the scroll box
+    /// (`clamp(16px, 2.4vw, 40px)`), and no centred `840px` column is left anywhere in the sheet —
+    /// a narrow chat was tried and the person reading it said no.
+    #[test]
+    fn the_chat_column_runs_edge_to_edge() {
+        assert!(
+            !INDEX_HTML.contains("840px"),
+            "a centred 840 px column is back in the sheet"
+        );
+        let rule = |selector: &str| -> String {
+            INDEX_HTML
+                .split(selector)
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let log = rule("#log {");
+        assert!(
+            log.contains("padding:20px clamp(16px, 2.4vw, 40px)"),
+            "#log carries the gutter: {log}"
+        );
+        for id in ["#form {", "#statsrow {", "#panel {", "#statstrip {"] {
+            let body = rule(id);
+            assert!(
+                body.contains("clamp(16px, 2.4vw, 40px)"),
+                "{id} lines up with the transcript's own gutter: {body}"
+            );
+        }
+    }
+
+    /// A call card is the tool's own name and the one argument it touched, chosen by the server:
+    /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
+    #[test]
+    fn a_call_card_names_the_tool_and_its_argument() {
+        assert!(
+            INDEX_HTML.contains("line.append(caretSpan(), mark, toolname, cmd, verdict, count)"),
+            "the card's row is the state light, the name, the argument and the count"
+        );
+        assert!(
+            INDEX_HTML.contains("cmd.textContent = (c.subject || c.phrase || '')"),
+            "the argument comes from the server and falls back to the phrase"
+        );
+        assert!(
+            !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),
+            "the face glyph is off the card"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("subject: data.subject").count(),
+            1,
+            "the live frame's subject reaches the card"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("subject: info.subject").count(),
+            1,
+            "the replayed row's subject reaches the card"
+        );
+    }
+
+    /// The header's pills are read-outs: the live tick re-reads the gateway and the effort, so the
+    /// dot, the version and the effort move without a reload — and a pick in this page is held
+    /// against a reply that crossed it.
+    #[test]
+    fn the_pills_are_live_read_outs() {
+        assert!(
+            INDEX_HTML.contains(
+                "pollLive(), pollList(), pollTail(), panel, gwRefresh(), refreshEffort()"
+            ),
+            "the clock carries the gateway's health and the effort in force"
+        );
+        assert!(
+            INDEX_HTML.contains("document.querySelector('#sessionsrail .version')"),
+            "the version under the wordmark follows the process"
+        );
+        assert!(
+            INDEX_HTML.contains("if (!gwpanel || gwpanel.hidden) gwHead(gwHealth(s));"),
+            "a closed card still repaints the dot"
+        );
+        assert!(
+            INDEX_HTML.contains("if (Date.now() < effortHeldUntil) return;"),
+            "a fresh pick is not painted over by the clock"
+        );
+    }
+
+    /// The rail's two chips are keys, and its labels are the mockup's words.
+    #[test]
+    fn the_rail_carries_the_shortcuts_its_chips_name() {
+        assert!(
+            INDEX_HTML.contains("<kbd>&#8984;N</kbd>"),
+            "the new-session chip"
+        );
+        assert!(
+            INDEX_HTML.contains("placeholder=\"Search transcripts\""),
+            "the find box's words"
+        );
+        assert!(
+            INDEX_HTML.contains("<kbd aria-hidden=\"true\">/</kbd>"),
+            "the find box's chip"
+        );
+        assert!(INDEX_HTML.contains("</span>Archived"), "the filter's label");
+        assert!(
+            INDEX_HTML
+                .contains("document.getElementById('new').addEventListener('click', newSession)"),
+            "the chip's key is the button's own handler"
+        );
+        assert!(
+            INDEX_HTML.contains("dockCount(problemsBtn, 'Problems', count)"),
+            "a dock label the script rewrites keeps its capital"
+        );
+    }
+
     #[test]
     fn the_header_carries_the_rail_the_fold_the_gateway_and_the_workspace_toggle() {
         let bar_start = INDEX_HTML
@@ -20915,19 +21052,28 @@ mod tests {
                 "{id} is in the controls row as well as the header"
             );
         }
-        // The controls the issue explicitly left on the row are still there, and the terminal's
-        // toggle — the one glyph box the move did not take — is the row's last control.
-        for id in [
-            "id=\"judge\"",
-            "id=\"effort\"",
-            "id=\"model\"",
-            "id=\"termbtn\"",
-        ] {
+        // The model and the effort joined the header, between the gateway pill and the pane
+        // toggles — model then effort, the order the picker row reads in. The controls row keeps
+        // the modes and the terminal's toggle, which is its last control.
+        for id in ["id=\"effort\"", "id=\"model\""] {
+            assert!(header.contains(id), "{id} did not join the header");
+        }
+        assert!(
+            header.find("id=\"model\"").unwrap() < header.find("id=\"effort\"").unwrap(),
+            "the effort pill comes after the model it qualifies"
+        );
+        for id in ["id=\"judge\"", "id=\"termbtn\""] {
             assert!(row.contains(id), "{id} left the controls row");
+        }
+        for id in ["id=\"effort\"", "id=\"model\""] {
+            assert!(
+                !row.contains(id),
+                "{id} is in the header and the controls row"
+            );
         }
         assert!(
             row.contains("id=\"termbtn\"")
-                && row.find("id=\"termbtn\"").unwrap() > row.find("id=\"model\"").unwrap(),
+                && row.find("id=\"termbtn\"").unwrap() > row.find("id=\"judge\"").unwrap(),
             "the terminal toggle is not the row's last control"
         );
 
@@ -26758,10 +26904,7 @@ model = \"small\"
             "the guard is the counter and the run that may have taken the pane: {loads}"
         );
         // `+ New session`: the empty pane is a takeover, and the disown comes before it is emptied.
-        let new_btn = INDEX_HTML
-            .split("document.getElementById('new').addEventListener")
-            .nth(1)
-            .expect("the new-session button");
+        let new_btn = function_body(INDEX_HTML, "newSession").expect("the new-session button");
         let disowned = new_btn
             .find("disownRead()")
             .expect("the empty pane disowns a read in flight");
@@ -26806,11 +26949,7 @@ model = \"small\"
     /// `attachRun`) and puts the quiet reader down first, so the run has one reader again.
     #[test]
     fn a_run_in_flight_is_let_go_of_instead_of_locking_the_sidebar() {
-        let new_btn = INDEX_HTML
-            .split("document.getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_btn = function_body(INDEX_HTML, "newSession").expect("the + New session handler");
         assert!(
             !new_btn.contains("if (busy) return;"),
             "the button is not refused while a run streams: {new_btn}"
