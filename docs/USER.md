@@ -6529,7 +6529,7 @@ tail with `…` — it is the field that says where the run is, so it goes last.
     last request  prompt 768 (727 cached) · 103 generated · 0.1s prefill · 0.9s decode · 1.1s wall
 ────────────────────────────────────────────────────────────────────────────────
 ❯   ask anything, or / for commands
- · inkling-2-mini          768/328K ▏░░░░░░░░░ 0% · 137 t/s · ⚡95% · Σ 1.5K/132 · /help · ⌃D quit
+ · inkling-2-mini          768/328K ▏░░░░░░░░░ 0% · 137 t/s · ↺95% · Σ 1.5K/132 · /help · ⌃D quit
 ```
 
 A long answer does not wait for the run to end to reach you: as it grows past the few rows the
@@ -6783,7 +6783,7 @@ appears there in yellow with the reason, so a broken plugin is visible rather th
 After each request a line reports what that request cost:
 
 ```
-inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s · 0.6s · ↑131 t/s · ⚡724 (95%) · Σ ↑1.5K · ↓110 · 1.0s · ~/projects/x
+inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s · 0.6s · ↑131 t/s · ↺724 (95%) · Σ ↑1.5K · ↓110 · 1.0s · ~/projects/x
 ```
 
 | Field | Meaning |
@@ -6793,7 +6793,7 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `first 0.4s` | time to the first streamed character (what a user actually waits for) |
 | `0.6s` | wall time of the whole request |
 | `↑131 t/s` | decode speed — from the server's own decode timing when it reports one, else the wall time |
-| `⚡724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was — `100%` only when nothing was prefilled, else the share that would round up prints one decimal (`99.6%`) |
+| `↺724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was — `100%` only when nothing was prefilled, else the share that would round up prints one decimal (`99.6%`) |
 | `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
@@ -6823,7 +6823,7 @@ and the session's overall cache ratio:
   `prompt_tokens_details.cached_tokens` when the server caches a prefix).
 - llama.cpp `timings` (`prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms`, `cache_n`).
   Note `prompt_n` counts only what the server processed: the real prompt is
-  `prompt_n + cache_n`, and `cache_n` is what the `⚡` figure shows.
+  `prompt_n + cache_n`, and `cache_n` is what the `↺` figure shows.
 
 A server that reports neither shows `--` for those fields; nothing is estimated to fill the
 gap, and the latency is always real because it is measured locally. A turn that makes tool
@@ -7023,13 +7023,26 @@ mark. Open its session again and the page attaches to the same run and replays i
 frame, the way a reload does. Words you had already queued for the run were sent to it as steers and
 go with its pane; what you had typed but not sent stays with the session it was typed in.
 
-**The run's own line sits above the message box in a row that never moves** (`#2552`). `thinking…`,
-`waiting for your approval…`, `retaining…`, the pending-steer count and every ⚑ notice share one
-row between the controls row and the composer, painted in the accent — the phone client's amber.
-The row is reserved whether or not it has something to say: an empty one draws nothing but still
-holds its line, so a turn starting, an approval card arriving or the turn ending never moves the
-composer. A longer notice wraps and grows the row; the reservation is a floor, not a cap. The stats
-strip (`ctx`, `first`, `wall`, `↑ t/s`, `⚡`) keeps its place under the composer.
+**The run's own line is the first field of the controls row** (`#2552`, `#2563`). `thinking…`,
+`waiting for your approval…`, `retaining…`, the pending-steer count and every ⚑ notice share the
+row the `judged`, `effort` and model controls are on, above the composer, painted in the accent —
+the phone client's amber, and the phone client's arrangement too. `#2552` had given the line a row
+of its own under those controls; one line is shorter and reads as one thing: what is running, and
+what it is running on. The row's own height is what is reserved, so a turn starting, an approval
+card arriving or the turn ending never moves the composer, and a long notice is cut with an
+ellipsis rather than wrapping the row to two lines. The stats strip (`ctx`, `first`, `wall`,
+`↑ t/s`, `↺`) keeps its place under the composer.
+
+**The chat column has a header row, arranged like the phone client's** (`#2561`, `#2563`). The
+rail's `☰` and `expand all thinking` sit at its left, the gateway's dot and the workspace pane's
+toggle at its right; the settings — `judged`, `effort`, the model pill — and the terminal's toggle
+stay on the controls row below. The header is always there, and so is every control in it:
+`expand all thinking` is `disabled`, not hidden, while the transcript holds no reasoning block —
+a session whose replies carry none (`deepseek-v4.1-flash` writes no reasoning, and a reloaded
+transcript shows only what the store kept) would otherwise have no such button at all, which
+reads as a missing control rather than as "nothing to expand here". On a phone the row wraps
+instead of scrolling sideways, and the gateway card drops from its button rather than opening
+upward into a row it no longer sits in.
 
 **The model in the stats row is what the session's next turn uses.** The server resolves it —
 the session's own pick (a `/model` pick is that session's pin), else a pick made for the whole
@@ -7087,16 +7100,16 @@ that went to somebody's API cannot be un-sent by reading a log.
 
 ### The row above the composer
 
-`ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (99.6%)` is what the last
+`ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ↺121K (99.6%)` is what the last
 turn in this session cost, and every field in it is a measurement: nothing is printed before it has
 been measured, and the context field is the string the terminal prints above its prompt, character
 for character. A turn in flight owns the row — each of its own `stats` events repaints it, and the
 `… ago` suffix is absent while it runs, because there is no finished turn to disclaim.
 
-**Each field names itself, and `⚡` is the one that needed it.** `↑63 t/s` says what it is in its
-own suffix; `⚡121K (99.6%)` sat right beside it in the same styling with nothing on screen saying
+**Each field names itself, and `↺` is the one that needed it.** `↑63 t/s` says what it is in its
+own suffix; `↺121K (99.6%)` sat right beside it in the same styling with nothing on screen saying
 what the glyph meant, and read as a second speed. Every field after the context cell is now its own
-span with its own `title` (and `aria-label`), so hovering `⚡` answers "prompt tokens served from
+span with its own `title` (and `aria-label`), so hovering `↺` answers "prompt tokens served from
 the server's KV/prefix cache, and what share of the prompt that was". In the full-screen terminal
 the same sentences are the `legend` row `/status` prints and the last line of `/help`.
 
@@ -7402,8 +7415,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
-- **The session rail closes, and on a phone it floats.** The `☰` in the controls row above the
-  composer (`Ctrl+B`) hides
+- **The session rail closes, and on a phone it floats.** The `☰` at the left of the chat column's
+  header row, beside `expand all thinking` (`Ctrl+B`), hides
   and shows the session list; the button sits in the *main* column rather than in the rail, because
   a control inside the thing it hides goes away with it. The choice is remembered per browser, a
   first visit follows the viewport — open on a wide screen, closed under 720 px — and below that
@@ -7498,7 +7511,7 @@ add form ready and its preset picker focused). Everything in the view is backed 
   had text. Twenty hits by default; `?limit=` up to 100.
 - **The read-out bar.** Above the message box the page prints the numbers the CLI prints above
   its prompt, from the `stats` event of the last model call:
-  `ctx 30.0K/328K ██░░░░░░░░│░ 9% · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)` — the prompt
+  `ctx 30.0K/328K ██░░░░░░░░│░ 9% · first 1.5s · wall 2.9s · ↑48 t/s · ↺19.0K (63%)` — the prompt
   the server counted (the assembled estimate only when it reported nothing) out of the **model's
   window**, with the compaction threshold drawn as a mark inside the bar, then time to the first
   streamed character, wall time of the call, decode speed, and how many prompt tokens the server
@@ -7601,8 +7614,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   the mark as its icon, on the sign-in page too, which is served without a login because a browser
   asks for a favicon before anyone has signed in and a mark is not a secret.
 - **The model is a control in the controls row above the composer**, beside the `effort` button
-  and the workspace and terminal toggles, not a footnote under the wordmark: it is the
-  most-changed setting in the app. Its menu opens
+  and the terminal's toggle, not a footnote under the wordmark: it is the
+  most-changed setting in the app. The workspace pane's toggle and the gateway's dot sit at the
+  right of the header row above it, the way the phone client arranges them. Its menu opens
   upward over the transcript and lists the endpoint's models (with `· current` on the one in force)
   and a `back to <configured>` row when a runtime choice is in force.
 - **The effort menu** is where thinking is turned on, off and up, and the rows are live. It opens

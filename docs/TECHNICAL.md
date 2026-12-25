@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.38.10`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.38.11`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -4717,10 +4717,12 @@ tool result closing the *oldest* running call of that name (so a failure stays a
 the call that caused it), a refused second submit while a run is in flight, an approval
 owning the keyboard, `⌃D` quitting only on an empty line. `view.rs` is pure drawing.
 
-Double-width glyphs are the trap here: `⚡` and `█` occupy two cells, so anything measuring
-width by `chars().count()` will misalign. The readout is composed from spans and padded with
-a computed gap instead of being right-aligned by a widget, and the verification harness
-renders the screen through a small VT parser that respects wide characters.
+Double-width glyphs are the trap here: a CJK character or an emoji — `電`, `⚡` — occupies two
+cells, so anything measuring width by `chars().count()` will misalign. The bar's `█`, `░` and `│`
+and the cache field's `↺` are all one cell each, which is what `unicode-width` reports for them.
+The readout is composed from spans and padded with a computed gap instead of being right-aligned
+by a widget, and the verification harness renders the screen through a small VT parser that
+respects wide characters.
 
 ## Usage, timing and what the CLI shows
 

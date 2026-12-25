@@ -401,13 +401,13 @@ impl Status {
             // Cache: the tokens the server did not have to prefill.
             match (last.cached_tokens, last.prompt_tokens) {
                 (Some(c), Some(p)) if p > 0 => parts.push(style.dim(&format!(
-                    "⚡{} ({})",
+                    "↺{} ({})",
                     short_tokens(c),
                     // `#2439`: one rounding rule for every surface, and `100%` only for a turn
                     // that really prefilled nothing — a 99.6 % hit used to print as `(100%)`.
                     eclipse_core::usage::cache_share_text(c, p).unwrap_or_default()
                 ))),
-                (Some(c), _) => parts.push(style.dim(&format!("⚡{}", short_tokens(c)))),
+                (Some(c), _) => parts.push(style.dim(&format!("↺{}", short_tokens(c)))),
                 _ => {}
             }
         }
@@ -1141,7 +1141,7 @@ mod tests {
         let line = s.line(&plain());
         assert!(line.contains("ctx --/1.0K"), "{line}");
         assert!(!line.contains("t/s"), "no speed before a turn: {line}");
-        assert!(!line.contains("⚡"), "no cache claim before a turn: {line}");
+        assert!(!line.contains("↺"), "no cache claim before a turn: {line}");
     }
 
     #[test]
@@ -1166,7 +1166,7 @@ mod tests {
         assert!(line.contains(&percent), "expected {percent} in {line}");
         assert!(line.contains("8.4s"), "{line}");
         assert!(line.contains("↑15 t/s"), "120 tokens in 8 s: {line}");
-        assert!(line.contains("⚡19.0K (82%)"), "{line}");
+        assert!(line.contains("↺19.0K (82%)"), "{line}");
         assert!(line.contains("first 0.9s"), "{line}");
     }
 
@@ -1186,7 +1186,7 @@ mod tests {
             ttft_ms: Some(900),
         });
         let line = s.line(&plain());
-        assert!(line.contains("⚡128K (99.6%)"), "{line}");
+        assert!(line.contains("↺128K (99.6%)"), "{line}");
         assert!(
             !line.contains("(100%)"),
             "546 prompt tokens were prefilled fresh: {line}"
@@ -1201,7 +1201,7 @@ mod tests {
             ..Default::default()
         });
         let line = warm.line(&plain());
-        assert!(line.contains("⚡1.0K (100%)"), "{line}");
+        assert!(line.contains("↺1.0K (100%)"), "{line}");
 
         // And the panel's session row uses the same arithmetic, not a rounding of its own.
         let detail = flat(&s.detail(&plain()));

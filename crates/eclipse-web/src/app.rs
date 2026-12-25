@@ -13783,19 +13783,32 @@ mod tests {
     #[tokio::test]
     async fn the_gateway_card_opens_upward_from_the_row_it_hangs_from() {
         let page = include_str!("index.html");
+        // `#1336` had the card open upward from the stats row's top edge, because that row sits
+        // just above the composer. `#2561` moved `#gwbtn` to the header at the top of the column,
+        // so the only direction with room is downward — from the wrapper that now carries the
+        // position, `#gwbtnwrap`, and inward from the button's right edge.
         assert!(
-            page.contains("#gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px);"),
-            "the card hangs from the row's top edge, so it opens upward"
+            page.contains("#thinkbar #gwbtn { align-self:center; }"),
+            "`#gwbtn` is no longer a child of the stats row, so it needs its own alignment"
         );
         assert!(
-            !page.contains("#gwpanel { position:absolute; left:20px; top:calc(100% + 6px);"),
-            "and nothing drops it downward from that row any more"
+            page.contains("#gwpanel { position:absolute; right:0; top:calc(100% + 6px);"),
+            "the card no longer drops from the header's own wrapper"
+        );
+        assert!(
+            !page.contains("#gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px);"),
+            "the card still opens upward from a row it left"
         );
         assert!(
             page.contains(
                 "\n    max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;"
             ),
             "a box with many lanes scrolls inside the window instead of running off its top"
+        );
+        // The wrapper is what gives the absolutely-positioned card something to hang from.
+        assert!(
+            page.contains("#gwbtnwrap { position:relative;"),
+            "nothing carries the position the card hangs from"
         );
         // Dismissal is not part of the placement: Escape, the ✕ and a click outside still close it.
         for needle in [
@@ -15657,6 +15670,60 @@ mod tests {
         );
     }
 
+    /// `#2560`: the context cell is one line of text, so its fragments must not be flex items.
+    ///
+    /// `ctxNodes` splits the server's `ctx 12.3K/328K ██░░░░░░│░░ 4%` into a text node and a span
+    /// per `│`/`▓`, and `.chipstat` is `display:inline-flex; gap:4px` — so the fill and the
+    /// tripwire each got a 4 px gap, and the bar read as three things instead of one continuous
+    /// line. The chip keeps its geometry and stops being a flex container for this one cell.
+    #[test]
+    fn the_context_cell_is_inline_text_and_not_a_row_of_flex_items() {
+        assert!(
+            INDEX_HTML.contains("#statstrip .chipstat.ctxcell { display:inline-block;"),
+            "the context chip is still a flex box, so every `│`/`▓` span gets a gap"
+        );
+        // The inline block paints the one line itself: the 24 px chip height leaves 22 px inside
+        // its 1 px borders, and a line box does not centre itself the way `align-items:center` does.
+        assert!(
+            INDEX_HTML.contains("line-height:22px; }"),
+            "the line box is not centred in the chip's 22 px content box"
+        );
+        // The gap must not come back through the shared rule: `.chipstat` keeps it for the chips it
+        // was written for (a glyph beside a number), and the context cell is the exception.
+        assert!(
+            INDEX_HTML.contains(
+                "#statstrip .chipstat { display:inline-flex; align-items:center; gap:4px;"
+            ),
+            "the shared chip rule lost its gap for the fields that want one"
+        );
+        // Painted, not merely styled: the first part is the one that carries the class, and its
+        // children are still the split fragments (a flat text node would lose the colours).
+        assert!(
+            INDEX_HTML.contains("span.className = i === 0 ? 'chipstat ctxcell' : 'chipstat';"),
+            "the painter does not give the context cell its own class"
+        );
+        assert!(
+            INDEX_HTML.contains("if (i === 0) span.append(...ctxNodes(f.text));"),
+            "the context cell stopped being split into nodes"
+        );
+        // The first paint, before any turn, is the same cell — one `ctx --` chip with the class.
+        assert!(
+            INDEX_HTML.contains("<span class=\"chipstat ctxcell\">ctx --</span>"),
+            "the served markup's context chip is not the class the painter draws"
+        );
+        // Every other field is still a plain chip: the exception is one cell, not the strip.
+        assert!(
+            INDEX_HTML.contains("<span class=\"chipstat\">first --</span>")
+                && INDEX_HTML.contains("<span class=\"chipstat\">↺--</span>"),
+            "the other chips picked up the context cell's class"
+        );
+        // The per-field hover labels are kept (`#2439`): the class change must not drop them.
+        assert!(
+            INDEX_HTML.contains("span.title = f.title;"),
+            "the context cell lost its title with the flex box"
+        );
+    }
+
     /// `#2439`: the row printed `(100%)` for a cache 546 tokens short, and gave `⚡` no name.
     ///
     /// The share is one arithmetic now (`cacheShare`, the same rule `usage::cache_share_text`
@@ -15708,8 +15775,19 @@ mod tests {
             );
         }
         assert!(
-            INDEX_HTML.contains("⚡ prompt tokens served from the server’s KV/prefix cache"),
-            "the ⚡ field has to name itself: it sat beside `↑95 t/s` in the same styling"
+            INDEX_HTML.contains("↺ prompt tokens served from the server’s KV/prefix cache"),
+            "the ↺ field has to name itself: it sat beside `↑95 t/s` in the same styling"
+        );
+        // `#2559`: the stats field's glyph is `↺` on every surface, not `⚡`. `⚡` is still the
+        // Telegram message reaction (`REACT_ACCEPTED`), which is a different fact on a different
+        // transport and stays where it is.
+        assert!(
+            INDEX_HTML.contains("↺--") && INDEX_HTML.contains("'↺' + UNKNOWN"),
+            "the cache chip prints ↺ before a turn too, so a reloaded page is not a different glyph"
+        );
+        assert!(
+            !INDEX_HTML.contains("'⚡' + UNKNOWN") && !INDEX_HTML.contains(">⚡--<"),
+            "the stats field still paints ⚡ somewhere"
         );
     }
 
@@ -18392,13 +18470,25 @@ mod tests {
             INDEX_HTML[media..].contains("aside#sessionsrail { position:fixed"),
             "below the breakpoint the rail floats over the page"
         );
-        // The toggle is served inside the main column: after `<main`, and on the stats row, and not
-        // somewhere inside the aside it hides.
+        // The toggle is served inside the main column, and not somewhere inside the aside it hides.
+        // `#964` put it on the stats row; `#2561` moved it up to the header, where the phone client
+        // keeps it — beside `expand all thinking` — so the assertion is that it is in `main` and
+        // before the thing it folds, not that it sits on any one row.
         let main_at = INDEX_HTML.find("<main").expect("a main column");
-        let row_at = INDEX_HTML.find("id=\"statsrow\"").expect("a stats row");
         let btn_at = INDEX_HTML.find("id=\"railtoggle\"").expect("a toggle");
+        let bar_at = INDEX_HTML.find("id=\"thinkbar\"").expect("the header row");
+        let fold_at = INDEX_HTML
+            .find("id=\"thinkall\"")
+            .expect("the fold control");
         assert!(btn_at > main_at, "the toggle is not inside the aside");
-        assert!(btn_at > row_at, "the toggle sits on main's own row");
+        assert!(
+            btn_at > bar_at,
+            "the toggle is not in the header row the phone client puts it in"
+        );
+        assert!(
+            btn_at < fold_at,
+            "the toggle comes after `expand all thinking`: the header puts the rail first"
+        );
         // Page state, not a route: closing a pane must not put a request on the wire.
         assert!(!INDEX_HTML.contains("'/api/rail"));
         assert!(!INDEX_HTML.contains("'/api/sidebar"));
@@ -20699,12 +20789,20 @@ mod tests {
         let files = INDEX_HTML
             .find("id=\"filesbtn\"")
             .expect("the workspace toggle is on the page");
-        for after in ["id=\"model\"", "id=\"models\""] {
-            assert!(
-                files > INDEX_HTML.find(after).unwrap(),
-                "the pane toggle comes before {after}: a switch between the settings"
-            );
-        }
+        // `#2561`: it is the header's last control now, not the stats row's — it sits after the
+        // model/effort settings rather than between them, which is the same rule it had before the
+        // move, read against the header: the rail's toggle first, the gateway's dot, this last.
+        let bar_at = INDEX_HTML.find("id=\"thinkbar\"").expect("the header row");
+        let gw_at = INDEX_HTML.find("id=\"gwbtn\"").expect("the gateway button");
+        let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
+        assert!(
+            files > bar_at && files > gw_at,
+            "the pane toggle is not the header's last control"
+        );
+        assert!(
+            files < model_at,
+            "the pane toggle is below the settings row again: it belongs in the header"
+        );
         // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
         assert!(
             !INDEX_HTML.contains(">files</button>"),
@@ -20757,39 +20855,195 @@ mod tests {
         );
     }
 
-    /// `#2552`: the status line is a row of its own above the message box — not a line under the
-    /// stats that appears and disappears — and it speaks in the accent.
+    /// `#2561`: the chat column's header is the phone client's — the rail's toggle before
+    /// `expand all thinking`, the workspace toggle at the far right — and the settings stay on
+    /// the controls row below.
+    #[test]
+    fn the_header_carries_the_rail_the_fold_the_gateway_and_the_workspace_toggle() {
+        let bar_start = INDEX_HTML
+            .find("<div id=\"thinkbar\">")
+            .expect("the header");
+        let bar_end = INDEX_HTML[bar_start..]
+            .find("<div id=\"notice\"")
+            .map(|n| n + bar_start)
+            .expect("the header closes before the notice row");
+        let header = &INDEX_HTML[bar_start..bar_end];
+
+        // The four controls the issue names, in the order it names them, inside the header.
+        let mut at = 0usize;
+        for id in [
+            "id=\"railtoggle\"",
+            "id=\"thinkall\"",
+            "id=\"gwbtn\"",
+            "id=\"filesbtn\"",
+        ] {
+            let found = header
+                .find(id)
+                .unwrap_or_else(|| panic!("the header does not hold {id}"));
+            assert!(
+                found > at,
+                "{id} is out of order in the header: the rail's toggle comes first, then the \
+                 fold, and the two right-hand controls last"
+            );
+            at = found;
+        }
+        // The gateway card travels with its button, so its anchor stays inside the header too.
+        assert!(
+            header.contains("id=\"gwpanel\"") && header.contains("id=\"gwbtnwrap\""),
+            "the gateway card left its button's wrapper behind"
+        );
+
+        // And out of the controls row: nothing of the four is served inside `#statsrow` any more.
+        // `#2563`: the row now also holds `#status` as its first field, so the slice runs to the
+        // composer form rather than to `#status` — the latter is no longer the row's far edge.
+        let row_start = INDEX_HTML
+            .find("<div id=\"statsrow\">")
+            .expect("the controls row");
+        let row_end = INDEX_HTML[row_start..]
+            .find("<form id=\"form\"")
+            .map(|n| n + row_start)
+            .expect("the controls row closes");
+        let row = &INDEX_HTML[row_start..row_end];
+        for id in [
+            "id=\"railtoggle\"",
+            "id=\"thinkall\"",
+            "id=\"gwbtn\"",
+            "id=\"filesbtn\"",
+        ] {
+            assert!(
+                !row.contains(id),
+                "{id} is in the controls row as well as the header"
+            );
+        }
+        // The controls the issue explicitly left on the row are still there, and the terminal's
+        // toggle — the one glyph box the move did not take — is the row's last control.
+        for id in [
+            "id=\"judge\"",
+            "id=\"effort\"",
+            "id=\"model\"",
+            "id=\"termbtn\"",
+        ] {
+            assert!(row.contains(id), "{id} left the controls row");
+        }
+        assert!(
+            row.contains("id=\"termbtn\"")
+                && row.find("id=\"termbtn\"").unwrap() > row.find("id=\"model\"").unwrap(),
+            "the terminal toggle is not the row's last control"
+        );
+
+        // `#2561`: the bar is no longer hidden when nothing has been thought. `#964`'s rule — a
+        // control must not hide inside the thing it hides — still holds for the rail's toggle,
+        // which is why it is in the header and not in the rail.
+        //
+        // `#2563`: and the fold button does not hide either — it goes `disabled`. Measured on the
+        // reporting install: `deepseek-v4.1-flash` stores no reasoning at all (0 of 297 assistant
+        // rows in the live session), so a session that never thinks is the ordinary case, and a
+        // control that vanishes from a permanent header reads as a bug rather than as an answer.
+        assert!(
+            INDEX_HTML.contains("thinkAll.disabled = thinkingBlocks().length === 0;"),
+            "the fold button does not disable itself on an empty transcript"
+        );
+        assert!(
+            !INDEX_HTML.contains("thinkAll.hidden = thinkingBlocks().length === 0;"),
+            "the fold button hides again, so a session with no reasoning has no control at all"
+        );
+        assert!(
+            !INDEX_HTML.contains("thinkBar.hidden = thinkingBlocks().length === 0;"),
+            "the header still hides itself when there is nothing to fold, taking the rail's \
+             toggle with it"
+        );
+        assert!(
+            INDEX_HTML.contains("#thinkall:disabled {"),
+            "the disabled fold button is not drawn differently, so it reads as a live control"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"thinkall\" type=\"button\" disabled"),
+            "the served button is not disabled from the first paint — a page whose transcript has \
+             not loaded yet would look clickable"
+        );
+        assert!(
+            !INDEX_HTML.contains("<div id=\"thinkbar\" hidden>"),
+            "the header is served hidden, so the rail's toggle is gone until something thinks"
+        );
+        // The ARIA relationships and titles travelled with the nodes.
+        for needle in [
+            "aria-controls=\"sessionsrail\" aria-expanded=\"true\"",
+            "the session list (Ctrl+B)",
+            "aria-controls=\"gwpanel\"",
+            "aria-controls=\"files\"",
+            "the workspace the agent writes into (Ctrl+Shift+F)",
+            "title=\"every reasoning block in this transcript\"",
+        ] {
+            assert!(
+                INDEX_HTML.contains(needle),
+                "a moved control lost its ARIA wiring or its title: {needle}"
+            );
+        }
+        // `#2561`: the header wraps rather than scrolling sideways on a phone. `flex-wrap:wrap` is
+        // the whole narrow-screen answer, and the rail floats there too (`#964`).
+        assert!(
+            INDEX_HTML
+                .contains("#thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap;"),
+            "the header is not a wrapping row"
+        );
+        assert!(
+            INDEX_HTML.contains("#thinkbar .grow { flex:1 1 auto; }"),
+            "nothing pushes the two right-hand controls to the right edge"
+        );
+    }
+
+    /// `#2552`, `#2563`: the run's line is a field of the controls row, above the composer.
+    ///
+    /// `#2552` gave it a row of its own between the controls and the message box, so `thinking…`
+    /// sat under `JUDGED effort model` on a separate line. `#2563`: the phone client has the
+    /// working line and the controls in one row, and a person reading "thinking…" wants the model
+    /// and the effort that is thinking beside it. The line is still above the composer, and the
+    /// row still reserves the height, so nothing moves when it comes and goes.
     #[test]
     fn the_status_line_sits_above_the_composer_in_a_reserved_row() {
         let status = INDEX_HTML
             .find("<div id=\"status\">")
-            .expect("the status row");
+            .expect("the status line");
         let form = INDEX_HTML
             .find("<form id=\"form\"")
             .expect("the composer form");
         let statstrip = INDEX_HTML
             .find("<div id=\"statstrip\">")
             .expect("the stats strip");
+        let row = INDEX_HTML
+            .find("<div id=\"statsrow\">")
+            .expect("the controls row");
         assert!(
             status < form,
-            "the status row is above the composer: {status} vs {form}"
+            "the status line is above the composer: {status} vs {form}"
         );
         assert!(
             statstrip > form,
             "the stats strip stays under the composer: {statstrip} vs {form}"
         );
+        // `#2563`: it is a field of the controls row, so the two are one line.
+        assert!(
+            status > row,
+            "the status line is not inside the controls row"
+        );
+        assert!(
+            !INDEX_HTML.contains("min-height:calc(1.5em + 4px);"),
+            "the line still reserves its own row, so it sits on a line of its own"
+        );
         for needle in [
             "#status { color:var(--accent);",
-            "padding:0 20px 4px; min-height:calc(1.5em + 4px);",
+            // one line: a long notice ellipsises rather than wrapping the row to two lines
+            "flex:0 1 auto; min-width:0; padding:0; white-space:nowrap; overflow:hidden;",
         ] {
             assert!(
                 INDEX_HTML.contains(needle),
-                "the status row carries {needle}"
+                "the status line carries {needle}"
             );
         }
         assert!(
             !INDEX_HTML.contains("#status:empty { display:none; }"),
-            "an empty row still holds its line — the composer must not move when a turn starts"
+            "an empty line must not collapse the row — the composer must not move when a turn \
+             starts"
         );
     }
 

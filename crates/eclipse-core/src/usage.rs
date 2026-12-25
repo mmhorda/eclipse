@@ -105,7 +105,7 @@ impl TurnUsage {
         }
     }
 
-    /// What a surface prints for `⚡`: the share of the prompt the server served from its
+    /// What a surface prints for `↺`: the share of the prompt the server served from its
     /// KV/prefix cache.
     pub fn cache_share_text(&self) -> Option<String> {
         cache_share_text(self.cached_tokens?, self.prompt_tokens?)
@@ -146,7 +146,7 @@ impl UsageTotals {
         (self.prompt_tokens > 0).then_some(self.cached_tokens as f64 / self.prompt_tokens as f64)
     }
 
-    /// What a surface prints for `⚡` over the whole process, for the panel's `this process` row.
+    /// What a surface prints for `↺` over the whole process, for the panel's `this process` row.
     pub fn cache_share_text(&self) -> Option<String> {
         cache_share_text(self.cached_tokens, self.prompt_tokens)
     }

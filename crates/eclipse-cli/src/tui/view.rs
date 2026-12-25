@@ -2066,7 +2066,7 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             right.push(Span::styled(" · ", Style::default().fg(FAINT)));
             right.push(Span::styled(
                 // `#2439`: a share, not a speed — and `100%` only when the cache really was full.
-                format!("⚡{share}"),
+                format!("↺{share}"),
                 Style::default().fg(OK),
             ));
         }
@@ -2117,7 +2117,7 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
 ///
 /// The two ends are right-aligned by hand because a `Paragraph` has no "two ends" mode, so the
 /// padding has to be measured in the unit the terminal draws in: a `char` count short-changes every
-/// wide glyph — the cache share's `⚡` is one `char` and two cells — and the line then overflows
+/// wide glyph — a CJK or emoji glyph is one `char` and two cells — and the line then overflows
 /// `width` and wraps, pushing the status bar onto a second row.
 fn readout_pad(left: &str, right: &str, width: u16) -> usize {
     let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
@@ -3448,11 +3448,21 @@ mod tests {
     }
 
     /// `#1411`: the status bar's two ends are held apart by a measured gap, so the gap is measured
-    /// in cells. `⚡40%` is four `char`s and five cells: three cells of padding instead of two put
+    /// in cells. `電40%` is four `char`s and five cells: two cells of padding instead of three put
     /// the bar one cell past the pane, and the terminal wrapped the status line onto a second row.
+    ///
+    /// `#2559`: the cache field's `⚡` became `↺`, which is one cell — so this test's wide glyph is
+    /// now a CJK one. The rule it proves did not move with the glyph: whatever wide character a
+    /// read-out carries (`█` and `│` in the context bar are *not* wide — both measure one cell), a
+    /// `char` count under-bills it.
     #[test]
     fn the_readout_pads_by_cells_so_a_wide_glyph_does_not_wrap_the_bar() {
-        let (left, right) = ("⚡40%", "x");
+        let (left, right) = ("電40%", "x");
+        assert_eq!(
+            left.chars().count(),
+            4,
+            "four chars — the count that used to be taken for the width"
+        );
         let pad = readout_pad(left, right, 12);
         assert_eq!(
             UnicodeWidthStr::width(left) + pad + UnicodeWidthStr::width(right),
@@ -3460,6 +3470,9 @@ mod tests {
             "the bar is exactly the pane wide"
         );
         assert_eq!(pad, 6, "five cells of text and one, in a twelve-cell bar");
+        // `#2559`: the glyph the read-out actually prints now is one cell, so it costs the bar
+        // nothing: `↺40%` is four chars and four cells, and the padding is the ordinary one.
+        assert_eq!(readout_pad("↺40%", "x", 12), 7);
         // Narrow text is unchanged, and a bar already filled has no gap to spend (`#1974`): the
         // one-cell floor here used to put the line past the pane.
         assert_eq!(readout_pad("ab", "cd", 10), 6);
