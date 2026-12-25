@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.12] — 2026-12-25
+
+A bug-fix release for the full-screen interface: `folded` is folded on the terminal as it is on the page, a `/model` pick before the first turn pins the session it was made for and repaints at once, the tracing log leaves the frame, and a committed block scrolls the rows above the live region instead of clearing it; the config shape does not move, and this build ships **35**.
+
+### Folded means folded, and the first pick pins (`#2569`, `#2567`, `#2568`)
+
+`[cli] reasoning_display = "folded"` drew five wrapped lines of the block under a count, and `[cli] tool_display = "folded"` still drew the whole command block under the call row, while `folded` on the page is a summary and nothing else. The terminal matches the word now: reasoning is one row — `💭 reasoning · N line(s) · ^T shows it all`, or `· thinking` while it arrives — and a call is its phrase row with the command clipped onto that same line. `full` and `^T` draw the block and the argument JSON under the row, `/reasoning clamp <n>` still previews by characters, and the settings help text and `USER.md`/`TECHNICAL.md` say so.
+
+A `/model` (or `/route`) pick in the welcome pane minted the session id the first turn would use and then failed the pin with `no such session`, because the row was only created by the first message: the pick was lost while the composer kept the id. The row is created first now (`SessionStore::ensure_row`). And `Action::PickModel` marks the screen dirty, so the picker closes, the read-out moves and the note is drawn on Enter — with a stated window no probe answers, and the frame used to stay stale until the next keystroke.
+
+### The log leaves the frame, and a block scrolls instead of clearing it (`#2566`, `#2570`)
+
+Any tracing record that reached the subscriber was written to stderr, which is the terminal the frame is drawn on: a `route pick:` info line or a `warn` landed over the composer and stayed until something else repainted those rows. While the interface owns the terminal, records go to `<state>/log/tui.log` instead, and back to stderr when it exits.
+
+Blocks inserted above the live region went through ratatui's fallback `insert_before`, which ends with `clear()` over the whole region and a cursor query — so the bottom of the screen blanked and was repainted on every committed block and every streamed tail chunk. The workspace enables ratatui's `scrolling-regions` feature, and the insert scrolls the rows above the region (`DECSTBM` + `SU`/`SD`) without touching the viewport.
+
 ## [0.38.11] — 2026-12-25
 
 A bug-fix release for the dashboard's header and stats strip: the cache field's glyph is `↺` on every surface, the context bar is one continuous line again, and the chat column's top row now carries the rail's toggle, the gateway's dot and the workspace toggle the way the phone client does — with the run's own line sharing the row under it; the config shape does not move, and this build ships **35**.

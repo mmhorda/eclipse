@@ -925,8 +925,8 @@ pub fn about(path: &str) -> &'static str {
         ("cli.history_size", "How many commands the REPL remembers for arrow-up"),
         ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
         ("cli.mcp_startup", "What `eclipse` prints while MCP servers start: `lines`, `summary` or `off`; a failure is always named"),
-        ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default), `full` or `hidden`; `/reasoning` still overrides it for the process"),
-        ("cli.tool_display", "How tool calls are drawn in the terminal and the REPL: `folded` (default, the phrase row), `full` (plus the arguments), `hidden` (no row)"),
+        ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default) is one summary row with its count, `full` every block, `hidden` none; `/reasoning` overrides it"),
+        ("cli.tool_display", "How tool calls are drawn in the terminal and the REPL: `folded` (default) is the phrase row, `full` adds the command block and the arguments, `hidden` no row"),
         // [context]
         ("context.compact_at", "0–1 share of the window (`context.window_tokens`, else server-advertised) that triggers compaction; 0 = off; `provider.context_budget_tokens` overrides"),
         ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff replacing dropped turns (minimum 200; refused below)"),
