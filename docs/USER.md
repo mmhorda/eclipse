@@ -7111,14 +7111,28 @@ then, at the right, the model and the effort pills (the two settings you change 
 the order the picker row reads them) and the workspace toggle. The controls row under the
 transcript keeps the run's status line, the `yolo` / `judged` modes and the terminal toggle.
 
-The transcript is one column, centred when the window is wide and the pane's width on a phone, with
-the composer and the read-outs under it aligned to the same edges. Your own turns are bubbles on
-the right, in a wash of the user colour; the model's answers are unframed text; a call and a
-reasoning fold are quiet glass cards with a hairline frame and the state colour down the left edge.
+The transcript runs the full width of the pane — one gutter of `clamp(16px, 2.4vw, 40px)` on the
+scroll box, the composer and the read-outs under it aligned to the same edges; there is no centred
+column and no maximum. Your own turns are bubbles on the right, in a wash of the user colour; the
+model's answers are unframed text; a call and a reasoning fold are quiet glass cards.
+
+**A call is its own name and its argument.** The card reads `shell cargo check -p eclipse-web` or
+`read_file crates/eclipse-web/src/index.html`: a state light at the left (green when it worked,
+ember with a ping while it runs, amber when declined, red when it broke), the tool's name, the one
+argument that says what it touched, and the count the tool reported at the right (`exit 0 · 37
+lines`). The sentence the CLI and the terminal print for the same call is the row's `title`, and the
+whole command is in the block under the row. There is no face glyph on the card: at 24 px it was
+decoration, and a state light plus the verdict word says the same thing in the card's own material.
 
 **Send is a glyph.** The square accent button at the card's right is an arrow; while a press is
 being acknowledged it dims. `Stop` stays a separate quiet button that appears only while a run is
 in flight.
+
+**The pills are live read-outs.** The gateway pill's dot, the model pill, the effort pill and the
+version under the wordmark follow the process without a reload: the gateway's health and version,
+the effort in force and the session's model target are re-read on the dashboard's own clock (a
+model pick made in a terminal or another tab lands on the pill by itself). The one thing the page
+does not do is reload itself — a run's transcript is never replaced under the cursor.
 
 The views that replace the column — `flares`, bots, `scheduled jobs`, `mcp servers`, `problems`,
 and background runs — are one page shape: a title with the file or state as a chip, pill buttons,
@@ -7451,6 +7465,16 @@ add form ready and its preset picker focused). Everything in the view is backed 
   by its own button. The page measures nothing to do this: `hidden` on the aside is the whole
   layout, and a page served closed paints closed. `100dvh` (with `100vh` as the fallback) keeps the
   composer above a phone's address bar and keyboard (#964).
+- **The rail's controls are the mockup's, and its two chips are keys.** The header is the crescent
+  mark in a glass tile, the wordmark in the accent and the version under it; `+ New session` is the
+  one control with a warm fill and it carries `⌘N`; the find box says `Search transcripts` and carries
+  `/`; the archive filter is a switch labelled `Archived`; day sections are buttons with a chevron,
+  their count and a hairline; and the dock is glyph-and-count rows with the capitalised words the rest
+  of the page uses (`Flares`, `Scheduled jobs`, `MCP servers`, `Problems`, `Settings`, `Sign out`).
+  `/` focuses the find box and `Cmd/Ctrl+N` is `New session`, neither while a field has focus — a
+  browser that reserves the chord simply never lets the page see it, and the button is one click
+  away. The rail casts a shadow onto the chat and has a warm hairline along its top edge, so it reads
+  as a surface in front of the page rather than a column painted on it.
 - **The pane says which session you are reading.** Above the transcript, the session's name with
   its id in small grey type — the sidebar scrolls away from the row you clicked, and "which session
   am I in" is not a question the list can answer once it has scrolled. It is the same `title` the
