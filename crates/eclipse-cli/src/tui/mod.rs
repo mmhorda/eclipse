@@ -508,6 +508,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // Before the terminal is touched, so there is no window where raw mode is on and the signal
     // that arrives is still the default one.
     catch_termination();
+    // `#2566`: from here to the guard's drop the terminal belongs to the frame. A tracing record
+    // written onto it sits in the middle of the drawing until something else repaints those rows,
+    // so records go to `<state>/log/tui.log` instead and the screen hears only the frame.
+    let _screen = crate::tracelog::own_screen(profile.as_deref());
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
 
@@ -1093,9 +1097,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         if app.model != before {
                             reprobe_budget(&l, app.session.as_deref());
                         }
+                        // `#2568`: the pick closes the picker, moves the read-out and appends the
+                        // note; with no probe to answer (a stated window returns before spawning
+                        // one) nothing else would mark the screen dirty, so the stale frame stayed
+                        // until the next keystroke.
+                        redraw = true;
                     }
                     Action::PickProvider(route) => {
                         ask_models_from(&l, &mut app, Some(route));
+                        redraw = true;
                     }
                     Action::Command(cmd) => {
                         match command(&mut app, &cmd) {
@@ -1660,6 +1670,14 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
     // inherited by the next `/new`, which is the bug this issue is.
     if app.session.is_none() {
         let id = l.agent.store().new_id();
+        // `#2567`: the row the pin is written on has to exist. A pick before the first turn used to
+        // mint an id and then fail in `save_session_pin` with "no such session", losing the pick
+        // while the composer kept the id — creating the row is what a first message does, so the
+        // session the run will use is the one the pin belongs to.
+        if let Err(e) = l.agent.store().ensure_row(&id) {
+            app.note(NoteKind::Warn, format!("{e:#}"));
+            return;
+        }
         app.session = Some(id.clone());
         app.status.session = Some(id);
     }
@@ -1730,6 +1748,12 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
         // the lane slot — which every conversation shared and a restart dropped.
         if app.session.is_none() {
             let id = l.agent.store().new_id();
+            // `#2567`: the row has to exist before the pin is written — `/route` before the first
+            // turn failed the same way `/model` did.
+            if let Err(e) = l.agent.store().ensure_row(&id) {
+                app.note(NoteKind::Warn, format!("{e:#}"));
+                return;
+            }
             app.session = Some(id.clone());
             app.status.session = Some(id);
         }
@@ -6368,10 +6392,10 @@ mod wheel_and_paste_tests {
     }
 
     #[test]
-    fn a_folded_reasoning_block_shows_a_preview_and_a_count() {
+    fn a_folded_reasoning_block_is_one_summary_row_with_a_count() {
         let mut app = app();
         app.blocks.clear();
-        // Exactly forty lines, no trailing newline: the count under test is 40 - 5.
+        // Exactly forty lines, no trailing newline: the count under test is 40.
         let long: String = (0..40)
             .map(|i| format!("reasoning line {i}"))
             .collect::<Vec<_>>()
@@ -6384,19 +6408,22 @@ mod wheel_and_paste_tests {
         let text: Vec<String> = lines.iter().map(|l| format!("{l:?}")).collect();
         let joined = text.join("\n");
         assert!(
-            joined.contains("reasoning line 0"),
-            "the first lines are shown"
+            !joined.contains("reasoning line 0"),
+            "folded is a summary row, not a preview: {joined}"
         );
         assert!(
             !joined.contains("reasoning line 39"),
-            "and the rest is folded away"
+            "and the body is folded away: {joined}"
         );
         assert!(
-            joined.contains("+35 line(s)"),
+            joined.contains("40 line(s)"),
             "the count says how much: {joined}"
         );
         assert!(joined.contains("thinking"), "and that it is still going");
-        assert!(joined.contains("^T"), "and says how to see the rest");
+        assert!(
+            joined.contains("^T shows it all"),
+            "and says how to see the rest: {joined}"
+        );
 
         // Unfolded, everything is there and the count is gone.
         app.toggle_thinking();

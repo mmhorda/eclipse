@@ -24,6 +24,7 @@ mod setup;
 mod skills_cli;
 mod status;
 mod term;
+mod tracelog;
 mod tui;
 mod ui;
 mod upgrade;
@@ -6526,7 +6527,7 @@ async fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(tracelog::Sink)
         .try_init()
         .ok();
     // Rust ignores SIGPIPE, so `eclipse sessions list | head` used to die with a panic about

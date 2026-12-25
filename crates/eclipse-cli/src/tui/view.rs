@@ -318,14 +318,11 @@ fn rule(f: &mut Frame, area: Rect) {
     );
 }
 
-/// How many wrapped lines of reasoning a folded block shows before the count takes over.
-const REASONING_PREVIEW: usize = 5;
-
 /// How many whole wrapped lines fit in `chars` characters, and whether the last one has to be cut.
 ///
-/// `/reasoning clamp <n>` is a character budget, because that is what the five-line preview really
-/// is: a number of characters a folded block is allowed to show. Cutting on a line boundary keeps
-/// the preview readable; the one ellipsis marks that there was more.
+/// `/reasoning clamp <n>` is a character budget: a preview a folded block is allowed to show.
+/// Cutting on a line boundary keeps the preview readable; the one ellipsis marks that there was
+/// more.
 fn clamp_chars(wrapped: &[String], chars: usize) -> (usize, bool) {
     let mut used = 0usize;
     for (i, line) in wrapped.iter().enumerate() {
@@ -664,18 +661,18 @@ pub fn live_keep(app: &App, width: usize, live_rows: usize) -> usize {
         .max(1)
 }
 
-/// The last reasoning block that is already in the scrollback, folded, and longer than its
-/// preview — the one `^T` can no longer open in place.
+/// The last reasoning block that is already in the scrollback, folded, and has text — the one `^T`
+/// can no longer open in place.
 ///
 /// Reasoning is folded by default, so this is the normal case after a turn ends: the block was
-/// printed as five lines and a count, and the rest of it is behind a boundary that only moves
-/// forward. `^T` prints it again below rather than pretending it can reach back.
+/// printed as one summary row, and the rest of it is behind a boundary that only moves forward.
+/// `^T` prints it again below rather than pretending it can reach back.
 pub fn last_folded_printed_reasoning(app: &App) -> Option<usize> {
     let upto = app.fold.len().min(app.blocks.len()).min(app.printed);
     (0..upto).rev().find(|&i| {
         app.fold.get(i).copied().flatten() == Some(false)
             && matches!(&app.blocks[i], Block::Reasoning { text, .. }
-                if text.lines().count() > REASONING_PREVIEW)
+                if text.lines().any(|l| !l.trim().is_empty()))
     })
 }
 
@@ -988,19 +985,59 @@ fn build_lines_from(
                 // line already in the scrollback cannot change height under it. `^T` still opens
                 // the tail — everything not yet printed — which is the only part it can.
                 let open = app.fold_for(out_block_index) || display.unfolded();
-                // Folded, the block is a status line, not a wall of dim text: five lines and a
-                // count that grows while the model is still going, which is what tells a person
-                // the run is alive. `^T` opens it for good, and `/reasoning full` keeps it open.
-                // `/reasoning clamp <n>` caps the preview by characters and marks the cut.
+                // `#2569`: `folded` is one row — the summary and a count — here as on the page, so
+                // a reader who set `[cli] reasoning_display = "folded"` sees what the word says.
+                // `^T` opens the block in place while it is still on screen, and `/reasoning full`
+                // keeps it open. `/reasoning clamp <n>` asks for a preview and keeps the old shape:
+                // at most `n` characters of wrapped text and one ellipsis where it was cut.
                 let cut = display.clamp().map(|chars| clamp_chars(&wrapped, chars));
                 let shown: &[String] = if open {
                     &wrapped
                 } else {
                     match &cut {
                         Some(cut) => &wrapped[..wrapped.len().min(cut.0)],
-                        None => &wrapped[..wrapped.len().min(REASONING_PREVIEW)],
+                        None => &[],
                     }
                 };
+                // A block that is still on screen can be opened in place. One already handed to
+                // the scrollback cannot — a terminal only appends — so the promise has to change
+                // with it, or the tail is describing something that will not happen. `^T` prints
+                // that text again below instead.
+                let hint = if app.fold.get(out_block_index).copied().flatten() == Some(false) {
+                    "^T prints it below"
+                } else {
+                    "^T shows it all"
+                };
+                if shown.is_empty() {
+                    // Folded, and no preview asked for: the glyph, the word and the count on one
+                    // row, and nothing under it.
+                    let mut tail = String::new();
+                    if !wrapped.is_empty() {
+                        tail.push_str(&format!("{} line(s)", wrapped.len()));
+                    }
+                    if !*done {
+                        if !tail.is_empty() {
+                            tail.push_str(" · ");
+                        }
+                        tail.push_str("thinking");
+                    }
+                    if !open && !wrapped.is_empty() {
+                        if !tail.is_empty() {
+                            tail.push_str(" · ");
+                        }
+                        tail.push_str(hint);
+                    }
+                    if !tail.is_empty() {
+                        let colour = if *done { FAINT } else { ACCENT };
+                        out.push(Line::from(vec![
+                            Span::styled(format!("{indent}💭 "), Style::default().fg(FAINT)),
+                            Span::styled("reasoning", Style::default().fg(FAINT)),
+                            Span::styled(format!(" · {tail}"), Style::default().fg(colour)),
+                        ]));
+                    }
+                    out.push(Line::from(""));
+                    continue;
+                }
                 for (i, l) in shown.iter().enumerate() {
                     let head = if i == 0 { "💭 " } else { "  " };
                     // One ellipsis where a character clamp cut the preview, so the truncation is
@@ -1030,15 +1067,7 @@ fn build_lines_from(
                         if !tail.is_empty() {
                             tail.push_str(" · ");
                         }
-                        // A block that is still on screen can be opened in place. One already
-                        // handed to the scrollback cannot — a terminal only appends — so the
-                        // promise has to change with it, or the tail is describing something
-                        // that will not happen. `^T` prints that text again below instead.
-                        if app.fold.get(out_block_index).copied().flatten() == Some(false) {
-                            tail.push_str("^T prints it below");
-                        } else {
-                            tail.push_str("^T shows it all");
-                        }
+                        tail.push_str(hint);
                     }
                     if !tail.is_empty() {
                         let colour = if *done { FAINT } else { ACCENT };
@@ -1096,6 +1125,7 @@ fn build_lines_from(
                 } else {
                     DIM
                 };
+                let room = width.saturating_sub(indent.len() + 2);
                 let mut head = phrase.plain();
                 if repeat > 1 {
                     head.push_str(&format!(" · ×{repeat}"));
@@ -1104,15 +1134,33 @@ fn build_lines_from(
                 // `exit 0 · 14 lines`, `12 matches in 3 files`. The glyph already says whether it
                 // went well, so the verdict is the quiet half of the line and it arrives with the
                 // result, never while the call is still running.
-                if *state != ToolState::Running {
-                    let verdict =
-                        eclipse_core::present::verdict(name, output, *state == ToolState::Failed);
-                    if !verdict.is_empty() {
-                        head.push_str(" · ");
-                        head.push_str(&verdict);
+                let verdict = if *state != ToolState::Running {
+                    eclipse_core::present::verdict(name, output, *state == ToolState::Failed)
+                } else {
+                    String::new()
+                };
+                // `#2569`: folded is the row alone — the same word the page's `tool_display` uses.
+                // A call whose argument is a block (a command, a program's code) keeps one clipped
+                // line of it on the row so the row still says what ran; `full` and `^T` draw the
+                // block under the row, whole. A block already printed keeps the shape it was
+                // printed at, which is what `fold_for`'s frozen slot is for.
+                let open = app.tool_display == eclipse_core::config::ToolDisplay::Full
+                    || app.fold_for(out_block_index);
+                if !open {
+                    if let Some(block) = &phrase.block {
+                        let one: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let spare =
+                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5);
+                        if spare >= 8 {
+                            head.push_str(" · ");
+                            head.push_str(&truncate(&crate::ui::sanitize(&one, false), spare));
+                        }
                     }
                 }
-                let room = width.saturating_sub(indent.len() + 2);
+                if !verdict.is_empty() {
+                    head.push_str(" · ");
+                    head.push_str(&verdict);
+                }
                 out.push(Line::from(vec![
                     Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
                     Span::styled(
@@ -1124,7 +1172,7 @@ fn build_lines_from(
                 // call already draws under itself — a command, a written file — are not repeated
                 // here: that would be the same content twice, which is the rule the dashboard
                 // follows for the same key.
-                if app.tool_display == eclipse_core::config::ToolDisplay::Full
+                if open
                     && phrase.block.is_none()
                     && phrase.preview.is_none()
                     && !args.trim().is_empty()
@@ -1142,32 +1190,38 @@ fn build_lines_from(
                 // The one argument worth showing as a block — a command — goes under the call,
                 // whole. A command clipped to fit a row is a row that lies about what ran (`#1179`
                 // makes the same point for the card the dashboard draws).
-                if let Some(block) = &phrase.block {
-                    let room = width.saturating_sub(indent.len() + 6);
-                    for line in block.lines() {
-                        for piece in wrap(&crate::ui::sanitize(line, false), room) {
-                            out.push(Line::from(vec![
-                                Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
-                                Span::styled("│ ", Style::default().fg(FAINT)),
-                                Span::styled(piece, Style::default().fg(DIM)),
-                            ]));
-                        }
-                    }
-                }
-                // `#1611`: a write's file, or a program's code, while there is nothing better to
-                // draw. Once the result lands the diff says what changed — which is more than the
-                // new content — so the preview stands only when no rows arrived: while the call is
-                // still running, or when the store could not say what it replaced.
-                if diff.is_empty() {
-                    if let Some(preview) = &phrase.preview {
+                if open {
+                    if let Some(block) = &phrase.block {
                         let room = width.saturating_sub(indent.len() + 6);
-                        for line in preview.lines() {
+                        for line in block.lines() {
                             for piece in wrap(&crate::ui::sanitize(line, false), room) {
                                 out.push(Line::from(vec![
                                     Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
                                     Span::styled("│ ", Style::default().fg(FAINT)),
                                     Span::styled(piece, Style::default().fg(DIM)),
                                 ]));
+                            }
+                        }
+                    }
+                    // `#1611`: a write's file, or a program's code, while there is nothing better
+                    // to draw. Once the result lands the diff says what changed — which is more
+                    // than the new content — so the preview stands only when no rows arrived:
+                    // while the call is still running, or when the store could not say what it
+                    // replaced.
+                    if diff.is_empty() {
+                        if let Some(preview) = &phrase.preview {
+                            let room = width.saturating_sub(indent.len() + 6);
+                            for line in preview.lines() {
+                                for piece in wrap(&crate::ui::sanitize(line, false), room) {
+                                    out.push(Line::from(vec![
+                                        Span::styled(
+                                            format!("{indent}  "),
+                                            Style::default().fg(FAINT),
+                                        ),
+                                        Span::styled("│ ", Style::default().fg(FAINT)),
+                                        Span::styled(piece, Style::default().fg(DIM)),
+                                    ]));
+                                }
                             }
                         }
                     }
@@ -4415,8 +4469,8 @@ mod tests {
             let lines = rendered(&app);
             assert_eq!(
                 lines.len(),
-                2,
-                "the phrase and the command under it: {lines:#?}"
+                1,
+                "`folded` is the row alone — no command block under it: {lines:#?}"
             );
             assert!(
                 lines[0].contains(want),
@@ -4434,12 +4488,88 @@ mod tests {
                 "{verdict:?} is the verdict: {}",
                 lines[0]
             );
-            assert_eq!(lines[1].trim(), "│ date", "the command, as a block");
+            // `#2569`: the block is folded away, but one clipped line of the command stays on the
+            // row so the row still says what ran.
+            assert!(
+                lines[0].contains("date"),
+                "the command rides the row, clipped: {}",
+                lines[0]
+            );
             assert!(
                 !lines.iter().any(|l| l.contains("2026-11-30")),
                 "the output stays in the log: {lines:#?}"
             );
         }
+        // `#2569`: `full` — or `^T` while the block is still on screen — draws the command under
+        // the row, whole, in its own block.
+        app.tool_display = eclipse_core::config::ToolDisplay::Full;
+        app.blocks.clear();
+        app.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: r#"{"command":"date"}"#.into(),
+            state: ToolState::Ok,
+            output: "exit code: 0\nstdout:\n".into(),
+            diff: Vec::new(),
+        });
+        let lines = rendered(&app);
+        assert_eq!(lines.len(), 2, "the row and the block under it: {lines:#?}");
+        assert_eq!(lines[1].trim(), "│ date", "the command, as a block");
+        // `^T` opens the same block with the default display.
+        app.tool_display = eclipse_core::config::ToolDisplay::Folded;
+        app.toggle_thinking();
+        let opened = rendered(&app);
+        assert_eq!(
+            opened.len(),
+            2,
+            "^T opens a folded call's block in place: {opened:#?}"
+        );
+        assert_eq!(opened[1].trim(), "│ date", "the command, as a block");
+    }
+
+    /// `#2569`: folded reasoning is one summary row — the word, a line count and how to open it —
+    /// and no line of the block itself, the way the page's folded block is a summary only. `^T`
+    /// opens it in place while it is still on screen.
+    #[test]
+    fn folded_reasoning_is_one_summary_row_until_control_t_opens_it() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::Reasoning {
+            text: (0..12)
+                .map(|i| format!("thought line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            done: true,
+        });
+        let folded = rendered(&app);
+        assert_eq!(
+            folded.len(),
+            2,
+            "the summary row and the blank line under it: {folded:#?}"
+        );
+        assert!(
+            folded[0].contains("reasoning")
+                && folded[0].contains("12 line(s)")
+                && folded[0].contains("^T shows it all"),
+            "the summary says what it is, how long, and how to open it: {}",
+            folded[0]
+        );
+        assert!(
+            !folded.join("\n").contains("thought line"),
+            "folded draws no body line: {folded:#?}"
+        );
+
+        app.toggle_thinking();
+        let opened = rendered(&app);
+        assert!(
+            opened.join("\n").contains("thought line 11"),
+            "`^T` opens the block in place: {opened:#?}"
+        );
     }
 
     /// `#1179`: the same call twice in a row is one row with a count, the collapse the chat lane
@@ -4744,10 +4874,20 @@ mod tests {
         let dial: eclipse_core::reasoning::Shared =
             std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
 
-        // Folded by default: a preview and a count.
+        // Folded by default: one summary row and a count, and no line of the block itself.
         let folded = text_of(&transcript_lines(&app, 80, 24));
-        assert!(folded.contains("thought line 0"), "{folded}");
-        assert!(folded.contains("line(s)"), "the count takes over: {folded}");
+        assert!(
+            !folded.contains("thought line 0"),
+            "folded draws no body line: {folded}"
+        );
+        assert!(
+            folded.contains("reasoning") && folded.contains("line(s)"),
+            "the summary names the block and its count: {folded}"
+        );
+        assert!(
+            folded.contains("^T shows it all"),
+            "and says how to open it: {folded}"
+        );
 
         // Whole: every line, no count to open.
         app.reasoning = Some(Live::bare(std::sync::Arc::clone(&dial)));
@@ -4791,7 +4931,7 @@ mod tests {
         let dial: eclipse_core::reasoning::Shared =
             std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
 
-        // Folded (the default): a preview, and the same lines every build drew before the key.
+        // Folded (the default): one summary row with the count — no line of the block itself.
         let mut app = App::new(
             status::Status::new("m", "h:1", 1000, "/w".into()),
             "m",
@@ -4804,7 +4944,14 @@ mod tests {
         });
         app.reasoning = Some(Live::new(dial.clone(), None, None, Mode::Folded));
         let folded = text_of(&transcript_lines(&app, 80, 24));
-        assert!(folded.contains("thought line 0"), "{folded}");
+        assert!(
+            !folded.contains("thought line 0"),
+            "folded is a summary row, not a preview: {folded}"
+        );
+        assert!(
+            folded.contains("reasoning") && folded.contains("line(s)"),
+            "and it names the block and its count: {folded}"
+        );
 
         // Hidden: no block at all, and nothing the transcript holds changes.
         let mut app = App::new(

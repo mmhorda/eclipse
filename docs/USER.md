@@ -1088,8 +1088,8 @@ An install set up with `config init` has no record and sees none of this.
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
-# reasoning_display = "folded"  # "full" draws every reasoning block; "hidden" draws none
-# tool_display = "folded"       # "full" adds each call's arguments; "hidden" draws no call row
+# reasoning_display = "folded"  # "folded" is one summary row with a line count; "full" draws every block; "hidden" draws none
+# tool_display = "folded"       # "folded" is the phrase row (a command clipped onto it); "full" adds the command block and the arguments; "hidden" draws no call row
 # mcp_startup = "lines"         # "summary" is one line when MCP settles; "off" is failures only
 
 [web]
@@ -3645,8 +3645,11 @@ note: this session only — `--global high` writes config.toml and starts the ne
   the request. A backend that only switches thinking on and off says `no levels`; one that was
   never described says `sent as-is`.
 - **Display is this process's screen, but it has a file default.** `show` (also `full`) draws
-  reasoning whole, `hide` draws none of it, `clamp 200` folds to 200 characters and one ellipsis,
-  and the default folds to five lines with a count. The file names the default for each surface:
+  reasoning whole, `hide` draws none of it, `clamp 200` folds to a preview of 200 characters and
+  one ellipsis, and the default `folded` is **one summary row** — `💭 reasoning · 36 line(s) ·
+  ^T shows it all` (or `… thinking` while it is still arriving) — with no line of the block
+  itself, which is the same thing `folded` means on the page. `^T` opens the block in place while
+  it is still on screen. The file names the default for each surface:
   `[cli] reasoning_display = "hidden"` for the terminal and `[web] reasoning_display = "hidden"`
   for the page, with `folded` (the default), `full` and `hidden` as the three words. Those are
   display keys, not effort keys — `reasoning_effort` decides what the model *does*, more or less
@@ -3658,13 +3661,14 @@ note: this session only — `--global high` writes config.toml and starts the ne
   back into it. The dashboard reads the same key, so the page and the file agree.
 - **The calls have their own display key, in the same three words.** `[cli] tool_display` draws the
   terminal and the REPL's `→ read_file(…)` lines, `[web] tool_display` the page's call cards, and
-  `[gateway] tool_display` the Telegram lane's progress block. `folded` is the default and is
-  byte-for-byte what every surface drew before the key existed — the call row with its phrase and
-  its preview — because the tool-call display is wanted; the key exists so it can be *quieted*, not
-  replaced. `full` adds the arguments (the JSON the model actually wrote, under the row, or in the
-  card, or in the block's `<pre>`), and `hidden` draws no call at all. In a group chat `full` stops
-  at the row: a bot's DM is the only chat that gets the arguments, because those are a `write_file`
-  call's file and every path the model touched, and a group has readers who are not the person whose
+  `[gateway] tool_display` the Telegram lane's progress block. `folded` is the default and is one
+  row: the phrase, the command clipped to that same line when the call has one, and the verdict —
+  no block under it. `full` draws the command block (or a written file's or a program's first
+  lines) and the arguments (the JSON the model actually wrote, under the row, or in the card, or
+  in the block's `<pre>`) under it, and `hidden` draws no call at all; in the terminal `^T` also
+  opens a folded block while it is still on screen. In a group chat `full` stops at the row: a
+  bot's DM is the only chat that gets the arguments, because those are a `write_file` call's file
+  and every path the model touched, and a group has readers who are not the person whose
   workspace they came from. Hiding a call is a display
   choice, never a deletion: every call is still in the session, `eclipse sessions show` prints it,
   and a lane that hides the call keeps the model's commentary and the answer — and drops the
@@ -6680,10 +6684,11 @@ sessions" anchors on it. Turn it on by naming it in `[hooks] order` if you like 
 
 ### Long runs, and what the interface shows while it waits
 
-A reasoning model can think for minutes. The interface shows that work as a **folded** block — five
-lines, then `+36 line(s) · thinking · ^T shows it all` — with the count growing as text arrives, so
-a long turn reads as "still working" rather than as a wall of dim prose that has buried the answer.
-`^T` opens the reasoning that has not been printed yet; press it again to fold it back.
+A reasoning model can think for minutes. The interface shows that work as a **folded** block — one
+summary row, `💭 reasoning · 36 line(s) · thinking · ^T shows it all`, with the count growing as
+text arrives, so a long turn reads as "still working" rather than as a wall of dim prose that has
+buried the answer. `^T` opens the reasoning that has not been printed yet; press it again to fold it
+back.
 
 **What is already in the scrollback keeps the shape it was printed with**, and that is deliberate
 rather than a missing feature: a terminal can only append, so a block handed over above the screen
