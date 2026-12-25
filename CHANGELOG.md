@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A new face for the session rail
+The dashboard's sidebar was redrawn in the chat column's own material: a glass brand header with
+a collapse chevron, `New session` as the one accented control, an inset find box, a switch for the
+archive filter, 34 px glass rows with an accent hairline on the row being read, a menu that
+carries the accent glass, and a dock of glyph rows with the view counts as chips. A running
+session is no longer marked with the word `running`: it carries a breathing ember in a gutter every
+row reserves and a slow glint on the row's left edge, and the bar above the transcript shows the
+same ember beside the lock's holder. The composer keeps its accent-to-user gradient (with a soft
+bloom under it), the mic and attach controls are glyphs, the stats chips sit on glass, and the
+workspace and terminal toggles share one drawn-box material. The config shape does not move, and
+this build ships **35**.
+
 ## [0.38.12] — 2026-12-25
 
 A bug-fix release for the full-screen interface: `folded` is folded on the terminal as it is on the page, a `/model` pick before the first turn pins the session it was made for and repaints at once, the tracing log leaves the frame, and a committed block scrolls the rows above the live region instead of clearing it; the config shape does not move, and this build ships **35**.
