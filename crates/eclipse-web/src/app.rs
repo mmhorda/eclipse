@@ -2654,7 +2654,7 @@ async fn index(
                 } else {
                     format!(
                         "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
-title=\"the bots this config declared — open one and talk to it in its own conversation\">bots<span class=\"cnt\">{}</span></button>",
+title=\"the bots this config declared — open one and talk to it in its own conversation\">Bots<span class=\"cnt\">{}</span></button>",
                         bots.declared().count()
                     )
                 },
@@ -2669,7 +2669,7 @@ title=\"the bots this config declared — open one and talk to it in its own con
                 "FLARES_BUTTON",
                 if has_flares {
                     "  <button id=\"flares\" type=\"button\" aria-expanded=\"false\" \
-title=\"the flare runs this install has started — one task split across N read-only agents\">flares</button>"
+title=\"the flare runs this install has started — one task split across N read-only agents\">Flares</button>"
                         .to_string()
                 } else {
                     String::new()
@@ -2687,12 +2687,12 @@ title=\"the flare runs this install has started — one task split across N read
                 "TASKS_BUTTON",
                 if task_count == 0 {
                     "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden \
-title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background</button>"
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">Background</button>"
                         .to_string()
                 } else {
                     format!(
                         "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" \
-title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background<span class=\"cnt\">{task_count}</span></button>"
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">Background<span class=\"cnt\">{task_count}</span></button>"
                     )
                 },
             ),
@@ -4822,6 +4822,9 @@ async fn get_session(
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
                             let mut row = serde_json::json!({
                                 "phrase": phrase.words,
+                                // The one argument the card prints beside the tool's name —
+                                // the same choice the live row makes (`calls::subject`).
+                                "subject": calls::subject(&c.function.name, &c.function.arguments),
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
                                 // `#1611`: the file a write is writing, or the code a program is
@@ -9464,6 +9467,8 @@ impl RenderCtx {
                         "name": name,
                         "arguments": arguments,
                         "phrase": phrase.words,
+                        // The one argument the card prints beside the tool's name.
+                        "subject": calls::subject(&name, &arguments),
                         "block": phrase.block,
                         "preview": phrase.preview,
                         "icon": phrase.icon,
@@ -10392,6 +10397,10 @@ mod tests {
         assert_eq!(
             body[1]["calls"][0]["phrase"], "Writing crates/x/src/session.rs",
             "the statement the page puts on the row"
+        );
+        assert_eq!(
+            body[1]["calls"][0]["subject"], "crates/x/src/session.rs",
+            "the argument the card prints beside the tool's name"
         );
         assert_eq!(
             body[1]["calls"][0]["state"], "ok",
@@ -16241,11 +16250,7 @@ mod tests {
             loads.contains("setView('session')"),
             "opening a session closes the pane: {loads}"
         );
-        let new_session = html
-            .split("getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_session = function_body(&html, "newSession").expect("the + New session handler");
         assert!(new_session.contains("setView('session')"), "{new_session}");
         let stream = html
             .split("case 'session':")
@@ -16384,11 +16389,7 @@ mod tests {
             session.contains("writeUrl(id)"),
             "opening a session writes the URL: {session}"
         );
-        let new_handler = html
-            .split("getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_handler = function_body(&html, "newSession").expect("the + New session handler");
         assert!(
             new_handler.contains("writeUrl(null)"),
             "New clears the URL: {new_handler}"
@@ -17320,7 +17321,7 @@ mod tests {
             "function caretSpan",
             "function syncCaret",
             "caret.textContent = el.open ? '▾' : '▸'",
-            "line.append(caretSpan(), mark, face, phrase, verdict, count)",
+            "line.append(caretSpan(), mark, toolname, cmd, verdict, count)",
             "summary.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
             "function openNewest",
@@ -17806,7 +17807,11 @@ mod tests {
         // pointless.
         assert!(
             events.contains(r#""phrase":"Writing o.txt""#),
-            "the call's phrase travels with it: {events}"
+            "the phrase every surface shares"
+        );
+        assert!(
+            events.contains(r#""subject":"o.txt""#),
+            "and the argument the card prints beside the tool's name"
         );
     }
 
@@ -20879,6 +20884,117 @@ mod tests {
     /// `#2561`: the chat column's header is the phone client's — the rail's toggle before
     /// `expand all thinking`, the workspace toggle at the far right — and the settings stay on
     /// the controls row below.
+    /// The chat column runs the full width of the pane: the gutter is padding on the scroll box
+    /// (`clamp(16px, 2.4vw, 40px)`), and no centred `840px` column is left anywhere in the sheet —
+    /// a narrow chat was tried and the person reading it said no.
+    #[test]
+    fn the_chat_column_runs_edge_to_edge() {
+        assert!(
+            !INDEX_HTML.contains("840px"),
+            "a centred 840 px column is back in the sheet"
+        );
+        let rule = |selector: &str| -> String {
+            INDEX_HTML
+                .split(selector)
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let log = rule("#log {");
+        assert!(
+            log.contains("padding:20px clamp(16px, 2.4vw, 40px)"),
+            "#log carries the gutter: {log}"
+        );
+        for id in ["#form {", "#statsrow {", "#panel {", "#statstrip {"] {
+            let body = rule(id);
+            assert!(
+                body.contains("clamp(16px, 2.4vw, 40px)"),
+                "{id} lines up with the transcript's own gutter: {body}"
+            );
+        }
+    }
+
+    /// A call card is the tool's own name and the one argument it touched, chosen by the server:
+    /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
+    #[test]
+    fn a_call_card_names_the_tool_and_its_argument() {
+        assert!(
+            INDEX_HTML.contains("line.append(caretSpan(), mark, toolname, cmd, verdict, count)"),
+            "the card's row is the state light, the name, the argument and the count"
+        );
+        assert!(
+            INDEX_HTML.contains("cmd.textContent = (c.subject || c.phrase || '')"),
+            "the argument comes from the server and falls back to the phrase"
+        );
+        assert!(
+            !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),
+            "the face glyph is off the card"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("subject: data.subject").count(),
+            1,
+            "the live frame's subject reaches the card"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("subject: info.subject").count(),
+            1,
+            "the replayed row's subject reaches the card"
+        );
+    }
+
+    /// The header's pills are read-outs: the live tick re-reads the gateway and the effort, so the
+    /// dot, the version and the effort move without a reload — and a pick in this page is held
+    /// against a reply that crossed it.
+    #[test]
+    fn the_pills_are_live_read_outs() {
+        assert!(
+            INDEX_HTML.contains(
+                "pollLive(), pollList(), pollTail(), panel, gwRefresh(), refreshEffort()"
+            ),
+            "the clock carries the gateway's health and the effort in force"
+        );
+        assert!(
+            INDEX_HTML.contains("document.querySelector('#sessionsrail .version')"),
+            "the version under the wordmark follows the process"
+        );
+        assert!(
+            INDEX_HTML.contains("if (!gwpanel || gwpanel.hidden) gwHead(gwHealth(s));"),
+            "a closed card still repaints the dot"
+        );
+        assert!(
+            INDEX_HTML.contains("if (Date.now() < effortHeldUntil) return;"),
+            "a fresh pick is not painted over by the clock"
+        );
+    }
+
+    /// The rail's two chips are keys, and its labels are the mockup's words.
+    #[test]
+    fn the_rail_carries_the_shortcuts_its_chips_name() {
+        assert!(
+            INDEX_HTML.contains("<kbd>&#8984;N</kbd>"),
+            "the new-session chip"
+        );
+        assert!(
+            INDEX_HTML.contains("placeholder=\"Search transcripts\""),
+            "the find box's words"
+        );
+        assert!(
+            INDEX_HTML.contains("<kbd aria-hidden=\"true\">/</kbd>"),
+            "the find box's chip"
+        );
+        assert!(INDEX_HTML.contains("</span>Archived"), "the filter's label");
+        assert!(
+            INDEX_HTML
+                .contains("document.getElementById('new').addEventListener('click', newSession)"),
+            "the chip's key is the button's own handler"
+        );
+        assert!(
+            INDEX_HTML.contains("dockCount(problemsBtn, 'Problems', count)"),
+            "a dock label the script rewrites keeps its capital"
+        );
+    }
+
     #[test]
     fn the_header_carries_the_rail_the_fold_the_gateway_and_the_workspace_toggle() {
         let bar_start = INDEX_HTML
@@ -26788,10 +26904,7 @@ model = \"small\"
             "the guard is the counter and the run that may have taken the pane: {loads}"
         );
         // `+ New session`: the empty pane is a takeover, and the disown comes before it is emptied.
-        let new_btn = INDEX_HTML
-            .split("document.getElementById('new').addEventListener")
-            .nth(1)
-            .expect("the new-session button");
+        let new_btn = function_body(INDEX_HTML, "newSession").expect("the new-session button");
         let disowned = new_btn
             .find("disownRead()")
             .expect("the empty pane disowns a read in flight");
@@ -26836,11 +26949,7 @@ model = \"small\"
     /// `attachRun`) and puts the quiet reader down first, so the run has one reader again.
     #[test]
     fn a_run_in_flight_is_let_go_of_instead_of_locking_the_sidebar() {
-        let new_btn = INDEX_HTML
-            .split("document.getElementById('new').addEventListener")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  });").next())
-            .expect("the + New session handler");
+        let new_btn = function_body(INDEX_HTML, "newSession").expect("the + New session handler");
         assert!(
             !new_btn.contains("if (busy) return;"),
             "the button is not refused while a run streams: {new_btn}"

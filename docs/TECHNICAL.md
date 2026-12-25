@@ -6446,25 +6446,49 @@ the dashboard and not about a conversation; a reload keeps the pick because the 
 `from_config_with_env` does. It did not, and a hand-built agent holding `reasoning_effort = "low"`
 sent the route default instead — the split `#276` exists to close, one layer down.
 
-**The transcript column is the pane, centred once as a gutter (#237, redrawn 0.38.13).** `#237`
-removed `max-width:800px/840px` with `margin:0 auto` from `.msg` and `#form` because that made the
-conversation a ribbon between two gutters while the sidebar ran to its own edge. The page was then
-redrawn in one material (the header, cards and panes): the column is centred again, but as one
-computed gutter rather than a cap on each block — `#log`, `#form`, `#statsrow`, `#statstrip` and
-`#panel` carry `padding-inline: max(20px, calc((100% - 840px) / 2))`, so there is still no
-`max-width` or `margin:0 auto` on `.msg` or `#form` (the test still asserts their absence), one
-gutter on the box that scrolls, and the composer and the transcript edges line up at 840 px on a
-wide window and collapse to 20 px on a phone with no breakpoint. The person's turn is a bubble on
-the right (`width:fit-content; margin-left:auto`) washed in `--user` at 13 % with a 28 % hairline
-and a squared right corner; the model's turn is unframed; `details.tool` and `details.reasoning`
-are glass cards (hairline frame, the state colour on the left edge, the row radius) because that is
-what the column's calls looked like in the approved design, while `.msg.approval` keeps its accent
-frame and padding. The model and effort pills moved from the controls row to the header (model
-then effort, after the gateway pill and the title, before the workspace toggle); their menus open
-downward from the header now, not upward from the row under the composer. The panes that take the
-column share one set of rules — the same 1000 px gutter, a 21 px title with a path chip, pill
-buttons, one table card and one form card — and hide `#panel` along with the rest of the chat
-column.
+**The transcript column is the pane, and the gutter is padding on the scroll box (#237).** `#237`
+took `max-width:800px/840px` and `margin:0 auto` off `.msg` and `#form`, because that made the
+conversation a ribbon between two gutters while the sidebar ran to its own edge. A first pass at
+the 0.38.13 redraw put a computed 840 px gutter back on `#log`/`#form`/`#statsrow`/`#statstrip`/
+`#panel` — one gutter, still no `max-width` — and the person reading it said plainly that a narrow
+chat is worse than no redesign: the column runs **edge to edge** now, and the only gutter is
+`padding:20px clamp(16px, 2.4vw, 40px)` on `#log` with the same clamp on the composer, the
+read-outs and the panel, so every edge lines up without a breakpoint. The test still asserts the
+*absence* of `max-width` and `margin:0 auto` in `.msg` and `#form` and the presence of `padding:20px`
+in `#log`, because re-adding a cap looks like a tidy-up. The person's turn is a bubble on the right
+(`width:fit-content; margin-left:auto`) washed in `--user` at 13 % with a 28 % hairline and a
+squared right corner; the model's turn is unframed; `details.tool` and `details.reasoning` are
+glass cards (hairline frame, the row radius).
+
+**A call's card is its name and one argument, chosen by the server (`calls::subject`).** The row
+reads `shell cargo check -p eclipse-web` / `read_file crates/x` — a state light (a 7 px dot in the
+state colour, ember with a ping while running), the tool's own name in `--fg`, the argument, and
+the count the tool reported at the right (`exit 0 · 37 lines`, clipped at 46ch). The face glyph
+and the 3 px left rule are gone: at 24 px the emoji was decoration and the column of rules read as
+a table. Which argument is printed is decided in `crates/eclipse-web/src/calls.rs` beside
+`deliverable()` — the page never parses an argument — and it travels as `subject` on both the live
+`tool_call` frame and the replayed row; a tool with nothing of its own to say (`plan`, `process`)
+falls back to `present::call`'s phrase, which is also the row's `title` and the whole command's
+home in `pre`. `present::call`'s sentence is still the one vocabulary the CLI, the terminal and
+Telegram print — the card does not replace it, it names the same call more compactly.
+
+**The pills are read-outs, not decorations.** The live tick (3 s) also calls `gwRefresh()` and
+`refreshEffort()`: the gateway pill's dot and the version under the wordmark follow
+`/api/status` (the card's rows are rebuilt only while the card is open; a closed list rewritten
+every few seconds is churn nobody reads), and the effort pill follows `/api/reasoning` for the open
+session. A pick made in this page holds the pill for four seconds (`effortHeldUntil`) so a reply
+that crossed the pick cannot put the old word back. The model pill needed no new call: the
+`/api/sessions` row already carries `target` (route + model) and `listSignature` includes it, so a
+pick from another tab rebuilds the list and `paintModel()` repaints.
+
+**The mark is a crescent.** `assets/logo/eclipse-mark.svg` is the sun's disc with the moon's taken
+out of its upper-right side (`CUT_R = 132`, offset `66, −34` in the 512 box), filled with a
+hot-to-accent gradient and two glows built from the crescent's own shape. `build_logo.py` renders
+the same numbers (rasters + `eclipse.ico`; `optics()` cuts less below 64 px so the crescent does
+not thin to a sub-pixel). The file still names the four literals `mark_svg()` substitutes
+(`#FF8A2B`, `#FFB45E`, `#FFF7E8` and `#05060D` — the last is the mask's cut, which is nearly black
+so it hides under a luminance mask), so `GET /logo.svg` keeps the palette's colours and the test that
+forbids the file's raw literals still passes.
 
 **One control, three states (#236).** `#send` and `#stop` were two buttons for one job — `submit()`
 disabled one and enabled the other, so a dead button was always on screen — and neither had a height,

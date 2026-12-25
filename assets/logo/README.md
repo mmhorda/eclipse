@@ -1,12 +1,13 @@
 # Eclipse logo
 
-A total eclipse: a black disc, a ring of corona hugging its edge, warm light bleeding into
-the dark. Two variants, because a glow mark cannot work on both backgrounds.
+An eclipse caught as a crescent of amber light: the sun's disc with the moon's taken out of
+its upper-right side, glowing into the dark. Two variants, because a glow mark cannot work on
+both backgrounds.
 
 | File | Use |
 |---|---|
-| `eclipse-mark.svg` | **Master**, dark surfaces: white-hot ring, amber corona. Use this for docs, the site, anywhere scalable on a dark background. |
-| `eclipse-mark-light.svg` | **Master**, light surfaces: saturated gold ring (white would vanish on white), tighter glow. |
+| `eclipse-mark.svg` | **Master**, dark surfaces: white-hot to accent crescent, soft glow. Use this for docs, the site, anywhere scalable on a dark background. |
+| `eclipse-mark-light.svg` | **Master**, light surfaces: saturated gold crescent (white would vanish on white), tighter glow. |
 | `eclipse-mark-{1024,512,256,128,64,32}.png` | Rasters of the dark variant, transparent background. |
 | `eclipse-mark-light-{…}.png` | Rasters of the light variant, transparent background. |
 | `eclipse.ico` | Multi-size Windows/favicon icon (16–256 px), dark variant. |
@@ -45,21 +46,23 @@ regenerate. `--check` is the guard that catches the day you forget.
 
 ### Small sizes are optically tuned, not scaled
 
-The mark is geometry, so a 9-unit ring at 32 px would be half a pixel. `optics()` in the
-script therefore widens the ring (9 → 17 units), shrinks the disc (147 → 138) and tightens
-the glow for sizes ≤ 64 px. The SVGs are not optically tuned — below ~48 px use the rasters
-or the `.ico`, which are.
+The mark is geometry, so a 132-unit bite out of a 512 unit tile leaves a crescent thinner than
+a pixel at 16 px. `optics()` in the script therefore cuts less at sizes ≤ 64 px (the moon's
+disc 132 → 126, offset 66,−34 → 58,−30) and tightens the glow. The SVGs are not optically
+tuned — below ~48 px use the rasters or the `.ico`, which are.
 
 ## Colours
 
 | | dark variant | light variant |
 |---|---|---|
-| disc | `#05060D` | `#05060D` |
-| ring | `#FFF7E8` | `#E87A12` |
+| crescent, hot end | `#FFF7E8` | `#F59E44` |
+| crescent, deep end | `#FF8A2B` | `#E87A12` |
 | bloom | `#FFB45E` | `#FFB45E` |
 | halo | `#FF8A2B` | `#F58A22` |
+| the cut (mask) | `#05060D` | `#05060D` |
 
-Background the mark is designed against: `#0B0E1A` (dark), `#FAFAF8` (light).
+The cut is a mask, not a filled disc: the mark is transparent where the moon is, so it reads on
+any background. Background the mark is designed against: `#0B0E1A` (dark), `#FAFAF8` (light).
 
 ## Licence
 

@@ -23,7 +23,15 @@
       radial-gradient(120% 55% at 0% 0%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 62%),
       linear-gradient(180deg, color-mix(in srgb, var(--panel) 88%, var(--line)) 0%, var(--panel) 52%, color-mix(in srgb, var(--panel) 86%, var(--bg)) 100%);
     border-right:1px solid var(--line); display:flex; flex-direction:column; position:relative; min-height:0;
-    box-shadow:inset -1px 0 0 color-mix(in srgb, var(--fg) 3%, transparent); }
+    z-index:2;
+    box-shadow:inset -1px 0 0 color-mix(in srgb, var(--fg) 3%, transparent),
+      20px 0 48px -18px rgb(0 0 0 / .8); }
+  /* The warm hairline bleeding along the rail's top edge: the one spot of light that says the rail
+     is a surface in front of the page and not a column painted on it. */
+  aside#sessionsrail::after { content:''; position:absolute; inset:0 0 auto 0; height:1px;
+    pointer-events:none;
+    background:linear-gradient(90deg, color-mix(in srgb, var(--accent) 38%, transparent),
+      color-mix(in srgb, var(--accent) 5%, transparent) 55%, transparent); }
   /* `#964`: `aside { display:flex }` is an author rule and beats the user agent's `[hidden]`,
      so the attribute needs a rule of its own — the same one `aside.files` already carries.
      One attribute is the whole layout: `main { flex:1 }` grows into the space it already
@@ -87,7 +95,7 @@
      Left: the rail and the gateway. Right: the modes and the two settings you change mid-session
      — effort, model — then the two pane toggles. One pill material, one height, one gap. */
   #statsrow { position:relative; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
-    padding:4px max(20px, calc((100% - 840px) / 2)) 8px; }
+    padding:4px clamp(16px, 2.4vw, 40px) 8px; }
   #statsrow .grow { flex:1 1 auto; }
   /* One material for every control on this row: a bordered pill, the same height and type. */
   #gwbtn, #effort, #model, #statsrow #yolo, #statsrow #judge {
@@ -140,9 +148,12 @@
      not a transcript: the `plan` call's own row stays one line, and the list is drawn here so it
      does not scroll away and grow a second copy of itself. An empty section draws nothing, because
      an empty list is not news — the server does not send it. */
-  #panel { flex:none; padding:5px max(20px, calc((100% - 840px) / 2)) 0; font:12px/1.5 ui-monospace, monospace; }
+  #panel { flex:none; padding:5px clamp(16px, 2.4vw, 40px) 0; font:12px/1.5 ui-monospace, monospace; }
   #panel[hidden] { display:none; }
-  .psection { margin:0; }
+  .psection { margin:0 0 6px; padding:2px 10px 3px;
+    border:1px solid color-mix(in srgb, var(--fg) 5%, transparent); border-radius:10px;
+    background:color-mix(in srgb, var(--panel) 45%, transparent); }
+  .psection:empty { display:none; }
   .phead { display:block; width:100%; text-align:left; background:transparent; border:0;
     padding:1px 0; color:var(--dim); font:inherit; cursor:pointer; white-space:nowrap;
     overflow:hidden; text-overflow:ellipsis; }
@@ -431,7 +442,7 @@
   .searchwrap .ic { position:absolute; left:11px; top:50%; transform:translateY(-50%); width:14px;
     height:14px; color:var(--faint); pointer-events:none; transition:color .15s ease; }
   .searchwrap:focus-within .ic { color:var(--accent); }
-  #find { width:100%; height:34px; margin:0; padding:0 8px 0 32px; border-radius:10px;
+  #find { width:100%; height:34px; margin:0; padding:0 34px 0 32px; border-radius:10px;
     background:color-mix(in srgb, var(--bg) 70%, transparent); color:var(--fg);
     border:1px solid color-mix(in srgb, var(--fg) 6%, transparent); font:12.5px/1 inherit; outline:none;
     box-shadow:inset 0 1px 3px rgb(0 0 0 / .35);
@@ -440,6 +451,12 @@
   #find:focus { background:color-mix(in srgb, var(--bg) 92%, transparent);
     border-color:color-mix(in srgb, var(--accent) 45%, transparent);
     box-shadow:inset 0 1px 3px rgb(0 0 0 / .35), 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent); }
+  .searchwrap kbd { position:absolute; right:8px; top:50%; transform:translateY(-50%);
+    font:10px/1 ui-monospace, monospace; color:var(--faint); padding:3px 5px;
+    border:1px solid color-mix(in srgb, var(--fg) 8%, transparent); border-radius:5px;
+    pointer-events:none; transition:opacity .15s ease; }
+  .searchwrap:focus-within kbd { opacity:0; }
+  #find[type="search"]::-webkit-search-cancel-button { -webkit-appearance:none; }
   #findinfo { color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:0 16px 6px; min-height:0; }
   #findinfo:empty { display:none; }
   /* `#240`: the archive filter is a switch now — position, not a tick in a box. */
@@ -633,7 +650,8 @@
   #attached .chip .x { width:18px; height:18px; border-radius:50%; border:0; background:transparent;
     color:var(--dim); cursor:pointer; font:12px/1 inherit; }
   #attached .chip .x:hover { color:var(--bad); }
-  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0;
+    background:radial-gradient(60% 40% at 70% -5%, color-mix(in srgb, var(--accent) 4.5%, transparent), transparent 70%); }
   /* `#811`, `#1350`: the workspace pane. A right-hand column, collapsed by default, toggled from the
      stats row. Its width is a suggestion a person can overrule: it opens at `clamp(320px, 26vw,
      480px)`, drags from its inner edge to half the window, and the width is remembered per browser
@@ -734,7 +752,7 @@
   #updatepop code { display:block; font:12px/1.5 ui-monospace, monospace; background:var(--bg);
     border:1px solid var(--line); border-radius:4px; padding:5px 8px; margin-bottom:6px; }
   #updatepop .why { color:var(--dim); font-size:12px; margin:8px 0 0; }
-  #log { flex:1; overflow-y:auto; padding:20px max(20px, calc((100% - 840px) / 2)); }
+  #log { flex:1; overflow-y:auto; padding:20px clamp(16px, 2.4vw, 40px); }
   /* `#813`: the terminal is the chat column's last child, so opening it takes height from the
      transcript — the composer and the chat move up rather than being covered. Closed is 0 and
      draws nothing, which is today's layout to the pixel. Esc belongs to the shell, so the header's
@@ -924,12 +942,11 @@
   details.msg > summary:hover .caret { color:var(--dim); }
   details.msg > summary .head { white-space:nowrap; }
   details.msg > summary:hover { color:var(--fg); }
-  details.reasoning { font-size:13px; font-style:italic; color:var(--dim);
-    border:1px solid color-mix(in srgb, var(--fg) 5%, transparent);
-    border-left:3px solid var(--rule); border-radius:10px;
-    background:color-mix(in srgb, var(--panel) 35%, transparent);
+  details.reasoning { font-size:12.5px; font-style:italic; color:var(--dim);
+    border:1px solid color-mix(in srgb, var(--fg) 5%, transparent); border-radius:12px;
+    background:color-mix(in srgb, var(--panel) 40%, transparent);
     margin:0 0 8px; }
-  details.reasoning > summary { font-style:normal; }
+  details.reasoning > summary { font-style:normal; padding:8px 13px; }
   details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
   /* A call is a card (#1179): a rule down its left that tells you how it went, the phrase on the
      heading, and the one argument worth reading — a command — in a block under it. The words come
@@ -937,40 +954,48 @@
   /* A call is a card on the column's glass: the hairline frame, the state colour on the left
      edge, and the same radius the rail's rows use. */
   details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim);
-    border:1px solid color-mix(in srgb, var(--fg) 6%, transparent);
-    border-left:3px solid var(--rule); border-radius:10px;
-    background:color-mix(in srgb, var(--panel) 55%, transparent);
-    padding:4px 0 5px; margin:0 0 8px; }
+    border:1px solid color-mix(in srgb, var(--fg) 6.5%, transparent); border-radius:12px;
+    background:color-mix(in srgb, var(--panel) 62%, transparent);
+    padding:0; margin:0 0 8px;
+    box-shadow:inset 0 1px 0 color-mix(in srgb, var(--fg) 3%, transparent); }
   /* `#1095`: a turn with fifteen calls is fifteen cards, not fifteen panels. The margin and the
      padding were between the row and the reader; the rule down the left is the structure. */
   .msg.tool, details.msg.tool { margin:0 0 8px; }
-  details.tool > summary { display:flex; align-items:baseline; gap:6px; padding:4px 12px 4px 10px; }
-  details.tool > summary .face { opacity:.85; flex:none; }
-  details.tool > summary .mark { flex:none; }
-  details.tool .phrase { color:var(--fg); flex:0 1 auto; min-width:0; white-space:nowrap;
-    overflow:hidden; text-overflow:ellipsis; }
+  /* The state is a light, not a glyph: a dot in the state colour — ember with a ping while the call
+     is running — beside the tool's own name and the one argument that says what it touched. The
+     face glyph and the left rule are gone: at 24 px the emoji read as decoration, and the column
+     of rules read as a table. */
+  details.tool > summary { display:flex; align-items:center; gap:10px; padding:10px 13px; }
+  details.tool > summary .mark { width:7px; height:7px; border-radius:50%; flex:none;
+    position:relative; font-size:0; overflow:hidden; color:transparent;
+    background:var(--ok); box-shadow:0 0 6px color-mix(in srgb, var(--ok) 60%, transparent); }
+  details.tool.running .mark { background:color-mix(in srgb, var(--accent) 70%, var(--fg));
+    box-shadow:0 0 8px color-mix(in srgb, var(--accent) 90%, transparent); }
+  details.tool.running .mark::before { content:''; position:absolute; inset:-1px; border-radius:50%;
+    border:1px solid color-mix(in srgb, var(--accent) 70%, var(--fg));
+    animation:rail-ping 2.2s cubic-bezier(0,0,.25,1) infinite; }
+  details.tool.refused .mark { background:var(--warn);
+    box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
+  details.tool.failed .mark { background:var(--bad);
+    box-shadow:0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
+  details.tool .toolname { color:var(--fg); font-weight:500; flex:none; }
+  details.tool .cmd { color:color-mix(in srgb, var(--fg) 72%, transparent); flex:0 1 auto;
+    min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   /* The verdict is the count the tool itself reported (`exit 0 · 14 lines`), not a second mark:
      the mark says whether, this says how much. Pushed right so a column of cards scans. */
-  details.tool .verdict { margin-left:auto; color:var(--dim); font-size:11px; white-space:nowrap; padding-left:8px; flex:none; }
-  details.tool.ok .verdict { color:var(--ok); }
+  details.tool .verdict { margin-left:auto; color:var(--faint); font-size:10.5px; letter-spacing:.04em;
+    white-space:nowrap; padding-left:8px; flex:none; max-width:46ch; overflow:hidden;
+    text-overflow:ellipsis; }
+  details.tool.running .verdict { color:var(--accent); }
   details.tool.failed .verdict { color:var(--bad); }
   details.tool.refused .verdict { color:var(--warn); }
   /* Three identical calls are one card with a count, as the lane draws them (#1174). */
-  details.tool .count { color:var(--warn); font-size:11px; }
-  details.tool.running { border-left-color:var(--warn); }
-  details.tool.refused { border-left-color:var(--warn); }
-  details.tool.ok { border-left-color:var(--ok); }
-  details.tool.failed { border-left-color:var(--bad); }
+  details.tool .count { color:var(--warn); font-size:11px; flex:none; }
   /* The command belongs in its own block, whole: the first line of a shell call is rarely the whole
      of it, and a block may wrap but must not lie about what ran. */
   details.tool pre.block { margin:2px 12px 4px 22px; padding:6px 9px; border-radius:3px;
     background:color-mix(in srgb, var(--fg) 6%, transparent); color:var(--fg);
     font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
-  details.tool .mark { margin-right:6px; }
-  details.tool.running .mark, details.tool.refused .mark { color:var(--warn); }
-  details.tool.ok .mark { color:var(--ok); }
-  details.tool.failed .mark { color:var(--bad); }
-  details.tool.failed > summary { color:var(--bad); }
   details.tool .cap { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; padding:0 12px 2px; }
   details.tool .args, details.tool .out { margin:0; padding:0 12px 8px; color:var(--fg); font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
   details.tool .out { color:var(--dim); }
@@ -1012,7 +1037,7 @@
     cursor:default; }
   #gwbtnwrap { position:relative; display:inline-flex; align-items:center; flex:none; }
   .msg.composing { opacity:.7; }
-  #form { display:flex; flex-direction:column; gap:8px; padding:0 max(20px, calc((100% - 840px) / 2)); width:100%; }
+  #form { display:flex; flex-direction:column; gap:8px; padding:0 clamp(16px, 2.4vw, 40px); width:100%; }
   /* The composer under a dragged file (#963): the page says where it will land before the drop
      does, and nothing else on the page marks itself. */
   #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
@@ -1103,7 +1128,7 @@
   @media (prefers-reduced-motion: reduce) { #openlive::before { animation:none; } }
   /* The read-outs under the composer: one chip per fact, quiet fills on the page so the row reads
      as a strip and not a second toolbar. */
-  #statstrip { padding:12px max(20px, calc((100% - 840px) / 2)) 6px; }
+  #statstrip { padding:12px clamp(16px, 2.4vw, 40px) 6px; }
   #statstrip #stats { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;
     font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
   #statstrip .chipstat { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 10px;
@@ -1406,18 +1431,19 @@
        reader should not be read a picture. The model moved out of here into the stats row, where
        the rest of "what is this doing" lives (#238). -->
   <h1><span class="brandmark"><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="24" height="24"></span><span class="brandword">eclipse<small class="version">v{{VERSION}}</small></span><button id="railclose" type="button" title="hide the session list (Ctrl+B)" aria-label="hide the session list"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3 5 8l5 5"/></svg></button></h1>
-  <button id="new"><span class="plus" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 1.5v9M1.5 6h9"/></svg></span>New session</button>
+  <button id="new"><span class="plus" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 1.5v9M1.5 6h9"/></svg></span>New session<kbd>&#8984;N</kbd></button>
   <div class="searchwrap">
     <svg class="ic" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
-    <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
+    <input id="find" type="search" placeholder="Search transcripts" autocomplete="off"
            aria-label="search the transcripts">
+    <kbd aria-hidden="true">/</kbd>
   </div>
   <div id="findinfo"></div>
   <!-- `#240`: the archive filter. Off is the list a person reads; on is the same list with the
        filed-away rows back in it, under their own heading and marked. The server answers both
        forms from one store call, so this is a filter and not a second ordering rule. -->
   <label id="archtoggle" title="sessions filed away: out of the list, still in the find box">
-    <input id="showarchived" type="checkbox"><span class="track" aria-hidden="true"></span>show archived
+    <input id="showarchived" type="checkbox"><span class="track" aria-hidden="true"></span>Archived
   </label>
   <ul id="sessions">{{SESSIONS}}</ul>
   <!-- The dock: the views that take the column, then the things that change the install. Each is
@@ -1428,14 +1454,14 @@
     {{FLARES_BUTTON}}
     {{TASKS_BUTTON}}
     <button id="cron" type="button" aria-expanded="false"
-            title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
+            title="the jobs the timer runs — the same ones `eclipse cron` shows">Scheduled jobs</button>
     <button id="mcp" type="button" aria-expanded="false"
-            title="the MCP servers — the same ones `eclipse mcp list` shows">mcp servers</button>
+            title="the MCP servers — the same ones `eclipse mcp list` shows">MCP servers</button>
     <button id="problems" type="button" aria-expanded="false"
-            title="what the loaders complained about — the same warnings the CLI prints">problems</button>
+            title="what the loaders complained about — the same warnings the CLI prints">Problems</button>
     <div class="docksep" aria-hidden="true"></div>
     <button id="settings" type="button" aria-expanded="false"
-            title="every key this build reads, as the file says it">settings</button>
+            title="every key this build reads, as the file says it">Settings</button>
   <!-- The settings window (#267): a dialog rather than a sidebar box. Every row it draws — the
        type that picks the control, the words beside it, the choices a closed set offers — arrives
        from `GET /api/settings`; this file names no key and no legal value. -->
@@ -1714,7 +1740,7 @@
       <input id="attachfile" type="file" hidden>
       <input id="attachpicture" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
       <input id="attachaudio" type="file" accept="audio/*,.wav,.m4a,.mp3,.ogg,.opus,.flac,.webm" hidden>
-      <textarea id="input" rows="1" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+      <textarea id="input" rows="1" placeholder="Message eclipse…" autofocus></textarea>
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
@@ -2297,7 +2323,7 @@
     // `#1611`: the summary is a caret and a head, so a repaint of the count must not take the
     // caret with it — `textContent` on the summary itself did exactly that.
     const head = el && el.querySelector('summary .head');
-    if (head) head.textContent = '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+    if (head) head.textContent = 'Thinking · ' + n + (n === 1 ? ' line' : ' lines');
     if (el) syncCaret(el);
   }
 
@@ -2378,23 +2404,29 @@
     const line = document.createElement('summary');
     const mark = document.createElement('span');
     mark.className = 'mark';
-    // The same face the chat and the terminal put on a call (`#1095`): one glyph per kind of
-    // tool, so the reader can find the shell among the reads without reading the names. Its own
-    // span, not text glued onto the summary: a repainted row rewrites the text and must not take
-    // the glyph with it.
-    const face = document.createElement('span');
-    face.className = 'face';
-    face.textContent = c.icon ? c.icon + '\u00a0' : '';
-    const phrase = document.createElement('span');
-    phrase.className = 'phrase';
-    phrase.textContent = c.phrase || c.name;
-    // The count the tool reported, filled in when its result arrives (`✔ exit 0 · 14 lines`).
+    mark.setAttribute('aria-hidden', 'true');
+    // The row is the call's own name and the one argument that says what it touched — `read_file
+    // crates/…`, `shell cargo check …` — which the server names (`subject`), so the page reads no
+    // argument itself. A tool with nothing of its own to say falls back to `present`'s phrase;
+    // the sentence is the row's `title` either way, because a clipped command needs somewhere to
+    // be read whole. The face glyph and the left rule went with the redesign: at 24 px the emoji
+    // was decoration and the column of rules read as a table.
+    const toolname = document.createElement('span');
+    toolname.className = 'toolname';
+    toolname.textContent = c.name || 'tool';
+    const cmd = document.createElement('span');
+    cmd.className = 'cmd';
+    cmd.textContent = (c.subject || c.phrase || '');
+    // A tool whose phrase is its own name (`process`) says it once, not twice.
+    if (cmd.textContent === toolname.textContent) cmd.textContent = '';
+    // The count the tool reported, filled in when its result arrives (`exit 0 · 14 lines`).
     const verdict = document.createElement('span');
     verdict.className = 'verdict';
     if (c.verdict) verdict.textContent = c.verdict;
     const count = document.createElement('span');
     count.className = 'count';
-    line.append(caretSpan(), mark, face, phrase, verdict, count);
+    line.append(caretSpan(), mark, toolname, cmd, verdict, count);
+    if (c.phrase) line.title = c.phrase;
     el.append(line);
     // `#1611`: a call that says a row opens. Every call and every reasoning block is a fold — the
     // marker is hidden by this page's own typography — so the caret is the only thing on the row
@@ -3892,7 +3924,8 @@
       const info = calls[i] || {};
       const row = addCall({
         name: c.function.name, args: c.function.arguments, phrase: info.phrase,
-        block: info.block, preview: info.preview, state: info.state, icon: info.icon,
+        subject: info.subject, block: info.block, preview: info.preview, state: info.state,
+        icon: info.icon,
         callId: c.id,
       });
       // `#1179`: a reloaded card carries the same count a live one ended with.
@@ -4219,7 +4252,7 @@
       }
     }
   });
-  document.getElementById('new').addEventListener('click', () => {
+  function newSession() {
     // `#2551`: a run in flight is let go of, not a reason to refuse the button — the run keeps
     // going on the gateway (`detachRun` watches it) and the pane is free for the blank session.
     if (busy) detachRun();
@@ -4227,6 +4260,27 @@
     disownRead();
     setView('session');
     sessionId = null; enterDraft(null); clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); paintTurnQueue(null); input.focus();
+  }
+  document.getElementById('new').addEventListener('click', newSession);
+  // The rail's two hints are real keys, not painted badges: `/` lands in the find box and
+  // `Cmd/Ctrl+N` is the `+ New session` button. Neither fires while a field has focus, so a
+  // slash typed into the composer is still the command menu and a shortcut in a dialog is the
+  // dialog's. A browser that reserves the chord (Chrome keeps Ctrl+N for its own window) simply
+  // never lets the page see it; the button is still one click away.
+  document.addEventListener('keydown', e => {
+    const t = e.target;
+    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT'
+      || t.isContentEditable);
+    if ((e.key === 'n' || e.key === 'N') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      newSession();
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing) {
+      e.preventDefault();
+      find.focus();
+      find.select();
+    }
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -4472,6 +4526,7 @@
   // pick, else the chain head — so a reload, a click on another session or a model pick cannot
   // leave the configured chain's level on the row while the session's next turn carries another.
   async function refreshEffort() {
+    if (Date.now() < effortHeldUntil) return;
     const id = sessionId;
     try {
       const r = await fetch('/api/reasoning' + (id ? '?session=' + encodeURIComponent(id) : ''));
@@ -4485,6 +4540,9 @@
   // The last graded level a person picked in this page, so turning the switch back on asks for
   // something the route has already offered rather than a level spelled here (#293).
   let lastPicked = null;
+  // A pick in this page is the newest truth for a few seconds: the live tick also asks for the
+  // level, and a reply that crossed a pick must not put the old word back on the pill.
+  let effortHeldUntil = 0;
 
   async function pickEffort(level) {
     try {
@@ -4498,6 +4556,7 @@
       // Remember the level a person chose, but never the off word: turning the switch back on
       // should restore thinking, not re-ask for the off.
       if (level && level !== (data.off_word || 'none')) lastPicked = level;
+      effortHeldUntil = Date.now() + 4000;
       applyReasoning(data);
       renderReasoning(data);
     } catch (e) { effortNote.textContent = String(e); }
@@ -7030,8 +7089,9 @@
         break;
       case 'tool_call': {
         const row = addCall({
-          name: data.name, args: data.arguments, phrase: data.phrase, block: data.block,
-          preview: data.preview, state: 'running', callId: data.call_id, icon: data.icon,
+          name: data.name, args: data.arguments, phrase: data.phrase, subject: data.subject,
+          block: data.block, preview: data.preview, state: 'running', callId: data.call_id,
+          icon: data.icon,
         });
         // The call takes the placeholder's place, which is the point of the placeholder: the row
         // appears where the clock stood, not under it. `#2232`: a call that collapsed into the row
@@ -8724,7 +8784,11 @@
     tickStartedAt = started;
     try {
       const panel = sessionId ? loadPanel(sessionId, true) : Promise.resolve();
-      await Promise.allSettled([pollLive(), pollList(), pollTail(), panel]);
+      // `gwRefresh` and `refreshEffort` are here because the header's pills are live read-outs,
+      // not decorations: a lane that failed, a gateway that restarted on a new build, or an
+      // effort another tab (or `/effort` in a terminal) moved should land on the page without a
+      // reload. Both are one small GET; the effort read skips itself while a pick is fresh.
+      await Promise.allSettled([pollLive(), pollList(), pollTail(), panel, gwRefresh(), refreshEffort()]);
     } finally {
       // Only the tick that owns the guard releases it: a superseded tick's late finally must
       // not clear the flag a newer tick has already set.
@@ -9098,7 +9162,7 @@
   /// while there is something to fix, and it goes quiet again when the list is empty.
   function problemsBadge(count) {
     problemsCount = count;
-    dockCount(problemsBtn, 'problems', count);
+    dockCount(problemsBtn, 'Problems', count);
     problemsBtn.classList.toggle('has', count > 0);
   }
 
@@ -9611,7 +9675,7 @@
     // is open, and a button fetched into existence would leave that run invisible until a reload.
     tasksBtn.hidden = rows.length === 0;
     if (rows.length) {
-      dockCount(tasksBtn, 'background', live || rows.length);
+      dockCount(tasksBtn, 'Background', live || rows.length);
       // `#713`'s rule: the count reads live rows. With none alive the row count is still the truth
       // about what is in the registry, so the button says that instead of disappearing under a
       // person who is looking at a task that just died.
@@ -10239,8 +10303,26 @@
     return worst;
   }
 
+  // The worst of the lanes and the endpoints, without building the card: what the pill's dot
+  // says. One reader for both paths, so a closed card and an open one cannot disagree.
+  function gwHealth(s) {
+    const now = Date.now();
+    let worst = 'ok';
+    const raise = h => { if (h === 'bad' || (h === 'warn' && worst === 'ok')) worst = h; };
+    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+    for (const lane of lanes) raise(laneHealth(lane, now));
+    if (!lanes.length) raise('warn');
+    for (const e of (Array.isArray(s.endpoints) ? s.endpoints : [])) if (!e.live) raise('bad');
+    return worst;
+  }
+
   // The anonymous answer is one word and nothing else: that is a page whose cookie expired, not a
   // gateway with no uptime, and drawing a dot from it would claim to know something it does not.
+  //
+  // The live tick asks for this whether or not the card is open: the dot is a read-out, and so is
+  // the version under the wordmark — after `eclipse upgrade` + a restart the rail shows the build
+  // the process is actually running without the tab being reloaded. The card's own rows are only
+  // rebuilt while it is open; a closed list rewritten every few seconds is churn nobody reads.
   async function gwRefresh() {
     let r;
     try { r = await fetch('/api/status'); }
@@ -10248,7 +10330,12 @@
     if (!r.ok) return null;
     const s = await r.json().catch(() => null);
     if (!s || typeof s.uptime_secs !== 'number') return null;
-    gwPaint(s);
+    if (!gwpanel || gwpanel.hidden) gwHead(gwHealth(s));
+    else gwPaint(s);
+    if (typeof s.version === 'string' && s.version) {
+      const v = document.querySelector('#sessionsrail .version');
+      if (v) v.textContent = 'v' + s.version;
+    }
     return s;
   }
 
@@ -10269,9 +10356,9 @@
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && !gwpanel.hidden) { gwOpen(false); gwbtn.focus(); }
     });
-    // One silent read at load, so the dot carries the health before anybody clicks; then only while
-    // the card is open. A closed card that refreshes is a request per tab per ten seconds for a
-    // number nobody is looking at.
+    // One silent read at load, so the dot carries the health before anybody clicks. After that
+    // the live tick refreshes both read-outs (the dot and the version); this interval only keeps
+    // the card itself fresh while it is open, where the numbers are on screen.
     gwRefresh();
     setInterval(() => { if (!gwpanel.hidden) gwRefresh(); }, 5000);
   }
