@@ -20780,7 +20780,7 @@ mod tests {
         );
         for needle in [
             "#status { color:var(--accent);",
-            "padding:0 20px 4px; min-height:1.5em;",
+            "padding:0 20px 4px; min-height:calc(1.5em + 4px);",
         ] {
             assert!(
                 INDEX_HTML.contains(needle),
