@@ -137,6 +137,11 @@
     color:var(--fg); max-width:38ch; overflow:hidden; text-overflow:ellipsis; }
   #model::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:5px; }
   #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  /* `#2425`: the last turn was served by a fallback route, not by the model this pill names for
+     the next one. Amber, the same "read this" colour the refusals use, because the number this
+     hides is a bill on another provider. */
+  #model.hopped { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 55%, var(--line));
+    background:color-mix(in srgb, var(--warn) 10%, transparent); }
   #effort { cursor:pointer; color:var(--dim); }
   #effort::after { content:"▾"; font-size:9px; color:var(--faint); margin-left:1px; }
   #effort:hover, #effort[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
@@ -3499,6 +3504,10 @@
     // The last turn's numbers travel with the row (#344), so opening it paints without a fetch and
     // the sidebar and the stats row cannot describe the same session differently.
     li.dataset.cost = s.cost ? JSON.stringify(s.cost) : '';
+    // `#2425`: which route and model served this session's newest turn — `{ hopped, route, model,
+    // target_route, target_model, turn, at_ms }` or `null`. Kept on the row like `cost`, so the
+    // header pill can say "this ran on another route" without a request of its own.
+    li.dataset.served = s.served ? JSON.stringify(s.served) : '';
     const name = document.createElement('div');
     name.className = 'name';
     // `#1323`: the row is one line and the tail is cut, so the whole title lives here — the same
@@ -3724,7 +3733,8 @@
   function listSignature(rows) {
     return (rows || [])
       .map(s => [s.id, s.updated_ms || 0, s.title || '', s.messages || 0,
-        (s.target && s.target.route) || '', (s.target && s.target.model) || ''].join('\u001f'))
+        (s.target && s.target.route) || '', (s.target && s.target.model) || '',
+        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : ''].join('\u001f'))
       .join('\u001e');
   }
   let listSig = null;
@@ -5140,6 +5150,8 @@
   // `#2513`: move the pill to a target the server just answered with (a pick, or a `/model`
   // line) and carry it onto the open session's row, so the next repaint paints the same thing.
   function setModelTarget(model, route) {
+    modelLabel.classList.remove('hopped');
+    modelLabel.title = MODEL_TITLE;
     modelLabel.textContent = modelText(model || route, route);
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
     if (row) row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
@@ -5149,9 +5161,34 @@
   // server resolves it per session (`target` on the `GET /api/sessions` row), and the row carries
   // it; a reload, a routes read or a settings read must not put the default back over it. The
   // routes fallback below is only for a server that sends no `target` at all.
+  // `#2425`: the newest recorded turn, when a fallback route served it. The pill says what the
+  // next turn will use, so it prints the target — but a turn that hopped is the one place where
+  // printing the target is a lie about what just ran and who billed for it. With a hop on record
+  // the pill names the route and model that actually answered, in the warn colour, and the title
+  // holds both facts; picking a model (setModelTarget) takes the mark off for the next turn.
+  function rowServed(row) {
+    if (!row || !row.dataset.served) return null;
+    try { return JSON.parse(row.dataset.served); } catch (e) { return null; }
+  }
+
+  const MODEL_TITLE = 'the model the next turn uses — click to switch';
+
   function paintModel() {
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
     const target = rowModelTarget(row);
+    const served = rowServed(row);
+    const hopped = !!(served && served.hopped);
+    modelLabel.classList.toggle('hopped', hopped);
+    if (hopped) {
+      const targetText = modelText((target && target.model) || served.target_model, target && target.route) ||
+        served.target_model || served.target_route || '';
+      modelLabel.textContent = modelText(served.model || served.route, served.route);
+      modelLabel.title = 'the last turn was answered by ' + (served.route || served.served_by) +
+        ' after a fallback hop, not by this session\u2019s target (' + targetText + '). ' +
+        'Click to switch the next turn.';
+      return;
+    }
+    modelLabel.title = MODEL_TITLE;
     if (target) {
       modelLabel.textContent = modelText(target.model || target.route, target.route);
       return;

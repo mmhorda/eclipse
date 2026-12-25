@@ -2815,6 +2815,35 @@ impl SessionStore {
         })
     }
 
+    /// The newest recorded turn for every session that has one (`#2425`), in one query.
+    ///
+    /// The sidebar reads this for the whole list: `turn_routes` is append-only and ordered by
+    /// `at_ms` (a `turn` restarts at 1 per run), so the highest `at_ms` per session is the turn
+    /// this session last had answered — the fact the header pill needs to say when a fallback
+    /// route, not the session's target, served it.
+    pub fn last_turn_routes(&self) -> Result<std::collections::HashMap<String, TurnRoute>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, turn, at_ms, route, model, served_by FROM turn_routes
+                 ORDER BY at_ms DESC, turn DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = std::collections::HashMap::new();
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                out.entry(id).or_insert(TurnRoute {
+                    turn: r.get::<_, i64>(1)? as usize,
+                    at_ms: r.get::<_, i64>(2)? as u64,
+                    route: r.get(3)?,
+                    model: r.get(4)?,
+                    served_by: r.get(5)?,
+                    ..TurnRoute::default()
+                });
+            }
+            Ok(out)
+        })
+    }
+
     /// Every recorded turn, oldest first: `which model served session X turn N` as a query rather
     /// than an inference (`#2425`).
     ///
@@ -8159,6 +8188,41 @@ mod tests {
             vec!["session_id", "route", "model", "at_ms"],
             "a pin row has no column a credential could hide in"
         );
+    }
+
+    /// `#2425`: the sidebar asks one question of the append-only table — which route served each
+    /// session's newest turn — and gets one row per session in one read: the highest `at_ms`
+    /// wins, so a session that hopped keeps the hop, and a session with no turns is absent.
+    #[test]
+    fn the_newest_recorded_turn_wins_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let a = "1796939987426-1677740-6";
+        let b = "1796939987426-1677741-6";
+        transcript(&store, a);
+        transcript(&store, b);
+        let row = |turn: usize, at_ms: u64, served_by: &str| TurnRoute {
+            turn,
+            at_ms,
+            route: "default".into(),
+            model: "mmnuc/muse-glimmer-1.5-30b".into(),
+            served_by: served_by.into(),
+            ..TurnRoute::default()
+        };
+        store
+            .record_turn_route(a, &row(1, 1_000, "primary"))
+            .unwrap();
+        store
+            .record_turn_route(a, &row(2, 2_000, "ollama-cloud"))
+            .unwrap();
+        store.record_turn_route(b, &row(1, 1_500, "pc1")).unwrap();
+
+        let newest = store.last_turn_routes().unwrap();
+        assert_eq!(newest.len(), 2, "one row per session that has a turn");
+        assert_eq!(newest[a].served_by, "ollama-cloud");
+        assert_eq!(newest[a].turn, 2);
+        assert_eq!(newest[b].served_by, "pc1", "a hop is kept, not flattened");
+        assert!(!newest.contains_key("never-ran"), "no turn, no row");
     }
 
     /// `#2425`: which model served session X turn N is a query on an append-only table, not an

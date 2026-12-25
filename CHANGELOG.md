@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The model pill names the route that actually answered (`#2425`)
+
+`turn_routes` recorded what served each turn, but no surface read it, so after a fallback hop the
+dashboard's model pill kept printing the session's target: a session whose `pc1/mistral-5-nano`
+lane was down read as Mistral while every turn was answered by `ollama-cloud` and billed there.
+`GET /api/sessions` rows now carry `served` (the newest recorded turn: `hopped`, the answering
+`route` and its configured `model`, and the target it hopped away from), and the pill prints the
+answering route in amber with the target in its tooltip whenever the last turn hopped; a pick
+clears the mark for the next turn.
+
 ## [0.38.13] — 2026-12-25
 
 A design release for the dashboard: the session rail, the transcript and the panes all wear one

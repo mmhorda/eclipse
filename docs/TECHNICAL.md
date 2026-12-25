@@ -6472,6 +6472,20 @@ falls back to `present::call`'s phrase, which is also the row's `title` and the 
 home in `pre`. `present::call`'s sentence is still the one vocabulary the CLI, the terminal and
 Telegram print — the card does not replace it, it names the same call more compactly.
 
+**The served route is on the list (`#2425`).** `turn_routes` has recorded which route and model
+answered every turn since 0.37.12, but nothing read it: the pill printed `target` (what the next
+turn will use) even after a hop, so a session whose `pc1` lane was down looked like it was talking
+to Mistral while every turn was actually answered by `ollama-cloud` — and billed. `GET
+/api/sessions` rows now carry `served`: `{turn, at_ms, hopped, route, model, target_route,
+target_model, served_by}` from `SessionStore::last_turn_routes()` (one query: the highest `at_ms`
+per session), with `hopped = served_by != "primary"` and `model` the answered route's configured
+model (`Agent::route_model`). The page keeps it on the row (`li.dataset.served`), includes a hop
+in `listSignature` so the pill repaints, and `paintModel()` prints the answering route in the
+`--warn` colour with the target in the tooltip when `hopped`; a pick (`setModelTarget`) clears the
+mark for the next turn. `null` for a session with no recorded turn.
+
+**The pills are read-outs, not decorations.**
+
 **The pills are read-outs, not decorations.** The live tick (3 s) also calls `gwRefresh()` and
 `refreshEffort()`: the gateway pill's dot and the version under the wordmark follow
 `/api/status` (the card's rows are rebuilt only while the card is open; a closed list rewritten
