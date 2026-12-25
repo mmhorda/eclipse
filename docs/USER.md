@@ -7134,6 +7134,13 @@ the effort in force and the session's model target are re-read on the dashboard'
 model pick made in a terminal or another tab lands on the pill by itself). The one thing the page
 does not do is reload itself — a run's transcript is never replaced under the cursor.
 
+**A pill that hopped says so.** The model pill names the target — what the *next* turn will use.
+When the last recorded turn was served by a fallback route instead (the target's route answered
+nothing and the chain moved on, to `ollama-cloud` or another lane), the pill turns amber and prints
+the route and model that actually answered, with the target in its tooltip; the next pick takes
+the mark off. Silently printing the target after a hop is how a session burns a cloud quota while
+the page claims a local model.
+
 The views that replace the column — `flares`, bots, `scheduled jobs`, `mcp servers`, `problems`,
 and background runs — are one page shape: a title with the file or state as a chip, pill buttons,
 one table card, and the form card that opens under it. `settings` is the same material in a
