@@ -3058,13 +3058,13 @@ const KEY_HINTS: &str =
 
 /// What the fields of the read-out above the prompt are (`#2439`).
 ///
-/// `↑95 t/s` names itself with a suffix; `⚡128K (100%)` sat right beside it in the same styling
+/// `↑95 t/s` names itself with a suffix; `↺128K (100%)` sat right beside it in the same styling
 /// with nothing saying what the glyph meant, and a reader took it for a second speed. The
 /// dashboard names each field in its own tooltip; this is the same sentence, where the terminal
 /// has a `/help` to read.
 const FIELD_HINTS: &str = "the row above the prompt: ctx = prompt tokens of the model's window \
      (│ is where compaction begins) · first/wall = time to the first character and the whole \
-     request · ↑ t/s = decode speed · ⚡ = prompt tokens served from the server's KV/prefix \
+     request · ↑ t/s = decode speed · ↺ = prompt tokens served from the server's KV/prefix \
      cache, and what share of the prompt that was (100% only when nothing was prefilled)";
 
 /// The list and the write live in `settings_cli` so the REPL answers with the same words.
@@ -3146,7 +3146,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
         }
         "/status" => {
             let mut detail = app.status.detail(&crate::ui::Style::plain());
-            // `#2439`: the row above the prompt prints `⚡128K (100%)` with nothing on screen
+            // `#2439`: the row above the prompt prints `↺128K (100%)` with nothing on screen
             // saying what the glyph is, and `↑95 t/s` right beside it in the same styling makes
             // the share read as another speed. The full sentence is here, where `/status` answers.
             detail.push_str(&format!("\n  {:<13} {FIELD_HINTS}", "legend"));
@@ -4660,16 +4660,16 @@ mod tests {
         };
         assert!(text.contains("1200"), "{text}");
         assert!(text.contains("cache 83%"), "{text}");
-        // `#2439`: the row above the prompt prints `⚡` with nothing on screen saying what it is,
+        // `#2439`: the row above the prompt prints `↺` with nothing on screen saying what it is,
         // so `/status` carries the legend that names every field of it.
         assert!(text.contains("legend"), "{text}");
         assert!(
             text.contains("KV/prefix cache") && text.contains("100% only when nothing"),
-            "the legend names ⚡ and the rounding rule: {text}"
+            "the legend names ↺ and the rounding rule: {text}"
         );
     }
 
-    /// `#2439`: `/help` names the ⚡ field too — the same sentence the dashboard's tooltip carries.
+    /// `#2439`: `/help` names the ↺ field too — the same sentence the dashboard's tooltip carries.
     #[test]
     fn help_names_the_fields_of_the_read_out() {
         let mut a = app();
@@ -4679,7 +4679,7 @@ mod tests {
             other => panic!("expected a note, got {other:?}"),
         };
         assert!(
-            text.contains("⚡ = prompt tokens served from the server's KV/prefix cache"),
+            text.contains("↺ = prompt tokens served from the server's KV/prefix cache"),
             "the legend is in /help: {text}"
         );
     }

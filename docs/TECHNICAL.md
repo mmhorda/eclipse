@@ -4717,10 +4717,12 @@ tool result closing the *oldest* running call of that name (so a failure stays a
 the call that caused it), a refused second submit while a run is in flight, an approval
 owning the keyboard, `⌃D` quitting only on an empty line. `view.rs` is pure drawing.
 
-Double-width glyphs are the trap here: `⚡` and `█` occupy two cells, so anything measuring
-width by `chars().count()` will misalign. The readout is composed from spans and padded with
-a computed gap instead of being right-aligned by a widget, and the verification harness
-renders the screen through a small VT parser that respects wide characters.
+Double-width glyphs are the trap here: a CJK character or an emoji — `電`, `⚡` — occupies two
+cells, so anything measuring width by `chars().count()` will misalign. The bar's `█`, `░` and `│`
+and the cache field's `↺` are all one cell each, which is what `unicode-width` reports for them.
+The readout is composed from spans and padded with a computed gap instead of being right-aligned
+by a widget, and the verification harness renders the screen through a small VT parser that
+respects wide characters.
 
 ## Usage, timing and what the CLI shows
 

@@ -72,6 +72,10 @@
     display:inline-flex; align-items:center; gap:5px; flex:none; white-space:nowrap;
     height:26px; padding:0 10px; border:1px solid var(--line); border-radius:999px;
     background:transparent; font:11px/1.4 ui-monospace, monospace; color:var(--dim); }
+  /* `#2561`: `#gwbtn` is the one pill that left this row, for the header. It keeps its own rule
+     above (it is still the same pill), and `align-self:center` is what a flex item's baseline would
+     not give it beside the two glyph boxes on either side. */
+  #thinkbar #gwbtn { align-self:center; }
   /* Approvals off, in the colour the UI reserves for "pay attention to this" (#285). Shown only
      while it is on: the attribute is the server's answer, not a class the page toggles on its own. */
   #statsrow #yolo { font-weight:600; letter-spacing:.08em; text-transform:uppercase;
@@ -815,11 +819,21 @@
      bargain the terminal's `… N more` row strikes. */
   details.tool .diff .more { margin-top:2px; padding:4px 8px 6px; border-top:1px solid var(--line);
     color:var(--faint); }
-  #thinkbar { padding:8px 20px 0; }
+  /* `#2561`: this bar is the chat column's header, so it is a row: the rail's toggle and
+     `expand all thinking` at the left, the gateway's dot and the workspace pane's toggle at the
+     right. `position:relative` because the gateway card still hangs from whichever control the
+     person clicked — `#gwbtnwrap` carries that position, and the card is anchored to the button
+     rather than to the column's edge (it was `left:20px` when the button sat in the stats row). */
+  #thinkbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 20px 0; }
   #thinkbar[hidden] { display:none; }
+  #thinkbar .grow { flex:1 1 auto; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
+  /* A transcript with no reasoning blocks has nothing for this button to fold, so the button is
+     what hides — never the header around it, which now also carries the rail's toggle (`#2561`). */
+  #thinkall[hidden] { display:none; }
+  #gwbtnwrap { position:relative; display:inline-flex; align-items:center; flex:none; }
   .msg.composing { opacity:.7; }
   #form { display:flex; flex-direction:column; gap:8px; padding:0 20px; width:100%; }
   /* The composer under a dragged file (#963): the page says where it will land before the drop
@@ -890,6 +904,15 @@
   #statstrip .chipstat { display:inline-flex; align-items:center; gap:4px; height:24px; padding:0 10px;
     border:1px solid color-mix(in srgb, var(--line) 75%, transparent); border-radius:999px;
     background:color-mix(in srgb, var(--panel) 60%, transparent); white-space:nowrap; }
+  /* `#2560`: the context cell is one line of text, not a row of fields. `.chipstat` is a flex box
+     with a 4 px gap, which is right for a chip whose parts are a glyph and a number — and wrong
+     for the context cell, whose parts are the fragments of one bar: `ctxNodes` splits the string
+     into a text node and a span per `│`/`▓`, and as flex items each got a gap, so the yellow fill
+     and the red tripwire floated apart instead of drawing one contiguous line. Inline-block puts
+     them back in an inline formatting context, where adjacent fragments touch — the geometry
+     (`height`, padding, border, radius, nowrap) is the chip's own, and `line-height:22px` centres
+     the one line in the 22 px content box the 24 px height leaves. */
+  #statstrip .chipstat.ctxcell { display:inline-block; line-height:22px; }
   #statstrip .chipstat.age { border-style:dashed; color:var(--faint); background:transparent; }
   /* `#1332`: the gateway's health as a dot, beside the rail toggle. `#gateway` — the line that used
      to sit over the composer — is gone: it could not wrap, it fought the readout for the row, and
@@ -905,8 +928,11 @@
   /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — the row is
      under the composer now, so the card hangs above the strip and over the composer rather than
      falling off the bottom of the window; `max-height` keeps a box with many lanes inside the
-     window at the top instead: it scrolls, and a scroll is never a clip. */
-  #gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px); z-index:20; min-width:300px;
+     window at the top instead: it scrolls, and a scroll is never a clip.
+     `#2561`: the button moved to the header's right edge, so the card is anchored to `#gwbtnwrap`
+     instead of to the column's left padding — the same rule as `#models`, one wrapper, and the
+     card opens inward from the button's right edge so it cannot fall off the window's right side. */
+  #gwpanel { position:absolute; right:0; top:calc(100% + 6px); z-index:20; min-width:300px;
     max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;
     background:var(--panel); border:1px solid var(--line);
     border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); padding:12px 14px; }
@@ -1250,8 +1276,43 @@
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
-  <div id="thinkbar" hidden>
+  <div id="thinkbar">
+    <!-- `#2561`: the session rail's toggle and the gateway's dot now head the column, where the
+         phone client puts them — before `expand all thinking`, with the workspace pane's toggle
+         at the far right. `#964`'s rule still holds and is why they are here and not in the rail:
+         a control inside the thing it hides disappears with it, and this bar is outside the rail.
+         The bar is no longer hidden when a transcript has no reasoning blocks: it is the header
+         now, so what it holds is `hidden` per control instead (`#thinkingonly`). -->
+    <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
+            title="the session list (Ctrl+B)">&#9776;</button>
     <button id="thinkall" type="button" title="every reasoning block in this transcript">expand all thinking</button>
+    <span class="grow"></span>
+    <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
+         toggles. The dot is filled before anybody clicks (one silent read at load), and the card
+         behind it is the detail. Moved to the header's right edge (`#2561`); the card still hangs
+         from the button, because `#gwbtnwrap` is what carries the position it opens from. -->
+    <span id="gwbtnwrap">
+      <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
+              title="the gateway behind this page — uptime, restarts, which lanes are attached">
+        <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
+      </button>
+      <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
+           same answer the old line read; this is a presentation change and adds no endpoint. -->
+      <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
+        <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+        <dl id="gwrows"></dl>
+        <p id="gwerr"></p>
+        <p id="gwfoot"></p>
+      </section>
+    </span>
+    <!-- `#811`, `#1010`: the workspace pane's toggle, now the header's last control (`#2561`). It
+         opens a pane, so it comes after the settings the row reports rather than between them, and
+         it is drawn like the rail's toggle — a glyph in a drawn box — because that is how this row
+         already spells "this opens something". A glyph cannot carry the word the button used to
+         show, so the word is an `aria-label` and the shortcut stays in the title. -->
+    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
+            aria-label="the workspace pane"
+            title="the workspace the agent writes into (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1.1 1.1 0 0 1 1.1-1.1h3.1l1.5 1.7h5.9a1.1 1.1 0 0 1 1.1 1.1v6.9a1.1 1.1 0 0 1-1.1 1.1H2.7a1.1 1.1 0 0 1-1.1-1.1z"/></svg></button>
   </div>
   <div id="notice" hidden>
     <button id="updatebadge" type="button" aria-expanded="false" aria-controls="updatepop"
@@ -1388,18 +1449,6 @@
        posts to the route that kind's own tab already uses. -->
   {{PANEL}}
   <div id="statsrow">
-    <!-- `#964`: the session rail's toggle. It lives in this row and not in the rail, because a
-         control inside the thing it hides disappears with it — the one bug this button cannot
-         have. The shortcut is in the title for the same reason `files` carries its own. -->
-    <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
-            title="the session list (Ctrl+B)">&#9776;</button>
-    <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
-         toggles. The dot is filled before anybody clicks (one silent read at load), and the card
-         behind it is the detail. -->
-    <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
-            title="the gateway behind this page — uptime, restarts, which lanes are attached">
-      <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
-    </button>
     <span class="grow"></span>
     <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on this row, in the
          alert colour, and it is on screen before the first card it does not show. The server owns
@@ -1435,29 +1484,14 @@
         <div id="modelnote"></div>
       </div>
     </span>
-    <!-- `#811`, `#1010`: the workspace pane's toggle, and the row's last control. It opens a pane,
-         so it comes after the settings the row reports rather than between them, and it is drawn
-         like the rail's toggle — a glyph in a drawn box — because that is how this row already
-         spells "this opens something". A glyph cannot carry the word the button used to show, so
-         the word is an `aria-label` and the shortcut stays in the title. -->
-    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
-            aria-label="the workspace pane"
-            title="the workspace the agent writes into (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1.1 1.1 0 0 1 1.1-1.1h3.1l1.5 1.7h5.9a1.1 1.1 0 0 1 1.1 1.1v6.9a1.1 1.1 0 0 1-1.1 1.1H2.7a1.1 1.1 0 0 1-1.1-1.1z"/></svg></button>
-    <!-- `#813`: the terminal's toggle, immediately after the folder because the two are the
-         same kind of control — a pane in the chat column, opened from this row. Drawn like it:
-         a bordered box with a `currentColor` glyph, the word in `aria-label`, the shortcut in
-         `title`, and accent while the drawer is open. -->
+    <!-- `#813`: the terminal's toggle, the row's last control (`#2561` moved the folder's up to
+         the header, so this is the one glyph box left on the row). The two are the same kind of
+         control — a pane in the chat column — so they keep the shared drawn box: a bordered box
+         with a `currentColor` glyph, the word in `aria-label`, the shortcut in `title`, and accent
+         while the drawer is open. -->
     <button id="termbtn" type="button" aria-expanded="false" aria-controls="terminal"
             aria-label="the terminal"
             title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
-    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
-         same answer the old line read; this is a presentation change and adds no endpoint. -->
-    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
-      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
-      <dl id="gwrows"></dl>
-      <p id="gwerr"></p>
-      <p id="gwfoot"></p>
-    </section>
   </div>
   <!-- `#2552`: the run's own line, above the composer and in a row that is always reserved. -->
   <div id="status">{{STATUS}}</div>
@@ -1500,7 +1534,7 @@
   <!-- The cost of the last turn, as a strip of chips under the composer: one row beneath the box
        the eye lands on after typing, and one chip per fact instead of one dense sentence. -->
   <div id="statstrip">
-    <div id="stats" title="the same numbers the CLI prints above its prompt"><span class="chipstat">ctx --</span><span class="chipstat">first --</span><span class="chipstat">wall --</span><span class="chipstat">↑-- t/s</span><span class="chipstat">⚡--</span></div>
+    <div id="stats" title="the same numbers the CLI prints above its prompt"><span class="chipstat ctxcell">ctx --</span><span class="chipstat">first --</span><span class="chipstat">wall --</span><span class="chipstat">↑-- t/s</span><span class="chipstat">↺--</span></div>
   </div>
   <!-- `#813`: the terminal, the chat column's last child. It is a drawer, not an overlay: while
        it is open the transcript gives up the height and the composer sits above it, in that
@@ -1955,7 +1989,6 @@
   }
   const displayReady = loadDisplay();
 
-  const thinkBar = document.getElementById('thinkbar');
   const thinkAll = document.getElementById('thinkall');
 
   function thinkingBlocks() {
@@ -1963,7 +1996,11 @@
   }
 
   function noteThinking() {
-    thinkBar.hidden = thinkingBlocks().length === 0;
+    // `#2561`: the fold button is what hides when a transcript has no reasoning blocks. It used to
+    // be `#thinkbar` that hid — a bar holding only this button. The bar now heads the column and
+    // carries the rail's toggle, the gateway's dot and the workspace toggle too, so hiding it took
+    // the session list's own control off the page for every ordinary turn.
+    thinkAll.hidden = thinkingBlocks().length === 0;
   }
 
   // `#1105`: a player is not part of the transcript's text, so emptying the pane used to leave
@@ -2876,8 +2913,8 @@
     // the bar itself stay the server's; the page is only allowed to colour them.
     const ctx = d.ctx || 'ctx --';
     const cache = (typeof d.cached_tokens !== 'number')
-      ? '⚡' + UNKNOWN
-      : '⚡' + tokens(d.cached_tokens) +
+      ? '↺' + UNKNOWN
+      : '↺' + tokens(d.cached_tokens) +
         (d.prompt_tokens > 0
           ? ' (' + cacheShare(d.cached_tokens, d.prompt_tokens) + ')' : '');
     const speed = (typeof d.tokens_per_sec === 'number' && isFinite(d.tokens_per_sec))
@@ -2925,7 +2962,7 @@
 
   // Paint the row: every field is its own span so each can carry what it is (`#2439`), and the
   // context cell keeps the per-character colouring it needs. Before this, everything after the
-  // context cell was one text node — so `⚡128K (100%)` could only share the row's single title,
+  // context cell was one text node — so `↺128K (100%)` could only share the row's single title,
   // which said nothing about the cache, and a reader took the share for another speed.
   function paintStats(parts, age) {
     // `#2439` says every field is its own span so each can carry what it is; `#2487` — the context
@@ -2934,7 +2971,10 @@
     // is the separator, so the ` · ` joins are gone.
     const nodes = parts.map((f, i) => {
       const span = document.createElement('span');
-      span.className = 'chipstat';
+      // `#2560`: the context cell carries `.ctxcell` as well, because it is the one chip whose
+      // children are fragments of one line (`ctxNodes`) rather than separate fields — it must not
+      // be a flex box, or the fill and the tripwire sit 4 px apart.
+      span.className = i === 0 ? 'chipstat ctxcell' : 'chipstat';
       if (i === 0) span.append(...ctxNodes(f.text));
       else span.textContent = f.text;
       if (f.title) {
@@ -2964,15 +3004,15 @@
   const LIVE_TITLE = 'the same numbers the CLI prints above its prompt';
 
   // What each field of the row is, one span at a time (`#2439`). The row's own title used to be
-  // the only sentence for all five, so hovering `⚡128K (100%)` said nothing about the cache and
-  // the glyph the reader did not know (`⚡`, immediately after `↑95 t/s`, same styling) read as
+  // the only sentence for all five, so hovering `↺128K (100%)` said nothing about the cache and
+  // the glyph the reader did not know (`↺`, immediately after `↑95 t/s`, same styling) read as
   // another speed. `t/s` names the speed in its own field; these name the rest.
   const STATS_TITLES = {
     ctx: 'prompt tokens of the model’s window, and where compaction begins (│)',
     first: 'time to the first streamed character of the turn',
     wall: 'wall time of the whole request',
     speed: 'decode speed, tokens per second — the server’s own decode timing when it reports one',
-    cache: '⚡ prompt tokens served from the server’s KV/prefix cache, and what share of the ' +
+    cache: '↺ prompt tokens served from the server’s KV/prefix cache, and what share of the ' +
       'prompt that was — 100% only when nothing was prefilled',
   };
 
