@@ -17,11 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.14**, dated **2026-12-25** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). One fix on top of the 0.38.13 design
-  release: the dashboard's model pill names the route that actually answered the newest turn when a
-  fallback hop served it, instead of printing the session's target (`#2425`). The config shape does
-  not move: **35**.
+- **0.38.15**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). One fix on top of 0.38.14: a session that
+  is one user turn (a one-prompt agentic run) compacts at step boundaries and `/compress` shrinks
+  it, a provider context-overflow refusal is re-planned once and retried or ends with the cause and
+  the next move, and a configured `provider.max_tokens` is reserved before the rail takes its share
+  (`#2582`). The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -68,6 +69,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.15** | One-prompt sessions compact at step boundaries and `/compress` shrinks them; a provider context-overflow refusal is re-planned once and retried (or ends with the cause, estimate and next move), a quoted limit lowers the planning window, and `provider.max_tokens` is reserved before `compact_at` takes its share (`#2582`) |
 | **0.38.14** | The model pill names the route that actually answered the newest turn: `GET /api/sessions` rows carry `served` from `turn_routes`, and a hop away from the session's target paints the pill amber with the answering route and model, the target in its tooltip (`#2425`) |
 | **0.38.13** | The dashboard redrawn in one glass material: the session rail (ember gutter, accent row, glyph dock, switch for `Archived`), a full-width transcript with right-aligned bubbles, call cards naming the tool and the one argument it touched with a state light, the crescent mark and `⌘N`/`/` keys, the views that replace the column sharing one page shape, and header pills that follow the process without a reload |
 | **0.38.12** | The terminal's `folded` is one summary row for reasoning and the phrase row for a tool call, with the command block and arguments under `full`/`^T` (`#2569`); a pick before the first turn pins its session (`#2567`) and repaints on Enter (`#2568`); tracing records go to `<state>/log/tui.log` while the frame owns the terminal (`#2566`); a block insert scrolls instead of clearing the live region (`#2570`) |
@@ -112,10 +114,14 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.14 is released**: the dashboard's model pill no longer claims the session's target after a
-fallback hop — `GET /api/sessions` carries the newest recorded `turn_routes` row (`served`), and
-the pill names the answering route and model in amber with the target in its tooltip until a pick
-moves it — config shape unchanged at **35**.
+**0.38.15 is released**: a session whose history is one user message compacts at step boundaries
+(and `/compress` shrinks it), a provider context-overflow refusal gets one forced re-plan and retry
+then ends with the cause and the next move, a quoted limit lowers the planning window, and
+`provider.max_tokens` is reserved before the rail takes its share (`#2582`) — config shape unchanged
+at **35**.
+
+**0.38.14** was the dashboard model-pill fix for fallback hops (`#2425`), and **0.38.13** remains the
+dashboard's design release.
 
 0.38.13 remains the dashboard's design release: the dashboard wears one material from the rail to the composer — the
 session rail redrawn (glass header, one accented `New session`, `⌘N` and `/` as real keys, an
