@@ -64,6 +64,10 @@ struct Scope {
     /// (`#1348`). The pane could not open a file the person had attached; the path the turn gave
     /// the model and the path the page could serve were two different answers.
     roots: Vec<PathBuf>,
+    /// Every path a stored reply handed over on a `MEDIA:` line (`#2602`). The marker is the
+    /// permission for that one file, so a render lane's clip outside every root — where its skill
+    /// told it to write — is servable to the card that drew it and to nothing else.
+    delivered: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
 }
 
@@ -88,6 +92,12 @@ fn scope(st: &Shared) -> Result<Scope, String> {
     Ok(Scope {
         root,
         roots: roots.as_slice().to_vec(),
+        // `#2602`: the paths the store recorded when a reply handed them over. Read per request
+        // like the config, so a clip delivered a minute ago opens without a dashboard restart.
+        delivered: eclipse_core::deliver::delivered(st.store.dir())
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
         hidden,
     })
 }
@@ -98,8 +108,16 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
     let asked = if asked.is_empty() { "." } else { asked };
     // The tools' own rule: a path resolves against the root, and the nearest existing ancestor must
     // stay inside it — which is what refuses `../`, an absolute path outside, and a symlink that
-    // points out of the tree.
-    let path = eclipse_core::tools::confine_read(&scope.roots, asked).map_err(|e| e.to_string())?;
+    // points out of the tree. `#2602`: a path a stored reply handed over on a `MEDIA:` line is the
+    // one exception — the marker is the permission for that file, not a fifth root, so nothing
+    // else under its directory becomes readable.
+    let path = match eclipse_core::tools::confine_read(&scope.roots, asked) {
+        Ok(path) => path,
+        Err(refusal) => match delivered_file(scope, asked) {
+            Some(path) => path,
+            None => return Err(refusal.to_string()),
+        },
+    };
     if is_secret_file(&path) {
         return Err(format!(
             "`{asked}` is a secret file (`.env` and its variants); the page does not read it"
@@ -118,6 +136,24 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
     }
     refuse_hidden(scope, &real, asked)?;
     Ok(real)
+}
+
+/// The file a stored reply handed over, when `asked` names one (`#2602`).
+///
+/// Only an absolute path that resolves to a file the store recorded is accepted; everything else
+/// keeps the refusal `confine_read` gave it. The comparison is on the canonical path, so a link
+/// planted over a delivered file is not a second door to it — it resolves to the same file, and
+/// the secret-file and hidden-root refusals in [`resolve`] still run before the file is opened.
+fn delivered_file(scope: &Scope, asked: &str) -> Option<PathBuf> {
+    let asked = Path::new(asked);
+    if !asked.is_absolute() {
+        return None;
+    }
+    let real = std::fs::canonicalize(asked).ok()?;
+    let kept = scope.delivered.iter().any(|path| {
+        path == &real || std::fs::canonicalize(path).is_ok_and(|canonical| canonical == real)
+    });
+    kept.then_some(real)
 }
 
 /// The file or directory a *write* names, or the sentence that refuses it (`#1434`).
@@ -1220,8 +1256,44 @@ mod tests {
         Scope {
             root: real.clone(),
             roots: vec![real],
+            delivered: Vec::new(),
             hidden: Vec::new(),
         }
+    }
+
+    /// `#2602`: a file a stored reply handed over is servable wherever its lane wrote it, and
+    /// nothing else in that directory is — the marker is the permission for one file, not a fifth
+    /// read root. The secret-file refusal and the workspace-only write root are unchanged.
+    #[test]
+    fn a_file_a_reply_handed_over_is_servable_wherever_its_lane_wrote_it() {
+        let ws = tempfile::tempdir().unwrap();
+        let render = tempfile::tempdir().unwrap();
+        let clip = render.path().join("clip.mp4");
+        std::fs::write(&clip, b"ftypisom").unwrap();
+        let next_to_it = render.path().join("not-delivered.mp4");
+        std::fs::write(&next_to_it, b"ftypisom").unwrap();
+        std::fs::write(render.path().join(".env"), "TOKEN=secret\n").unwrap();
+        let scope = Scope {
+            root: std::fs::canonicalize(ws.path()).unwrap(),
+            roots: vec![std::fs::canonicalize(ws.path()).unwrap()],
+            delivered: vec![clip.clone(), render.path().join(".env")],
+            hidden: Vec::new(),
+        };
+
+        assert_eq!(
+            resolve(&scope, &clip.display().to_string()).unwrap(),
+            std::fs::canonicalize(&clip).unwrap(),
+            "the delivered file is what the card asked for"
+        );
+        let why = resolve(&scope, &next_to_it.display().to_string())
+            .expect_err("a sibling nobody delivered is still outside every root");
+        assert!(why.contains("outside every directory"), "{why}");
+        let why = resolve(&scope, &render.path().join(".env").display().to_string())
+            .expect_err("a secret stays a secret, delivered or not");
+        assert!(why.contains("secret file"), "{why}");
+        let why = confine_write(&scope, &clip.display().to_string())
+            .expect_err("a delivered path is readable, never writable through the pane");
+        assert!(why.contains("outside"), "{why}");
     }
 
     /// `#1350`: a row's date, and the root the header names. The page draws "08:12" or "yesterday"
@@ -1271,6 +1343,7 @@ mod tests {
         let scope = Scope {
             root: ws.path().to_path_buf(),
             roots: vec![ws.path().to_path_buf(), store.path().to_path_buf()],
+            delivered: Vec::new(),
             hidden: Vec::new(),
         };
 
@@ -1479,6 +1552,7 @@ mod tests {
         let scope = Scope {
             root: dir.path().to_path_buf(),
             roots: vec![dir.path().to_path_buf()],
+            delivered: Vec::new(),
             hidden: vec![dir.path().join(".ssh")],
         };
 

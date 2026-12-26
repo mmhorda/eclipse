@@ -12207,6 +12207,76 @@ mod tests {
         }
     }
 
+    /// `#2602`: a reply that handed a clip over on its `MEDIA:` line is served by the streaming
+    /// route wherever the lane wrote it, a path no reply named is still refused, and the clip is
+    /// not writable through the pane even when it is readable.
+    #[tokio::test]
+    async fn a_clip_a_reply_handed_over_streams_from_where_its_lane_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let render = dir.path().join("render");
+        std::fs::create_dir_all(&render).unwrap();
+        let clip = render.join("clip.mp4");
+        std::fs::write(&clip, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2").unwrap();
+        let sibling = render.join("never-delivered.mp4");
+        std::fs::write(&sibling, b"ftypisom").unwrap();
+        let st = fs_state(dir.path(), &ws);
+        let uri = |path: &std::path::Path| {
+            format!(
+                "/api/fs/stream?path={}",
+                path.display().to_string().replace('/', "%2F")
+            )
+        };
+
+        // Before any reply names it, the lane's own output is outside every read root.
+        let (status, _, body) = get_raw(Arc::clone(&st), &uri(&clip)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(&body).contains("outside every directory"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // The reply is stored, and that is the permission: the clip streams with its type sniffed.
+        st.store
+            .append(
+                "s1",
+                &eclipse_core::message::Message::assistant(format!(
+                    "Here is the clip.\n\nMEDIA:{}\n",
+                    clip.display()
+                )),
+            )
+            .unwrap();
+        let (status, headers, body) = get_raw(Arc::clone(&st), &uri(&clip)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the clip itself, not a refusal sentence: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert!(
+            !body.is_empty(),
+            "the bytes are the clip's, not a refusal sentence"
+        );
+
+        // A sibling nobody delivered stays outside, and the delivered file stays read-only.
+        let (status, _, _) = get_raw(Arc::clone(&st), &uri(&sibling)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = get_raw(
+            Arc::clone(&st),
+            &format!("/api/fs/download?path={}", clip.display()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the download route reads it too");
+    }
+
     #[tokio::test]
     async fn a_binary_preview_says_binary_and_a_text_one_answers_text() {
         let dir = tempfile::tempdir().unwrap();

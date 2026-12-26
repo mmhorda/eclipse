@@ -1836,7 +1836,7 @@ impl SessionStore {
             // "untitled" for the rest of the session, even after a real message arrived.
             .filter(|p| !p.trim().is_empty());
 
-        self.with_db(|db| {
+        let seq = self.with_db(|db| {
             let tx = db.conn.transaction()?;
             // The session row first: the foreign key on `messages` is immediate, and a
             // message cannot be inserted before the thing it belongs to exists.
@@ -1872,7 +1872,17 @@ impl SessionStore {
             }
             tx.commit()?;
             Ok(seq)
-        })
+        })?;
+        // `#2602`: a reply that handed a file over on a `MEDIA:` line is served to the card that
+        // drew it, wherever the lane wrote the file. Every surface's reply reaches the store here,
+        // so this is the one place the delivery can be recorded for all of them; a side file that
+        // cannot be written does not fail a turn that was stored.
+        if message.role == Role::Assistant {
+            if let Some(text) = message.content.as_deref() {
+                let _ = crate::deliver::record_delivered(&self.dir, text);
+            }
+        }
+        Ok(seq)
     }
 
     /// Create the session row for a subagent, marked with where it came from, before it has a

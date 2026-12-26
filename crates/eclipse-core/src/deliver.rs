@@ -80,9 +80,94 @@ pub fn strip(text: &str) -> String {
     out
 }
 
+/// The file the store keeps, beside `sessions.db`, naming every path a reply has handed over
+/// (`#2602`).
+///
+/// The read roots are four fixed directories, and a render lane writes where its skill says to
+/// write — outside all four. The marker a reply carries is the permission for that one file, so the
+/// store records the paths its replies delivered and the read routes accept a path on this list in
+/// addition to the roots. One line per path, as the reply wrote it.
+pub const DELIVERED_FILE: &str = "delivered.txt";
+
+/// Record every path `text` delivers, in `dir`, skipping the ones already recorded.
+///
+/// A reply with no `MEDIA:` line records nothing and does not create the file. A failure here is
+/// the caller's to ignore: a reply that was stored is stored, and a card that will not open is a
+/// worse answer than a turn that failed to write a side file — never the other way round.
+pub fn record_delivered(dir: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let known = delivered(dir);
+    let fresh: Vec<String> = files(text)
+        .into_iter()
+        .filter(|path| !known.contains(path))
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut out = String::new();
+    for path in &fresh {
+        out.push_str(path);
+        out.push('\n');
+    }
+    std::io::Write::write_all(&mut open.open(dir.join(DELIVERED_FILE))?, out.as_bytes())
+}
+
+/// Every path a store has recorded as handed over, in the order the replies named them.
+///
+/// An install with no deliveries yet has no file, and that is an empty list rather than an error:
+/// the read routes then behave exactly as they did before there was a list.
+pub fn delivered(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(DELIVERED_FILE))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#2602`: a stored reply that handed a file over records its path once, and a reply that
+    /// named the marker without delivering (inside a fence, in prose) records nothing.
+    #[test]
+    fn a_stored_reply_records_the_paths_it_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        record_delivered(dir.path(), "Here it is.\n\nMEDIA:/render/out/clip.mp4\n").unwrap();
+        record_delivered(
+            dir.path(),
+            "MEDIA:/render/out/clip.mp4\nMEDIA:/render/out/b.png",
+        )
+        .unwrap();
+        assert_eq!(
+            delivered(dir.path()),
+            vec!["/render/out/clip.mp4", "/render/out/b.png"],
+            "each path once, in the order the replies named them"
+        );
+        record_delivered(dir.path(), "nothing delivered here").unwrap();
+        record_delivered(dir.path(), "```\nMEDIA:/render/fenced.mp4\n```").unwrap();
+        assert_eq!(
+            delivered(dir.path()),
+            vec!["/render/out/clip.mp4", "/render/out/b.png"],
+            "prose and fences are not deliveries"
+        );
+        let none = tempfile::tempdir().unwrap();
+        assert!(delivered(none.path()).is_empty());
+        assert!(
+            !none.path().join(DELIVERED_FILE).exists(),
+            "a reply with no marker does not create the file"
+        );
+    }
 
     /// The marker is a whole line: the sentence above the path is still the explanation, and a path
     /// mentioned inside prose is not an attachment.
