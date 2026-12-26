@@ -2366,25 +2366,51 @@ fn windows_for(
         .iter()
         .map(eclipse_core::context::estimate_message_tokens)
         .sum();
+    Ok(describe_windows(
+        history.len(),
+        total + fixed + eclipse_core::context::estimate_message_tokens(&system),
+        budget,
+        tail_budget,
+        &w,
+    ))
+}
+
+/// The one line `context show -s` prints about a session: what the next request would keep.
+///
+/// `estimate` is the whole request's (history, system prompt and tool specs), the number the rail
+/// is compared with. A plan that drops nothing is "everything fits" only when the estimate is under
+/// the rail: over it, the planner had no boundary it could cut at, and saying so by name is the
+/// point — the readout printed "everything fits" for a session 4,584 tokens past its rail
+/// (`#2582`).
+fn describe_windows(
+    messages: usize,
+    estimate: usize,
+    budget: usize,
+    tail_budget: usize,
+    w: &eclipse_core::context::Windows,
+) -> String {
     if !w.drops_anything() {
-        return Ok(format!(
-            "{} message(s), ~{} estimated tokens: everything fits (tail budget {})",
-            history.len(),
-            total + fixed + eclipse_core::context::estimate_message_tokens(&system),
+        if budget > 0 && estimate > budget {
+            return format!(
+                "{messages} message(s), ~{estimate} estimated tokens exceeds the {budget} rail, \
+                 and there is no step boundary to cut"
+            );
+        }
+        return format!(
+            "{messages} message(s), ~{estimate} estimated tokens: everything fits (tail budget {})",
             match tail_budget {
                 0 => "none: only the turn count bounds the tail".to_string(),
                 n => format!("{n} estimated tokens"),
             }
-        ));
+        );
     }
-    Ok(format!(
-        "{} message(s); head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
+    format!(
+        "{messages} message(s); head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
          tail {} verbatim ({})",
-        history.len(),
         w.head_end,
         w.dropped.turns,
         w.dropped.messages,
-        history.len() - w.tail_start,
+        messages - w.tail_start,
         // `#1315`: this is the read-out that answers "why did the tail stop" — a count of turns
         // alone cannot say, and the budget can be 0 (a stated window with the key at `0`).
         match w.tail_budget_tokens {
@@ -2394,7 +2420,7 @@ fn windows_for(
             ),
             budget => format!("{} of {budget} estimated tokens", w.tail_tokens),
         }
-    ))
+    )
 }
 
 /// `https://host:port/v1` → `host:port`: the scheme and path are noise in a one-line readout.
@@ -5239,7 +5265,14 @@ async fn real_main() -> Result<()> {
                 let budget = if cfg.provider.context_budget_tokens > 0 {
                     cfg.provider.context_budget_tokens
                 } else {
-                    cfg.context.budget_for(window)
+                    // `#2582`: the same rail the loop plans against — the reply the route is asked
+                    // for comes out of the window before `compact_at` takes its share.
+                    let reply = match cfg.route_in_force() {
+                        Some(route) => route.max_tokens,
+                        None => cfg.provider.max_tokens,
+                    }
+                    .map_or(0, |n| n as usize);
+                    cfg.context.budget_reserving(window, reply)
                 };
                 // `#1304`: name what is in force, not what was typed. With a rail pinned,
                 // `compact_at` is not the threshold and the window is not the axis — the two lines
@@ -6583,6 +6616,71 @@ fn migration_json(plan: &config::Plan) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// `#2582`: `context show -s` printed "everything fits" for a session ~4,500 tokens past its
+    /// rail, because it asked only whether the plan dropped something. A plan that cannot cut says
+    /// so and names the overage; a session under the rail, or with the rail off, still fits.
+    #[test]
+    fn the_session_readout_never_says_everything_fits_above_the_rail() {
+        let nothing = eclipse_core::context::Windows::default();
+        let over = describe_windows(297, 233_960, 229_376, 81_920, &nothing);
+        assert!(
+            over.contains("~233960 estimated tokens exceeds the 229376 rail")
+                && over.contains("no step boundary to cut"),
+            "{over}"
+        );
+        assert!(!over.contains("everything fits"), "{over}");
+
+        let fits = describe_windows(12, 9_000, 229_376, 81_920, &nothing);
+        assert!(fits.contains("everything fits"), "{fits}");
+        assert!(
+            fits.contains("81920"),
+            "the tail budget is still named: {fits}"
+        );
+        let at_the_rail = describe_windows(12, 229_376, 229_376, 0, &nothing);
+        assert!(at_the_rail.contains("everything fits"), "{at_the_rail}");
+        let off = describe_windows(12, 900_000, 0, 0, &nothing);
+        assert!(
+            off.contains("everything fits"),
+            "no rail, no overage: {off}"
+        );
+    }
+
+    /// The readout for a one-prompt session comes from the real planner: a marathon over the rail
+    /// reports the drop it would make, in the same words a turn-level drop uses.
+    #[test]
+    fn the_session_readout_reports_a_step_level_drop_for_a_one_prompt_session() {
+        use eclipse_core::message::{FunctionCall, Message, ToolCall};
+        let mut history = vec![Message::user("fix the build")];
+        for i in 0..20 {
+            history.push(Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: format!("c{i}"),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "shell".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ));
+            history.push(Message::tool_result(format!("c{i}"), "r".repeat(400)));
+        }
+        let system = Message::system("sys");
+        let estimate: usize = history
+            .iter()
+            .chain(std::iter::once(&system))
+            .map(eclipse_core::context::estimate_message_tokens)
+            .sum();
+        let rail = estimate / 2;
+        let w = eclipse_core::context::plan_windows(&system, &history, rail, 0, 3, 0);
+        let line = describe_windows(history.len(), estimate, rail, 0, &w);
+        assert!(!line.contains("everything fits"), "{line}");
+        assert!(
+            line.contains("head 1 verbatim") && line.contains("tail 6 verbatim"),
+            "{line}"
+        );
+    }
 
     /// `#869`: `upgrade --check` and `upgrade --dry-run` promise to change nothing, so the automatic
     /// move of a legacy install must not run ahead of them; every other command still runs it.

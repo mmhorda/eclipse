@@ -11,6 +11,11 @@
 //! sent, and the latest turn is always kept, even if it alone exceeds the budget. The
 //! stored session is not modified; only the request is shortened.
 //!
+//! A history with a single user message has no turn boundary to cut at, so there the cut moves
+//! inside the turn to *steps* — an assistant message with the tool results that answer it —
+//! keeping the ask and the newest steps and dropping the middle (`#2582`). A step is cut whole
+//! for the same reason a turn is.
+//!
 //! What replaces the dropped turns in the system prompt is the compiled handoff
 //! ([`crate::compact`]) and, under it, [`compiled_tail`]'s note about what was left out. The
 //! budget itself uses a character heuristic, so it is a rail rather than a promise: the
@@ -274,6 +279,98 @@ pub fn declared_body_cap(body: &str) -> Option<usize> {
     best
 }
 
+/// The phrases an endpoint's 400/422 body uses to say the prompt is longer than the model's window
+/// (`#2582`), lowercased. Matched as substrings of the lowercased body, so the JSON around them
+/// (an `error.code`, an `error.message`, a plain-text proxy page) does not matter.
+///
+/// Deliberately phrases, not a bare `context` or `token`: a 400 about an unknown field, a bad
+/// `tool_choice`, an image the model cannot read or a rejected key mentions none of these, and a
+/// recovery that fired on them would re-plan and resend a request that is wrong for another reason.
+const OVERFLOW_PHRASES: &[&str] = &[
+    "context_length_exceeded",
+    "context length exceeded",
+    "maximum context length",
+    "context window exceeded",
+    "prompt is too long",
+    "input is too long",
+    "exceeds the context window",
+    "request exceeds the context window",
+    "too many tokens",
+    "reduce the length of the messages",
+];
+
+/// Whether a refusal body says the prompt did not fit the model's context window (`#2582`).
+///
+/// Case-insensitive, and only the body is asked: the status (400 or 422) is the caller's half of
+/// the test, because the same words in a 500 are a server talking about itself. Pure, so the
+/// phrasing of every endpoint that has been seen is pinned by a test rather than by a live
+/// refusal.
+pub fn is_context_overflow(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// The smallest plausible token limit a refusal body quotes: `maximum context length is 8192
+/// tokens`, `context window is 131072 tokens`, `8192 tokens maximum` (`#2582`). `None` when the body
+/// states none.
+///
+/// A number only counts when it sits in one of those phrases — the same body usually carries the
+/// size of the request too ("however, your messages resulted in 12000 tokens"), and that is not a
+/// limit. The smallest wins when several are quoted, because the endpoint refused the request at
+/// the lowest wall it named, and only a value above 1000 and below 100 million is believed: a smaller one is
+/// a count of something else, a larger one a byte or a typo, and either would plan the next
+/// request against nonsense.
+pub fn quoted_context_limit(body: &str) -> Option<usize> {
+    const MIN: usize = 1_000;
+    const MAX: usize = 100_000_000;
+    const BEFORE: &[&str] = &[
+        "maximum context length is ",
+        "maximum context length of ",
+        "maximum context length: ",
+        "context window is ",
+        "context window of ",
+        "context window: ",
+        "context length is ",
+        "context length of ",
+        "token limit is ",
+        "token limit of ",
+    ];
+    const AFTER: &[&str] = &[" tokens maximum", " token maximum"];
+    // ASCII-lowercased so a byte offset in `lower` is a byte offset in `body`.
+    let lower = body.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        // Digits, with a thousands separator only between two of them: `327,680`, `131_072`.
+        while i < bytes.len()
+            && (bytes[i].is_ascii_digit()
+                || ((bytes[i] == b',' || bytes[i] == b'_')
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+        {
+            i += 1;
+        }
+        let digits: String = lower[start..i]
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        let Ok(n) = digits.parse::<usize>() else {
+            continue;
+        };
+        let stated = BEFORE.iter().any(|c| lower[..start].ends_with(c))
+            || AFTER.iter().any(|c| lower[i..].starts_with(c));
+        if stated && (MIN + 1..MAX).contains(&n) {
+            best = Some(best.map_or(n, |b| b.min(n)));
+        }
+    }
+    best
+}
+
 /// A byte count as a person reads it: `33.0 MB`, `640.0 KB`, `12 B`.
 pub fn human_bytes(n: usize) -> String {
     const KB: f64 = 1024.0;
@@ -386,6 +483,90 @@ fn turn_cost(history: &[Message], starts: &[usize], n: usize) -> usize {
         .sum()
 }
 
+/// One cuttable unit of a history: where it starts in the history, and what it costs.
+type Unit = (usize, usize);
+
+/// The units a multi-turn history is cut at: one per user message, costed through the next one.
+fn turn_units(history: &[Message], starts: &[usize]) -> Vec<Unit> {
+    (0..starts.len())
+        .map(|n| (starts[n], turn_cost(history, starts, n)))
+        .collect()
+}
+
+/// The steps of a history: each starts at an assistant message and runs through every message
+/// after it up to, not including, the next assistant message or the next user message — an
+/// assistant message together with the tool results that answer its calls (`#2582`).
+///
+/// A step is the smallest piece a cut may leave on either side, because a tool result only means
+/// something beside the call it answers, and a request that starts on a result (or ends a drop
+/// between a call and its result) is one the endpoint refuses. A `user` message is never inside a
+/// step: it is what ends one. Anything before the first assistant message — the ask — belongs to no
+/// step, which is why it is the head.
+fn step_units(history: &[Message]) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut cost = 0usize;
+    for (i, m) in history.iter().enumerate() {
+        let opens = m.role == Role::Assistant;
+        if opens || m.role == Role::User {
+            if let Some(start) = open.take() {
+                units.push((start, cost));
+            }
+            cost = 0;
+            if opens {
+                open = Some(i);
+            }
+        }
+        if open.is_some() {
+            cost += estimate_message_tokens(m);
+        }
+    }
+    if let Some(start) = open {
+        units.push((start, cost));
+    }
+    units
+}
+
+/// Fill the verbatim tail newest-first from `units`, and say where it starts.
+///
+/// The newest unit is kept unconditionally; older ones only while at most `keep` units are kept
+/// and they fit — in the request's rail (a forced plan has none), and in the tail's own token
+/// budget (`#1315`), whichever ends first. Returns where the tail starts in the history, what the
+/// request has spent by then (starting from `used`) and what the tail alone spent. One loop for
+/// turns and for steps (`#2582`), so the two cuts cannot drift apart.
+#[allow(clippy::too_many_arguments)]
+fn fill_tail(
+    units: &[Unit],
+    history_len: usize,
+    keep: usize,
+    used: usize,
+    reserve: usize,
+    budget_tokens: usize,
+    tail_budget_tokens: usize,
+    forced: bool,
+) -> (usize, usize, usize) {
+    let mut tail_start = history_len;
+    let mut tail_used = used;
+    let mut tail_spend = 0usize;
+    for (kept, &(start, cost)) in units.iter().rev().enumerate() {
+        if kept >= keep {
+            break;
+        }
+        if tail_start != history_len {
+            if tail_budget_tokens > 0 && tail_spend + cost > tail_budget_tokens {
+                break;
+            }
+            if !forced && tail_used + cost + reserve > budget_tokens {
+                break;
+            }
+        }
+        tail_used += cost;
+        tail_spend += cost;
+        tail_start = start;
+    }
+    (tail_start, tail_used, tail_spend)
+}
+
 /// Plan the three windows for one request. Pure arithmetic, no messages are built.
 ///
 /// A `budget_tokens` of 0 disables it all; `fixed_tokens` (the tool definitions) counts
@@ -398,7 +579,9 @@ fn turn_cost(history: &[Message], starts: &[usize], n: usize) -> usize {
 /// spending the last of it on one more recent turn. A first turn that costs more than half
 /// the budget is not reserved for — an enormous pasted prompt is not worth starving the live
 /// state for — and the tail then takes what it can, which is the oldest-turns-go behaviour
-/// this replaced. A turn is never split, so a tool call cannot be separated from its result.
+/// this replaced. A turn is never split, so a tool call cannot be separated from its result. A
+/// history with one user message is cut at steps instead (`#2582`, see [`step_units`]): the same
+/// head and tail rules, with a step where a turn was.
 /// The plan a manual compaction asks for: keep the first turn and the newest `protect_last_n`
 /// turns verbatim and replace everything between them with the handoff, whether or not the
 /// request would have fitted. It is the same calculation with the *rail* taken out of the
@@ -473,13 +656,26 @@ fn plan(
         return nothing;
     }
     let starts = turn_starts(history);
-    // One turn is the whole conversation: the latest turn is never sacrificed, so there is
-    // nothing to choose between.
-    if starts.len() < 2 {
-        return nothing;
-    }
+    // `#2582`: one user message is the whole conversation, and no turn boundary exists to cut at
+    // — the shape of every one-prompt agentic run, a hundred assistant and tool messages after a
+    // single ask. The latest turn is still never sacrificed, so the cut moves inside it: to the
+    // *steps*, with the ask as the head and the newest steps as the tail. Two or more turns keep
+    // the turn-boundary cut exactly as it was.
+    let by_steps = starts.len() < 2;
+    let (units, first_end) = if by_steps {
+        let steps = step_units(history);
+        // No assistant message is no step, and the ask alone is nothing to choose between. One
+        // step is no more: with a single step there is no middle, and an ask too large to reserve
+        // for must not be dropped just because it is the only other thing in the history.
+        if steps.len() < 2 {
+            return nothing;
+        }
+        let first_step = steps[0].0;
+        (steps, first_step)
+    } else {
+        (turn_units(history, &starts), starts[1])
+    };
 
-    let first_end = starts[1];
     let head_cost: usize = history[..first_end]
         .iter()
         .map(estimate_message_tokens)
@@ -492,29 +688,17 @@ fn plan(
         0
     };
 
-    let mut tail_start = history.len();
-    let mut tail_used = used;
-    let mut tail_spend = 0usize;
     let keep = protect_last_n.max(1);
-    for n in (0..starts.len()).rev() {
-        if starts.len() - n > keep {
-            break;
-        }
-        let cost = turn_cost(history, &starts, n);
-        // The newest turn is kept unconditionally; older ones only while they fit — in the
-        // request's rail, and in the tail's own token budget (`#1315`), whichever ends first.
-        if tail_start != history.len() {
-            if tail_budget_tokens > 0 && tail_spend + cost > tail_budget_tokens {
-                break;
-            }
-            if !forced && tail_used + cost + reserve > budget_tokens {
-                break;
-            }
-        }
-        tail_used += cost;
-        tail_spend += cost;
-        tail_start = starts[n];
-    }
+    let (tail_start, tail_used, tail_spend) = fill_tail(
+        &units,
+        history.len(),
+        keep,
+        used,
+        reserve,
+        budget_tokens,
+        tail_budget_tokens,
+        forced,
+    );
 
     let head_end = if reserve > 0
         && first_end <= tail_start
@@ -532,10 +716,12 @@ fn plan(
         tail_start,
         tail_tokens: tail_spend,
         tail_budget_tokens,
+        // The units the drop covers: turns, or — in a one-turn history — the steps that stand in
+        // for them, so a step-level cut still reports a count and the compiled note names it.
         dropped: Trimmed {
-            turns: starts
+            turns: units
                 .iter()
-                .filter(|&&s| s >= head_end && s < tail_start)
+                .filter(|&&(s, _)| s >= head_end && s < tail_start)
                 .count(),
             messages: tail_start - head_end,
         },
@@ -819,12 +1005,19 @@ mod tests {
         assert!(t.turns >= 2, "{t:?}");
     }
 
+    /// One user message and a single step: there is nothing to choose between, however far over a
+    /// rail it is. (`#2582` moved the cut inside the turn, but a turn of one step has no inside.)
     #[test]
-    fn single_turn_history_is_never_trimmed() {
-        let h = history(1);
+    fn a_one_step_history_is_never_trimmed() {
+        let h = vec![
+            Message::user("ask"),
+            call("c0"),
+            Message::tool_result("c0", "r0"),
+        ];
         let (msgs, t) = trim_to_budget(&Message::system("s"), &h, 1, 0);
         assert_eq!(t, Trimmed::default());
-        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs.len(), 4);
+        assert!(!plan_forced(&Message::system("s"), &h, 1, 0).drops_anything());
     }
 
     #[test]
@@ -1335,5 +1528,327 @@ mod tests {
             "a cap the words alone already break is not the pictures' fault, and a 51 KB share is \
              under the floor — the retry is not spent"
         );
+    }
+
+    /// One user message, then `steps` assistant tool calls each answered by a `result_chars`-long
+    /// tool result: the shape of a one-prompt agentic run (`#2582`). Message 0 is the ask; step `i`
+    /// is the two messages at `1 + 2 * i`.
+    fn marathon(steps: usize, result_chars: usize) -> Vec<Message> {
+        let mut h = vec![Message::user(
+            "fix the build and keep going until it is green",
+        )];
+        for i in 0..steps {
+            h.push(call(&format!("c{i}")));
+            h.push(Message::tool_result(
+                format!("c{i}"),
+                format!("{}{i}", "r".repeat(result_chars)),
+            ));
+        }
+        h
+    }
+
+    /// Every tool call in `msgs` has its result in `msgs`, and no result stands without its call.
+    fn assert_paired(msgs: &[Message], why: &str) {
+        let calls: Vec<_> = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+            .collect();
+        let results: Vec<_> = msgs.iter().filter_map(|m| m.tool_call_id.clone()).collect();
+        assert_eq!(calls, results, "{why}");
+    }
+
+    /// `#2582`: the one-prompt run that could never compact. One user message and thirty steps is
+    /// one turn, so the turn-boundary planner had nothing to choose between however far over the
+    /// rail the estimate climbed; the cut now falls on step boundaries, the ask stays, the newest
+    /// steps stay verbatim and the middle is what pays.
+    #[test]
+    fn a_one_prompt_history_over_the_rail_is_cut_at_step_boundaries() {
+        let h = marathon(30, 400);
+        let sys = Message::system("s");
+        let budget = 1_500;
+        assert!(total(&h) > budget * 2, "the history is far over the rail");
+        let w = plan_windows(&sys, &h, budget, 0, 4, 0);
+
+        assert!(w.drops_anything(), "a one-turn history is cut: {w:?}");
+        assert_eq!(w.head_end, 1, "the ask is the head, whole");
+        assert_eq!(
+            h[w.head_end].role,
+            Role::Assistant,
+            "the drop opens on a step"
+        );
+        assert_eq!(
+            h[w.tail_start].role,
+            Role::Assistant,
+            "the tail opens on a step, never on a result"
+        );
+        assert_eq!(
+            (history_len_after(&w, &h) - 1) / 2,
+            4,
+            "the newest `protect_last_n` steps are the tail: {w:?}"
+        );
+        assert_eq!(w.dropped.messages, w.tail_start - w.head_end);
+        assert_eq!(w.dropped.turns * 2, w.dropped.messages, "counted in steps");
+
+        let sent = assemble(&sys, &h, w, None);
+        assert_eq!(sent[1], h[0], "the ask is verbatim");
+        assert_eq!(
+            &sent[2..],
+            &h[w.tail_start..],
+            "the newest steps are verbatim"
+        );
+        assert_paired(&sent, "the request");
+        assert_paired(&h[w.dropped()], "the dropped range");
+        assert!(total(&sent[1..]) + estimate_message_tokens(&sys) <= budget);
+    }
+
+    /// Messages the request carries from the history: the ask and the tail.
+    fn history_len_after(w: &Windows, h: &[Message]) -> usize {
+        w.head_end + (h.len() - w.tail_start)
+    }
+
+    /// Whatever the budget, a step-level cut leaves a call beside its result on both sides of the
+    /// drop and never starts the tail on a result.
+    #[test]
+    fn no_step_cut_separates_a_call_from_its_result() {
+        let h = marathon(20, 300);
+        let sys = Message::system("s");
+        for budget in (50..2_500).step_by(53) {
+            for keep in [1, 2, 5] {
+                let w = plan_windows(&sys, &h, budget, 0, keep, 0);
+                if !w.drops_anything() {
+                    continue;
+                }
+                assert_ne!(h[w.tail_start].role, Role::Tool, "budget {budget}");
+                assert_ne!(h[w.head_end].role, Role::Tool, "budget {budget}");
+                assert_paired(&h[w.dropped()], &format!("dropped, budget {budget}"));
+                assert_paired(
+                    &assemble(&sys, &h, w, None),
+                    &format!("sent, budget {budget}"),
+                );
+            }
+        }
+    }
+
+    /// A step is an assistant message with the results that follow it, and a user message is never
+    /// inside one: it closes the step before it.
+    #[test]
+    fn a_step_is_an_assistant_message_with_its_results_and_never_holds_a_user_message() {
+        let h = vec![
+            Message::user("q0"),
+            Message::assistant_tool_calls(
+                None,
+                vec![
+                    ToolCall {
+                        id: "a".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "shell".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "b".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "shell".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                ],
+            ),
+            Message::tool_result("a", "ra"),
+            Message::tool_result("b", "rb"),
+            Message::assistant("done"),
+            Message::user("q1"),
+            Message::assistant("again"),
+        ];
+        let units = step_units(&h);
+        let starts: Vec<usize> = units.iter().map(|u| u.0).collect();
+        assert_eq!(starts, vec![1, 4, 6], "one per assistant message");
+        assert_eq!(
+            units[0].1,
+            total(&h[1..4]),
+            "parallel results belong to the call's step"
+        );
+        assert_eq!(
+            units[1].1,
+            estimate_message_tokens(&h[4]),
+            "the user message that follows is not charged to the step before it"
+        );
+    }
+
+    /// `/compress` on a session with one user message: the middle steps go, down to the tail
+    /// budget, where the turn planner used to answer "nothing to drop".
+    #[test]
+    fn a_forced_plan_of_a_one_prompt_history_drops_the_middle_steps_to_the_tail_budget() {
+        let h = marathon(12, 2_000);
+        let sys = Message::system("s");
+        let step = total(&h[1..3]);
+        let tail_budget = step * 2 + step / 2;
+        let w = plan_forced(&sys, &h, 6, tail_budget);
+
+        assert!(w.drops_anything(), "{w:?}");
+        assert_eq!(w.head_end, 1, "the ask is kept");
+        assert!(
+            w.tail_tokens <= tail_budget,
+            "the tail spent {} of {tail_budget}",
+            w.tail_tokens
+        );
+        assert_eq!(
+            h.len() - w.tail_start,
+            4,
+            "two whole steps fit the budget and a third does not: {w:?}"
+        );
+        assert_eq!(w.dropped.turns, 10, "ten of twelve steps are the middle");
+        assert_paired(&assemble(&sys, &h, w, None), "the compacted request");
+
+        // With no tail budget the count alone bounds it, as it does for turns.
+        let counted = plan_forced(&sys, &h, 3, 0);
+        assert_eq!(h.len() - counted.tail_start, 6, "three steps: {counted:?}");
+    }
+
+    /// One step has no middle, and neither has a history that already fits the tail: the planner
+    /// says "nothing to drop" instead of reporting a compaction that did not happen.
+    #[test]
+    fn a_one_prompt_history_with_nothing_to_cut_returns_nothing() {
+        let sys = Message::system("s");
+        let one_step = marathon(1, 400);
+        assert_eq!(plan_forced(&sys, &one_step, 1, 0), Windows::default());
+        assert_eq!(
+            plan_windows(&sys, &one_step, 1, 0, 1, 0),
+            Windows::default()
+        );
+        let two_steps = marathon(2, 400);
+        assert_eq!(
+            plan_forced(&sys, &two_steps, 6, 0),
+            Windows::default(),
+            "both steps fit the tail"
+        );
+        assert_eq!(
+            plan_forced(&sys, &[Message::user("ask")], 6, 0),
+            Windows::default(),
+            "an ask with no step is nothing to cut"
+        );
+        let fits = marathon(30, 40);
+        assert_eq!(
+            plan_windows(&sys, &fits, 1_000_000, 0, 2, 0),
+            Windows::default(),
+            "a history under the rail is sent whole"
+        );
+    }
+
+    /// `#2582` item 3: the head+tail cut for an oversized result runs on the kept tail the moment a
+    /// step-level drop happens, and only rewrites the result's text — the call/result pair stays.
+    #[test]
+    fn an_oversized_result_in_the_kept_steps_is_cut_without_splitting_its_pair() {
+        let mut h = marathon(10, 200);
+        let big = format!(
+            "{}{}{}",
+            "A".repeat(8_000),
+            "B".repeat(52_000),
+            "C".repeat(8_000)
+        );
+        let last = h.len() - 1;
+        h[last] = Message::tool_result("c9", big);
+        let sys = Message::system("s");
+        let w = plan_forced(&sys, &h, 3, 100_000);
+        assert!(w.drops_anything(), "{w:?}");
+        let sent = assemble(&sys, &h, w, None);
+        assert_eq!(
+            sent.len(),
+            1 + w.head_end + (h.len() - w.tail_start),
+            "demotion rewrites a message, never removes one"
+        );
+        assert_paired(&sent, "the request");
+        let result = sent.last().expect("the newest result is sent");
+        assert_eq!(result.tool_call_id.as_deref(), Some("c9"));
+        let text = result.content.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("tool result cut to fit the verbatim tail")
+                && text.starts_with('A')
+                && text.ends_with('C'),
+            "head and tail kept, the marker names the cut: {text:.120}"
+        );
+    }
+
+    /// `#2582`: a refusal that says the prompt is too long is recognised by its words, in any
+    /// case, and a refusal about anything else is not.
+    #[test]
+    fn the_overflow_classifier_matches_the_known_phrasings() {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens."}}"#,
+            r#"{"error":{"message":"Context Length Exceeded"}}"#,
+            "This model's maximum context length is 131072 tokens. However, your messages resulted in 140000 tokens.",
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 215000 tokens > 200000 maximum"}}"#,
+            "Input is too long for requested model.",
+            "the request exceeds the context window of this model",
+            "Request exceeds the context window (n_ctx = 8192)",
+            "context window exceeded",
+            "too many tokens in the request",
+            "Please reduce the length of the messages or completion.",
+            "CONTEXT_LENGTH_EXCEEDED",
+        ] {
+            assert!(is_context_overflow(body), "{body}");
+        }
+        for body in [
+            "",
+            r#"{"error":{"message":"Unknown parameter: 'frobnicate'."}}"#,
+            r#"{"error":{"message":"Invalid value for tool_choice: 'sometimes'."}}"#,
+            r#"{"error":{"message":"Invalid image: unsupported image format"}}"#,
+            r#"{"error":{"message":"Incorrect API key provided: sk-abc. You can find your API key at the dashboard."}}"#,
+            r#"{"error":{"message":"'messages' must contain the word 'json' in some form"}}"#,
+            r#"{"error":{"message":"max_tokens must be a positive integer"}}"#,
+            "model `gpt-9` does not exist",
+            "Bad Request",
+        ] {
+            assert!(!is_context_overflow(body), "{body}");
+        }
+    }
+
+    /// The limit the endpoint quotes is believed when it sits in a limit phrase, and only then.
+    #[test]
+    fn a_quoted_context_limit_is_read_from_the_phrases_that_state_one() {
+        assert_eq!(
+            quoted_context_limit(
+                "This model's maximum context length is 8192 tokens. However, your messages \
+                 resulted in 12000 tokens."
+            ),
+            Some(8192),
+            "the size of the request is not the limit"
+        );
+        assert_eq!(
+            quoted_context_limit(r#"{"error":{"message":"the context window is 131,072 tokens"}}"#),
+            Some(131_072)
+        );
+        assert_eq!(
+            quoted_context_limit("prompt is too long: 215000 tokens > 200000 tokens maximum"),
+            Some(200_000)
+        );
+        assert_eq!(
+            quoted_context_limit(
+                "maximum context length is 32768 tokens; the context window of 16384 tokens"
+            ),
+            Some(16_384),
+            "the smallest wall named is the one that refused"
+        );
+        // Out of range, or no phrase: not a limit.
+        assert_eq!(
+            quoted_context_limit("maximum context length is 512 tokens"),
+            None
+        );
+        assert_eq!(
+            quoted_context_limit("maximum context length is 1000 tokens"),
+            None
+        );
+        assert_eq!(
+            quoted_context_limit("maximum context length is 900000000 tokens"),
+            None
+        );
+        assert_eq!(quoted_context_limit("context_length_exceeded"), None);
+        assert_eq!(
+            quoted_context_limit("your 140000 tokens are too many tokens"),
+            None
+        );
+        assert_eq!(quoted_context_limit(""), None);
     }
 }

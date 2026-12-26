@@ -152,6 +152,10 @@ pub enum JudgementStatus {
 /// characters, never the transcript.
 pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 
+/// How many times the judgement call is made for one dropped range (`#2582`): the first, and one
+/// more with half the digest when the endpoint refused the first as over its context window.
+const JUDGE_ATTEMPTS: usize = 2;
+
 /// `#2431`: what a run that spent its whole iteration budget is told, in one final tool-less call.
 ///
 /// The run stops at the cap with the work half done, and ending on a bare count threw away
@@ -622,6 +626,12 @@ pub struct Agent {
     /// cost rows kept quoting it — the issue's own "one window per model, not one per process".
     /// `context_window()` consults this for the model in force first and falls back to the atomic.
     model_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// `#2582`: the limit an endpoint **quoted in a refusal**, by the same `endpoint|model` key.
+    /// It is a wall the endpoint itself named, so it wins over a window stated in the config or
+    /// advertised by `/props` when it is smaller, and it is only ever lowered: `context_window()`
+    /// answers the smaller of the two. Kept apart from `model_windows` because a stated window
+    /// outranks that map, and a limit the endpoint has just refused a request at must not.
+    refused_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// `#2438`: whether the endpoint said the model **can see a picture**, by the same
     /// `endpoint|model` key. Only Ollama's native `/api/show` publishes it (`capabilities`), so a
     /// map with no entry means "the endpoint said nothing" — the claim is then the config's or
@@ -1328,6 +1338,7 @@ impl Agent {
             body_budget: crate::context::REQUEST_BODY_BUDGET_BYTES,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
+            refused_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             advertised_visions: std::sync::Mutex::new(std::collections::HashMap::new()),
             judge: true,
             judge_approvals: false,
@@ -1716,6 +1727,11 @@ impl Agent {
     /// when a person wrote a number, else `[context] compact_at` of the model's window —
     /// `[context] window_tokens` when stated, else what the endpoint advertised, else nothing. A
     /// window nobody stated is never guessed at: a request is not shortened on a fiction.
+    ///
+    /// `#2582`: a share of the window **less the reply** — when the route in force sends a
+    /// `provider.max_tokens`, that many tokens are the endpoint's to generate into, so the rail is
+    /// `compact_at` of `window - max_tokens`. A written `context_budget_tokens` is not reduced: a
+    /// person who wrote a rail meant that rail.
     pub fn context_budget(&self) -> usize {
         if self.context_budget_tokens > 0 {
             return self.context_budget_tokens;
@@ -1729,7 +1745,15 @@ impl Agent {
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
         };
-        policy.budget_for(self.context_window())
+        policy.budget_reserving(self.context_window(), self.reply_reservation())
+    }
+
+    /// The reply the route in force is asked for, in tokens: its `provider.max_tokens`, 0 when it
+    /// sends none (`#2582`).
+    fn reply_reservation(&self) -> usize {
+        self.effective_cfg()
+            .and_then(|cfg| cfg.max_tokens)
+            .map_or(0, |n| n as usize)
     }
 
     /// The tokens the protected tail may spend (`#1315`): `context.protect_last_tokens` when a
@@ -1803,6 +1827,17 @@ impl Agent {
     /// `#2438`: a window stated for **another** route is not inherited either — only the route
     /// that stated it, or the process-wide `[context] window_tokens`.
     pub fn context_window(&self) -> usize {
+        let believed = self.believed_window();
+        // `#2582`: a limit the endpoint quoted in a refusal is the wall it named, so it can only
+        // lower what was stated or advertised — and it is the window when nothing else was known.
+        match self.refused_window() {
+            Some(refused) if believed == 0 || refused < believed => refused,
+            _ => believed,
+        }
+    }
+
+    /// The window before any refusal's quoted limit is applied: stated, advertised, or 0.
+    fn believed_window(&self) -> usize {
         if let Some(stated) = self.stated_window() {
             return stated;
         }
@@ -1828,6 +1863,35 @@ impl Agent {
         let cfg = self.effective_cfg()?;
         let model = self.model().unwrap_or_else(|| cfg.model.clone());
         Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
+    }
+
+    /// The limit this model's endpoint quoted in a refusal, when it quoted one (`#2582`).
+    fn refused_window(&self) -> Option<usize> {
+        let key = self.window_key().unwrap_or_default();
+        self.refused_windows.lock().ok()?.get(&key).copied()
+    }
+
+    /// Believe the limit an endpoint quoted when it refused a request as too long (`#2582`): the
+    /// planning window for the route and model in force drops to it, so the next plan lands under
+    /// the real wall instead of waiting for a config edit. Only ever lowers — a refusal quoting a
+    /// number above what is already believed changes nothing — and returns whether it did.
+    ///
+    /// Filed under the `endpoint|model` key the run is on (inside a run the session's pin is in
+    /// force, so this is the pin's own key), and held in memory only: a limit a server stated is not
+    /// a setting, and a restart that re-probes is allowed to learn a larger one.
+    fn lower_window_to(&self, tokens: usize) -> bool {
+        let current = self.context_window();
+        if tokens == 0 || (current > 0 && tokens >= current) {
+            return false;
+        }
+        let key = self.window_key().unwrap_or_default();
+        match self.refused_windows.lock() {
+            Ok(mut map) => {
+                map.insert(key, tokens);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Estimated tokens the tool definitions cost in every request. The loop charges this to
@@ -4227,33 +4291,49 @@ Rules, and an answer that breaks them is thrown away whole:
     /// answer or a rejected answer are all `Err` with the reason: the deterministic handoff ships
     /// either way and says nothing about the failure, which is reported on the event instead.
     async fn judge(&self, dropped: &[Message]) -> std::result::Result<String, String> {
-        let raw = crate::compact::compile_digest(
-            dropped,
-            &crate::compact::Limits::default(),
-            JUDGEMENT_DIGEST_CHARS,
-        );
-        let digest = crate::redact::redact(&raw, &[]).text;
-        if digest.trim().is_empty() {
-            return Err("nothing in the dropped turns to judge".to_string());
-        }
-        let request = [
-            Message::system(Self::JUDGEMENT_PROMPT),
-            Message::user(format!("DIGEST:\n{digest}")),
-        ];
-        let reply = match tokio::time::timeout(
-            self.judge_timeout,
-            self.judge_provider().chat(&request, &[]),
-        )
-        .await
-        {
-            Err(_) => {
-                return Err(format!(
-                    "the judgement call did not answer within {}s",
-                    self.judge_timeout.as_secs()
-                ))
+        // `#2582`: the digest is the one thing in a compaction that is sent to a model, so it is the
+        // one thing that can be refused as too long — a dropped range is the big one, and the aux
+        // route may be a model with a small window. A refusal that says so is answered once, with a
+        // digest half the size, instead of losing the judgement (and with it the reasons) for a
+        // range that was about to be summarised anyway. Two attempts at most.
+        let mut limit = JUDGEMENT_DIGEST_CHARS;
+        let mut attempt = 1;
+        let (reply, digest) = loop {
+            let raw =
+                crate::compact::compile_digest(dropped, &crate::compact::Limits::default(), limit);
+            let digest = crate::redact::redact(&raw, &[]).text;
+            if digest.trim().is_empty() {
+                return Err("nothing in the dropped turns to judge".to_string());
             }
-            Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
-            Ok(Ok(reply)) => reply,
+            let request = [
+                Message::system(Self::JUDGEMENT_PROMPT),
+                Message::user(format!("DIGEST:\n{digest}")),
+            ];
+            match tokio::time::timeout(
+                self.judge_timeout,
+                self.judge_provider().chat(&request, &[]),
+            )
+            .await
+            {
+                Err(_) => {
+                    return Err(format!(
+                        "the judgement call did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    ))
+                }
+                Ok(Err(e)) if attempt < JUDGE_ATTEMPTS && context_overflow(&e).is_some() => {
+                    tracing::info!(
+                        attempt,
+                        digest_chars = limit,
+                        "the judgement call was refused as over the context window; asking again \
+                         with half the digest"
+                    );
+                    limit /= 2;
+                    attempt += 1;
+                }
+                Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
+                Ok(Ok(reply)) => break (reply, digest),
+            }
         };
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
     }
@@ -5784,7 +5864,18 @@ impl Agent {
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
         let budget = opts.budget(self.max_iterations);
-        for turn in 0..budget {
+        // `#2582`: the one recovery a turn gets when the endpoint refuses the request as longer
+        // than its context window. `recovered_turn` is the turn that already spent it; `recovery`
+        // is the refusal being answered, held from the moment the turn is re-planned until the
+        // rebuilt request is measured, and it is what makes the next plan a forced one.
+        let mut recovered_turn: Option<usize> = None;
+        let mut recovery: Option<OverflowRecovery> = None;
+        // A counter rather than `for turn in 0..budget`: the recovery repeats a turn, and a turn the
+        // endpoint refused did not use up an iteration the model never got to answer.
+        let mut next_turn = 0;
+        'turns: while next_turn < budget {
+            let turn = next_turn;
+            next_turn += 1;
             // `#2170`: the counter is how many model turns this run attempted, so it is written
             // here — before any `?` in the iteration can return with a multi-turn run still
             // reporting 0 to `hooks.run_settled`.
@@ -5832,10 +5923,14 @@ impl Agent {
                 Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
                 None => system.clone(),
             };
-            let mut windows = if self
-                .compact_forced
-                .load(std::sync::atomic::Ordering::Relaxed)
+            let mut windows = if recovery.is_some()
+                || self
+                    .compact_forced
+                    .load(std::sync::atomic::Ordering::Relaxed)
             {
+                // `#2582`: a refused request is re-planned as a forced one for this turn only —
+                // `compact_forced` is `/compress`, process-wide and permanent, and a refusal is
+                // neither.
                 crate::context::plan_forced(
                     &system,
                     &history,
@@ -6010,6 +6105,33 @@ impl Agent {
                 });
             }
             last_trimmed = trimmed;
+            // `#2582`: the re-planned request of a recovery is measured against the one the endpoint
+            // refused before anything is sent. A plan that dropped nothing, or one that saved less
+            // than a twentieth, would be sent to be refused again — a request spent to hear the same
+            // answer — so it ends the turn with the sentence instead.
+            if let Some(refusal) = recovery.take() {
+                let after = request_tokens(&messages, spec_tokens);
+                let measurably_smaller = windows.drops_anything()
+                    && after < refusal.before
+                    && refusal.before - after >= refusal.before / OVERFLOW_MIN_SAVING_DIVISOR;
+                if !measurably_smaller {
+                    *turns = turn + 1;
+                    return Err(refusal.into_error(after));
+                }
+                // One journal line per recovery, in the 413 line's shape: where, how far the
+                // request came down, against which rail, and what set it off.
+                tracing::info!(
+                    session = %session_id,
+                    turn = turn + 1,
+                    estimate_before = refusal.before,
+                    estimate_after = after,
+                    rail = self.context_budget(),
+                    quoted_limit = ?refusal.quoted,
+                    trigger = "provider refusal",
+                    "the endpoint refused the request as over its context window and the turn is \
+                     re-planned and sent again"
+                );
+            }
             let turn_specs: Vec<crate::tools::ToolSpec> = match &patch.active_tools {
                 Some(names) => specs
                     .iter()
@@ -6139,6 +6261,47 @@ impl Agent {
                             continue;
                         }
                     }
+                }
+                // `#2582`: the refusal that says the prompt is longer than the model's window.
+                // HTTP 400 or 422 with a body that names it (`context_length_exceeded`, "maximum
+                // context length is N tokens", "prompt is too long") is not an invalid request in
+                // the sense the router and the retry policy mean it — the request was right and
+                // too big — so the turn is planned again, once, as a forced compaction, and sent
+                // again. A 400 about anything else never gets here, and stays `InvalidRequest`.
+                let overflow = reply.as_ref().err().and_then(context_overflow).map(|f| {
+                    crate::error::HttpFailure {
+                        status: f.status().unwrap_or(400),
+                        body: f.body().unwrap_or_default().to_string(),
+                        request_id: f.request_id().map(str::to_string),
+                        retry_after_secs: None,
+                        hint: None,
+                    }
+                });
+                if let Some(refused) = overflow {
+                    let before = request_tokens(&messages, spec_tokens);
+                    let quoted = crate::context::quoted_context_limit(&refused.body);
+                    // The second refusal in a turn is the end: a loop over a refusal is a way to
+                    // spend money failing slowly, and what is left is for a person to decide.
+                    if recovered_turn == Some(turn) {
+                        break Err(overflow_error(
+                            &refused,
+                            before,
+                            quoted,
+                            OverflowEnd::RefusedAgain,
+                        ));
+                    }
+                    recovered_turn = Some(turn);
+                    // The endpoint named its wall: the next plan is made under it. Only lowers.
+                    if let Some(limit) = quoted {
+                        self.lower_window_to(limit);
+                    }
+                    recovery = Some(OverflowRecovery {
+                        before,
+                        quoted,
+                        refused,
+                    });
+                    next_turn = turn;
+                    continue 'turns;
                 }
                 // `#1190`: `native` puts a tool's picture inside the `tool` message. A backend
                 // that refuses that shape is not necessarily blind — the same picture in a `user`
@@ -7300,6 +7463,88 @@ fn request_tokens(messages: &[Message], spec_tokens: usize) -> usize {
         .map(crate::context::estimate_message_tokens)
         .sum::<usize>()
         .saturating_add(spec_tokens)
+}
+
+/// The provider failure in `e` when it is the endpoint refusing a request as longer than the model's
+/// context window (`#2582`): HTTP 400 or 422, and a body that says so in one of the phrases
+/// [`crate::context::is_context_overflow`] knows. The status is half of the test — the same words in
+/// a 500 are a server talking about itself — and the body is the other: every other 400 (an unknown
+/// field, a bad `tool_choice`) is an invalid request and stays on the path it always took.
+fn context_overflow(e: &Error) -> Option<&crate::error::ProviderFailure> {
+    e.provider_failure()
+        .filter(|f| matches!(f.status(), Some(400 | 422)))
+        .filter(|f| f.body().is_some_and(crate::context::is_context_overflow))
+}
+
+/// How much smaller than the refused one a re-planned request has to be, as a divisor: a twentieth.
+/// A forced plan that saves less than that is not an answer to "too long" — it is the same request
+/// with a few lines gone, and it would be refused for the same reason (`#2582`).
+const OVERFLOW_MIN_SAVING_DIVISOR: usize = 20;
+
+/// A refusal for being over the model's window that the turn is answering (`#2582`): what was
+/// refused, so the re-planned request can be measured against it before it is sent.
+struct OverflowRecovery {
+    /// The estimate of the request the endpoint refused, tool specs included.
+    before: usize,
+    /// The limit the body quoted, when it quoted one.
+    quoted: Option<usize>,
+    /// The refusal itself, which the error keeps if the re-plan cannot do better.
+    refused: crate::error::HttpFailure,
+}
+
+impl OverflowRecovery {
+    /// The turn's end when the re-plan did not make the request measurably smaller: it is not sent.
+    fn into_error(self, after: usize) -> Error {
+        overflow_error(
+            &self.refused,
+            self.before,
+            self.quoted,
+            OverflowEnd::NoSmaller { after },
+        )
+    }
+}
+
+/// Why a turn ended on a context-overflow refusal.
+enum OverflowEnd {
+    /// The re-planned request was sent and the endpoint refused it too.
+    RefusedAgain,
+    /// The forced plan dropped nothing, or saved too little to be worth a request.
+    NoSmaller { after: usize },
+}
+
+/// The error a turn ends with when the endpoint refused it as over its window and recovery is
+/// spent or cannot help (`#2582`): still a provider failure with the endpoint's own status and
+/// body, so every surface that reads those keeps working, with the cause, the size and the next
+/// move in the hint — the bare "HTTP 400" the turn used to end on named none of them.
+fn overflow_error(
+    refused: &crate::error::HttpFailure,
+    estimate: usize,
+    quoted: Option<usize>,
+    end: OverflowEnd,
+) -> Error {
+    let limit = quoted
+        .map(|n| format!(", a limit it quotes as {n} tokens"))
+        .unwrap_or_default();
+    let tried = match end {
+        OverflowEnd::RefusedAgain => "the turn was re-planned once with the middle of the \
+             conversation compacted and the endpoint refused that request too"
+            .to_string(),
+        OverflowEnd::NoSmaller { after } => format!(
+            "a forced compaction could not make it measurably smaller (~{after} estimated tokens \
+             after, from ~{estimate}), so it was not sent again"
+        ),
+    };
+    let hint = format!(
+        "the endpoint refused the request as exceeding its context window (~{estimate} estimated \
+         tokens{limit}); {tried}. Send a message to open a new turn, start a new session, or \
+         switch to a larger-context model"
+    );
+    Error::Provider(crate::error::ProviderFailure::InvalidRequest(
+        crate::error::HttpFailure {
+            hint: Some(hint),
+            ..refused.clone()
+        },
+    ))
 }
 
 /// `#2004`: a hook's patch, applied to a request.
@@ -17199,5 +17444,544 @@ memory = {memory:?}
             messages.contains("[shot.png (image/png)]"),
             "the retry names the picture the model was shown: {messages:.400}"
         );
+    }
+
+    // ---- `#2582`: a refusal that says the prompt is too long ------------------------------
+
+    /// A provider that answers from a script of results, so a test can refuse a request the way an
+    /// endpoint does and then answer the next one. Records every request it is sent.
+    struct Refusing {
+        script: Mutex<Vec<Result<Message>>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl Refusing {
+        fn new(mut script: Vec<Result<Message>>) -> Arc<Self> {
+            script.reverse();
+            Arc::new(Self {
+                script: Mutex::new(script),
+                seen: Mutex::default(),
+            })
+        }
+
+        /// The replies the script still holds: what a run did *not* ask for.
+        fn unused(&self) -> usize {
+            self.script.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Refusing {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            self.script
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| Err(Error::Provider("script exhausted".into())))
+        }
+    }
+
+    /// An endpoint's refusal: `status` and `body` as the provider layer classifies them (a 400 is
+    /// `InvalidRequest`, which is what `provider.rs` makes of it).
+    fn refusal(status: u16, body: &str) -> Result<Message> {
+        Err(Error::Provider(
+            crate::error::ProviderFailure::InvalidRequest(crate::error::HttpFailure {
+                status,
+                body: body.into(),
+                ..Default::default()
+            }),
+        ))
+    }
+
+    const TOO_LONG: &str = r#"{"error":{"code":"context_length_exceeded","message":"the prompt is too long for this model"}}"#;
+
+    /// A tool that returns a few thousand characters, so a handful of steps is a real history.
+    struct Blob;
+
+    #[async_trait]
+    impl crate::tools::Tool for Blob {
+        fn name(&self) -> &str {
+            "blob"
+        }
+        fn description(&self) -> &str {
+            "return a large result"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            Ok("b".repeat(3_000))
+        }
+    }
+
+    /// An agent over `provider` with `Blob` registered, planning at most `protect` turns verbatim
+    /// and with no window known — so nothing is planned until a refusal makes it.
+    fn blob_agent(provider: Arc<dyn ChatProvider>, dir: &std::path::Path, max: usize) -> Agent {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), dir.join("ws"));
+        reg.register(Arc::new(Blob), Policy::Allow);
+        Agent::new(
+            provider,
+            Arc::new(reg),
+            SessionStore::new(dir.join("sessions")),
+            "sys".into(),
+            max,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_context_policy(0.7, 2, 0, 6_000)
+    }
+
+    /// `steps` model turns that each call `blob`: one prompt, then a marathon.
+    fn blob_steps(steps: usize) -> Vec<Result<Message>> {
+        // Distinct arguments per call: identical calls trip the repeated-call guard, which
+        // would stop the marathon long before the refusal these tests are about.
+        (0..steps)
+            .map(|i| {
+                Ok(tool_call(
+                    &format!("c{i}"),
+                    "blob",
+                    &format!("{{\"i\":{i}}}"),
+                ))
+            })
+            .collect()
+    }
+
+    /// `#2582`: the request is refused as over the endpoint's window, the same turn is planned
+    /// again as a forced compaction and sent once more, and the answer lands. The retry is smaller,
+    /// the transcript is untouched, and the refusal did not spend an iteration: the budget is nine
+    /// and the answering turn is the ninth.
+    #[tokio::test]
+    async fn a_context_overflow_refusal_is_replanned_and_the_same_turn_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(8);
+        script.push(refusal(400, TOO_LONG));
+        script.push(Ok(Message::assistant("recovered")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            9,
+        );
+
+        let run = a
+            .run(None, "keep going until it is green", &AllowAll, &|_| {})
+            .await
+            .expect("the turn recovers from the refusal");
+        assert_eq!(run.reply, "recovered");
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            8 + 1 + 1,
+            "eight steps, the refused request, and exactly one more"
+        );
+        assert_eq!(provider.unused(), 0);
+        let size = |m: &Vec<Message>| -> usize {
+            m.iter().map(crate::context::estimate_message_tokens).sum()
+        };
+        assert!(
+            size(&seen[9]) * 2 < size(&seen[8]),
+            "the retry is measurably smaller: {} against the refused {}",
+            size(&seen[9]),
+            size(&seen[8])
+        );
+        let retry = &seen[9];
+        assert!(
+            retry[0]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[compiled"),
+            "the middle is the handoff"
+        );
+        assert_eq!(retry[1].role, Role::User, "the ask is still the head");
+        assert_eq!(
+            retry.last().unwrap().role,
+            Role::Tool,
+            "the retry ends on the newest step's result"
+        );
+        let calls: Vec<_> = retry
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+            .collect();
+        let results: Vec<_> = retry
+            .iter()
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        assert_eq!(calls, results, "no call is separated from its result");
+        drop(seen);
+
+        // The transcript holds every step: one prompt, eight call/result pairs, the answer.
+        assert_eq!(
+            a.store().load(&run.session_id).unwrap().len(),
+            1 + 16 + 1,
+            "only the request was shortened"
+        );
+        assert!(
+            !a.compaction_armed(),
+            "a refusal does not arm `/compress`, which is process-wide"
+        );
+    }
+
+    /// The second refusal in a turn ends it: one recovery per turn, no third request, and the
+    /// error says what happened and what to do — not the bare HTTP 400 it used to be.
+    #[tokio::test]
+    async fn two_overflow_refusals_in_one_turn_end_it_with_the_next_move_and_no_third_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(8);
+        script.push(refusal(400, TOO_LONG));
+        script.push(refusal(400, TOO_LONG));
+        script.push(Ok(Message::assistant("must never be asked for")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            12,
+        );
+
+        let err = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect_err("the second refusal ends the turn");
+        let text = err.to_string();
+        assert!(
+            text.contains("refused the request as exceeding its context window")
+                && text.contains("estimated tokens")
+                && text.contains("open a new turn")
+                && text.contains("start a new session")
+                && text.contains("larger-context model"),
+            "the cause, the size and the next move: {text}"
+        );
+        assert!(
+            text.contains("re-planned once") && text.contains("refused that request too"),
+            "{text}"
+        );
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            8 + 2,
+            "the refused request and its one retry; never a third"
+        );
+        assert_eq!(
+            provider.unused(),
+            1,
+            "the reply after the second refusal was not asked for"
+        );
+        let failure = err.provider_failure().expect("still a provider failure");
+        assert_eq!(
+            failure.status(),
+            Some(400),
+            "the endpoint's own status survives"
+        );
+        assert!(!failure.is_retryable());
+    }
+
+    /// A refusal on a request the planner cannot make smaller — one step, nothing between the ask
+    /// and the newest result — is not sent again: the same bytes would be refused for the same
+    /// reason. It ends the turn with the sentence instead.
+    #[tokio::test]
+    async fn a_refusal_the_plan_cannot_shrink_is_not_resent() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Refusing::new(vec![
+            refusal(400, TOO_LONG),
+            Ok(Message::assistant("must never be asked for")),
+        ]);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            4,
+        );
+        let err = a
+            .run(None, "hello", &AllowAll, &|_| {})
+            .await
+            .expect_err("nothing to drop, nothing to resend");
+        let text = err.to_string();
+        assert!(
+            text.contains("could not make it measurably smaller")
+                && text.contains("so it was not sent again")
+                && text.contains("switch to a larger-context model"),
+            "{text}"
+        );
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            1,
+            "one request, no loop"
+        );
+        assert_eq!(provider.unused(), 1);
+    }
+
+    /// A 400 about anything but the prompt's length is an invalid request, as it always was: one
+    /// call, the endpoint's own error, no recovery, nothing for the router to hop on.
+    #[tokio::test]
+    async fn a_plain_400_is_not_treated_as_an_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Refusing::new(vec![
+            refusal(
+                400,
+                r#"{"error":{"message":"Unknown parameter: 'frobnicate'."}}"#,
+            ),
+            Ok(Message::assistant("must never be asked for")),
+        ]);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            4,
+        );
+        let err = a
+            .run(None, "hello", &AllowAll, &|_| {})
+            .await
+            .expect_err("a plain 400 ends the turn");
+        assert_eq!(provider.seen.lock().unwrap().len(), 1, "not retried");
+        assert_eq!(provider.unused(), 1);
+        let failure = err.provider_failure().expect("a provider failure");
+        assert_eq!(
+            failure.kind(),
+            crate::error::ProviderFailureKind::InvalidRequest
+        );
+        assert!(!failure.is_retryable(), "and not retryable");
+        let text = err.to_string();
+        assert!(text.contains("Unknown parameter"), "{text}");
+        assert!(
+            !text.contains("context window"),
+            "no overflow sentence for another 400: {text}"
+        );
+
+        // 422 with the overflow words is the same refusal as 400 with them; 500 is not.
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(6);
+        script.push(refusal(422, "input is too long for requested model"));
+        script.push(Ok(Message::assistant("recovered")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            9,
+        );
+        let run = a
+            .run(None, "go", &AllowAll, &|_| {})
+            .await
+            .expect("a 422 recovers too");
+        assert_eq!(run.reply, "recovered");
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Refusing::new(vec![
+            Err(Error::Provider(crate::error::ProviderFailure::Http(
+                crate::error::HttpFailure {
+                    status: 500,
+                    body: "internal error: prompt is too long for the cache".into(),
+                    ..Default::default()
+                },
+            ))),
+            Ok(Message::assistant("must never be asked for")),
+        ]);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            4,
+        );
+        a.run(None, "hello", &AllowAll, &|_| {})
+            .await
+            .expect_err("a 500 is not an overflow");
+        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+    }
+
+    /// The limit the refusal quotes becomes the planning window, so the rail follows it; a quote
+    /// above what is already believed changes nothing, and a lowered window stays lowered.
+    #[tokio::test]
+    async fn a_limit_quoted_in_the_refusal_lowers_the_planning_window_and_never_raises_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(8);
+        script.push(refusal(
+            400,
+            "This model's maximum context length is 4096 tokens. However, your messages \
+             resulted in 12000 tokens.",
+        ));
+        script.push(Ok(Message::assistant("recovered")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            9,
+        );
+        assert_eq!(a.context_window(), 0, "nobody stated a window");
+        assert_eq!(
+            a.context_budget(),
+            0,
+            "so there is no rail until the refusal"
+        );
+
+        let run = a
+            .run(None, "go", &AllowAll, &|_| {})
+            .await
+            .expect("recovers");
+        assert_eq!(run.reply, "recovered");
+        assert_eq!(a.context_window(), 4096, "the endpoint's own number");
+        assert_eq!(
+            a.context_budget(),
+            2867,
+            "and the rail is `compact_at` of it: the next plan lands under the real wall"
+        );
+
+        // Only lower: a stated window is capped by a smaller quote, never raised by a larger one.
+        let dir = tempfile::tempdir().unwrap();
+        let a = blob_agent(Refusing::new(Vec::new()), dir.path(), 3)
+            .with_context_policy(0.7, 2, 131_072, 6_000);
+        assert_eq!(a.context_window(), 131_072);
+        assert!(
+            !a.lower_window_to(200_000),
+            "a larger quote is not believed"
+        );
+        assert!(
+            !a.lower_window_to(131_072),
+            "the same number is not a change"
+        );
+        assert_eq!(a.context_window(), 131_072);
+        assert!(a.lower_window_to(65_536));
+        assert_eq!(a.context_window(), 65_536);
+        assert!(
+            !a.lower_window_to(100_000),
+            "a window lowered stays lowered"
+        );
+        assert_eq!(a.context_window(), 65_536);
+        assert_eq!(a.context_budget(), 45_875);
+    }
+
+    /// `#2582`: a prompt that fits only with no room for the reply is not a fit. The rail is the
+    /// share of the window *less* `provider.max_tokens`; a written rail is not reduced.
+    #[test]
+    fn the_rail_leaves_room_for_the_configured_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            max_tokens: Some(8_192),
+            ..Default::default()
+        };
+        let a = agent_with(Scripted::new(vec![]), dir.path(), 3).with_provider_config(cfg.clone());
+        a.set_advertised_window(327_680);
+        assert_eq!(
+            a.context_window(),
+            327_680,
+            "the window is still the model's"
+        );
+        assert_eq!(
+            a.context_budget(),
+            ((327_680 - 8_192) as f64 * 0.7) as usize,
+            "floor((window - max_tokens) * compact_at)"
+        );
+        assert_eq!(a.context_budget(), 223_641);
+
+        // A written rail is authoritative, with a reply cap or not.
+        let pinned = agent_with(Scripted::new(vec![]), dir.path(), 3)
+            .with_provider_config(cfg.clone())
+            .with_context_budget(50_000);
+        pinned.set_advertised_window(327_680);
+        assert_eq!(pinned.context_budget(), 50_000);
+
+        // No cap sent: the old arithmetic, exactly.
+        let uncapped = agent_with(Scripted::new(vec![]), dir.path(), 3).with_provider_config(
+            crate::config::ProviderConfig {
+                max_tokens: None,
+                ..cfg.clone()
+            },
+        );
+        uncapped.set_advertised_window(327_680);
+        assert_eq!(uncapped.context_budget(), 229_376);
+
+        // A cap no smaller than the window is one the model cannot honour: it does not turn
+        // compaction off.
+        let silly = agent_with(Scripted::new(vec![]), dir.path(), 3).with_provider_config(
+            crate::config::ProviderConfig {
+                max_tokens: Some(400_000),
+                ..cfg
+            },
+        );
+        silly.set_advertised_window(327_680);
+        assert_eq!(silly.context_budget(), 229_376);
+    }
+
+    /// `#2582`: the judgement call carries the biggest thing a compaction sends a model, so it can
+    /// be refused as too long. It is asked again once with half the digest — and only once.
+    #[tokio::test]
+    async fn a_judgement_refused_as_too_long_is_asked_again_with_a_smaller_digest() {
+        let dropped: Vec<Message> = (0..40)
+            .flat_map(|i| {
+                [
+                    Message::user(format!(
+                        "please change item{i} to use /srv/app/part{i}.rs {}",
+                        "z".repeat(600)
+                    )),
+                    Message::assistant(format!(
+                        "we decided to keep item{i} because of the constraint"
+                    )),
+                ]
+            })
+            .collect();
+        let judged = |aux: Arc<Refusing>, dir: &std::path::Path| {
+            agent_with(Scripted::new(vec![]), dir, 3)
+                .with_judgement(true, JUDGE_TEST_TIMEOUT)
+                .with_aux_provider(aux as Arc<dyn ChatProvider>)
+        };
+        let digest_chars = |aux: &Refusing, n: usize| -> usize {
+            aux.seen.lock().unwrap()[n][1]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .count()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let aux = Refusing::new(vec![
+            refusal(400, TOO_LONG),
+            Ok(Message::assistant(
+                "- the work continued because the earlier turns were already settled",
+            )),
+        ]);
+        let a = judged(Arc::clone(&aux), dir.path());
+        let bullets = a
+            .judge(&dropped)
+            .await
+            .expect("the second, smaller ask lands");
+        assert!(bullets.contains("already settled"), "{bullets}");
+        assert_eq!(aux.seen.lock().unwrap().len(), 2);
+        let (first, second) = (digest_chars(&aux, 0), digest_chars(&aux, 1));
+        assert!(
+            first > 3_500 && first <= JUDGEMENT_DIGEST_CHARS + 40,
+            "the first ask is the full digest: {first}"
+        );
+        assert!(
+            second <= JUDGEMENT_DIGEST_CHARS / 2 + 40 && second < first,
+            "the second ask is half of it: {second} against {first}"
+        );
+
+        // Refused twice: bounded at two calls, and the failure is the judgement's, which the
+        // deterministic handoff outlives.
+        let dir = tempfile::tempdir().unwrap();
+        let aux = Refusing::new(vec![
+            refusal(400, TOO_LONG),
+            refusal(400, TOO_LONG),
+            Ok(Message::assistant("- never asked for")),
+        ]);
+        let a = judged(Arc::clone(&aux), dir.path());
+        let why = a.judge(&dropped).await.expect_err("both asks were refused");
+        assert!(why.starts_with("the judgement call failed"), "{why}");
+        assert_eq!(aux.seen.lock().unwrap().len(), 2, "at most two attempts");
+
+        // A refusal about anything else is not retried at all.
+        let dir = tempfile::tempdir().unwrap();
+        let aux = Refusing::new(vec![
+            refusal(
+                400,
+                r#"{"error":{"message":"Unknown parameter: 'frobnicate'."}}"#,
+            ),
+            Ok(Message::assistant("- never asked for")),
+        ]);
+        let a = judged(Arc::clone(&aux), dir.path());
+        a.judge(&dropped).await.expect_err("a plain 400 is final");
+        assert_eq!(aux.seen.lock().unwrap().len(), 1);
     }
 }

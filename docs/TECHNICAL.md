@@ -2378,6 +2378,30 @@ leaves the rail less than a tenth free.
   prompt and the newest turn are always kept; the stored transcript is never modified.
   A plain note is added to the system prompt:
   `[trimmed N older turn(s) (M message(s)) to fit the context budget; earlier conversation is not shown]`.
+- **One user turn: cut at steps (`#2582`).** A one-prompt agentic run — one user message followed
+  by many assistant/tool messages — has no second turn boundary, so `plan` falls back to `step_units`:
+  each assistant message together with the tool results that answer it is one cuttable unit, the
+  first user message is the head under the same reserve rule, and the newest steps are the tail
+  (still bounded by `protect_last_n` and `tail_budget_tokens`). A call is never separated from its
+  result, and the step cut reports its dropped steps in `Trimmed.turns`. `plan_forced` uses the same
+  cut, so `/compress` shrinks a one-turn history; fewer than two steps still plans nothing. Two or
+  more user turns keep the turn-boundary cut unchanged.
+- **Reactive overflow recovery (`#2582`).** A provider refusal of HTTP 400 or 422 whose body says the
+  request exceeds the window (`context::is_context_overflow`: `context_length_exceeded`, `maximum
+  context length`, `prompt is too long`, `input is too long`, `exceeds the context window`, …) is
+  not an `InvalidRequest` in the sense the retry policy and the router mean: the turn is re-planned
+  once as a forced compaction and sent again, guarded to one recovery per turn (`recovered_turn`).
+  The rebuilt request must be over 1/20 smaller than the refused one or it is not sent at all; a
+  second refusal, or a plan that cannot shrink, ends the turn with `overflow_error` — a provider
+  failure keeping the endpoint's status and body, with a hint naming the cause, the estimate and the
+  next move. A limit quoted in the body (`context::quoted_context_limit`) lowers the run's planning
+  window (`Agent::lower_window_to`, never raising it). One `tracing::info!` line records each recovery
+  (estimate before/after, rail, quoted limit). `is_retryable` and the router's hop rule are untouched:
+  a plain 400 stays non-retryable and never hops, and a 500 with the same words is not an overflow.
+- **Reply reservation (`#2582`).** When `provider.max_tokens` is configured and the rail comes from
+  `compact_at` of the window (not an explicit `provider.context_budget_tokens`), the share is taken
+  of `window - max_tokens` (`ContextPolicyConfig::budget_reserving`), because a prompt that fits only
+  with no room to answer is not a fit.
 - **Compaction is compute plus model, and nothing else.** There is one way a trimmed middle is
   described: `compact::compile` builds the document deterministically, and (with
   `[context] judge`, on by default) **at most one** judgement call per dropped range explains the
@@ -2401,6 +2425,9 @@ leaves the rail less than a tenth free.
   section is on `DROPPABLE_SECTIONS` last, after the ledgers and the memory block, because a list
   of what is left is what the agent needs at a boundary; `VERSION` moved to `2.1.0` with the
   section.
+- **A judgement call refused as too long retries smaller (`#2582`):** if the judge request itself
+  gets a context-overflow refusal, `Agent::judge` halves the digest limit and asks once more (at most
+  two attempts); the deterministic handoff still ships either way.
 - **Reuse**: the document is saved as the session's `memory` row (schema v3: `{version, handoff}`) with
   its exact coverage. `Handoff::covers(turns, messages, from, to)` demands the same counts, the same
   compiler version **and the same range** — `covered_from`/`covered_to` are the `seq` of the first and

@@ -749,6 +749,38 @@ mod tests {
         assert_eq!(b.calls(), 0);
     }
 
+    /// `#2582`: a context-overflow refusal is recovered by the loop re-planning the request — not by
+    /// the router, which hops only on a failure another route could answer. The same 400 with the
+    /// overflow words in its body is still `InvalidRequest`, still not retryable, and still no hop,
+    /// so a smaller-window route is never silently swapped for a larger one behind the person's back.
+    #[tokio::test]
+    async fn a_400_that_says_the_prompt_is_too_long_is_still_not_retryable_and_does_not_hop() {
+        let overflow = HttpFailure {
+            status: 400,
+            body: r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens."}}"#.into(),
+            ..HttpFailure::default()
+        };
+        let failure = ProviderFailure::InvalidRequest(overflow.clone());
+        assert!(!failure.is_retryable());
+        assert_eq!(
+            failure.kind(),
+            crate::error::ProviderFailureKind::InvalidRequest
+        );
+        assert!(crate::context::is_context_overflow(failure.body().unwrap()));
+
+        let a = Scripted::new(vec![Err(Error::Provider(failure))]);
+        let b = Scripted::new(vec![reply("never asked")]);
+        let r = router(&[("local", &a), ("big", &b)]);
+        let err = r.chat(&[], &[]).await.unwrap_err();
+        let (route, trail, stop, cause) = routed(err);
+        assert_eq!(route, "local");
+        assert!(trail.is_empty(), "no hop was taken");
+        assert_eq!(stop, RouteStop::Failed);
+        assert_eq!(cause.status(), Some(400));
+        assert_eq!(b.calls(), 0, "the next route is never asked");
+        assert!(r.hops().is_empty());
+    }
+
     #[tokio::test]
     async fn a_failure_after_a_hop_names_the_route_it_failed_on_and_the_earlier_hop() {
         let a = Scripted::new(vec![timeout()]);
