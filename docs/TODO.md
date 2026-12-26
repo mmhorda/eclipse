@@ -17,12 +17,11 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.38.15**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
-  the tag (crates.io is the record of what is published). One fix on top of 0.38.14: a session that
-  is one user turn (a one-prompt agentic run) compacts at step boundaries and `/compress` shrinks
-  it, a provider context-overflow refusal is re-planned once and retried or ends with the cause and
-  the next move, and a configured `provider.max_tokens` is reserved before the rail takes its share
-  (`#2582`). The config shape does not move: **35**.
+- **0.38.16**, dated **2026-12-26** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). One fix on top of 0.38.15: a clip a turn
+  hands over is drawn inside a slot of its own and its player is capped on both axes (52 % of the
+  window's height at most, never wider than the column), so a 9:16 render reads as a clip rather
+  than a page two screens tall (`#2586`). The config shape does not move: **35**.
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
 - **Config shape v35** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
@@ -69,6 +68,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.38.16** | A delivered clip in the dashboard is capped on both axes and centred in a slot of its own: `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, so a portrait render no longer fills the column and pushes the transcript off the page (`#2586`) |
 | **0.38.15** | One-prompt sessions compact at step boundaries and `/compress` shrinks them; a provider context-overflow refusal is re-planned once and retried (or ends with the cause, estimate and next move), a quoted limit lowers the planning window, and `provider.max_tokens` is reserved before `compact_at` takes its share (`#2582`) |
 | **0.38.14** | The model pill names the route that actually answered the newest turn: `GET /api/sessions` rows carry `served` from `turn_routes`, and a hop away from the session's target paints the pill amber with the answering route and model, the target in its tooltip (`#2425`) |
 | **0.38.13** | The dashboard redrawn in one glass material: the session rail (ember gutter, accent row, glyph dock, switch for `Archived`), a full-width transcript with right-aligned bubbles, call cards naming the tool and the one argument it touched with a state light, the crescent mark and `⌘N`/`/` keys, the views that replace the column sharing one page shape, and header pills that follow the process without a reload |
@@ -114,14 +114,12 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.38.15 is released**: a session whose history is one user message compacts at step boundaries
-(and `/compress` shrinks it), a provider context-overflow refusal gets one forced re-plan and retry
-then ends with the cause and the next move, a quoted limit lowers the planning window, and
-`provider.max_tokens` is reserved before the rail takes its share (`#2582`) — config shape unchanged
-at **35**.
+**0.38.16 is released**: a clip a turn hands over is drawn in a slot of its own with its player
+capped on both axes — `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, centred — so a
+9:16 render no longer takes the whole transcript (`#2586`) — config shape unchanged at **35**.
 
-**0.38.14** was the dashboard model-pill fix for fallback hops (`#2425`), and **0.38.13** remains the
-dashboard's design release.
+**0.38.15** was the one-prompt compaction fix (`#2582`), **0.38.14** the dashboard model-pill fix
+for fallback hops (`#2425`), and **0.38.13** remains the dashboard's design release.
 
 0.38.13 remains the dashboard's design release: the dashboard wears one material from the rail to the composer — the
 session rail redrawn (glass header, one accented `New session`, `⌘N` and `/` as real keys, an
