@@ -26958,6 +26958,32 @@ model = \"small\"
         assert!(cleared.contains("# routes ="), "{cleared}");
     }
 
+    /// A delivered clip is capped in both directions and keeps its own box: at the column's full
+    /// width a 9:16 render is taller than the window, so the card drew a player two screens tall
+    /// with the browser's controls stretched across a band of black. The clip sits in a slot of
+    /// its own (the name row stays under it) and the element's box shrinks to the capped ratio.
+    #[test]
+    fn a_delivered_clip_is_capped_in_both_directions() {
+        let card = function_body(INDEX_HTML, "fileBox").expect("the one card builder");
+        assert!(
+            card.contains("slot.className = 'mediaslot'") && card.contains("box.appendChild(slot)"),
+            "a clip is drawn inside its own slot: {card}"
+        );
+        assert!(
+            INDEX_HTML.contains(".deliver .mediaslot { flex:0 0 100%;")
+                && INDEX_HTML.contains(".deliver .mediaslot video.media {"),
+            "the slot takes a line of its own and the player is the thing that is capped"
+        );
+        assert!(
+            INDEX_HTML.contains("max-height:min(52vh, 460px);"),
+            "the cap follows the window rather than a pixel height only"
+        );
+        assert!(
+            INDEX_HTML.contains("max-width:100%;"),
+            "and a wide clip still fits the column"
+        );
+    }
+
     /// `#1103`: a media kind is not a tag name. `createElement('image')` builds an
     /// `HTMLUnknownElement`, which renders nothing and raises nothing — the failure was an empty
     /// box, so the only thing that catches it is the element the card asks for.
