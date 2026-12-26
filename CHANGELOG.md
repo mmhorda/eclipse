@@ -6,6 +6,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.16] — 2026-12-26
+
+A one-fix release: a clip a turn hands over is capped on both axes and centred in the dashboard's
+card, so a 9:16 render is no longer a player two screens tall; the config shape does not move, and
+this build ships **35**.
+
+### A delivered clip is capped to the window, not the column (`#2586`)
+
+`fileBox()` drew a video as a `.deliver .media` child at the column's full width and only the image
+branch had a height cap (`max-height:320px`), so a portrait clip arrived 1114×1980 on a 1500×980
+window and pushed the whole transcript off the page — and the element's own box was the letterbox,
+putting the browser's controls across a band of black. The clip now sits in a `.mediaslot` of its
+own (the name, size and verbs row keeps its place under it) and the player's box is capped on both
+axes — `max-height:min(52vh, 460px)`, `max-width:100%`, ratio kept, centred in the card — the height
+as a share of the viewport so it follows the window on resize. Measured in Chromium against the
+shipped stylesheet: portrait 1114×1980 → 259×460, landscape 1114×627 → 818×460.
+
 ## [0.38.15] — 2026-12-26
 
 A one-fix release: a session whose whole history is one user turn — the shape of a one-prompt

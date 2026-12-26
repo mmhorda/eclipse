@@ -811,6 +811,15 @@
   .deliver .player .time { flex:0 0 auto; color:var(--faint); font-size:11px;
     font-variant-numeric:tabular-nums; }
   .deliver img.media { max-height:320px; object-fit:contain; }
+  /* A clip is the card's picture, not the page: at the column's full width a 9:16 render is taller
+     than the window, and the element's own box would carry the browser's controls across a band of
+     black. The clip gets a line of its own inside a slot, and the box itself shrinks to a size
+     capped on both axes — the height as a share of the viewport, so it follows the window — with
+     the ratio kept and the player centred in the card. */
+  .deliver .mediaslot { flex:0 0 100%; display:flex; justify-content:center; margin-top:6px; }
+  .deliver .mediaslot video.media { flex:0 0 auto; width:auto; height:auto; margin:0;
+    max-width:100%; max-height:min(52vh, 460px); border-radius:8px;
+    background:var(--bg); object-fit:contain; }
   details.tool .preview { margin:0; padding:0 12px 8px; }
   details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
     border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
@@ -2817,9 +2826,20 @@
       const draw = document.createElement(kind === 'image' ? 'img' : 'video');
       draw.className = 'media';
       draw.src = source;
-      if (kind === 'image') draw.alt = base;
-      else { draw.controls = true; draw.preload = 'metadata'; }
-      box.appendChild(draw);
+      if (kind === 'image') {
+        draw.alt = base;
+        box.appendChild(draw);
+      } else {
+        draw.controls = true;
+        draw.preload = 'metadata';
+        // A picture fills the card's width; a clip does not — the slot is the line of its own (the
+        // name row stays under it) and lets the player's box shrink to the capped size the rule
+        // above sets, instead of stretching to the column and letterboxing inside its own chrome.
+        const slot = document.createElement('div');
+        slot.className = 'mediaslot';
+        slot.appendChild(draw);
+        box.appendChild(slot);
+      }
     }
     const meta = document.createElement('span');
     meta.className = 'meta';
