@@ -811,6 +811,12 @@
   .deliver .player .time { flex:0 0 auto; color:var(--faint); font-size:11px;
     font-variant-numeric:tabular-nums; }
   .deliver img.media { max-height:320px; object-fit:contain; }
+  /* `#2586`: the clip's box is the picture's box. Capped on both axes, ratio kept, centred under the
+     card's row, so a vertical clip is a column and not a second screen. */
+  .deliver .mediaslot { flex:0 0 100%; width:100%; display:flex; justify-content:center;
+    margin-top:6px; }
+  .deliver .mediaslot .media { flex:0 1 auto; width:auto; height:auto; margin-top:0;
+    max-width:100%; max-height:min(52vh, 460px); object-fit:contain; }
   details.tool .preview { margin:0; padding:0 12px 8px; }
   details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
     border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
@@ -2819,7 +2825,17 @@
       draw.src = source;
       if (kind === 'image') draw.alt = base;
       else { draw.controls = true; draw.preload = 'metadata'; }
-      box.appendChild(draw);
+      if (kind === 'video') {
+        // `#2586`: a clip is drawn inside a slot of its own, so its box can be capped on both axes
+        // without touching the name/meta/verbs row, which still sits under it. A 9:16 clip at the
+        // column's full width was two screens tall and pushed the transcript off the page.
+        const slot = document.createElement('div');
+        slot.className = 'mediaslot';
+        slot.appendChild(draw);
+        box.appendChild(slot);
+      } else {
+        box.appendChild(draw);
+      }
     }
     const meta = document.createElement('span');
     meta.className = 'meta';

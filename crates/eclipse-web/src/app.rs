@@ -26977,6 +26977,29 @@ model = \"small\"
         assert!(by_kind.is_empty(), "`kind` is not a tag name: {by_kind:?}");
     }
 
+    /// `#2586`: a clip is drawn inside a `.mediaslot` of its own, and its box is capped on both
+    /// axes. The page has no layout harness, so this pins the source: the video branch wraps its
+    /// element in the slot, and the slot's rule caps the clip's height and width.
+    #[test]
+    fn a_clip_card_is_capped_on_both_axes() {
+        let card = function_body(INDEX_HTML, "fileBox").expect("the one card builder");
+        assert!(
+            card.contains("className = 'mediaslot'") && card.contains("slot.appendChild(draw)"),
+            "the clip is drawn inside its own slot: {card}"
+        );
+        let rule_at = INDEX_HTML
+            .find(".deliver .mediaslot .media")
+            .expect("the slot has a rule for the clip");
+        let rule = &INDEX_HTML[rule_at..];
+        let rule = &rule[..rule.find('}').unwrap_or(rule.len())];
+        assert!(
+            rule.contains("max-height:min(52vh, 460px)"),
+            "the clip is capped on height: {rule}"
+        );
+        assert!(rule.contains("max-width:100%"), "the clip is capped on width: {rule}");
+        assert!(rule.contains("width:auto"), "the ratio is kept, not stretched: {rule}");
+    }
+
     /// `#1102`: two clicks are two fetches, and the slower answer used to win the pane. The guard
     /// is structural because the page has no JS harness: the sequence is taken before the first
     /// `await`, and every point that paints — the error row, the pane, the replay, the URL — is
