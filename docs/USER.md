@@ -7341,7 +7341,8 @@ the top of this file).
   outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
   is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
   (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
-  and a download at 64 MiB; a binary file says so rather than showing you mojibake. A request may
+  and a download at 64 MiB — past that the refusal names the streaming route, which plays a clip
+  of any size in 8 MiB chunks; a binary file says so rather than showing you mojibake. A request may
   also name a file under the attachments store, the memory directory or a lane's inbox, by its
   absolute path — the same list of read roots the file tools use, so the picture a turn was handed,
   or the `MEMORY.md` the agent just edited, can be previewed and downloaded here rather than being a

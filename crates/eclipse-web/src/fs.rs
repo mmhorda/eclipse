@@ -752,8 +752,10 @@ fn file_of(scope: &Scope, asked: &str) -> Result<(String, Vec<u8>), String> {
         ));
     }
     if meta.len() > DOWNLOAD_CAP {
+        // `#2603`: this route reads the file into memory, so the cap stays; a caller that wants a
+        // bigger clip is told where it can get one instead of being left at a dead end.
         return Err(format!(
-            "`{asked}` is {} bytes; the page downloads at most {DOWNLOAD_CAP}",
+            "`{asked}` is {} bytes; the page downloads at most {DOWNLOAD_CAP} — `/api/fs/stream` plays it in chunks",
             meta.len()
         ));
     }
@@ -1294,6 +1296,27 @@ mod tests {
         let why = confine_write(&scope, &clip.display().to_string())
             .expect_err("a delivered path is readable, never writable through the pane");
         assert!(why.contains("outside"), "{why}");
+    }
+
+    /// `#2603`: the download route reads the whole file into memory, so a file over the cap is
+    /// refused with its size and the streaming route named — the cap is not a dead end.
+    #[test]
+    fn a_download_past_the_cap_names_the_streaming_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.mp4");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(DOWNLOAD_CAP + 1).unwrap();
+        let scope = scope_for(dir.path());
+
+        let why = file_of(&scope, "big.mp4").expect_err("the download route refuses past its cap");
+        assert!(
+            why.contains(&(DOWNLOAD_CAP + 1).to_string()),
+            "the sentence carries the size: {why}"
+        );
+        assert!(
+            why.contains("/api/fs/stream"),
+            "the refusal names the route that can serve it: {why}"
+        );
     }
 
     /// `#1350`: a row's date, and the root the header names. The page draws "08:12" or "yesterday"
