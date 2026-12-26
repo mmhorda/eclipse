@@ -5932,6 +5932,15 @@ attached yourself is never rewritten, and the transcript keeps every picture. A 
 anyway costs one retry with the older pictures retired, planned against 70 % of the cap when the
 answer named one, and the refusal names the size that was sent, the cap and what was done about it.
 
+A run that is **one prompt** — a single message followed by many tool calls — has no turn boundary
+to cut at, and compaction cuts between *steps* (an assistant message with its tool results) instead,
+with the same head and tail rules; `/compress` shrinks such a session too. If the endpoint still
+refuses a request as longer than its window (HTTP 400 or 422 naming the context length), the turn is
+re-planned once with the middle compacted and sent again; a second refusal ends the turn with the
+cause, the estimate and the next move instead of a bare HTTP 400. A limit the refusal quotes becomes
+the planning window for the run (it can only go down), and a configured `provider.max_tokens` is
+reserved out of the window before `compact_at` takes its share.
+
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back
 at the transcript.

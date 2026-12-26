@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.38.15] — 2026-12-26
+
+A one-fix release: a session whose whole history is one user turn — the shape of a one-prompt
+agentic run — now compacts at step boundaries, and `/compress` shrinks it; a provider
+context-overflow refusal is re-planned once and retried, or the turn ends with the cause and the
+next move; the config shape does not move, and this build ships **35**.
+
+### Compaction for one-prompt sessions, and one recovery from a context-overflow refusal (`#2582`)
+
+`plan` cut the outgoing request only at user-message boundaries, so one prompt followed by a
+hundred assistant and tool messages was one turn and never compacted — `/compress` was a no-op for
+the same reason, and `eclipse -s <id> context show` printed "everything fits" for a session past
+its rail. A one-turn history now cuts between **steps** (an assistant message with its tool
+results), under the same head, tail, `protect_last_n` and `tail_budget_tokens` rules and never
+splitting a call from its result. A 400 or 422 whose body names a context-window overflow is
+recovered once per turn by a forced re-plan and a retry that must be at least a twentieth smaller;
+a quoted limit lowers the run's planning window; a second refusal, or a plan that cannot shrink,
+ends the turn with a hint naming the cause, the estimate and the next move. A configured
+`provider.max_tokens` is reserved out of the window before `compact_at` takes its share, a
+judgement call refused as too long retries with half the digest, and `is_retryable`/the router hop
+rule are unchanged.
+
 ## [0.38.14] — 2026-12-25
 
 A one-fix release: the dashboard's model pill now says when a fallback route, not the session's

@@ -2398,6 +2398,20 @@ impl ContextPolicyConfig {
         (window_tokens as f64 * self.compact_at) as usize
     }
 
+    /// The budget for a window of which `reply_tokens` belong to the reply (`#2582`): the share is
+    /// taken of `window - reply_tokens`, because a prompt that fits only with no room for the
+    /// `provider.max_tokens` the endpoint will be asked to generate is not a fit. `0` reserves
+    /// nothing, and so does a reply cap no smaller than the window — that is a cap the model cannot
+    /// honour, not a window with nothing in it, and planning against 0 would turn compaction off.
+    pub fn budget_reserving(&self, window_tokens: usize, reply_tokens: usize) -> usize {
+        let room = if reply_tokens > 0 && reply_tokens < window_tokens {
+            window_tokens - reply_tokens
+        } else {
+            window_tokens
+        };
+        self.budget_for(room)
+    }
+
     /// The tokens the verbatim tail may spend against `window_tokens`: unset means a quarter of
     /// it, `0` means no budget at all (the 0.27.0 behaviour), and a window nobody stated yields
     /// 0 rather than a guess — the same "no budget" a config without the key always had.
@@ -11624,6 +11638,31 @@ model = \"cm\"
             ..c
         };
         assert_eq!(half.budget_for(131_072), 65_536);
+    }
+
+    /// `#2582`: the rail is a share of the window less the reply the route is asked for, and a
+    /// reply cap that is absent, zero, or no smaller than the window reserves nothing.
+    #[test]
+    fn the_rail_is_a_share_of_the_window_less_the_reply() {
+        let c = ContextPolicyConfig::default();
+        assert_eq!(
+            c.budget_reserving(327_680, 8_192),
+            ((327_680 - 8_192) as f64 * 0.7) as usize,
+            "floor((window - max_tokens) * compact_at)"
+        );
+        assert_eq!(c.budget_reserving(327_680, 8_192), 223_641);
+        assert_eq!(c.budget_reserving(327_680, 0), c.budget_for(327_680));
+        assert_eq!(c.budget_reserving(327_680, 327_680), c.budget_for(327_680));
+        assert_eq!(c.budget_reserving(0, 8_192), 0, "no window, no rail");
+        let off = ContextPolicyConfig {
+            compact_at: 0.0,
+            ..c
+        };
+        assert_eq!(
+            off.budget_reserving(327_680, 8_192),
+            0,
+            "compact_at = 0 is off"
+        );
     }
 
     /// `#1315`: the tail's size is a key, and unset means a quarter of the window in force.
