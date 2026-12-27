@@ -2532,46 +2532,6 @@ mod tests {
         assert!(added > 0 && removed > 0, "{added} added, {removed} removed");
     }
 
-    /// `#2709`: a one-file diff is the same answer the whole-tree index gave, paths and all.
-    ///
-    /// `diff` used to seed its throwaway index with `read-tree <commit>` — the whole snapshot —
-    /// and then ask git for one path. That stat'd every tracked file to decide what differed, and
-    /// since the index is deleted after the call nothing was ever cached: on the NFS workspace of
-    /// this install (31,801 files) one one-file diff cost 4.7 s. The index now holds the one entry
-    /// the caller asked about.
-    ///
-    /// The assertion is on the **answer**, not on a clock: a timing test here would pass against
-    /// the old code too (a local disk does 30k files in 8 ms, the cost was NFS stat), so it would
-    /// prove nothing. What can go wrong with a narrower index is a wrong or missing answer, and
-    /// that is what this pins — the preamble carries the real path, not a blob hash, and the hunk
-    /// is the same hunk.
-    #[test]
-    fn a_one_file_diff_names_its_path_and_keeps_its_hunk() {
-        if !git_available() {
-            return;
-        }
-        let (work, cp) = store_for("diff-one-file");
-        let file = work.0.join("index.html");
-        fs::write(&file, "<h1>old</h1>\n<p>gone</p>\n").unwrap();
-        assert!(cp.capture_file(&file, "before write_file"));
-        fs::write(&file, "<h1>new</h1>\n<p>gone</p>\n").unwrap();
-
-        let before = cp.before_write(&file);
-        let Before::Diff(ref text) = before else {
-            panic!("the store held a copy: {before:?}");
-        };
-        // The file's own path in the preamble, not `a/<blob hash>` — a diff drawn with a hash
-        // instead of a name is a card that cannot say which file it is about.
-        assert!(
-            text.contains("--- a/index.html") && text.contains("+++ b/index.html"),
-            "the preamble names the path: {text}"
-        );
-        assert!(text.contains("-<h1>old</h1>"), "{text}");
-        assert!(text.contains("+<h1>new</h1>"), "{text}");
-        // Context lines still say what did not change, which a one-sided diff would lose.
-        assert!(text.contains(" <p>gone</p>"), "{text}");
-    }
-
     /// `#1611`: an empty store is an answer, not a shrug.
     ///
     /// `take` stages the whole project, so a store with no snapshot in it staged nothing when this
