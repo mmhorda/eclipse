@@ -6,6 +6,35 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.4] — 2026-12-27
+
+A repair release: opening a session that had written files took seconds, from the dashboard and
+from the Android app alike, and the diff it drew for an earlier write was sometimes the wrong one.
+No config key moves, so the config shape does not move and this build ships **39**.
+
+### A session's tool rows no longer re-run a `git diff` per row on every open (`#2709`)
+
+`GET /api/sessions/:id` re-derived each call's change on every read. For a `write_file` that meant
+`Checkpoints::before_write`, which answers a question only the checkpoint store can settle — and it
+answered it with a `git diff` over the whole snapshot, through an index created for that one call
+and deleted after it. Nothing was ever cached, so on a project of 31,801 tracked files one
+one-file diff cost 4.7 s, and a session page paid it once per stored `write_file` row: two rows
+was a ten-second open.
+
+The same derivation was also **wrong**. `before_write` diffs the snapshot against the file *as it
+is now*, not as the call left it, so one later write to the same path silently rewrote the diff of
+every earlier row for that path — 29 of 102 sessions in the live store write some path more than
+once.
+
+The change is a fact about the call, so it is kept when the call happens: a `tool_changes` table
+holds the rows beside the verdict (`set_tool_change` / `tool_changes`), written by the runtime on
+both the live and the resumed path, and read by the dashboard, `blocks_from` on resume and the
+Android app. A session recorded before the table existed answers empty and the readers fall back to
+the old derivation. The rule itself moved to `eclipse_core::changes`, so the runtime, the page and
+the terminal compute it in one place rather than three. `Checkpoints::diff` now seeds its index
+with the one path it was asked about instead of the whole tree, which makes the fallback and the
+live row 0.00 s and byte-identical to what they returned before.
+
 ## [0.41.3] — 2026-12-27
 
 A repair release with one addition: a turn that died mid-tool and a cron job that failed at 03:45
