@@ -11424,6 +11424,92 @@ mod tests {
         assert_eq!(warnings, 1, "one sentence per cycle, not one per lap");
     }
 
+    /// `#2709`: a turn that rewrites a file records what the call changed, beside the verdict.
+    ///
+    /// The write half of the fix. `GET /api/sessions/:id` and `blocks_from` read this row instead
+    /// of re-deriving the diff from the checkpoint store — which answered about the file as it is
+    /// *now* rather than as the call left it, and cost a whole snapshot's `git diff` per row.
+    /// Without this record the read paths have nothing to read and fall back to that derivation.
+    ///
+    /// A real checkpoint store is attached so the answer is a *diff* and not `Unknown`: the file
+    /// existed before the write, so the line the call destroyed is among the recorded rows.
+    #[tokio::test]
+    async fn a_turn_that_writes_a_file_records_what_the_call_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // A marker so the directory is its own project, and the file the write replaces.
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+        std::fs::write(ws.join("out.txt"), "before\n").unwrap();
+
+        let cp = Arc::new(crate::checkpoints::Checkpoints::new(
+            &Config::default().checkpoints,
+            dir.path().join("checkpoints"),
+            ws.clone(),
+        ));
+        // The snapshot `before_call` takes before the write — the store's copy of `before`.
+        assert!(cp.capture_file(&ws.join("out.txt"), "before write_file"));
+
+        let mut reply = Message::assistant("writing");
+        reply.tool_calls = vec![crate::message::ToolCall {
+            id: "call_w".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: r#"{"path":"out.txt","content":"after\n"}"#.into(),
+            },
+        }];
+        let p = Scripted::new(vec![reply, Message::assistant("done")]);
+        let tools = ToolRegistry::from_config(
+            &ToolsConfig {
+                write_file: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+            ws.clone(),
+        )
+        .with_checkpoints(cp);
+        let a = Agent::new(
+            p,
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+
+        a.run(None, "write it", &DenyAll, &|_| {}).await.unwrap();
+
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run")
+            .id
+            .clone();
+        let recorded = a.store().tool_changes(&id).unwrap();
+        let rows = recorded
+            .get("call_w")
+            .unwrap_or_else(|| panic!("the call's change is recorded: {recorded:?}"));
+        let change = crate::changes::Change::decode(rows).expect("the rows read back");
+        // A rewrite is a diff: the line the call destroyed is a removal, the one it wrote is an
+        // addition. An all-additions drawing is the lie `#1611` exists to prevent.
+        assert!(
+            change
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::diff::Kind::Remove && r.text == "before"),
+            "the removed line is in the recorded rows: {change:?}"
+        );
+        assert!(
+            change
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::diff::Kind::Add && r.text == "after"),
+            "the added line is in the recorded rows: {change:?}"
+        );
+    }
+
     /// `#2315`: the same write spelled with its JSON keys in the other order is the same write.
     /// `write_args` compared the raw argument text, so every other lap read as a new epoch and
     /// `(lap, write_epoch)` was fresh — `cycle_warned` never held the lap, and neither `cycle_stop`
