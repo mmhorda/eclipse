@@ -1081,12 +1081,18 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         let checkpoints = agent.tools().checkpoints().cloned();
                         let tx = l.tx.clone();
                         l.handle.spawn(async move {
+                            // `#2709`: what each call changed, as it was recorded when the call
+                            // happened — a resume no longer re-derives it from the checkpoint store.
+                            let changes = agent.store().tool_changes(&id).unwrap_or_default();
                             let loaded = agent
                                 .store()
                                 .load_records(&id)
                                 .map(|records| {
-                                    let (blocks, interrupted) =
-                                        app::blocks_from(&records, checkpoints.as_deref());
+                                    let (blocks, interrupted) = app::blocks_from(
+                                        &records,
+                                        checkpoints.as_deref(),
+                                        Some(&changes),
+                                    );
                                     (id, blocks, interrupted)
                                 })
                                 .map_err(|e| format!("{e:#}"));

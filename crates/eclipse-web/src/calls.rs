@@ -184,63 +184,26 @@ pub fn written(result: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-/// `label` is the count the row carries, built here rather than formatted in JavaScript.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Change {
-    pub added: usize,
-    pub removed: usize,
-    /// `+5 −3`, the same words the terminal would put beside the row.
-    pub label: String,
-    pub rows: Vec<eclipse_core::diff::Row>,
-}
+/// `label` is the count the row carries, built in core rather than formatted in JavaScript.
+///
+/// `#2709`: the type and the rule moved to `eclipse_core::changes`, because the change is now
+/// computed when the call happens (and stored beside the verdict) rather than on every read. This
+/// re-export is what keeps `calls::Change` the name the page's JSON is written from.
+pub use eclipse_core::changes::Change;
 
 /// The change a call carries, or `None` when it carries none.
 ///
-/// `patch` says what it changed in its *result*. A `write_file` says it in its **arguments** — the
-/// file the model wrote — and whether that file existed first is a question only the checkpoint
-/// store can answer (`#1611`). Hence the four arguments: the name, the JSON, the result, and the
-/// store's handle, which is `None` in a process that has none.
-///
-/// A write that did not succeed reports no rows: its result is the tool's complaint, not a file,
-/// and the path it names may well have been left exactly as it was.
+/// The rule lives in `eclipse_core::changes` (`#2709`), where the runtime can reach it too: a
+/// `write_file`'s rows are computed when the call happens and kept beside the verdict, so a
+/// replayed row is not a second derivation — and the read path no longer runs a `git diff` per
+/// stored row against the file as it is *now*.
 pub fn change(
     name: &str,
     arguments: &str,
     result: &str,
     store: Option<&eclipse_core::checkpoints::Checkpoints>,
 ) -> Option<Change> {
-    let rows = match name {
-        "write_file" => {
-            // The success sentence, which is also what the verdict reads: a failure is not a file
-            // and its path is not evidence of one.
-            result.strip_prefix("wrote ")?;
-            let path = written_path(arguments)?;
-            let before = match store {
-                Some(store) => store.before_write(std::path::Path::new(&path)),
-                None => eclipse_core::checkpoints::Before::Unknown,
-            };
-            eclipse_core::diff::of_write(arguments, &before)
-        }
-        _ => eclipse_core::diff::of_tool(name, result),
-    };
-    if rows.is_empty() {
-        return None;
-    }
-    let (added, removed) = eclipse_core::diff::change(&rows);
-    Some(Change {
-        added,
-        removed,
-        label: eclipse_core::diff::label(&rows),
-        rows,
-    })
-}
-
-/// `arguments.path` of the call whose path it is, unparsed by the page.
-fn written_path(arguments: &str) -> Option<String> {
-    let Value::Object(args) = serde_json::from_str::<Value>(arguments).ok()? else {
-        return None;
-    };
-    text(&args, "path").map(str::to_string)
+    eclipse_core::changes::change(name, arguments, result, store)
 }
 
 fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

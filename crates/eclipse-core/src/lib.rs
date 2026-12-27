@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cancel;
 pub mod cassette;
 pub mod cgroup;
+pub mod changes;
 pub mod checkpoints;
 pub mod childenv;
 pub mod comfy;

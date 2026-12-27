@@ -4903,7 +4903,11 @@ async fn get_session(
         // A session written before that table existed answers with an empty map, which reads as
         // "no verdict on record" and falls back to the text.
         let marks = store.tool_outcomes(&id).map_err(Some)?;
-        Ok((msgs, marks, has_older))
+        // `#2709`: and what each call changed — the rows the call drew when it happened. A session
+        // recorded before this table existed answers empty here and the reader falls back to
+        // deriving them, the way it did for every row.
+        let changes = store.tool_changes(&id).map_err(Some)?;
+        Ok((msgs, marks, changes, has_older))
     })
     .await
     else {
@@ -4914,7 +4918,7 @@ async fn get_session(
         .into_response();
     };
     match loaded {
-        Ok((msgs, marks, has_older)) => {
+        Ok((msgs, marks, stored_changes, has_older)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -5003,12 +5007,18 @@ async fn get_session(
                                             calls::Outcome::Failed | calls::Outcome::Refused
                                         ),
                                     ));
-                                if let Some(change) = calls::change(
-                                    &c.function.name,
-                                    &c.function.arguments,
-                                    text,
-                                    st.checkpoints().as_deref(),
-                                ) {
+                                if let Some(change) = stored_changes
+                                    .get(c.id.as_str())
+                                    .and_then(|rows| calls::Change::decode(rows))
+                                    .or_else(|| {
+                                        calls::change(
+                                            &c.function.name,
+                                            &c.function.arguments,
+                                            text,
+                                            st.checkpoints().as_deref(),
+                                        )
+                                    })
+                                {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
                                 }

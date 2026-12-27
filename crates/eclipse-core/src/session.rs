@@ -1833,6 +1833,58 @@ impl SessionStore {
         })
     }
 
+    /// The change rows one call drew, kept when the call happened (`#2709`).
+    ///
+    /// The rows belong beside the message and the verdict, not inside either: a `tool` message is
+    /// the model's wire shape, and the verdict is a boolean. What this saves is a derivation — a
+    /// `write_file`'s rows used to be recomputed on every read from the checkpoint store, which
+    /// answered about the file as it is *now* rather than as the call left it, and cost a whole
+    /// snapshot's `git diff` per row.
+    ///
+    /// An empty map is a session recorded before this table existed, and the reader falls back.
+    pub fn set_tool_change(&self, id: &str, call_id: &str, rows: &str) -> Result<()> {
+        validate_id(id)?;
+        let session = id.to_string();
+        let call = call_id.to_string();
+        let rows = rows.to_string();
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO tool_changes (session_id, call_id, rows) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET rows = excluded.rows",
+                    rusqlite::params![session, call, rows],
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded change for a session, by call id — the unified diff text each call drew.
+    ///
+    /// One query for the whole transcript, like [`tool_outcomes`](Self::tool_outcomes), because a
+    /// page reads it for every row it draws.
+    pub fn tool_changes(&self, id: &str) -> Result<std::collections::HashMap<String, String>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT call_id, rows FROM tool_changes WHERE session_id = ?1")
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (call, text) = row.map_err(|e| Error::Session(e.to_string()))?;
+                out.insert(call, text);
+            }
+            Ok(out)
+        })
+    }
+
     /// Every recorded verdict for a session, by call id. An empty map is a session recorded before
     /// this table existed, and the reader falls back to reading the text.
     pub fn tool_outcomes(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
@@ -4913,6 +4965,19 @@ CREATE TABLE IF NOT EXISTS tool_outcomes (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   call_id    TEXT NOT NULL,
   is_error   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, call_id)
+);
+-- `#2709`: the rows a call's change drew, kept beside the message and the verdict rather than
+-- re-derived on every read. A `write_file` result carries neither the file nor what was there
+-- first, so the only way to draw the call's diff was to ask the checkpoint store again — against
+-- the file as it is *now*, which is a different question once a later call rewrote the same path,
+-- and one `git diff` over the whole snapshot for every row (seconds per row on a large project).
+-- The answer is a fact about the call, so it is written when the call happens. `rows` is the
+-- unified diff text; a session recorded before this table answers with no rows and falls back.
+CREATE TABLE IF NOT EXISTS tool_changes (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  call_id    TEXT NOT NULL,
+  rows       TEXT NOT NULL,
   PRIMARY KEY (session_id, call_id)
 );
 -- `#172`: one standing goal per session, and every judgement made about it. A new table rather

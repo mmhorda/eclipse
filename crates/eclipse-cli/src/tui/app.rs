@@ -741,6 +741,7 @@ pub const DIFF_ROWS: usize = 8;
 pub fn blocks_from(
     records: &[eclipse_core::session::Record],
     store: Option<&eclipse_core::checkpoints::Checkpoints>,
+    changes: Option<&std::collections::HashMap<String, String>>,
 ) -> (Vec<Block>, bool) {
     use eclipse_core::message::Role;
 
@@ -799,9 +800,22 @@ pub fn blocks_from(
                     .map(|i| waiting.remove(i).1);
                 match slot {
                     Some(index) => {
-                        let rows = match &blocks[index] {
-                            Block::Tool { name, args, .. } => rows_for(name, args, &output, store),
-                            _ => Vec::new(),
+                        // `#2709`: the rows the call drew when it happened, when the store kept
+                        // them; the derivation below is the fallback for a session recorded before
+                        // it did — and that fallback is what used to run on every resume.
+                        let rows = match changes
+                            .and_then(|m| m.get(&id))
+                            .and_then(|stored| eclipse_core::changes::Change::decode(stored))
+                        {
+                            Some(change) => change.rows,
+                            // Nothing recorded for this call — a session from before this table
+                            // existed, or a row the store could not read. Derive it, as before.
+                            None => match &blocks[index] {
+                                Block::Tool { name, args, .. } => {
+                                    rows_for(name, args, &output, store)
+                                }
+                                _ => Vec::new(),
+                            },
                         };
                         if let Block::Tool {
                             state,
@@ -3582,7 +3596,7 @@ mod tests {
             record(3, Message::tool_result("c1", "hi")),
             record(4, Message::assistant("done")),
         ];
-        let (blocks, interrupted) = blocks_from(&records, None);
+        let (blocks, interrupted) = blocks_from(&records, None, None);
         assert_eq!(blocks.len(), 3, "user, one tool, reply: {blocks:#?}");
         assert!(!interrupted);
         match &blocks[1] {
@@ -3620,7 +3634,7 @@ mod tests {
                 ),
             ),
         ];
-        let (blocks, interrupted) = blocks_from(&records, None);
+        let (blocks, interrupted) = blocks_from(&records, None, None);
         assert!(interrupted, "the caller has to be able to say so");
         match &blocks[1] {
             Block::Tool { state, output, .. } => {
@@ -3635,7 +3649,7 @@ mod tests {
     fn a_result_with_no_call_is_reported_rather_than_dropped() {
         use eclipse_core::message::Message;
         let records = vec![record(1, Message::tool_result("ghost", "surprise"))];
-        let (blocks, _) = blocks_from(&records, None);
+        let (blocks, _) = blocks_from(&records, None, None);
         assert!(
             blocks.iter().any(|b| matches!(
                 b,

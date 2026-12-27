@@ -6954,10 +6954,13 @@ async fn real_main() -> Result<()> {
                 let history = match cli.session.as_deref() {
                     Some(id) => {
                         let records = agent.store().load_records(id)?;
+                        // `#2709`: what each call changed, as recorded when the call happened.
+                        let changes = agent.store().tool_changes(id).unwrap_or_default();
                         // `#1611`: the store, so a resumed write row draws its diff.
                         Some(tui::app::blocks_from(
                             &records,
                             agent.tools().checkpoints().map(|c| c.as_ref()),
+                            Some(&changes),
                         ))
                     }
                     None => None,

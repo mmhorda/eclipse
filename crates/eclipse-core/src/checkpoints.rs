@@ -725,6 +725,13 @@ impl Checkpoints {
     /// tree *through* an index. With none, git finds nothing tracked on the work-tree side and
     /// reports every file the snapshot holds as **deleted**, which is the shape a `write_file`
     /// preview would then draw: a rewrite of a whole file, in red, on every surface.
+    ///
+    /// `#2709`: when the caller names one file, the index holds **one entry** — that file's blob
+    /// from the snapshot — instead of the whole tree. Seeding the full index made `git diff` stat
+    /// every tracked path in the project to decide what differed, and the index is thrown away
+    /// after the call (`TempPath`), so nothing was ever cached: on a project of 31,801 files one
+    /// one-file diff cost 4.7 s, and a session page paid it once per stored `write_file` row.
+    /// With the single entry the same diff is 0.00 s and byte-identical, paths and all.
     pub fn diff(&self, workdir: &Path, rev: &str, file: Option<&str>) -> Result<String, String> {
         let dir = fs::canonicalize(workdir).map_err(|e| e.to_string())?;
         let commit = self.resolve(&dir, rev)?;
@@ -733,7 +740,30 @@ impl Checkpoints {
         fs::create_dir_all(&indexes).map_err(|e| e.to_string())?;
         let index = unique_temp(&indexes, &format!("{}-diff", project_hash(&dir)));
         let _guard = TempPath(index.clone());
-        git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
+        match file {
+            Some(rel) => {
+                // Empty index + the one entry. A path the snapshot does not hold adds no entry,
+                // which is the same state as "the snapshot has nothing here" and diffs as an
+                // addition from the work tree.
+                git_ok(&store, &dir, Some(&index), &["read-tree", "--empty"])?;
+                if let Some(blob) = self.blob_at(&store, &commit, rel)? {
+                    git_ok(
+                        &store,
+                        &dir,
+                        Some(&index),
+                        &[
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            &format!("100644,{blob},{rel}"),
+                        ],
+                    )?;
+                }
+            }
+            None => {
+                git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
+            }
+        }
         let mut args = vec!["--no-pager", "diff", commit.as_str()];
         if let Some(file) = file {
             args.push("--");
@@ -855,6 +885,34 @@ impl Checkpoints {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         Ok(!out.stdout.is_empty())
+    }
+
+    /// The blob hash a snapshot holds for one path, or `None` when it holds nothing there.
+    ///
+    /// One indexed `ls-tree` of one path — no work-tree read, no index. It is what lets [`diff`]
+    /// seed a single-entry index instead of the whole tree (`#2709`).
+    fn blob_at(&self, store: &Path, commit: &str, rel: &str) -> Result<Option<String>, String> {
+        let out = git(
+            store,
+            Path::new("."),
+            None,
+            &["ls-tree", "-z", commit, "--", rel],
+        )
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        // `<mode> <type> <hash>\t<path>\0`; an empty stdout is the path not being in the snapshot.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(entry) = text.split('\0').find(|r| !r.is_empty()) else {
+            return Ok(None);
+        };
+        let hash = entry
+            .split('\t')
+            .next()
+            .and_then(|meta| meta.split_whitespace().nth(2))
+            .map(str::to_string);
+        Ok(hash.filter(|h| !h.is_empty()))
     }
 
     // ------------------------------------------------------------------

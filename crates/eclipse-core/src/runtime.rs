@@ -4460,6 +4460,33 @@ impl Agent {
         })
     }
 
+    /// `#2709`: keep what this call changed, while the store still knows the answer.
+    ///
+    /// A `write_file`'s rows depend on what was there *before* the call, which is only true at the
+    /// moment the call happened: the checkpoint store answers `before_write` about the file as it
+    /// is now, so a later write to the same path rewrites the earlier row's diff. Recording the
+    /// change here is what makes a replayed row draw what the call did, and what takes a
+    /// snapshot-wide `git diff` off the session-read path.
+    ///
+    /// Best effort by design: a call whose change cannot be recorded is a call that draws no rows
+    /// on replay — the same as a session recorded before this table existed — and never a turn
+    /// that fails over a presentation fact.
+    fn record_tool_change(
+        &self,
+        session: &str,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        result: &str,
+    ) {
+        let store = self.tools.checkpoints().map(|c| c.as_ref());
+        if let Some(change) = crate::changes::change(name, arguments, result, store) {
+            let _ = self
+                .store
+                .set_tool_change(session, call_id, &change.encode());
+        }
+    }
+
     /// Where pictures are kept, when this agent keeps them at all.
     pub fn with_attachments(mut self, store: Option<crate::attachments::Store>) -> Self {
         self.attachments = store;
@@ -4678,7 +4705,7 @@ impl Agent {
             scope.turn_results.push(&name, &output);
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
-                name,
+                name: name.clone(),
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
@@ -4686,6 +4713,15 @@ impl Agent {
             self.store.append(id, &msg)?;
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            // `#2709`: a call that ran on resume is a call that changed something — record it the
+            // same way the live loop does, so a replayed transcript draws its rows too.
+            self.record_tool_change(
+                id,
+                &call.id,
+                &name,
+                &call.function.arguments,
+                msg.content.as_deref().unwrap_or(""),
+            );
             history.push(msg);
             // The answer has been spent: the transcript carries it now, and a row left behind
             // would let a second resume replay a call that already ran twice.
@@ -8075,6 +8111,18 @@ impl Agent {
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                // `#2709`: and what the call changed, computed **now** — not on every read. A
+                // `write_file`'s rows used to be re-derived from the checkpoint store at read time,
+                // which answered about the file as it is afterwards (so one later write silently
+                // rewrote an earlier row's diff) and cost a whole snapshot's `git diff` per row.
+                // The change is a fact about this call, so it is written beside the verdict.
+                self.record_tool_change(
+                    session_id,
+                    &call.id,
+                    name,
+                    &call.function.arguments,
+                    msg.content.as_deref().unwrap_or(""),
+                );
                 let mut msg = msg;
                 msg.seq = Some(seq as u64);
                 history.push(msg);
