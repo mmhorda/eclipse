@@ -54,6 +54,29 @@ impl EnvSink for tokio::process::Command {
     }
 }
 
+/// Whether a recipe that names `name` in its `env` list may have it.
+///
+/// `#2835`: a recipe is a file in the repository — `.eclipse/environment.json`, or a stored recipe
+/// the run is held to — and `pass_env` used to copy any variable it named straight out of Eclipse's
+/// own environment. That is the whole allowlist of `#842` undone by one line of project config: a
+/// recipe naming `OPENAI_API_KEY` or `GITHUB_TOKEN` got the agent's own secret into the `verify`
+/// child, and under `tools.shell = "ask"` the approval card never showed the name it was asking
+/// for.
+///
+/// This is the deny that makes the allowlist hold: an Eclipse-owned name (`ECLIPSE_*`), or one
+/// that is shaped like a credential (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PWD`), is not
+/// handed over. A recipe that genuinely needs one of those says so out loud in `.env`, which the
+/// command reads itself — the same answer `childenv` gives every other child.
+pub fn recipe_may_inherit(name: &str) -> bool {
+    const SHAPES: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD"];
+    // `#842`'s own test says it this way: Eclipse's provider key, and everything shaped like one.
+    if name.to_ascii_uppercase().starts_with("ECLIPSE_") {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !SHAPES.iter().any(|shape| upper.contains(shape))
+}
+
 /// Clear the environment and give the child back [`KEPT`] and nothing else.
 ///
 /// Everything else a child needs — the scripts directory, the bridge socket, the workspace — is
