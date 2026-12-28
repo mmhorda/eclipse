@@ -228,7 +228,12 @@ impl Memory {
         };
         let text = render(&next);
         let chars = text.chars().count();
-        if self.budget_chars > 0 && chars > self.budget_chars {
+        // `#2850`: the ceiling is on *growth*, not on the file's size. A `MEMORY.md` hand-edited
+        // past the budget (the module doc invites hand-editing) could not be pruned one entry at a
+        // time: every `remove` and every shortening `patch` answered `Outcome::Full` while the
+        // total was still over. A mutation that makes the file smaller is always allowed.
+        let before = render(&entries).chars().count();
+        if self.budget_chars > 0 && chars > self.budget_chars && chars >= before {
             return Ok(Outcome::Full {
                 chars,
                 budget: self.budget_chars,
@@ -512,6 +517,40 @@ mod tests {
             .unwrap()
             .describe()
             .contains("memory is full"));
+    }
+
+    /// `#2850`: a `MEMORY.md` hand-edited past the budget is still prunable one entry at a time.
+    /// Every `remove` and every shortening `patch` used to answer `Outcome::Full` while the total
+    /// was over, so the only way back under the ceiling was a bulk `replace`.
+    #[test]
+    fn an_over_budget_memory_can_still_be_pruned_one_entry_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = memory(tmp.path(), 100);
+        // Hand-edited past the ceiling: three 60-char entries against a budget of 100. Written
+        // straight to the file, because that is what "hand-edited" means and no mutation could
+        // have produced it once the budget was in force.
+        std::fs::write(
+            m.path(),
+            render(&["a".repeat(60), "b".repeat(60), "c".repeat(60)]),
+        )
+        .unwrap();
+        assert!(m.size().unwrap() > 100);
+        // Removing one entry shrinks the file, so it is allowed even though the total is still
+        // over the budget.
+        let removed = m.remove("a".repeat(60).as_str()).unwrap();
+        assert!(removed.changed(), "{removed:?}");
+        assert_eq!(m.read().unwrap().len(), 2);
+        // The same for a patch that shortens an entry.
+        let patched = m
+            .patch("c".repeat(60).as_str(), "c".repeat(5).as_str())
+            .unwrap();
+        assert!(patched.changed(), "{patched:?}");
+        // Growth is still refused while over: that is what the ceiling is for.
+        let grew = m.add(&"d".repeat(60)).unwrap();
+        assert!(
+            matches!(grew, Outcome::Full { .. }),
+            "an over-budget memory still refuses to grow: {grew:?}"
+        );
     }
 
     #[test]
