@@ -329,7 +329,19 @@ fn match_leading_address(bots: &[String], text: &str) -> Option<(String, String)
         // work for a bot named after one are `stop:`, `@stop`, and `/stop@bot_name` — the `@`
         // split above leaves that last one as `/stop`, which is the point.
         if is_command_word(name_part) {
-            return None;
+            // `#2813`: and `/stop@bot_name` was the form that comment promised and this branch
+            // threw away. Telegram's own `/` menu sends the targeted spelling in a group, so a
+            // multi-bot lane dropped every command picked from it — `/stop@nox` never reached the
+            // command table at all. The target names the bot; the *whole line* is the answer,
+            // because the dispatcher strips `@target` off itself (`without_target`).
+            let target = token
+                .split_once('@')
+                .map(|(_, t)| t)
+                .filter(|t| !t.is_empty());
+            let bot = find_bot(bots, target?)?;
+            // The line as it arrived, trimmed so the command table sees `/stop@nox`.
+            let line = text.trim_end().to_string();
+            return Some((bot, line));
         }
         let bot = find_bot(bots, name_part)?;
         let rest = after_slash[token_end..].trim().to_string();
@@ -14211,6 +14223,42 @@ mod tests {
         assert_eq!(
             select_lead(&shared, "hey @lux and @nox"),
             Some(("lux".into(), "hey @lux and @nox".into()))
+        );
+    }
+
+    /// `#2813`: Telegram's `/` menu sends the targeted spelling (`/stop@nox`) in a group, and the
+    /// multi-bot path threw every one of those away — `match_leading_address` returned `None` for a
+    /// command word, `match_inline_mention` skipped `@nox` because the character before it is an
+    /// identifier, and `select_lead` answered `None`, so the lane ran `continue` and the command
+    /// never reached the table. The target names the bot; the line goes on to `without_target`,
+    /// which is what strips it back to `/stop`.
+    #[test]
+    fn a_targeted_command_reaches_the_bot_it_names() {
+        let shared = vec!["nox".to_string(), "lux".to_string()];
+        for line in ["/stop@nox", "/help@nox", "/status@nox", "/model@nox fast"] {
+            let (bot, rest) = select_lead(&shared, line)
+                .unwrap_or_else(|| panic!("`{line}` was dropped instead of routed"));
+            assert_eq!(bot, "nox", "`{line}` goes to the bot it names");
+            assert_eq!(
+                rest, line,
+                "and the line reaches the table as it arrived: {rest}"
+            );
+        }
+        // The other bot is a different answer, not the first one in the list.
+        assert_eq!(
+            select_lead(&shared, "/stop@lux"),
+            Some(("lux".into(), "/stop@lux".into()))
+        );
+        // A target that is not a bot in this lane is not addressed at all: silence, not a guess.
+        assert_eq!(select_lead(&shared, "/stop@nobody"), None);
+        // And an unaddressed command word is still nobody's: it is not an address (`#1095`).
+        assert_eq!(select_lead(&shared, "/stop"), None);
+        // A path still is not a command word, and `/nox@my_bot` keeps reading as an address with
+        // the words behind it.
+        assert_eq!(
+            select_lead(&shared, "/nox@my_bot status"),
+            Some(("nox".into(), "status".into())),
+            "a `/name@thing` that is not a command word is still a leading address"
         );
     }
 
