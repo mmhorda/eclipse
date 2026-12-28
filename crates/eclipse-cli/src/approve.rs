@@ -118,10 +118,7 @@ async fn bounded<T>(
     if interactive {
         return Some(read.await);
     }
-    match tokio::time::timeout(timeout, read).await {
-        Ok(value) => Some(value),
-        Err(_) => None,
-    }
+    tokio::time::timeout(timeout, read).await.ok()
 }
 
 impl TtyApprover {
