@@ -6293,9 +6293,14 @@ fn bracket_depth(line: &str) -> i32 {
                     &b"'''"[..]
                 })
             {
-                // Consume the other two quotes of the closing delimiter.
-                chars.next();
-                chars.next();
+                // Consume the whole run of quotes, not just the three (`#2782`): a multiline string
+                // may end with one or two quote characters that are content, and stopping at the
+                // first three left a stray quote that opened a single-line string and swallowed
+                // the `]` behind it.
+                let run = quote_run(bytes, at, q as u8) - at;
+                for _ in 1..run {
+                    chars.next();
+                }
                 triple = None;
             }
             continue;
@@ -6334,6 +6339,22 @@ fn bracket_depth(line: &str) -> i32 {
     depth
 }
 
+/// The index just past a run of quotes at `at`, where the run has to be at least three long.
+///
+/// `#2782`: TOML 1.0 lets a multiline string *end* with one or two quote characters, so
+/// `"""a""""` is the content `a"` closed by three quotes — five in a row, of which only the last
+/// three are the delimiter. Every walker here closes on the first three it sees, which left a
+/// stray quote behind that opened a single-line string and swallowed the `[` or `]` after it.
+///
+/// Returns the index after the whole run, so the caller resumes past all of it.
+fn quote_run(bytes: &[u8], at: usize, quote: u8) -> usize {
+    let mut end = at;
+    while end < bytes.len() && bytes[end] == quote {
+        end += 1;
+    }
+    end.max(at + 3)
+}
+
 /// The `"""`/`'''` block a line leaves open, given the one the lines before it left open.
 ///
 /// A multiline string is the one value that spans lines without a bracket: `bracket_depth` reads
@@ -6357,8 +6378,14 @@ fn scan_multiline(line: &str, open: Option<&'static str>) -> Option<&'static str
                 TRIPLE_SINGLE
             };
             if bytes[i..].starts_with(closer) {
+                // `#2782`: a multiline string may end with up to two quote characters that are
+                // *content* — `"""a""""` is `a"` and then the closer — so the closing delimiter is
+                // the last three quotes of the run, not the first three. Closing on the first
+                // three left a stray quote that opened a single-line string and swallowed the
+                // `]` after it, keeping `depth > 0` so `value_end` ran to EOF and `place_line`
+                // replaced the rest of the file.
+                i = quote_run(bytes, i, closer[0]);
                 open = None;
-                i += 3;
             } else if delim == "\"\"\"" && bytes[i] == b'\\' {
                 // In a basic string a backslash escapes the character after it, so `\"""` is one
                 // escaped quote and two raw ones — valid content, not a closing delimiter. The
@@ -6417,8 +6444,11 @@ fn block_tail<'a>(line: &'a str, delim: &'static str) -> Option<&'a str> {
     let mut from = 0;
     while let Some(rel) = line[from..].find(delim) {
         let at = from + rel;
-        if scan_multiline(&line[..at + delim.len()], Some(delim)).is_none() {
-            return Some(&line[at + delim.len()..]);
+        // `#2782`: the closing delimiter is the *end* of a run of quotes — `"""a""""` closes after
+        // the fifth — so the candidate is the whole run, and the tail begins past all of it.
+        let end = quote_run(line.as_bytes(), at, delim.as_bytes()[0]);
+        if scan_multiline(&line[..end], Some(delim)).is_none() {
+            return Some(&line[end..]);
         }
         from = at + 1;
     }
@@ -13083,6 +13113,58 @@ policy = "allow"
         assert!(gone.contains("\ntimeout_secs = 120"), "{gone}");
         gone.parse::<toml::Value>()
             .expect("a commented-out block is still valid TOML");
+    }
+
+    /// `#2782`: TOML 1.0 lets a multiline string end with one or two quote characters that are
+    /// *content*, so `"""a""""` is `a"` closed by three quotes. Matching the first three quotes of
+    /// the run closed the string early, left a stray quote that opened a single-line string, and
+    /// swallowed the `]` behind it — `depth` stayed above zero so `value_end` ran to EOF and
+    /// `place_line` replaced the rest of the file.
+    #[test]
+    fn a_closing_run_longer_than_three_closes_the_multiline_string_at_its_end() {
+        // A basic string ending in one quote character: five quotes in a row.
+        assert_eq!(
+            scan_multiline(r#"stop = ["""a""""]"#, None),
+            None,
+            "the whole run closed the string on one line"
+        );
+        assert_eq!(
+            scan_multiline("stop = [\"\"\"a\"\"\"\"]", None),
+            None,
+            "and a five-quote run does too"
+        );
+        // A literal string with the same shape.
+        assert_eq!(
+            scan_multiline("stop = ['''a'''']", None),
+            None,
+            "a literal multiline string closes at the end of its run too"
+        );
+        // The closing run's own tail is what comes after it, not the stray quote.
+        assert_eq!(
+            block_tail(r#"a""""]"#, "\"\"\""),
+            Some("]"),
+            "the tail starts past the whole run, so the `]` is value syntax"
+        );
+
+        // The consequence the issue names: the value ends on the line that closes the array, not
+        // at EOF, so a write below it survives.
+        let text = "[provider]\nstop = [\"\"\"a\"\"\"\"]\nmodel = \"main\"\n";
+        let edited = place_line(text, "provider", "stop", "stop = []");
+        assert_eq!(
+            edited, "[provider]\nstop = []\nmodel = \"main\"\n",
+            "the rest of the file survived the rewrite:\n{edited}"
+        );
+        edited
+            .parse::<toml::Value>()
+            .expect("the replaced file is valid TOML");
+
+        // And the next table is not merged into the array's span: an entry after the block is
+        // still its own entry, which `mcp_remove` can only find if the span ended where it should.
+        let text = "[[mcp]]\nname = \"first\"\ncommand = \"run\"\nargs = [\"\"\"a\"\"\"\"]\n[[mcp]]\nname = \"second\"\ncommand = \"run\"\n";
+        let out = mcp_remove(text, "second").expect("the second entry is a block of its own");
+        assert!(out.contains("name = \"first\""), "{out}");
+        assert!(!out.contains("second"), "the entry went alone:\n{out}");
+        assert!(parse_text(&out).is_ok(), "the rest loads:\n{out}");
     }
 
     /// `#2331`: in a `"""` basic string a backslash escapes the next character, so `\"""` is one
