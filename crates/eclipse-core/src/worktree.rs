@@ -211,10 +211,31 @@ impl WorktreeRun {
             let branch = format!("eclipse/flare/{safe_run}-{nonce}/{n}");
             let wt_path = me.staging_dir.join(format!("flare-{n}"));
             let wt_str = wt_path.to_string_lossy().into_owned();
+            // `#2856`: `git worktree add -b` creates the branch ref *before* it checks the tree
+            // out, so a failure (`fatal: '<path>' already exists`) or a timeout leaves
+            // `refs/heads/<branch>` behind — and the guard's `Drop` cannot clean it, because this
+            // worktree is pushed into `me.worktrees` only after the add succeeds.
+            //
+            // Only a branch this add *created* is ours to delete: if the name was taken before we
+            // asked, git refused it and the existing ref is the person's, not debris.
+            let branch_was_there = git_run(
+                &me.repo_root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_ok_and(|out| out.status.success());
             let added = git_run(
                 &me.repo_root,
                 &["worktree", "add", "-b", &branch, &wt_str, &me.base_commit],
-            )?;
+            );
+            if !branch_was_there && !matches!(&added, Ok(out) if out.status.success()) {
+                let _ = git_run(&me.repo_root, &["branch", "-D", &branch]);
+            }
+            let added = added?;
             if !added.status.success() {
                 return Err(WorktreeError::CreateFailed {
                     branch,
@@ -842,6 +863,62 @@ mod tests {
         assert!(
             matches!(err, WorktreeError::DetachedHead { .. }),
             "expected DetachedHead, got: {err}"
+        );
+    }
+
+    /// `#2856`: a `git worktree add -b` that fails leaves the branch ref it created behind — the
+    /// guard's `Drop` only cleans the worktrees already in its list, and this one is pushed after
+    /// the add succeeds. A nonce makes it unlikely to block the next run, but the ref is still
+    /// debris in the person's repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_add_that_fails_does_not_leak_the_branch_it_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        init_repo_with_commit(repo.path(), &[("base.txt", "base\n")]);
+
+        // `git worktree add -b` creates the branch ref and *then* creates `.git/worktrees/<name>`.
+        // Making that directory unwritable fails the add at exactly the step the audit describes —
+        // after the ref exists, before the worktree is pushed into the guard's list — and unlike a
+        // nonce we do not control, it fails every time.
+        let wt_meta = repo.path().join(".git/worktrees");
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::set_permissions(&wt_meta, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = match WorktreeRun::create(repo.path(), "leak", 1) {
+            Ok(_) => panic!("a worktree that cannot be created must fail"),
+            Err(e) => e,
+        };
+        std::fs::set_permissions(&wt_meta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(err, WorktreeError::CreateFailed { .. }),
+            "expected CreateFailed, got: {err}"
+        );
+
+        let after = git(repo.path(), &["branch", "--list", "eclipse/flare/*"]);
+        assert!(
+            after.trim().is_empty(),
+            "the failed add leaked the branch it had created: {after}"
+        );
+    }
+
+    /// `#2856` and its converse: a branch that was already in the repository before the run must
+    /// survive the cleanup — only the ref this add *created* is debris.
+    #[test]
+    fn a_branch_that_existed_before_the_run_is_not_deleted_as_debris() {
+        let repo = tempfile::tempdir().unwrap();
+        init_repo_with_commit(repo.path(), &[("base.txt", "base\n")]);
+        git(repo.path(), &["branch", "eclipse/flare/kept/1"]);
+
+        let mut wt = WorktreeRun::create(repo.path(), "kept", 1).unwrap_or_else(|e| {
+            panic!("the run should still be able to make its own branch: {e}");
+        });
+        wt.cleanup();
+
+        let listed = git(repo.path(), &["branch", "--list", "eclipse/flare/kept/1"]);
+        assert!(
+            listed.contains("eclipse/flare/kept/1"),
+            "the person's own branch was deleted: {listed:?}"
         );
     }
 
