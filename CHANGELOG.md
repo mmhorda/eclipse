@@ -6,6 +6,67 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.10] — 2026-12-28
+
+A repair release for the dashboard's markdown renderer and one question card. Six issues from the
+0.41.8 behaviour audits: four in the page's markdown, the attach-menu toggle, and a free-text
+answer typed at a question card. No config key moves, so the config shape does not move and this
+build ships **39**.
+
+### A nested markdown list keeps its depth (`#2886`)
+
+`LineKind::ListItem { depth }` is a struct variant, so serde hands the page `{list_item: {depth: N}}`
+and the payload — not the number — is what `mdKind` returns. `Math.min(value || 0, 6)` on an object
+is `NaN`, so every nested item drew as `md-li-NaN`, a class no rule matched: all three levels sat at
+0 px and a wrapped continuation line snapped back to the left margin. The page reads the depth out
+of the payload now (and still takes a bare number, because a surface may hand it the depth alone).
+
+### A ragged table no longer scrambles the rows under it (`#2887`)
+
+A table is one grid and a row is `display:contents`, so the browser places every cell in document
+order and a row has no box of its own to end at: a row of one cell left columns 2..n free and the
+next row's first cell slid into column 2. Measured on `| A | B | C |` followed by `| only-one |`,
+`only-one` landed in column 4 and `1` in column 5 with `2` wrapped back to column 1. Every cell is
+now pinned to its own row and column, so the columns a short row did not fill stay empty — and a
+cell that contains a `│` is still one cell, split on the parse's `bar` span kind and never on the
+glyph.
+
+### A wide table scrolls instead of crushing its columns (`#2889`)
+
+`.md-table` had no overflow of its own and `.md-cell` carried `min-width: 0` with
+`overflow-wrap: anywhere`, which lets a column's intrinsic minimum collapse to a single character.
+A fifteen-column table came out as fifteen 17 px vertical letter-strips at 800 px wide, and eight
+columns of long identifiers at 103.6 px. The table scrolls (`overflow-x: auto`), and a cell's floor
+is a word (`overflow-wrap: break-word`, `min-width: 8ch`).
+
+### A markdown link is a link (`#2891`)
+
+The parse validated the target and the page drew the label as a `<span>` with a link's colour and
+underline and no `href`: it said "click me" and did nothing, leaving the reader to copy the
+` (https://…)` beside it by hand. The target now rides on the link's spans — every run of the
+label, emphasis and inline code inside it included — and the page emits a real anchor with
+`target="_blank"` and `rel="noopener noreferrer"`. Only `http`, `https` and `mailto` ever pass
+`allowed_target`, which is what makes assigning `href` safe; a refused scheme still renders as
+literal text. The ` (target)` tail stays, because a terminal and a pipe print words.
+
+### A second click on the attach `+` closes its menu (`#2895`)
+
+The document mousedown handler dismissed `#attachmenu` with `e.target !== plus`, and `#plus` holds
+an `<svg>` with a `<path>` in it. A click at the centre of the button — the only place a person aims
+at — delivers the mousedown with that path as the target, so the test was true, `closeAttach()` ran,
+and the `click` that followed found the menu hidden and opened it again. Clicking the outer two
+pixels of the button worked, which is what made it look like a hit-test bug. The test is
+`!plus.contains(e.target)` now, the same container test the model and effort menus already use.
+
+### A letter typed at a question card starts the answer (`#2920`)
+
+The card's free-text row opens on `e`, and every other printable key fell into `_ => {}` and was
+dropped. Typing `custom_region_eu` straight at the card lost the first eight characters, the `e`
+opened an empty box, and `gion_eu` went into the model's tool result. Any printable non-shortcut
+key now opens the row with itself as the first character and moves the cursor onto the decline row,
+which is the row the typed line is drawn on. `e`, `j`, `k` and the digits stay the card's own
+shortcuts, so an answer beginning with `e` is still `e` then the rest.
+
 ## [0.41.9] — 2026-12-28
 
 A repair release with one behaviour change the API promised and never made. Sixteen issues from the
