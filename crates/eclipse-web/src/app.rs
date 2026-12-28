@@ -7796,9 +7796,47 @@ async fn add_route(State(st): State<Shared>, Json(body): Json<RouteWrite>) -> Re
 fn edit_default_provider_text(
     text: &str,
     body: &RouteWrite,
-    is_overlay: bool,
+    base_text: Option<&str>,
 ) -> Result<String, RouteError> {
+    let is_overlay = base_text.is_some();
     let mut edited = text.to_string();
+    // `#2818`: `vision`, `max_tokens` and `temperature` are typed scalars (`Option<bool>`,
+    // `Option<u32>`, `Option<f64>`), so a clear cannot be written as a sentinel the way an empty
+    // string can for `api_key`. Commenting the key out on an *overlay* therefore does nothing:
+    // `load_from` merges the overlay over the base, the base's value comes back, and the handler
+    // answers 200 while the field is still set. `RouteWrite`'s contract is that `null` clears it,
+    // so when the base sets the key this refuses and says where it must be cleared instead.
+    let base_sets = |key: &str| -> bool {
+        base_text
+            .and_then(|src| eclipse_core::config::Config::from_toml_str(src).ok())
+            .is_some_and(|cfg| match key {
+                "vision" => cfg.provider.vision.is_some(),
+                "max_tokens" => cfg.provider.max_tokens.is_some(),
+                "temperature" => cfg.provider.temperature.is_some(),
+                _ => false,
+            })
+    };
+    let clear = |edited: String, key: &str| -> Result<String, RouteError> {
+        if !is_overlay {
+            return Ok(eclipse_core::config::toml_comment_out(
+                &edited, "provider", key,
+            ));
+        }
+        if base_sets(key) {
+            return Err(RouteError::Plain(
+                StatusCode::CONFLICT,
+                format!(
+                    "`provider.{key}` is set by the base config, so `null` cannot clear it from \
+                     this profile overlay — the merge would put the base value straight back. \
+                     Clear it on the base config instead."
+                ),
+            ));
+        }
+        // Not in the base: commenting it out in the overlay really does unset it.
+        Ok(eclipse_core::config::toml_comment_out(
+            &edited, "provider", key,
+        ))
+    };
     let set_opt_str = |edited: String, key: &str, value: &Option<Option<String>>| -> String {
         match value {
             None => edited,
@@ -7853,7 +7891,7 @@ fn edit_default_provider_text(
             Some(b) => {
                 eclipse_core::config::toml_set_value(&edited, "provider", "vision", &b.to_string())
             }
-            None => eclipse_core::config::toml_comment_out(&edited, "provider", "vision"),
+            None => clear(edited, "vision")?,
         };
     }
     if let Some(max_tokens) = body.max_tokens {
@@ -7864,7 +7902,7 @@ fn edit_default_provider_text(
                 "max_tokens",
                 &n.to_string(),
             ),
-            None => eclipse_core::config::toml_comment_out(&edited, "provider", "max_tokens"),
+            None => clear(edited, "max_tokens")?,
         };
     }
     if let Some(temp) = body.temperature {
@@ -7873,7 +7911,7 @@ fn edit_default_provider_text(
                 let rendered = toml_float(f).map_err(|(s, m)| RouteError::Plain(s, m))?;
                 eclipse_core::config::toml_set_value(&edited, "provider", "temperature", &rendered)
             }
-            None => eclipse_core::config::toml_comment_out(&edited, "provider", "temperature"),
+            None => clear(edited, "temperature")?,
         };
     }
     if let Some(budget) = body.context_budget_tokens {
@@ -7938,7 +7976,7 @@ async fn update_route(
         &st,
         move |text, base_text, _current_cfg| {
             if is_default {
-                let edited = edit_default_provider_text(text, &body, base_text.is_some())?;
+                let edited = edit_default_provider_text(text, &body, base_text)?;
                 return Ok((edited, ()));
             }
             // Under a profile overlay, a route declared only in base can be overridden by copying
@@ -28421,6 +28459,75 @@ model = \"small\"
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::CONFLICT);
+    }
+
+    /// `#2818`: `vision`, `max_tokens` and `temperature` are typed scalars, so a clear cannot be
+    /// written as a sentinel the way an empty string can for `api_key`. Commenting the key out on
+    /// an *overlay* did nothing — `load_from` merges the overlay over the base, so the base's value
+    /// came straight back while the handler answered 200. `RouteWrite`'s contract is that `null`
+    /// clears the field, so with the base setting it this refuses and says where to clear it.
+    #[test]
+    fn clearing_a_typed_scalar_on_an_overlay_is_refused_when_the_base_sets_it() {
+        let base_text = "[provider]\n\
+                         base_url = \"http://127.0.0.1:1/v1\"\n\
+                         model = \"m\"\n\
+                         vision = true\n\
+                         max_tokens = 4096\n\
+                         temperature = 0.7\n";
+        let overlay = "[provider]\nvision = true\n";
+        // `RouteWrite` is what the form posts, so a test builds it the way the form does — the
+        // double-option deserialisation is what makes `"vision": null` a clear.
+        let body = |json: &str| -> RouteWrite {
+            serde_json::from_str(json).expect("the form's own JSON shape")
+        };
+
+        // An overlay whose base sets the key: refused, and the message names the key.
+        match edit_default_provider_text(overlay, &body(r#"{"vision":null}"#), Some(base_text)) {
+            Err(RouteError::Plain(status, why)) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(why.contains("provider.vision"), "{why}");
+                assert!(why.contains("base config"), "{why}");
+            }
+            Err(RouteError::Referenced { .. }) => panic!("expected a plain 409"),
+            Ok(edited) => panic!("a clear the base undoes must be refused: {edited}"),
+        }
+
+        // The other two are the same rule.
+        for json in [r#"{"max_tokens":null}"#, r#"{"temperature":null}"#] {
+            match edit_default_provider_text(overlay, &body(json), Some(base_text)) {
+                Err(RouteError::Plain(status, _)) => {
+                    assert_eq!(status, StatusCode::CONFLICT, "{json}")
+                }
+                Err(RouteError::Referenced { .. }) => panic!("expected a plain 409 for {json}"),
+                Ok(edited) => panic!("{json} should have been refused: {edited}"),
+            }
+        }
+
+        // An overlay whose base does *not* set the key: the clear works, because commenting the
+        // key out of the overlay really does leave nothing behind.
+        let base_without = "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n";
+        let cleared =
+            edit_default_provider_text(overlay, &body(r#"{"vision":null}"#), Some(base_without))
+                .ok()
+                .expect("a key the base never set can be cleared from the overlay");
+        assert!(cleared.contains("# vision ="), "{cleared}");
+
+        // And on the base config itself (no overlay) a clear is still a comment, as it always was.
+        let cleared = edit_default_provider_text(base_text, &body(r#"{"vision":null}"#), None)
+            .ok()
+            .expect("the base config clears its own key");
+        assert!(cleared.contains("# vision ="), "{cleared}");
+        assert!(
+            eclipse_core::config::Config::from_toml_str(&cleared).is_ok(),
+            "the edited text is still valid TOML: {cleared}"
+        );
+
+        // Setting a value is unaffected by any of this.
+        let set =
+            edit_default_provider_text(overlay, &body(r#"{"max_tokens":2048}"#), Some(base_text))
+                .ok()
+                .expect("setting a value is never refused");
+        assert!(set.contains("max_tokens = 2048"), "{set}");
     }
 
     /// `#1962`: clearing `provider.fallback` or `flares.routes` under a profile overlay writes
