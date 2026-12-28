@@ -101,6 +101,26 @@ pub struct TtyApprover {
 /// parked. The interactive prompt has no deadline — a person is there.
 const APPROVAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Await a blocking read, bounded when there is nobody at the keyboard.
+///
+/// `#2650`/`#2825`: the read itself cannot be interrupted (a blocking `read_line` in a pool
+/// thread), so the *await* is what is bounded. An interactive prompt waits as long as it takes —
+/// there is someone at the keyboard — and a non-interactive one gives up after `timeout`.
+///
+/// Pulled out of both `decide` and `ask` so the two cannot drift, and so a test can drive the
+/// deadline with something shorter than the five minutes `APPROVAL_READ_TIMEOUT` is: a constant of
+/// five minutes is a promise no test can exercise.
+async fn bounded<T>(
+    interactive: bool,
+    timeout: std::time::Duration,
+    read: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if interactive {
+        return Some(read.await);
+    }
+    tokio::time::timeout(timeout, read).await.ok()
+}
+
 impl TtyApprover {
     pub fn new(style: Style, session: SessionAllows) -> Self {
         Self { style, session }
@@ -133,21 +153,17 @@ impl Approver for TtyApprover {
         // silent used to hang `eclipse run` forever instead of parking the call. The read itself
         // cannot be interrupted (a blocking `read_line` in a pool thread), so the *await* is what
         // is bounded — the run stops here and the call is recorded undecided, exit 3.
-        let choice = if interactive {
-            read.await.ok().flatten()
-        } else {
-            match tokio::time::timeout(APPROVAL_READ_TIMEOUT, read).await {
-                Ok(joined) => joined.ok().flatten(),
-                Err(_) => {
-                    eprintln!(
-                        "{}",
-                        self.style.dim(&format!(
-                            "no approval answer in {} s — parking the call",
-                            APPROVAL_READ_TIMEOUT.as_secs()
-                        ))
-                    );
-                    return Decision::Defer;
-                }
+        let choice = match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
+            Some(joined) => joined.ok().flatten(),
+            None => {
+                eprintln!(
+                    "{}",
+                    self.style.dim(&format!(
+                        "no approval answer in {} s — parking the call",
+                        APPROVAL_READ_TIMEOUT.as_secs()
+                    ))
+                );
+                return Decision::Defer;
             }
         };
 
@@ -178,16 +194,38 @@ impl Approver for TtyApprover {
 
     /// `#714`: the question, asked the way this front asks everything — on the terminal, in the
     /// order the rows are printed.
+    ///
+    /// `#2825`: and bounded the way [`Self::decide`] is (`#2650`). A non-interactive read has
+    /// nobody at the keyboard, so an open pipe that sends nothing used to hang `eclipse run`
+    /// forever inside `read_line` instead of declining after `APPROVAL_READ_TIMEOUT`. The read
+    /// itself cannot be interrupted (a blocking `read_line` in a pool thread), so the *await* is
+    /// what is bounded.
     async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
         let style = self.style;
         let asked = asked.clone();
-        tokio::task::spawn_blocking(move || question_line(&style, &asked))
-            .await
-            .unwrap_or_else(|_| {
-                eclipse_core::question::Answer::Declined(
-                    "the prompt could not be read in this run".to_string(),
-                )
-            })
+        let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        let read = tokio::task::spawn_blocking(move || question_line(&style, &asked));
+        let joined = match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
+            Some(joined) => joined,
+            None => {
+                eprintln!(
+                    "{}",
+                    self.style.dim(&format!(
+                        "no answer in {} s — declining the question",
+                        APPROVAL_READ_TIMEOUT.as_secs()
+                    ))
+                );
+                return eclipse_core::question::Answer::Declined(format!(
+                    "nobody answered the question in {} s",
+                    APPROVAL_READ_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        joined.unwrap_or_else(|_| {
+            eclipse_core::question::Answer::Declined(
+                "the prompt could not be read in this run".to_string(),
+            )
+        })
     }
 
     /// `#2407`: a masked line on the terminal. Raw mode hides what is typed; no terminal (a pipe,
@@ -661,6 +699,37 @@ fn one_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#2825`: a non-interactive read with nobody at the keyboard is bounded. `TtyApprover::ask`
+    /// awaited `question_line` with no deadline at all, so an open pipe that sent nothing hung
+    /// `eclipse run` forever inside `read_line` instead of declining after `APPROVAL_READ_TIMEOUT`
+    /// — the exact hang `#2650` fixed in `decide` and left in `ask`.
+    #[tokio::test]
+    async fn a_non_interactive_read_is_given_up_on_and_an_interactive_one_is_not() {
+        // A read that never answers, and a deadline short enough to test.
+        let never = std::future::pending::<u8>();
+        assert!(
+            bounded(false, std::time::Duration::from_millis(20), never)
+                .await
+                .is_none(),
+            "a silent non-interactive read is given up on, not waited on for ever"
+        );
+        // With something at the keyboard the same read waits as long as it takes: the deadline is
+        // for the case where nobody is there, and an interactive prompt must not time out.
+        let answers = async { 7u8 };
+        assert_eq!(
+            bounded(true, std::time::Duration::from_millis(20), answers).await,
+            Some(7),
+            "an interactive read is not bounded"
+        );
+        // And a non-interactive read that does answer is taken, not cut short.
+        let answers = async { 7u8 };
+        assert_eq!(
+            bounded(false, std::time::Duration::from_secs(5), answers).await,
+            Some(7),
+            "a read that answers inside the deadline is taken"
+        );
+    }
 
     /// `#1607`: `Allow <tool> for this session` is the gate's answer to the judge too.
     #[test]
