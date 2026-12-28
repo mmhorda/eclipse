@@ -1344,6 +1344,41 @@ mod tests {
         );
     }
 
+    /// `#2810`: a plugin installed from a `git:` repository is named by its manifest, not by the
+    /// temp directory the clone landed in. Every `git:`-root install used to fail `verify` with
+    /// "declares `name = …` but its directory is `eclipse-fetch-…`" — invisible while an index
+    /// entry could point at a local path, and fatal the moment an index is restricted to
+    /// repositories.
+    #[test]
+    fn a_plugin_cloned_from_git_is_named_by_its_manifest() {
+        let root = temp();
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "--quiet"], &repo).unwrap();
+        std::fs::write(
+            repo.join("plugin.toml"),
+            "name = \"pdf-tools\"\nversion = \"1.2.0\"\ndescription = \"Read PDFs\"\napi = 2\n",
+        )
+        .unwrap();
+        commit(&repo, "one");
+        let dest = root.0.join("plugins");
+        let ledger = root.0.join("state/installed.json");
+        let origin = Origin::Git {
+            url: repo.display().to_string(),
+            reference: None,
+        };
+        let done = install(&origin, Pick::Root, Kind::Plugin, &dest, &ledger)
+            .expect("a git-root plugin install must work");
+        assert_eq!(
+            done[0].entry.name, "pdf-tools",
+            "the name comes from the manifest, not the checkout directory"
+        );
+        assert!(
+            dest.join("pdf-tools/plugin.toml").is_file(),
+            "and it is installed under that name"
+        );
+    }
+
     /// `#1199`: a ref is pinned to the commit it resolved to, and a moved branch does not change
     /// what an already-installed copy says it got.
     #[test]
