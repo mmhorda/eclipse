@@ -2268,6 +2268,28 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     a.jump(c.to_digit(10).unwrap_or(1) as usize);
                 }
             }
+            // `#2920`: any other printable key opens the free-text row and *keeps the character*.
+            // It used to fall into `_ => {}` — silently dropped until the letter `e` happened to
+            // turn up in the sentence, at which point the box opened with everything before it
+            // already gone: typing `custom_region_eu` submitted `gion_eu`. A question is a request
+            // for an answer, so a person who starts typing is answering; the key that starts it is
+            // the first character of that answer, not a keystroke lost on the floor. `e` above
+            // stays a pure opener, because it is the one the keys line promises and it has to be
+            // reachable for an answer that begins with `e` (`e` then `east`).
+            KeyCode::Char(c)
+                if !ctrl
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                if let Some(a) = app.asking.as_mut() {
+                    a.text = Some(c.to_string());
+                    // The typed line is the decline row (`view`), so the cursor has to be on it or
+                    // the first character would be typed into a row nobody is looking at.
+                    a.at = a.decline_row();
+                }
+            }
             _ => {}
         }
         return Action::None;
@@ -4490,6 +4512,81 @@ mod tests {
         assert_eq!(act(&mut b, key(KeyCode::Char('l'))), Action::None);
         assert_eq!(b.input, "hello");
         assert_eq!(b.cursor, 4);
+    }
+
+    /// `#2920`: a printable key on a question card opens the free-text row and *keeps the letter*,
+    /// so the answer is what was typed rather than the tail of it after the first `e`.
+    ///
+    /// The failing shape was `custom_region_eu` typed straight at the card: every key before the
+    /// first `e` went into a match arm that did nothing, that `e` opened the box empty, and the
+    /// model was handed `gion_eu` as the answer.
+    ///
+    /// `e`, `j`, `k` and the digits are the card's own shortcuts, so those still open an empty box
+    /// — `e` is the opener the keys line promises, and an answer that starts with it is `e` then
+    /// the rest. Every other printable key starts the answer with itself.
+    #[test]
+    fn a_letter_typed_at_a_question_card_opens_the_free_text_row_with_that_letter() {
+        for typed in ["custom_region_eu", "which?", "two words", "x", "/tmp/out"] {
+            let mut a = over(Overlay::Question);
+            for c in typed.chars() {
+                assert_eq!(act(&mut a, key(KeyCode::Char(c))), Action::None);
+            }
+            let asking = a.asking.as_ref().expect("the card is still up");
+            assert_eq!(
+                asking.text.as_deref(),
+                Some(typed),
+                "typing {typed:?} at the card did not become the answer"
+            );
+            assert_eq!(
+                asking.at,
+                asking.decline_row(),
+                "the typed line is the decline row, so the cursor has to be on it"
+            );
+            let answer = asking.answer().expect("a typed line is an answer");
+            assert_eq!(
+                answer,
+                eclipse_core::question::Answer::Answered(vec![typed.to_string()]),
+                "the tool result is not what was typed"
+            );
+        }
+
+        // `e` is the opener the keys line promises, and an answer that begins with `e` still goes
+        // in whole: `e` opens an empty box, then the rest is typed into it.
+        let mut a = over(Overlay::Question);
+        assert_eq!(act(&mut a, key(KeyCode::Char('e'))), Action::None);
+        assert_eq!(
+            a.asking.as_ref().and_then(|a| a.text.as_deref()),
+            Some(""),
+            "`e` must still open an empty box, not a box holding `e`"
+        );
+        for c in "east".chars() {
+            act(&mut a, key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            a.asking.as_ref().and_then(|a| a.text.as_deref()),
+            Some("east")
+        );
+
+        // The arrows still move the cursor, and a control key is not a letter.
+        let mut a = over(Overlay::Question);
+        let before = a.asking.as_ref().map(|a| a.at);
+        act(&mut a, key(KeyCode::Down));
+        assert_ne!(
+            a.asking.as_ref().map(|a| a.at),
+            before,
+            "a printable letter took the arrow's job"
+        );
+        assert!(
+            a.asking.as_ref().is_some_and(|a| a.text.is_none()),
+            "the arrow opened the free-text row"
+        );
+        // No question option label can hide the fact that `e` and a letter are both the answer.
+        let mut a = over(Overlay::Question);
+        act(&mut a, alt('x'));
+        assert!(
+            a.asking.as_ref().is_some_and(|a| a.text.is_none()),
+            "an Alt sequence opened the free-text row and put its letter in the answer"
+        );
     }
 
     /// `#1414`: a question and a list do not keep the quit keys. Both used to answer a Ctrl-C with
