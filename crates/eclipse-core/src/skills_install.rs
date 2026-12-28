@@ -578,10 +578,20 @@ fn place(
             from.display()
         )));
     }
-    let name = from
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = match origin {
+        // `#2810`: a `git:` checkout lives in a temp directory named after the process, not after
+        // anything the person wrote — so its directory name is not a name at all. With `source`
+        // restricted to `git:` repositories, that made every index-resolved install impossible:
+        // `place` took `eclipse-fetch-<pid>-<ms>-<n>` for the plugin's name and `verify` refused
+        // the manifest that disagreed with it. The manifest's own `name` is the name.
+        Origin::Git { .. } if subpath.is_empty() => {
+            declared_manifest_name(from, kind)?.unwrap_or_default()
+        }
+        _ => from
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
     if crate::cron::validate_job_name(&name).is_err() {
         return Err(Error::Install(format!(
             "`{name}` is not usable as a name: letters, digits, `-` and `_`"
@@ -785,6 +795,31 @@ fn collect_declared_names(dir: &Path, depth: usize, out: &mut Vec<String>) -> Re
         }
     }
     Ok(())
+}
+
+/// The `name` a staged manifest declares, for either kind.
+///
+/// `#2810`: a `git:` checkout's directory is a temp one (`eclipse-fetch-<pid>-<ms>-<n>`), so
+/// `place` cannot take the plugin's name from it the way a path install does — the manifest is the
+/// only place that name is written. Both kinds are read here so `place` asks one question.
+fn declared_manifest_name(dir: &Path, kind: Kind) -> Result<Option<String>, Error> {
+    if kind == Kind::Skill {
+        return declared_name(dir);
+    }
+    let path = dir.join(kind.manifest());
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+    let value: toml::Value =
+        toml::from_str(&text).map_err(|e| Error::Install(format!("{}: {e}", path.display())))?;
+    let name = value
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Ok(if name.is_empty() { None } else { Some(name) })
 }
 
 /// The `name` a staged skill's `SKILL.md` declares, if it declares one.
