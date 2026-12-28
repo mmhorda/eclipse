@@ -889,7 +889,10 @@ mod tests {
             Ok(_) => panic!("a worktree that cannot be created must fail"),
             Err(e) => e,
         };
-        std::fs::set_permissions(&wt_meta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // git removes the `.git/worktrees` directory again when the add fails and it is left
+        // empty, so the mode is only worth putting back if it survived — either way the temp dir
+        // goes at the end of the test.
+        let _ = std::fs::set_permissions(&wt_meta, std::fs::Permissions::from_mode(0o755));
         assert!(
             matches!(err, WorktreeError::CreateFailed { .. }),
             "expected CreateFailed, got: {err}"
