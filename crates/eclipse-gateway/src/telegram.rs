@@ -329,7 +329,19 @@ fn match_leading_address(bots: &[String], text: &str) -> Option<(String, String)
         // work for a bot named after one are `stop:`, `@stop`, and `/stop@bot_name` — the `@`
         // split above leaves that last one as `/stop`, which is the point.
         if is_command_word(name_part) {
-            return None;
+            // `#2813`: and `/stop@bot_name` was the form that comment promised and this branch
+            // threw away. Telegram's own `/` menu sends the targeted spelling in a group, so a
+            // multi-bot lane dropped every command picked from it — `/stop@nox` never reached the
+            // command table at all. The target names the bot; the *whole line* is the answer,
+            // because the dispatcher strips `@target` off itself (`without_target`).
+            let target = token
+                .split_once('@')
+                .map(|(_, t)| t)
+                .filter(|t| !t.is_empty());
+            let bot = find_bot(bots, target?)?;
+            // The line as it arrived, trimmed so the command table sees `/stop@nox`.
+            let line = text.trim_end().to_string();
+            return Some((bot, line));
         }
         let bot = find_bot(bots, name_part)?;
         let rest = after_slash[token_end..].trim().to_string();
@@ -868,15 +880,9 @@ fn run_lane_thread(
                     let key = (bot.clone(), message.chat.id);
                     let map = pending_secrets().lock().unwrap_or_else(|e| e.into_inner());
                     let entry = map.get(&key)?;
-                    let text_only = message
-                        .text
-                        .as_deref()
-                        .is_some_and(|t| !t.trim().is_empty() && !t.trim_start().starts_with('/'));
-                    let quotes_prompt = message
-                        .reply_to_message
-                        .as_ref()
-                        .is_some_and(|r| r.message_id == entry.prompt_message);
-                    (text_only && (quotes_prompt || message.chat.is_dm())).then_some(key)
+                    // `#2815`: `answers_open_secret` refuses a waiter whose prompt has not been
+                    // posted yet (`prompt_message == 0`) — see its note.
+                    answers_open_secret(entry, &message).then_some(key)
                 });
                 if let Some(key) = secret_key {
                     let text = message.text.clone().unwrap_or_default();
@@ -7841,6 +7847,36 @@ struct SecretWaiter {
     generation: u64,
 }
 
+/// Whether `message` is the answer to an open secret prompt in `bot`'s chat.
+///
+/// `#2407`: a pending secret prompt takes a text reply in its chat — only a message quoting the
+/// prompt (or any plain text in the bot's own DM), never a command, a photo or another person's
+/// message in a group.
+///
+/// `#2815`: and only once the prompt has actually been posted. The waiter is in the map *before*
+/// `send_message` is awaited — that is what stops a second `ask_secret` in the same chat opening
+/// on top of the first — so for the length of that round trip `prompt_message` is still `0` and
+/// there is nothing in the chat to reply to. A DM takes any plain text as the secret, so a message
+/// sent in that window was swallowed as the password and deleted, the person never having seen a
+/// prompt.
+///
+/// Pulled out of the poll loop so this question has one answer and a test can drive it: the loop
+/// carries the message, not the decision.
+fn answers_open_secret(entry: &SecretWaiter, message: &TelegramMessage) -> bool {
+    if entry.prompt_message == 0 {
+        return false;
+    }
+    let text_only = message
+        .text
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty() && !t.trim_start().starts_with('/'));
+    let quotes_prompt = message
+        .reply_to_message
+        .as_ref()
+        .is_some_and(|r| r.message_id == entry.prompt_message);
+    text_only && (quotes_prompt || message.chat.is_dm())
+}
+
 fn pending_secrets() -> &'static PendingSecrets {
     static MAP: std::sync::OnceLock<PendingSecrets> = std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -14211,6 +14247,141 @@ mod tests {
         assert_eq!(
             select_lead(&shared, "hey @lux and @nox"),
             Some(("lux".into(), "hey @lux and @nox".into()))
+        );
+    }
+
+    /// `#2813`: Telegram's `/` menu sends the targeted spelling (`/stop@nox`) in a group, and the
+    /// multi-bot path threw every one of those away — `match_leading_address` returned `None` for a
+    /// command word, `match_inline_mention` skipped `@nox` because the character before it is an
+    /// identifier, and `select_lead` answered `None`, so the lane ran `continue` and the command
+    /// never reached the table. The target names the bot; the line goes on to `without_target`,
+    /// which is what strips it back to `/stop`.
+    #[test]
+    fn a_targeted_command_reaches_the_bot_it_names() {
+        let shared = vec!["nox".to_string(), "lux".to_string()];
+        for line in ["/stop@nox", "/help@nox", "/status@nox", "/model@nox fast"] {
+            let (bot, rest) = select_lead(&shared, line)
+                .unwrap_or_else(|| panic!("`{line}` was dropped instead of routed"));
+            assert_eq!(bot, "nox", "`{line}` goes to the bot it names");
+            assert_eq!(
+                rest, line,
+                "and the line reaches the table as it arrived: {rest}"
+            );
+        }
+        // The other bot is a different answer, not the first one in the list.
+        assert_eq!(
+            select_lead(&shared, "/stop@lux"),
+            Some(("lux".into(), "/stop@lux".into()))
+        );
+        // A target that is not a bot in this lane is not addressed at all: silence, not a guess.
+        assert_eq!(select_lead(&shared, "/stop@nobody"), None);
+        // And an unaddressed command word is still nobody's: it is not an address (`#1095`).
+        assert_eq!(select_lead(&shared, "/stop"), None);
+        // A path still is not a command word, and `/nox@my_bot` keeps reading as an address with
+        // the words behind it.
+        assert_eq!(
+            select_lead(&shared, "/nox@my_bot status"),
+            Some(("nox".into(), "status".into())),
+            "a `/name@thing` that is not a command word is still a leading address"
+        );
+    }
+
+    /// `#2815`: the waiter is in the map before the prompt is posted, and a DM takes any plain text
+    /// as the secret — so a message sent during the `send_message` round trip was swallowed as the
+    /// password and deleted, the person never having seen a prompt.
+    #[test]
+    fn a_message_that_arrives_before_the_secret_prompt_is_posted_is_not_the_secret() {
+        let dm = |text: &str| TelegramMessage {
+            message_id: 20,
+            chat: TelegramChat {
+                id: 42,
+                title: None,
+                kind: Some("private".to_string()),
+            },
+            from: None,
+            text: Some(text.to_string()),
+            caption: None,
+            message_thread_id: None,
+            reply_to_message: None,
+            photo: None,
+            document: None,
+            voice: None,
+            audio: None,
+            video: None,
+        };
+        // The waiter as `ask_secret` leaves it while `send_message` is in flight.
+        let unposted = SecretWaiter {
+            tx: tokio::sync::oneshot::channel().0,
+            prompt_message: 0,
+            generation: 1,
+        };
+        assert!(
+            !answers_open_secret(&unposted, &dm("my password")),
+            "a DM message sent before the prompt is posted is not the secret"
+        );
+        // The same waiter once the prompt has an id: a DM message is the answer now, which is the
+        // `#2407` behaviour and must not have been broken.
+        let posted = SecretWaiter {
+            tx: tokio::sync::oneshot::channel().0,
+            prompt_message: 7,
+            generation: 2,
+        };
+        assert!(
+            answers_open_secret(&posted, &dm("my password")),
+            "after the prompt is posted, a DM message is the answer"
+        );
+        // A command is never the secret, with or without a prompt id.
+        assert!(!answers_open_secret(&posted, &dm("/stop")));
+        // In a group, an ordinary unquoted message is not the secret either — only one quoting
+        // the prompt.
+        let group = |reply_to: Option<i64>| TelegramMessage {
+            message_id: 21,
+            chat: TelegramChat {
+                id: 43,
+                title: Some("team".to_string()),
+                kind: Some("group".to_string()),
+            },
+            from: None,
+            text: Some("my password".to_string()),
+            caption: None,
+            message_thread_id: None,
+            reply_to_message: reply_to.map(|id| {
+                Box::new(TelegramMessage {
+                    message_id: id,
+                    chat: TelegramChat {
+                        id: 43,
+                        title: Some("team".to_string()),
+                        kind: Some("group".to_string()),
+                    },
+                    from: None,
+                    text: Some("the prompt".to_string()),
+                    caption: None,
+                    message_thread_id: None,
+                    reply_to_message: None,
+                    photo: None,
+                    document: None,
+                    voice: None,
+                    audio: None,
+                    video: None,
+                })
+            }),
+            photo: None,
+            document: None,
+            voice: None,
+            audio: None,
+            video: None,
+        };
+        assert!(
+            !answers_open_secret(&posted, &group(None)),
+            "an unquoted group message is not the secret"
+        );
+        assert!(
+            answers_open_secret(&posted, &group(Some(7))),
+            "a reply to the prompt is"
+        );
+        assert!(
+            !answers_open_secret(&posted, &group(Some(8))),
+            "a reply to something else is not"
         );
     }
 
