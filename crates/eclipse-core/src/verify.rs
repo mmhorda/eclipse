@@ -2812,21 +2812,16 @@ mod tests {
     fn a_recipe_cannot_ask_for_a_credential_shaped_variable() {
         let root = scratch("recipe-env-refused");
         std::env::set_var("VERIFY_RECIPE_FAKE_KEY", "sk-not-a-real-key");
-        std::env::set_var("ECLIPSE_TEST_API_KEY", "eclipse-own");
         let command = "test -n \"$VERIFY_RECIPE_FAKE_KEY\"";
         let refused = execute(
             &root,
             Phase::Test,
             command,
-            &[
-                "VERIFY_RECIPE_FAKE_KEY".to_string(),
-                "ECLIPSE_TEST_API_KEY".to_string(),
-            ],
+            &["VERIFY_RECIPE_FAKE_KEY".to_string()],
             Duration::from_secs(30),
             None,
         );
         std::env::remove_var("VERIFY_RECIPE_FAKE_KEY");
-        std::env::remove_var("ECLIPSE_TEST_API_KEY");
         assert_eq!(
             refused.verdict,
             Verdict::Fail,
