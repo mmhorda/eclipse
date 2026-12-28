@@ -625,13 +625,23 @@ impl Checkpoints {
     }
 
     fn list_dir(&self, dir: &Path) -> Vec<Entry> {
+        self.list_dir_checked(dir).unwrap_or_default()
+    }
+
+    /// The snapshots of `dir`, or `None` when git refused the question.
+    ///
+    /// `#2854`: `None` and "no snapshots yet" are different answers — the first says nothing may
+    /// be claimed about what was there, the second says the store staged nothing. Collapsing both
+    /// into an empty `Vec` is what let an overwrite of an existing file read as all-additions when
+    /// `git log` failed.
+    fn list_dir_checked(&self, dir: &Path) -> Option<Vec<Entry>> {
         if !self.store().join("HEAD").exists() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let hash = project_hash(dir);
         let refname = format!("refs/eclipse/{hash}");
         let store = self.store();
-        let Ok(out) = git(
+        let out = git(
             &store,
             dir,
             None,
@@ -643,13 +653,12 @@ impl Checkpoints {
                 &self.max_snapshots.to_string(),
                 refname.as_str(),
             ],
-        ) else {
-            return Vec::new();
-        };
+        )
+        .ok()?;
         if !out.status.success() {
-            return Vec::new();
+            return None;
         }
-        parse_log(&String::from_utf8_lossy(&out.stdout))
+        Some(parse_log(&String::from_utf8_lossy(&out.stdout)))
     }
 
     /// Every project the store knows about: `(directory, snapshots)`.
@@ -840,7 +849,19 @@ impl Checkpoints {
         if too_broad(&dir) {
             return Before::Unknown;
         }
-        let Some(entry) = self.list(&dir).into_iter().next() else {
+        // `#2854`: and the same for a directory `capture_at` declines for its size. `MAX_FILES` is
+        // the other way the store is *always* empty, so the empty listing must not become
+        // `Absent` — that turned an overwrite in a 50k-file repository into all additions.
+        if count_files(&dir) > MAX_FILES {
+            return Before::Unknown;
+        }
+        // `#2854`: a `git log` that failed is not "no snapshots yet" either. `list` answers an
+        // empty `Vec` for both, and the empty one was read as `Absent` — so a store that could not
+        // be read claimed there was nothing there to lose.
+        let Some(entries) = self.list_dir_checked(&dir) else {
+            return Before::Unknown;
+        };
+        let Some(entry) = entries.into_iter().next() else {
             let ignored = rel.split('/').any(excluded);
             return if self.enabled && !ignored {
                 Before::Absent
@@ -2574,6 +2595,68 @@ mod tests {
         let file = work.0.join("lib.so");
         fs::write(&file, "binary").unwrap();
         assert_eq!(cp.before_write(&file), Before::Unknown);
+    }
+
+    /// `#2854`: a store whose listing **failed** claims nothing. `list` answered an empty `Vec`
+    /// for "git refused" and for "no snapshots yet" alike, and `before_write` read the empty one
+    /// as `Before::Absent` — so an overwrite of an existing file was drawn as all additions.
+    #[test]
+    fn a_listing_that_failed_stays_unknown() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-listing-failed");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "before write_file"));
+        // The store is fine, so the snapshot is readable: the control for the arm below.
+        assert!(matches!(cp.before_write(&file), Before::Diff(_)));
+        // Break the ref the listing reads. `git log` then fails with a nonzero status, which
+        // `list_dir_checked` reports as `None` rather than as "no snapshots".
+        let store = cp.store().to_path_buf();
+        let hash = project_hash(&fs::canonicalize(work.0.clone()).unwrap());
+        let ref_path = store.join("refs").join("eclipse").join(&hash);
+        fs::write(&ref_path, "not a sha\n").unwrap();
+        assert!(
+            cp.list_dir_checked(&fs::canonicalize(work.0.clone()).unwrap())
+                .is_none(),
+            "the listing really did fail"
+        );
+        assert_eq!(
+            cp.before_write(&file),
+            Before::Unknown,
+            "a store that could not be read says nothing about what was there"
+        );
+    }
+
+    /// `#2854`: and a directory the store *declines* for its size is the same story. `capture_at`
+    /// refuses a project over `MAX_FILES`, so the store is always empty there, and that empty
+    /// listing used to become `Before::Absent` — the exact sibling of `#2663`'s `too_broad` guard.
+    #[test]
+    fn a_directory_over_the_file_ceiling_stays_unknown() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-too-many-files");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        // Seed a snapshot first, so the store is *not* empty and the answer is not trivially
+        // `Absent`: an overwrite of a file the store already holds has to be a diff.
+        assert!(cp.capture_file(&file, "before write_file"));
+        assert!(matches!(cp.before_write(&file), Before::Diff(_)));
+        // Push the directory over the ceiling. `count_files` walks it, so real files are the only
+        // way — 50,001 of them is what the guard is written against.
+        let crowd = work.0.join("crowd");
+        fs::create_dir_all(&crowd).unwrap();
+        for i in 0..(MAX_FILES + 1) {
+            fs::write(crowd.join(format!("f{i}")), "").unwrap();
+        }
+        assert!(count_files(&work.0) > MAX_FILES);
+        assert_eq!(
+            cp.before_write(&file),
+            Before::Unknown,
+            "a directory the store declines says nothing about what was there"
+        );
     }
 
     /// `#1923`: a snapshot in the store does not make an ignored path knowable. `copied` answers
