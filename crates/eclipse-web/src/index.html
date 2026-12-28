@@ -8544,8 +8544,15 @@
     else if (e.key === 'ArrowUp') { e.preventDefault(); (rows[(at - 1 + rows.length) % rows.length] || plus).focus(); }
   });
   // A click anywhere else closes it, the way a menu behaves.
+  // `#2895`: the dismissal test is `plus.contains(e.target)`, not `e.target !== plus`. `#plus`
+  // holds an `<svg>` with a `<path>` in it, so the centre of the button — the only place a person
+  // aims at — delivers the mousedown with `e.target` set to that path. `e.target !== plus` was
+  // true, the menu closed on mousedown, and the `click` that followed found it hidden and *opened*
+  // it again: a second click snapped shut and came straight back. The outer two pixels of the
+  // button, where the target really is `plus`, worked, which is what made it look like a hit-test
+  // bug. `#models` and `#effortmenu` already test the container (`#5328`).
   document.addEventListener('mousedown', e => {
-    if (!attachMenu.hidden && !attachMenu.contains(e.target) && e.target !== plus) closeAttach();
+    if (!attachMenu.hidden && !attachMenu.contains(e.target) && !plus.contains(e.target)) closeAttach();
   });
 
   // `#646`: words typed while a run is working join that run at its next iteration boundary. The
