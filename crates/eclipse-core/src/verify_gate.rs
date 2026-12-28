@@ -909,6 +909,39 @@ fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<Strin
             commands.push(format!("{}: {command}", phase.name()));
         }
     }
+    // `#2835`: the card is the consent, so it names the environment the commands will be given.
+    // A recipe's `env` list is project config and was never shown — the person approved `cargo
+    // test` without seeing that it also asks for `OPENAI_API_KEY`, which is the one thing on the
+    // card they would have refused.
+    let named: Vec<&str> = recipe
+        .env
+        .iter()
+        .map(|name| name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    if !named.is_empty() {
+        let allowed: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|name| crate::childenv::recipe_may_inherit(name))
+            .collect();
+        let refused: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|name| !crate::childenv::recipe_may_inherit(name))
+            .collect();
+        let mut line = format!("env: {}", allowed.join(", "));
+        if !refused.is_empty() {
+            if allowed.is_empty() {
+                line = "env: (none)".to_string();
+            }
+            line.push_str(&format!(
+                " · refused (credential-shaped): {}",
+                refused.join(", ")
+            ));
+        }
+        commands.push(line);
+    }
     commands
 }
 
@@ -1157,6 +1190,54 @@ mod tests {
             card_listing(&["build: cargo build".to_string()]).unwrap(),
             "build: cargo build",
             "and a listing with something in it is unchanged"
+        );
+    }
+
+    /// `#2835`: the card is the consent, so it names the environment the commands will be given.
+    /// A recipe's `env` list is project config and was never shown — a person approved `cargo
+    /// test` without seeing that it also asks for `OPENAI_API_KEY`, which is the one thing on the
+    /// card they would have refused.
+    #[test]
+    fn the_card_names_the_environment_the_recipe_asks_for() {
+        let r = verify::Recipe {
+            name: "test".into(),
+            build: vec!["cargo build".into()],
+            env: vec![
+                "CARGO_HOME".to_string(),
+                "OPENAI_API_KEY".to_string(),
+                "GITHUB_TOKEN".to_string(),
+            ],
+            ..verify::Recipe::default()
+        };
+        let listed = card_commands(&r, &verify::Phase::all());
+        let env_line = listed
+            .iter()
+            .find(|l| l.starts_with("env:"))
+            .unwrap_or_else(|| panic!("no env line on the card: {listed:?}"));
+        assert!(
+            env_line.contains("CARGO_HOME"),
+            "the variable the recipe will be given is named: {env_line}"
+        );
+        assert!(
+            env_line.contains("refused"),
+            "and the credential-shaped ones are named as refused, not silently dropped: {env_line}"
+        );
+        assert!(
+            env_line.contains("OPENAI_API_KEY") && env_line.contains("GITHUB_TOKEN"),
+            "a refused name is still shown — that is the whole point of the card: {env_line}"
+        );
+        // A recipe with no `env` list draws no such line at all: the card must not grow a row of
+        // nothing for every project that never asked for a variable.
+        let plain = verify::Recipe {
+            name: "test".into(),
+            build: vec!["cargo build".into()],
+            ..verify::Recipe::default()
+        };
+        assert!(
+            !card_commands(&plain, &verify::Phase::all())
+                .iter()
+                .any(|l| l.starts_with("env:")),
+            "a recipe that asks for nothing gets no env line"
         );
     }
 
