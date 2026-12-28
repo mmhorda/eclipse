@@ -129,6 +129,10 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
         "{said}"
     );
     assert!(said.contains("1.2.0"), "the recommended version: {said}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a trust signal"),
+        "an install resolved from an index says its claims were not checked: {out:?}"
+    );
     let installed = home.path().join(".eclipse/plugins/pdf-tools/plugin.toml");
     assert!(installed.exists(), "the plugin landed: {said}");
     assert!(
@@ -156,6 +160,41 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
     assert!(!bad.status.success(), "{bad:?}");
     let why = String::from_utf8_lossy(&bad.stderr).into_owned();
     assert!(why.contains("9.9.9") && why.contains("1.2.0"), "{why}");
+
+    // The JSON surfaces keep stdout a bare payload, and say the same thing on stderr.
+    let warn = "not a trust signal";
+    let json_add = run(home.path(), &["plugins", "index", "add", &url, "--json"]);
+    assert!(json_add.status.success(), "{json_add:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json_add))
+        .unwrap_or_else(|e| panic!("index add --json is not JSON ({e}): {json_add:?}"));
+    assert_eq!(parsed["plugins"], 1, "{parsed}");
+    assert!(
+        String::from_utf8_lossy(&json_add.stderr).contains(warn),
+        "index add --json warns on stderr: {json_add:?}"
+    );
+
+    let json_list = run(home.path(), &["plugins", "index", "list", "--json"]);
+    assert!(json_list.status.success(), "{json_list:?}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&json_list))
+        .unwrap_or_else(|e| panic!("index list --json is not JSON ({e}): {json_list:?}"));
+    assert!(
+        listed.is_array(),
+        "index list --json stays a bare array: {listed}"
+    );
+    assert!(
+        String::from_utf8_lossy(&json_list.stderr).contains(warn),
+        "index list --json warns on stderr: {json_list:?}"
+    );
+
+    let json_search = run(home.path(), &["plugins", "search", "pdf", "--json"]);
+    assert!(json_search.status.success(), "{json_search:?}");
+    let hits: serde_json::Value = serde_json::from_str(&stdout(&json_search))
+        .unwrap_or_else(|e| panic!("search --json is not JSON ({e}): {json_search:?}"));
+    assert!(hits.is_array(), "search --json stays a bare array: {hits}");
+    assert!(
+        String::from_utf8_lossy(&json_search.stderr).contains(warn),
+        "search --json warns on stderr: {json_search:?}"
+    );
 
     // Remove: forget the index; the plugin already installed stays where it is.
     let out = run(home.path(), &["plugins", "index", "remove", &url]);

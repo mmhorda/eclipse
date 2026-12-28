@@ -59,6 +59,8 @@ pub async fn index_add(cfg: &Config, style: &Style, url: String, as_json: bool) 
                 "plugins": index.plugins.len(),
             }))?
         );
+        // The same sentence the human output shows, on stderr so the JSON on stdout stays exact.
+        eprintln!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
         return Ok(());
     }
     println!(
@@ -80,6 +82,7 @@ pub fn index_list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
         eclipse_core::plugin_index::Sources::load(&path).map_err(|e| anyhow::anyhow!(e))?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&sources.indexes)?);
+        eprintln!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
         return Ok(());
     }
     if sources.indexes.is_empty() {
@@ -166,6 +169,7 @@ pub fn search(cfg: &Config, style: &Style, query: &str, as_json: bool) -> Result
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
+        eprintln!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
         return Ok(());
     }
     if hits.is_empty() {
@@ -319,6 +323,9 @@ pub fn install(
         match resolve_from_indexes(cfg, &source)? {
             Some(res) => {
                 check_compat(&source, &res)?;
+                // Resolved from an index: the index's claims were not checked, so say so on stderr
+                // (stdout stays the install's own output, JSON included).
+                eprintln!("{}", style.dim(eclipse_core::plugin_index::Index::warn()));
                 pinned = Some(res.clone());
                 res.source
             }
