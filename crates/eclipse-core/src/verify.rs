@@ -1342,6 +1342,11 @@ fn fresh_temp_file(prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std:
 /// is read — both the `start` phase and `execute` go through it, so the two cannot drift (`#1515`).
 pub(crate) fn pass_env(cmd: &mut Command, names: &[String]) {
     for name in names {
+        // `#2835`: a recipe is project config, so what it may ask for is bounded — a credential-
+        // shaped or Eclipse-owned name is refused rather than copied out of this process.
+        if !crate::childenv::recipe_may_inherit(name) {
+            continue;
+        }
         if let Ok(value) = std::env::var(name) {
             cmd.env(name, value);
         }
@@ -2797,6 +2802,43 @@ mod tests {
             "an undeclared variable is still not inherited: {:?}",
             undeclared.note
         );
+    }
+
+    /// `#2835`: what a recipe may ask for is bounded. `pass_env` used to copy any name the recipe
+    /// listed straight out of Eclipse's own environment, so a recipe naming `OPENAI_API_KEY` got
+    /// the agent's own secret into the `verify` child — `#842`'s allowlist undone by one line of
+    /// project config.
+    #[test]
+    fn a_recipe_cannot_ask_for_a_credential_shaped_variable() {
+        let root = scratch("recipe-env-refused");
+        std::env::set_var("VERIFY_RECIPE_FAKE_KEY", "sk-not-a-real-key");
+        let command = "test -n \"$VERIFY_RECIPE_FAKE_KEY\"";
+        let refused = execute(
+            &root,
+            Phase::Test,
+            command,
+            &["VERIFY_RECIPE_FAKE_KEY".to_string()],
+            Duration::from_secs(30),
+            None,
+        );
+        std::env::remove_var("VERIFY_RECIPE_FAKE_KEY");
+        assert_eq!(
+            refused.verdict,
+            Verdict::Fail,
+            "a `*_KEY` name in a recipe was handed the agent's own environment: {:?}",
+            refused.note
+        );
+        // …and the policy itself, named, so a later change to it is visible here.
+        assert!(!crate::childenv::recipe_may_inherit("OPENAI_API_KEY"));
+        assert!(!crate::childenv::recipe_may_inherit("GITHUB_TOKEN"));
+        assert!(!crate::childenv::recipe_may_inherit(
+            "AWS_SECRET_ACCESS_KEY"
+        ));
+        assert!(!crate::childenv::recipe_may_inherit("ECLIPSE_API_KEY"));
+        assert!(!crate::childenv::recipe_may_inherit("db_password"));
+        assert!(crate::childenv::recipe_may_inherit("CARGO_HOME"));
+        assert!(crate::childenv::recipe_may_inherit("VIRTUAL_ENV"));
+        assert!(crate::childenv::recipe_may_inherit("http_proxy"));
     }
 
     /// `#1516`: a temp file this run made, not a name anybody can predict or sit in front of.
