@@ -6,6 +6,143 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.9] — 2026-12-28
+
+A repair release with one behaviour change the API promised and never made. Sixteen issues from the
+0.41.8 whole-tree audit are fixed, plus the `plugins --json` index warning that was already closed
+and had not shipped. No config key moves, so the config shape does not move and this build ships
+**39**.
+
+### The secret flow is for one simple sudo, not anything on the line (`#2764`)
+
+`rewrite_sudo` decided at the leading word and only cleared `leading` after a separator turned up,
+so a command that starts with `sudo` and reaches a `$(` or a `<` later on the line was already
+mutated to `sudo -S -p ''` and took the secret flow. On the retry the plaintext password sat on the
+stdin of the whole `sh -c`, where the substitution read it and printed it into the tool result and
+the transcript — silently, when the secret was already cached for the session. A separator, pipe,
+subshell, backtick, newline or redirection outside quotes now means the command is not one simple
+invocation and never gets the secret flow at all.
+
+### Every turn is protected when the history is shorter than `protect_last_n` (`#2847`)
+
+`protected_from` answered `history.len()` when there were fewer turns than `keep`, which reads as
+"the protected slice is empty". With the default `protect_last_n = 6`, a session with two to five
+turns had *zero* turns protected, so every prune pass rewrote the live turn in progress — the tool
+results the model had just been handed could be stubbed, deduplicated, or have their arguments cut.
+
+### A disabled token rail is not a budget of zero (`#2849`)
+
+`budget_tokens == 0` switches the token rail off. Once the count ceiling (`context.max_messages`)
+brought the planner in on its own, every unit was still measured against a budget of zero:
+`fill_tail` broke after the second unit, the ask was dropped from the head, the history collapsed to
+a single unit, and the trim was reported as `Rail::Tokens` — blaming a rail that was disabled.
+
+### A memory over budget can still be pruned one entry at a time (`#2850`)
+
+`Memory::mutate` enforced the ceiling on the resulting size, so a hand-edited over-budget
+`MEMORY.md` answered `Outcome::Full` to every `remove` and every shortening `patch` while the total
+was still over, leaving one bulk `replace` as the only way back under it. The ceiling is on growth:
+a mutation that makes the file smaller is always allowed.
+
+### A quoted letter in the command flag no longer hides the payload (`#2765`)
+
+`shell_payload` checked `-c` on the unescaped word but sliced the payload out of the raw one from
+the first non-alphabetic byte. For `bash -"c" 'rm -rf build'` that byte is the opening quote, so the
+payload read `c" 'rm -rf build'`, `program_position` answered `c` and `danger()` returned `None` —
+a destructive command ran with no approval card under `shell_ask = "dangerous"`.
+
+### A snapshot listing that failed or was declined is `Unknown`, not `Absent` (`#2854`)
+
+`before_write` read an empty `self.list` as "fresh project, the file was not there". The store is
+also empty when `capture_at` declines the directory for exceeding `MAX_FILES`, and when `git log`
+fails inside `list_dir` — which returned an empty `Vec` for both. Callers then drew an overwrite of
+an existing file as all additions. `MAX_FILES` joins `too_broad` as a guard, and a refused listing
+is reported as `None` so a store that could not be read claims nothing.
+
+### `cron run --json` reports the outcome the state file carries (`#2833`)
+
+The JSON record hardcoded `ok`/`failed` while `cron.json`, `cron list` and the notice raised for the
+same run all carry `fired`/`fired, failed` for a `Schedule::Once` job. The outcome string is bound
+once and shared by all three.
+
+### A failed `git worktree add -b` no longer leaks the branch it created (`#2856`)
+
+`git worktree add -b` creates the branch ref before it checks the tree out, so a failed add (or a
+timeout) left `refs/heads/eclipse/flare/<run>-<nonce>/<n>` in the repository, and the guard's `Drop`
+could not clean it because the worktree is pushed into its list only after the add succeeds. The
+branch is deleted when the add fails — but only when this add created it, so a name that was
+already taken is left alone.
+
+### A verify recipe cannot inherit a credential-shaped variable (`#2835`)
+
+`pass_env` copied any name a recipe listed straight out of Eclipse's own process environment, so a
+project's `.eclipse/environment.json` naming `OPENAI_API_KEY` or `GITHUB_TOKEN` got the agent's own
+secret into the `verify` child — the `#842` allowlist undone by one line of project config.
+`childenv::recipe_may_inherit` refuses `ECLIPSE_*` and any credential-shaped name (`*_KEY`,
+`*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_PWD`), and the approval card now carries one `env:` line
+naming what the commands will be given and what is refused.
+
+### `held_root` answers with the project the run recorded (`#2836`)
+
+A stored recipe lives in `$ECLIPSE_HOME/recipes/<hash>.json`, so `verify::recipe_project` read its
+parent as `recipes` rather than `.eclipse` and answered `None` — for a deleted or an unparseable
+stored recipe alike — and `held_root` fell back to the workspace, the one answer its own doc comment
+forbids. A run held to a stored sub-project recipe could be cleared by a passing recipe at the
+widened root. The project recorded on the budget now comes first, still bounded to the workspace.
+
+### A non-interactive question read is bounded (`#2825`)
+
+`TtyApprover::ask` awaited `question_line` with no deadline, so a run with stdin on an open pipe
+that sent nothing hung in `read_line` for ever instead of declining after `APPROVAL_READ_TIMEOUT` —
+the same hang `#2650` fixed in `decide`. The bounding both call sites need is one `bounded` helper
+now, so the two cannot drift.
+
+### An index may only name a git repository (`#2810`)
+
+`Index::parse` required a non-empty `version.source` and checked nothing else, and `source` is what
+`plugins install` hands to `parse_origin` — where any existing path becomes `Origin::Path`. A remote
+index could name a directory on this machine and have it copied into the plugins directory. Only a
+`git:` source is installable from an index now. And the reason nobody noticed: a `git:` clone lands
+in `eclipse-fetch-<pid>-<ms>-<n>`, which `place` took for the plugin's name, so `verify` refused
+every such install — an index-resolved `git:` install had never worked, and a root-level checkout
+now takes its name from the manifest it carries.
+
+### A targeted `/cmd@bot` is routed instead of dropped (`#2813`)
+
+Telegram's `/` menu sends the targeted spelling in a group, and in a lane with two or more bots that
+line vanished: the leading-address parser returned `None` for a command word, the inline-mention
+scan skipped the `@bot` because the character before it is an identifier, and `select_lead`
+answered `None`. `/stop@nox` never reached the command table. The target names the bot and the whole
+line is the answer, because the dispatcher strips the target itself.
+
+### A DM message sent before the secret prompt is posted is not the secret (`#2815`)
+
+`ask_secret` puts the waiter in the map before awaiting `send_message`, so for the length of that
+round trip `prompt_message` is still `0` and there is nothing in the chat to reply to. A DM accepts
+any plain text as the secret, so a message sent in that window was swallowed as the password and
+deleted, the person never having seen a prompt.
+
+### A multiline string closes at the end of its quote run (`#2782`)
+
+TOML 1.0 lets a multiline string end with one or two quote characters that are content, so
+`"""a""""` is `a"` closed by three quotes — five in a row. `scan_multiline`, `bracket_depth` and
+`block_tail` all closed on the *first* three, leaving a stray quote that opened a single-line string
+and swallowed the `]` behind it: `depth` stayed above zero, `value_end` ran to EOF, and `place_line`
+replaced the rest of the file. `quote_run` returns the index past the whole run.
+
+### Clearing a typed scalar on an overlay is refused when the base sets it (`#2818`)
+
+`vision`, `max_tokens` and `temperature` are typed scalars, so unlike `api_key` a clear cannot be
+written as an empty string. Commenting the key out on a profile overlay did nothing —
+`load_from` merges the overlay over the base, so the base value came straight back while the handler
+answered HTTP 200, against `RouteWrite`'s own contract that `null` clears it. A clear the base would
+undo is now a 409 naming the key and saying it must be cleared on the base config instead.
+
+### The index warning reaches stderr on the `--json` paths (`#2812`)
+
+`plugins index add`/`list`/`search` under `--json`, and `plugins install` when the name resolved from
+an index, dropped the "an index is a pointer list, not a trust signal" line. It goes to stderr now,
+so stdout stays an exact payload. Contributed by jay23606 via `#2882`.
 ## [0.41.8] — 2026-12-28
 
 A repair release: the stats row sometimes read `ctx 189K tokens · no budget` — no bar, no

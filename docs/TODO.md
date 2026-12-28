@@ -17,6 +17,10 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.9**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair release: sixteen issues from the
+  0.41.8 whole-tree audit plus the `plugins --json` index warning that was closed and had not
+  shipped — the sudo password leak (`#2764`) is the one that mattered. Config shape unchanged: **39**.
 - **0.41.8**, dated **2026-12-28** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair release: a pinned session's run
   now learns its own route's context window before its first turn (`#2750`), so a restarted gateway
@@ -109,6 +113,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.9** | A repair release: sixteen issues from the 0.41.8 whole-tree audit plus the `plugins --json` index warning that was closed and had not shipped. The sharpest is `#2764`: `rewrite_sudo` decided at the leading word, so a command that starts with `sudo` and reaches a `$(` or `<` later took the secret flow and the plaintext password sat on the stdin of the whole `sh -c`, where the substitution printed it into the tool result. Also: a history shorter than `protect_last_n` protected *zero* turns (`#2847`); a disabled token rail acted as a zero budget (`#2849`); `bash -"c" 'rm -rf build'` returned `danger() == None` (`#2765`); a verify recipe could pull `OPENAI_API_KEY` out of Eclipse's own environment, unseen on the approval card (`#2835`); an index could name a local path — and an index-resolved `git:` install had never worked (`#2810`); `/stop@bot` was dropped in a multi-bot lane (`#2813`); a multiline string closed on the first three quotes of its closing run (`#2782`); and clearing a typed scalar on an overlay answered 200 while the base value came back (`#2818`) — config shape does not move (**39**) |
 | **0.41.8** | A repair release: the stats row read `ctx 189K tokens · no budget` (no bar, no denominator) after a gateway restart, and pinned turns compacted against nothing. The window belief is per `endpoint|model` and in memory only, and every probe that filled it ran off the run path — startup for the lane's key, a `/model` pick, a dashboard pin — so a session pin, which is a store row that outlives the process, had no window until something else probed; `context_window() == 0` then makes `context_budget()` 0 as well. `run_pinned` now learns the window before the first turn with the pin in scope, once per key, and the startup and pick probes record the key they asked (`#2750`) — config shape does not move (**39**) |
 | **0.41.7** | A repair release: a GFM pipe table was drawn as a block of text with pipes in it on every surface — one run of prose per row, the ` │ ` floating wherever that row's text ended, and the column alignment the delimiter row asked for parked in a `dataset` no CSS rule read. `md::table_cells_of` now splits a row back into its cells on the `Bar` span kind (never on the glyph, so a cell containing `│` is one cell) and every surface draws columns: one `.md-table` grid per table in the dashboard with `display:contents` rows and `text-align` per cell, padded columns at the pane's width in the interface, and the same at stdout's terminal width in the printer — a table wider than the width it has stays as the parse wrote it, and a table's rows are buffered until the table ends because a column width belongs to the whole table (`#2746`) — config shape does not move (**39**) |
 | **0.41.6** | A one-line repair: `#2717` moved the model and effort pills back to the controls row, which sits above the composer, but their menus stayed anchored to `top:calc(100% + 6px)` and dropped down over the box being typed into. They now hang from the pill's own bottom edge (`bottom:calc(100% + 6px)`), the rule `#cmdmenu` and `#attachmenu` already use — config shape does not move (**39**) |
@@ -169,6 +174,8 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.9 is released**: a repair release — sixteen issues from the 0.41.8 whole-tree audit and the `plugins --json` index warning that was closed but had never shipped. The password leak (`#2764`) is the one that mattered: a compound command starting with `sudo` still took the secret flow, so the plaintext password reached the stdin of the shell that ran the substitution. Alongside it: the protected tail of a short history (`#2847`), a disabled token rail that acted as a zero budget (`#2849`), a quoted `-c` flag that hid a destructive command from the approval gate (`#2765`), a verify recipe that could inherit a credential-shaped variable (`#2835`), an index that could name a local path — which uncovered that an index-resolved `git:` install had never worked at all (`#2810`), a targeted `/stop@bot` dropped in a multi-bot lane (`#2813`), a multiline string closed on the first three quotes of its closing run (`#2782`), and an overlay clear that answered 200 while the base value came back (`#2818`). Config shape does not move (**39**).
 
 **0.41.8 is released**: a repair release — a pinned session's run now learns its own route's
 context window before its first turn, so the stats row no longer reads `no budget` after a gateway
