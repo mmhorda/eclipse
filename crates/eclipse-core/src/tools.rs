@@ -3650,6 +3650,31 @@ fn command_uses_sudo(command: &str) -> bool {
     rewrite_sudo(command) != command
 }
 
+/// `#2764`: whether the command is a single simple invocation, so that nothing but the leading
+/// `sudo` can read the child's stdin. A separator, a pipe, a subshell, a backtick, a newline or a
+/// redirection all mean the password handed to `sh -c`'s stdin could be read by something else:
+/// `sudo id $(cat >&2)` runs the substitution *before* `sudo`, `sudo id < /dev/null; cat` leaves
+/// the password unread for `cat`, and a `sudo` that exits without reading (a version query, a
+/// parse error) hands the rest of the line an open stdin. Quoted text is content, not syntax, and
+/// is skipped here exactly as it is in [`rewrite_sudo`].
+fn sudo_can_take_stdin_alone(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '<' | '>' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// `#2407`: rewrite a `sudo` at a command position to `sudo -S -p ''` so it reads the password
 /// from stdin, and drop `-n`/`--non-interactive` right after it so it will. Quoted text is copied
 /// untouched, a `\n` starts a new command, and a `sudo` downstream of a pipe (whose stdin is the
@@ -3658,10 +3683,21 @@ fn command_uses_sudo(command: &str) -> bool {
 /// `#2621`: only a **leading** `sudo` is rewritten. The secret is handed to the whole `sh -c`
 /// process's stdin, so a `sudo` after another command was a leak: `cat && sudo id` ran `cat`
 /// first, and on the retry `cat` read the plaintext password off stdin and printed it into the
-/// tool output and the transcript, while `sudo` still saw EOF. A compound command keeps the `sudo`
-/// the person typed and simply never gets the secret flow — `command_uses_sudo` is false for it,
-/// so nothing is asked for and nothing is written to stdin.
+/// tool output and the transcript, while `sudo` still saw EOF.
+///
+/// `#2764`: leading is necessary and not enough — the command must also be **one simple
+/// invocation** ([`sudo_can_take_stdin_alone`]). A substitution or a redirection further along the
+/// line is evaluated by the shell before, or beside, the `sudo` that asked for the password, so
+/// the secret was on the stdin of something other than the `sudo`. A compound command keeps the
+/// `sudo` the person typed and never gets the secret flow.
 fn rewrite_sudo(command: &str) -> String {
+    // `#2764`: only a command that is one simple invocation gets the secret flow at all. The
+    // rewrite is decided at the leading word, so a `$(` or a `<` further along the line used to
+    // arrive too late: the password was already on the stdin of a shell that would let the
+    // substitution — or whatever ran after a `sudo` that never read it — print it.
+    if !sudo_can_take_stdin_alone(command) {
+        return command.to_string();
+    }
     let mut out = String::new();
     let mut chars = command.chars().peekable();
     let mut at_start = true;
@@ -8357,11 +8393,16 @@ time.sleep(300)
                  command on the line"
             );
         }
-        // A *leading* sudo with another after it still rewrites the first — that is the one which
-        // reads stdin — and leaves the second to the credential timestamp it just earned.
+        // A *leading* sudo with another command after it is **not** rewritten either — `#2764`.
+        // It used to be, on the reasoning that the retry would run the first `sudo -S` and feed
+        // the second from the credential timestamp. That only holds when the first `sudo` reads
+        // the password: a `sudo` that exits without reading (parse error, version query) leaves
+        // the whole secret on the stdin of whatever runs next. The secret flow is for one simple
+        // invocation, so nothing else on the line can reach stdin at all.
         assert_eq!(
             rewrite_sudo("sudo id && sudo ls"),
-            "sudo -S -p '' id && sudo ls"
+            "sudo id && sudo ls",
+            "a second command on the line means the secret flow is not offered"
         );
         assert!(
             !command_uses_sudo("cat && sudo id"),
@@ -8375,5 +8416,105 @@ time.sleep(300)
         assert_eq!(rewrite_sudo("FOO=1 sudo id"), "FOO=1 sudo -S -p '' id");
         // Leading whitespace is not content.
         assert_eq!(rewrite_sudo("  sudo id"), "  sudo -S -p '' id");
+        // `#2764`: a command that is not one simple invocation never gets the secret flow, even
+        // when the `sudo` does lead it. Each of these puts the password on the stdin of a shell
+        // that hands it to something other than the `sudo` that asked for it.
+        for leaky in [
+            "sudo id $(cat >&2)",
+            "sudo id `cat >&2`",
+            "sudo id < /dev/null; cat >&2",
+            "sudo id > /tmp/x 2>&1; cat",
+            "sudo id $(cat)",
+        ] {
+            assert_eq!(
+                rewrite_sudo(leaky),
+                leaky,
+                "`{leaky}` is not a single simple invocation: rewriting it puts the password on a \
+                 stdin something else reads"
+            );
+            assert!(
+                !command_uses_sudo(leaky),
+                "`{leaky}` must never reach the secret flow"
+            );
+        }
+        // A redirection or a substitution inside quotes is content, not syntax — it is the sudo
+        // that leads, and nothing else has a way to read stdin.
+        assert_eq!(
+            rewrite_sudo("sudo echo '<'"),
+            "sudo -S -p '' echo '<'",
+            "a quoted redirection is an argument, not a redirection"
+        );
+    }
+
+    /// `#2764`: the leak itself, end to end. A command that leads with `sudo` and carries a
+    /// substitution further along used to enter the secret flow, and the retry wrote the
+    /// plaintext password to the stdin of the whole `sh -c` — where the substitution read it and
+    /// printed it into the tool result. Now such a command is never offered the secret at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_substitution_after_a_leading_sudo_never_receives_the_password() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Ask(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Approver for Ask {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+            async fn ask_secret(
+                &self,
+                _: &crate::question::SecretAsked,
+            ) -> crate::question::SecretAnswer {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::question::SecretAnswer::Answered("hunter2".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = ToolRegistry::new(8192);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 8192,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
+                secrets: Default::default(),
+            }),
+            Policy::Allow,
+        );
+        let approver = Ask(AtomicUsize::new(0));
+        // A `sudo` that refuses without ever reading stdin, so the password would be left for
+        // whatever reads next — exactly the audit's trigger.
+        let fake = dir.path().join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let sudo = fake.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = format!("PATH={}:$PATH sudo id $(cat >&2)", fake.display());
+        let out = r
+            .dispatch("shell", &json!({"command": command}).to_string(), &approver)
+            .await;
+        assert!(
+            !out.output.contains("hunter2"),
+            "the password must never reach anything's stdin: {}",
+            out.output
+        );
+        assert_eq!(
+            approver.0.load(Ordering::SeqCst),
+            0,
+            "a compound command is never offered the secret flow"
+        );
     }
 }
