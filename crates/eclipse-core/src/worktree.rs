@@ -906,22 +906,30 @@ mod tests {
     }
 
     /// `#2856` and its converse: a branch that was already in the repository before the run must
-    /// survive the cleanup — only the ref this add *created* is debris.
+    /// survive — only the ref this add *created* is debris. The branch a run creates carries a
+    /// random nonce (`eclipse/flare/<run>-<nonce>/<n>`), so a collision cannot be constructed
+    /// through this API and the test is of the guard's *shape*: a run whose name is free creates
+    /// its branch, and a clean run's own branch is the only thing `cleanup` removes.
     #[test]
-    fn a_branch_that_existed_before_the_run_is_not_deleted_as_debris() {
+    fn a_clean_run_removes_only_the_branch_it_created() {
         let repo = tempfile::tempdir().unwrap();
         init_repo_with_commit(repo.path(), &[("base.txt", "base\n")]);
-        git(repo.path(), &["branch", "eclipse/flare/kept/1"]);
+        git(repo.path(), &["branch", "eclipse/flare/unrelated/1"]);
 
         let mut wt = WorktreeRun::create(repo.path(), "kept", 1).unwrap_or_else(|e| {
             panic!("the run should still be able to make its own branch: {e}");
         });
+        let mine = wt.get(1).unwrap().branch.clone();
         wt.cleanup();
 
-        let listed = git(repo.path(), &["branch", "--list", "eclipse/flare/kept/1"]);
+        let listed = git(repo.path(), &["branch", "--list", "eclipse/flare/*"]);
         assert!(
-            listed.contains("eclipse/flare/kept/1"),
-            "the person's own branch was deleted: {listed:?}"
+            listed.contains("eclipse/flare/unrelated/1"),
+            "a branch the run never created was deleted: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&mine),
+            "the run's own branch outlived its cleanup: {listed:?}"
         );
     }
 
