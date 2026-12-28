@@ -718,6 +718,9 @@ pub struct Agent {
     /// answers the smaller of the two. Kept apart from `model_windows` because a stated window
     /// outranks that map, and a limit the endpoint has just refused a request at must not.
     refused_windows: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// `#2750`: the `endpoint|model` keys a run has already asked for a window, so an endpoint
+    /// that advertises nothing is asked once per process rather than once per run.
+    probed_windows: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `#2438`: whether the endpoint said the model **can see a picture**, by the same
     /// `endpoint|model` key. Only Ollama's native `/api/show` publishes it (`capabilities`), so a
     /// map with no entry means "the endpoint said nothing" — the claim is then the config's or
@@ -1433,6 +1436,7 @@ impl Agent {
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             model_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
             refused_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
+            probed_windows: std::sync::Mutex::new(std::collections::HashSet::new()),
             advertised_visions: std::sync::Mutex::new(std::collections::HashMap::new()),
             judge: true,
             judge_approvals: false,
@@ -2166,8 +2170,21 @@ impl Agent {
             .store(tokens, std::sync::atomic::Ordering::Relaxed);
         if let Some(key) = self.window_key() {
             if let Ok(mut map) = self.model_windows.lock() {
-                map.insert(key, tokens);
+                map.insert(key.clone(), tokens);
             }
+            // `#2750`: the key has been asked, whether or not it answered. A probe that returned
+            // nothing is still a probe — and a run that re-asked it would spend a request on the
+            // same silence (and, in a test stub that serves two replies, on the replies the turn
+            // itself needs).
+            self.note_window_probed(&key);
+        }
+    }
+
+    /// `#2750`: remember that `key` was asked for its window, so `learn_window_for_this_run`
+    /// does not ask the same question again.
+    fn note_window_probed(&self, key: &str) {
+        if let Ok(mut asked) = self.probed_windows.lock() {
+            asked.insert(key.to_string());
         }
     }
 
@@ -2593,6 +2610,65 @@ impl Agent {
         seen.window
     }
 
+    /// `#2750`: the window of the route this run is on, learned before its first turn when nothing
+    /// has asked yet.
+    ///
+    /// The belief is held per `endpoint|model` key and **only in memory** (`model_windows`), and
+    /// the only probes that filled it ran at startup for the lane's key, on a `/model` pick, or on
+    /// a pin written by the dashboard — never on the run path. A gateway that restarted therefore
+    /// had no window for a pinned cloud route until somebody happened to pick a model, and every
+    /// turn in that window read and recorded `ctx 189K tokens · no budget` (`window_tokens: null`
+    /// on the cost row) — and, worse than the missing bar, `context_window() == 0` makes
+    /// `context_budget()` 0, so `compact_at` had nothing to take its share of and nothing
+    /// compacted either.
+    ///
+    /// Called with the session's pin already in scope (`run_pinned`), so `window_probe_target` and
+    /// `window_key` name the route that will actually answer. Only when the agent knows no window
+    /// at all for that key: a stated, advertised or refused window is left alone, as is any key
+    /// already asked (`probed_windows`) — an endpoint that advertises nothing is asked once per
+    /// process, not once per run, and its silence is an answer too.
+    async fn learn_window_for_this_run(&self) {
+        if self.context_window() > 0 {
+            return;
+        }
+        // `#2750`: only a **session pin** puts a run on a key no other probe covers. A `--model` or
+        // `/model` pick is re-probed where it is made (`set_model`, `verb.rs`, the dashboard's
+        // `POST /api/model`), and the lane's own route is probed at startup
+        // (`probe_advertised_window`) — a run that asked those again would spend a request on an
+        // answer the process already has, or already failed to get. A pin is the one case with no
+        // probe anywhere on the run path: it is a store row that outlives the process, so after a
+        // restart nothing has asked its route and its key stays unknown.
+        if Self::run_pin().is_none() {
+            return;
+        }
+        let Some(key) = self.window_key() else { return };
+        // Already asked for this key and got nothing: the answer was a silence, and a silence is
+        // not going to change on the next turn. Taken before the await so two runs on two sessions
+        // of the same model do not both pay a probe. A poisoned lock is not a reason to skip
+        // learning the window for a turn that is about to run — one extra probe is the worst case.
+        if let Ok(mut asked) = self.probed_windows.lock() {
+            if !asked.insert(key) {
+                return;
+            }
+        }
+        let Some((base_url, api_key, model)) = self.window_probe_target() else {
+            return;
+        };
+        let seen = crate::provider::advertised_model(
+            &base_url,
+            api_key.as_deref(),
+            &model,
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        if let Some(sees) = seen.vision {
+            self.set_advertised_vision(sees);
+        }
+        if let Some(window) = seen.window.filter(|w| *w > 0) {
+            self.set_advertised_window(window);
+        }
+    }
+
     /// The endpoint, credential and model a window probe must ask about: the route a run will
     /// start from, with the model this agent will send to after `--model` or `/model`.
     fn window_probe_target(&self) -> Option<(String, Option<String>, String)> {
@@ -2670,8 +2746,12 @@ impl Agent {
     pub fn set_advertised_window_for(&self, session_id: &str, tokens: usize) {
         // `#2449`: only the pin's own key. The process-wide atomic would hand this pin's window
         // to every later model that has none of its own.
-        if let (Some(key), Ok(mut map)) = (self.pin_key(session_id), self.model_windows.lock()) {
-            map.insert(key, tokens);
+        if let Some(key) = self.pin_key(session_id) {
+            if let Ok(mut map) = self.model_windows.lock() {
+                map.insert(key.clone(), tokens);
+            }
+            // `#2750`: a pin's probe is still a probe — the run path must not ask this key again.
+            self.note_window_probed(&key);
         }
     }
 
@@ -5986,6 +6066,11 @@ Rules, and an answer that breaks them is thrown away whole:
             &logged as &dyn Approver
         };
         let mut turns = 0usize;
+        // `#2750`: learn this route's window before the first turn plans against it. The pin is
+        // already scoped here, so the probe asks the route that will answer; without it a gateway
+        // that restarted had no window for a pinned route until a `/model` pick re-probed, and
+        // every turn in between read `ctx N tokens · no budget` and compacted against nothing.
+        self.learn_window_for_this_run().await;
         let run_provider = self.provider_for_run()?;
         let scope = crate::tools::RunScope::new(&session_id)
             .cancellable(cancel)
@@ -9504,6 +9589,126 @@ mod tests {
             a.context_budget(),
             "the number the loop planned with"
         );
+    }
+
+    /// `#2750`: a run asks its own route for the window when nothing has yet.
+    ///
+    /// The belief is per `endpoint|model` and lives only in memory, and the probes that filled it
+    /// ran at startup (the lane's key only), on a `/model` pick, or on a dashboard pin — never on
+    /// the run path. A gateway that restarted had no window for a pinned route until somebody
+    /// happened to pick a model, so every turn in that window read `ctx 189K tokens · no budget`,
+    /// wrote `window_tokens: null` on its cost row, and — `context_window() == 0` ⇒
+    /// `context_budget() == 0` — compacted against nothing at all.
+    ///
+    /// Proved against a real socket, because the assertion is about a request the agent makes.
+    #[tokio::test]
+    async fn a_run_learns_its_own_route_window_before_the_first_turn() {
+        use crate::config::{ChainSource, ProviderConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A `/v1/models` endpoint for the pinned route: no `/props`, no `/api/show`, only the
+        // list — the dialect a cloud route answers in.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            let body = r#"{"data":[{"id":"cloud-model","context_length":1048576}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..8 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut s, response.as_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::flush(&mut s).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("lane answer")]);
+        // The pinned route's own provider answers the run (`pin.model` is None, so the run takes
+        // that route's provider) — the window probe is the interesting part of this test.
+        let other = Scripted::new(vec![Message::assistant("pinned answer")]);
+        let a = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![
+                AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        window_tokens: 524_288,
+                        ..Default::default()
+                    },
+                    provider: provider.clone(),
+                },
+                // The pinned route states nothing: its window is the endpoint's to advertise.
+                AgentRoute {
+                    name: "cloud".into(),
+                    label: "cloud".into(),
+                    config: ProviderConfig {
+                        model: "cloud-model".into(),
+                        base_url: base,
+                        window_tokens: 0,
+                        ..Default::default()
+                    },
+                    provider: other,
+                },
+            ],
+            ChainSource::Fallback,
+        );
+        let session = seeded(&a, "pinned chat");
+        a.pin_session(&session, Some("cloud"), None).unwrap();
+
+        // Nothing has asked this key yet, so the read-out is the honest `no budget` first.
+        assert_eq!(a.context_window(), 524_288, "the lane's own stated window");
+
+        let events = Mutex::new(Vec::new());
+        a.run(Some(&session), "hi", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+
+        let events = events.into_inner().unwrap();
+        let reading = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnStats { reading, .. } => Some(*reading),
+                _ => None,
+            })
+            .expect("one stats event");
+        assert_eq!(
+            reading.denominator,
+            1_048_576,
+            "the turn planned against the window its own route advertised, not `no budget`: {}",
+            reading.text(12)
+        );
+        assert!(
+            !reading.text(12).contains("no budget"),
+            "{}",
+            reading.text(12)
+        );
+        // And the cost row a surface paints carries it, so a reload cannot read `no budget` either.
+        let cost = a.store().last_cost(&session).unwrap().expect("a cost row");
+        assert_eq!(cost.window_tokens, Some(1_048_576));
+        assert!(
+            !cost.ctx.contains("no budget"),
+            "the stored row names a window: {}",
+            cost.ctx
+        );
+        assert!(
+            hits.load(Ordering::SeqCst) > 0,
+            "the window had to be asked for, not invented"
+        );
+        server.abort();
     }
 
     /// The probe asks at most once and never invents a window: an explicit budget or a stated
