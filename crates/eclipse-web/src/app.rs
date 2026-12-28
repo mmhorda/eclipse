@@ -23958,6 +23958,18 @@ mod tests {
         assert!(INDEX_HTML.contains("(!text && attached.length === 0)"));
         // Escape closes and hands the keyboard back, the same contract as the `/` menu.
         assert!(INDEX_HTML.contains("closeAttach(); plus.focus();"));
+        // `#2895`: the dismissal handler tests the *container*, not `e.target !== plus`. `#plus`
+        // holds an `<svg><path>` and a click at its centre delivers that path as the target, so
+        // the old test was true, the mousedown closed the menu and the `click` after it reopened
+        // it — a second click on the `+` snapped shut and came straight back.
+        assert!(
+            INDEX_HTML.contains("!plus.contains(e.target)) closeAttach();"),
+            "a click on the `+`'s own svg path still closes the menu it was meant to toggle"
+        );
+        assert!(
+            !INDEX_HTML.contains("e.target !== plus) closeAttach();"),
+            "the dismissal test compares the target node, which is the button's `<path>`"
+        );
     }
 
     #[tokio::test]
