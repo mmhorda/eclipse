@@ -119,6 +119,11 @@ pub struct Span {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Style::is_plain")]
     pub style: Style,
+    /// The target a link span points at, already through [`allowed_target`] (`#2891`). Only a
+    /// link carries one: a surface that can draw a link as a link needs the URL, and reading it
+    /// back out of the ` (target)` tail is what the tail is for a surface that cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl Span {
@@ -127,6 +132,7 @@ impl Span {
             text: text.into(),
             kind,
             style: Style::default(),
+            url: None,
         }
     }
 }
@@ -680,8 +686,14 @@ impl Star {
 enum Atom {
     /// Text whose kind is already settled: a literal character, a code span.
     Lit { text: String, kind: Kind },
-    /// A link's or picture's label, parsed on its own so `[**bold**](url)` keeps its bold.
-    Label { spans: Vec<Span>, kind: Kind },
+    /// A link's or picture's label, parsed on its own so `[**bold**](url)` keeps its bold. A
+    /// link's label carries the target too, because the surface that draws it as a link needs it
+    /// (`#2891`).
+    Label {
+        spans: Vec<Span>,
+        kind: Kind,
+        url: Option<String>,
+    },
     /// The ` (target)` a link carries. Never emphasised: it is not part of the label (`#2721`).
     Tail(String),
     /// A run of `*` (`#2723`).
@@ -887,6 +899,7 @@ fn atoms_of(chars: &[char], from: usize, to: usize, tables: &Tables) -> Vec<Atom
                             out.push(Atom::Label {
                                 spans: inline(&text),
                                 kind: Kind::Image,
+                                url: None,
                             });
                             out.push(Atom::Lit {
                                 text: "]".to_string(),
@@ -896,6 +909,7 @@ fn atoms_of(chars: &[char], from: usize, to: usize, tables: &Tables) -> Vec<Atom
                             out.push(Atom::Label {
                                 spans: inline(&text),
                                 kind: Kind::Link,
+                                url: Some(url.clone()),
                             });
                         }
                         out.push(Atom::Tail(format!(" ({url})")));
@@ -1000,10 +1014,11 @@ fn emit(atoms: &[Atom], out: &mut Vec<Span>) {
                         text: text.clone(),
                         kind: *kind,
                         style,
+                        url: None,
                     });
                 }
             }
-            Atom::Label { spans, kind } => {
+            Atom::Label { spans, kind, url } => {
                 for span in spans {
                     out.push(Span {
                         text: span.text.clone(),
@@ -1018,6 +1033,11 @@ fn emit(atoms: &[Atom], out: &mut Vec<Span>) {
                             strong: style.strong || span.style.strong,
                             em: style.em || span.style.em,
                         },
+                        // `#2891`: the whole label points where the link points, emphasis and
+                        // inline code inside it included — a bold word in a link is still part of
+                        // that link, and a surface that hung the target on only the plain runs
+                        // would give a reader half a link.
+                        url: url.clone(),
                     });
                 }
             }
@@ -1026,6 +1046,7 @@ fn emit(atoms: &[Atom], out: &mut Vec<Span>) {
                 text: text.clone(),
                 kind: Kind::Url,
                 style: Style::default(),
+                url: None,
             }),
             Atom::Star(star) => {
                 for n in &star.closes {
@@ -1040,6 +1061,7 @@ fn emit(atoms: &[Atom], out: &mut Vec<Span>) {
                         text: "*".repeat(left),
                         kind: Kind::Plain,
                         style,
+                        url: None,
                     });
                 }
                 for n in &star.opens {
@@ -2001,6 +2023,65 @@ mod tests {
         let line = one("*[click here](https://example.com)*");
         let link = line.spans.iter().find(|s| s.kind == Kind::Link).unwrap();
         assert!(link.style.em && !link.style.strong);
+    }
+
+    /// `#2891`: a link span carries the target the parse validated, so a surface that can draw a
+    /// link as a link has the URL without reading it back out of the ` (target)` tail.
+    ///
+    /// The tail is still there and still not the carrier: it is what a terminal and a pipe print,
+    /// and it is why a page that draws no anchor is only ugly, not wrong. What changed is that the
+    /// *label* also knows where it points.
+    #[test]
+    fn a_link_span_carries_its_target_and_nothing_else_does() {
+        let line = one("see [the docs](https://example.com/guide) now");
+        let link = line
+            .spans
+            .iter()
+            .find(|s| s.kind == Kind::Link)
+            .expect("a link");
+        assert_eq!(link.text, "the docs");
+        assert_eq!(
+            link.url.as_deref(),
+            Some("https://example.com/guide"),
+            "the label does not know where it points"
+        );
+        // Every span of a label points where the label points, emphasis inside it included: a
+        // page that hung the target on the plain runs only would give half a link.
+        let line = one("[**bold** and *it*](https://example.com/x)");
+        let labelled: Vec<&Span> = line.spans.iter().filter(|s| s.url.is_some()).collect();
+        assert_eq!(labelled.len(), 3, "one label, three runs: {labelled:?}");
+        assert!(labelled
+            .iter()
+            .all(|s| s.url.as_deref() == Some("https://example.com/x")));
+        assert!(labelled.iter().any(|s| s.style.strong));
+        assert!(labelled.iter().any(|s| s.style.em));
+        // The target in words is not a link itself, and nothing that is not a link carries a URL.
+        let tail = line
+            .spans
+            .iter()
+            .find(|s| s.kind == Kind::Url)
+            .expect("the target in words");
+        assert_eq!(tail.url, None, "the tail points at itself");
+        for span in &line.spans {
+            if span.url.is_some() {
+                assert_eq!(span.kind, Kind::Link, "{span:?} is not a link");
+            }
+        }
+        // A picture's alt text is not a link either.
+        let line = one("![logo](http://x/y.png)");
+        assert!(
+            line.spans.iter().all(|s| s.url.is_none()),
+            "an image's alt text carries a target: {:?}",
+            line.spans
+        );
+        // And a target the parse refused carries nothing: the link is literal text, so there is
+        // no `href` anywhere for a page to trust.
+        let line = one("[evil](javascript:alert(1))");
+        assert!(
+            line.spans.iter().all(|s| s.url.is_none()),
+            "a refused scheme still handed the page a target: {:?}",
+            line.spans
+        );
     }
 
     /// `#2722`: a `*` inside an inline code span is code, not an emphasis closer.
