@@ -10692,7 +10692,65 @@ mod tests {
             INDEX_HTML.contains("if (name === 'list_item')"),
             "no list depth"
         );
-        assert!(INDEX_HTML.contains("'md-li-' + Math.min(value || 0, 6)"));
+        // `#2886`: the depth arrives inside the variant's payload — `{list_item: {depth: N}}` —
+        // so reading `value` itself gave `md-li-NaN` and every level drew at 0 px.
+        assert!(
+            INDEX_HTML.contains(
+                "const depth = (value && typeof value === 'object') ? (value.depth || 0) : (value || 0);"
+            ),
+            "the list depth is still read off the payload object"
+        );
+        assert!(
+            INDEX_HTML.contains("'md-li-' + Math.min(depth, 6)"),
+            "the depth class is not built from the depth"
+        );
+        assert!(
+            !INDEX_HTML.contains("md-li-' + Math.min(value"),
+            "the depth is still read off the variant's payload as a number"
+        );
+        // `#2887`: a row's cells are pinned to their column, or a short row leaves free tracks
+        // for the next row's cells to slide into.
+        assert!(
+            INDEX_HTML.contains("function mdPin(cell, row, column)"),
+            "no per-cell pin"
+        );
+        assert!(
+            INDEX_HTML.contains("cell.style.gridColumn = String(column + 1);"),
+            "the cell is not placed in its own column"
+        );
+        assert!(
+            INDEX_HTML.contains("cell.style.gridRow = String(row);"),
+            "the cell is not placed in its own row"
+        );
+        assert!(
+            !INDEX_HTML
+                .contains("cells.forEach((cell, i) => row.appendChild(mdCell(cell, aligns[i])));"),
+            "the cells are still auto-placed in document order"
+        );
+        // `#2889`: a table wider than the pane scrolls rather than crushing its columns, and the
+        // cell's intrinsic minimum is a word rather than a single character.
+        assert!(
+            INDEX_HTML.contains("overflow-x: auto; overflow-y: hidden; }"),
+            "the table does not scroll"
+        );
+        assert!(
+            INDEX_HTML.contains("overflow-wrap: break-word;"),
+            "the cell still breaks mid-word at its minimum width"
+        );
+        assert!(
+            !INDEX_HTML.contains(".msg.md .md-cell { min-width: 0;"),
+            "a zero minimum is what crushed the columns"
+        );
+        // `#2891`: a validated link target is drawn as a real anchor.
+        assert!(
+            INDEX_HTML.contains("document.createElement(span.url ? 'a' : 'span')"),
+            "a link span is still a span"
+        );
+        assert!(
+            INDEX_HTML.contains("out.rel = 'noopener noreferrer';"),
+            "a target the model wrote gets a handle back to this page"
+        );
+        assert!(INDEX_HTML.contains("'md-li-' + Math.min(depth, 6)"));
         assert!(INDEX_HTML.contains("if (style.strong) cls.push('md-strong')"));
         assert!(INDEX_HTML.contains("if (style.em) cls.push('md-em')"));
         // The classes stack, so the old one-class-per-span rule is gone.
@@ -23900,6 +23958,18 @@ mod tests {
         assert!(INDEX_HTML.contains("(!text && attached.length === 0)"));
         // Escape closes and hands the keyboard back, the same contract as the `/` menu.
         assert!(INDEX_HTML.contains("closeAttach(); plus.focus();"));
+        // `#2895`: the dismissal handler tests the *container*, not `e.target !== plus`. `#plus`
+        // holds an `<svg><path>` and a click at its centre delivers that path as the target, so
+        // the old test was true, the mousedown closed the menu and the `click` after it reopened
+        // it — a second click on the `+` snapped shut and came straight back.
+        assert!(
+            INDEX_HTML.contains("!plus.contains(e.target)) closeAttach();"),
+            "a click on the `+`'s own svg path still closes the menu it was meant to toggle"
+        );
+        assert!(
+            !INDEX_HTML.contains("e.target !== plus) closeAttach();"),
+            "the dismissal test compares the target node, which is the button's `<path>`"
+        );
     }
 
     #[tokio::test]

@@ -914,10 +914,17 @@
      A `display:block` row could not do that — each row was its own line of proportional text, and
      the pipe sat wherever that row's text happened to end. */
   .msg.md .md-table { display: grid; margin: 6px 0 8px; column-gap: 14px;
-    justify-content: start; max-width: 100%; }
+    justify-content: start; max-width: 100%;
+    /* `#2889`: a table wider than the transcript pane *scrolls*, it does not crush. Without an
+       overflow of its own the grid simply shrank its tracks to fit, and with `overflow-wrap:
+       anywhere` on the cells (which is what makes a min-content width one character) a
+       15-column table came out as fifteen 17 px vertical letter-strips. */
+    overflow-x: auto; overflow-y: hidden; }
   .msg.md .md-table-row { display: contents; }
-  .msg.md .md-cell { min-width: 0; padding: 3px 0;
-    white-space: pre-wrap; overflow-wrap: anywhere;
+  .msg.md .md-cell { min-width: 8ch; padding: 3px 0;
+    /* `break-word`, not `anywhere`: a word too long for its column still breaks, but `anywhere`
+       lets the intrinsic minimum collapse to a single character — which is the crush above. */
+    white-space: pre-wrap; overflow-wrap: break-word;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
   .msg.md .md-table-head { font-weight: 600; }
   .msg.md .md-table-head .md-cell { border-bottom: 1px solid var(--line); }
@@ -3279,6 +3286,12 @@
 
   // `#2719`, `#2721`: emphasis is a flag on the span, not a kind, so a bold link label is drawn
   // bold *and* underlined. The classes stack; plain text with no emphasis is still a bare node.
+  //
+  // `#2891`: a link the parse validated is drawn as a *link*. It was a `<span>` with the colour
+  // and the underline of one and no `href`, so it said "click me" and did nothing — the reader
+  // had to copy the ` (https://…)` tail beside it by hand. The target rides on the span now, so
+  // the label is a real anchor; the tail stays, because a printed page and a terminal still need
+  // the URL in words.
   function mdSpan(span) {
     const style = span.style || {};
     const cls = [];
@@ -3287,9 +3300,17 @@
     if (style.em) cls.push('md-em');
     const classes = cls.filter(Boolean).join(' ');
     if (!classes) return document.createTextNode(span.text);
-    const out = document.createElement('span');
+    const out = document.createElement(span.url ? 'a' : 'span');
     out.className = classes;
     out.textContent = span.text;
+    if (span.url) {
+      out.href = span.url;
+      // A new tab, and no handle back to this one: the model wrote the URL, so this page does not
+      // trust it with `window.opener`. The parse already refused every scheme but http, https and
+      // mailto (`allowed_target`), which is what makes assigning `href` safe at all.
+      out.target = '_blank';
+      out.rel = 'noopener noreferrer';
+    }
     return out;
   }
 
@@ -3339,6 +3360,17 @@
     if (columns <= have) return;
     grid.dataset.cols = String(columns);
     grid.style.gridTemplateColumns = 'repeat(' + columns + ', auto)';
+  }
+
+  // `#2887`: every cell is pinned to its column *and* its row. Without the pin the browser
+  // auto-places them in document order, and because a row is `display:contents` it has no box of
+  // its own to end at: a row of one cell leaves columns 2..n free and the *next* row's first cell
+  // takes column 2, so a ragged table scrambles every following cell diagonally into the wrong
+  // column. A pinned cell leaves the columns a short row did not fill simply empty.
+  function mdPin(cell, row, column) {
+    cell.style.gridRow = String(row);
+    cell.style.gridColumn = String(column + 1);
+    return cell;
   }
 
   function mdLine(el, line) {
@@ -3404,7 +3436,6 @@
       const cells = mdCells(line);
       const row = document.createElement('div');
       row.className = 'md-line md-table-row' + (value && value.head ? ' md-table-head' : '');
-      cells.forEach((cell, i) => row.appendChild(mdCell(cell, aligns[i])));
       // The grid is the *table's*, not the row's: one `grid-template-columns` for every row is
       // what makes a column's edge land on the same x on each of them. Rows are already
       // consecutive here, so the wrapper is opened by the head row and reused by the rows under
@@ -3417,6 +3448,12 @@
         el.appendChild(grid);
       }
       grid.appendChild(row);
+      // `#2887`: the row's own index in the grid is what pins its cells to their columns. The
+      // counter lives on the grid, like `cols`, because the table is the thing that has rows —
+      // and a table that opened without a head row still starts at 1.
+      const rowAt = Number(grid.dataset.rows || 0) + 1;
+      grid.dataset.rows = String(rowAt);
+      cells.forEach((cell, i) => row.appendChild(mdPin(mdCell(cell, aligns[i]), rowAt, i)));
       mdColumns(grid, Math.max(aligns.length, cells.length));
       return;
     }
@@ -3425,7 +3462,15 @@
     if (name === 'heading') row.classList.add('md-h' + (value || 1));
     // `#2720`: a nested list item says how deep it is; the parse put the indent in the spans as a
     // `bar`, and the depth is what a pane can hang a real tree on.
-    if (name === 'list_item') row.classList.add('md-li', 'md-li-' + Math.min(value || 0, 6));
+    // `#2886`: serde hands mdKind an object for a struct variant — `{list_item: {depth: N}}` — so
+    // `value` is the *payload*, not the number. `Math.min(value || 0, 6)` on an object is NaN, and
+    // `md-li-NaN` matched no rule: every level drew at 0 px and a wrapped line snapped back to the
+    // left margin. Read the depth out of the payload, and take a bare number too, because a
+    // surface may hand this the depth alone.
+    if (name === 'list_item') {
+      const depth = (value && typeof value === 'object') ? (value.depth || 0) : (value || 0);
+      row.classList.add('md-li', 'md-li-' + Math.min(depth, 6));
+    }
     for (const span of line.spans) row.appendChild(mdSpan(span));
     el.appendChild(row);
   }
@@ -8544,8 +8589,15 @@
     else if (e.key === 'ArrowUp') { e.preventDefault(); (rows[(at - 1 + rows.length) % rows.length] || plus).focus(); }
   });
   // A click anywhere else closes it, the way a menu behaves.
+  // `#2895`: the dismissal test is `plus.contains(e.target)`, not `e.target !== plus`. `#plus`
+  // holds an `<svg>` with a `<path>` in it, so the centre of the button — the only place a person
+  // aims at — delivers the mousedown with `e.target` set to that path. `e.target !== plus` was
+  // true, the menu closed on mousedown, and the `click` that followed found it hidden and *opened*
+  // it again: a second click snapped shut and came straight back. The outer two pixels of the
+  // button, where the target really is `plus`, worked, which is what made it look like a hit-test
+  // bug. `#models` and `#effortmenu` already test the container (`#5328`).
   document.addEventListener('mousedown', e => {
-    if (!attachMenu.hidden && !attachMenu.contains(e.target) && e.target !== plus) closeAttach();
+    if (!attachMenu.hidden && !attachMenu.contains(e.target) && !plus.contains(e.target)) closeAttach();
   });
 
   // `#646`: words typed while a run is working join that run at its next iteration boundary. The
