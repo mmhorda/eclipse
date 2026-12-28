@@ -643,12 +643,35 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
         // A payload glued to the flag is taken from the word as it was written: `-c"rm -rf out"`
         // is one word to the shell, and reading the unescaped text first would fold the quote
         // into the letter run and lose the payload behind it.
+        //
+        // `#2765`: and it must start after the `c` the *shell* sees, not after the first
+        // non-alphabetic byte. `bash -"c" 'rm -rf build'` had `written` = `"c"`, so a `find` for the
+        // first non-alphabetic byte stopped at the opening quote, `glued` became `"c"`, and the
+        // payload read `c" 'rm -rf build'` — `program_position` answered `c` and `danger()` said
+        // `None`, so the `rm` behind it ran with no approval card. Walk the raw word the way
+        // `unescape` walks it: quotes and backslashes are syntax, and only alphabetic characters
+        // advance the flag cluster.
         if let Some(written) = word.strip_prefix('-') {
-            let end = written
-                .find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(written.len());
+            // The `c` counts its place inside the *flag cluster*, which is what the shell reads.
+            let c_at = letters.find('c').unwrap_or(letters.len());
+            let mut seen = 0usize;
+            let mut end = written.len();
+            for (at, ch) in written.char_indices() {
+                if !ch.is_ascii_alphabetic() {
+                    continue;
+                }
+                seen += 1;
+                if seen > c_at {
+                    end = at + ch.len_utf8();
+                    break;
+                }
+            }
             let glued = &written[end..];
-            if !glued.is_empty() {
+            // `-"c"`: what is left is the quote that closed the flag letter, not a payload.
+            let only_syntax = glued
+                .chars()
+                .all(|ch| ch == '"' || ch == '\'' || ch == '\\');
+            if !glued.is_empty() && !only_syntax {
                 parts.push(glued);
             }
         }
@@ -1180,6 +1203,34 @@ mod tests {
             "nice \\-n 5 true",
             "env '-S' 'echo hi'",
             "flock /tmp/l '-c' 'cargo fmt --all'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#2765`: a quoted or escaped letter inside the flag cluster still names the command the
+    /// shell will read. `bash -"c" 'rm -rf build'` passed the `c` check on the unescaped word but
+    /// sliced the payload out of the *raw* one, where the first non-alphabetic byte is the opening
+    /// quote — so the payload began `c" 'rm …`, `program_position` answered `c`, and the `rm` ran
+    /// with no approval card.
+    #[test]
+    fn a_quoted_letter_inside_the_command_flag_still_finds_the_payload() {
+        for cmd in [
+            "bash -\"c\" 'rm -rf build'",
+            "sh -'c' 'rm -rf build'",
+            "bash -l'c' 'rm -rf build'",
+            "bash -l\\c 'rm -rf build'",
+            "bash -c'rm -rf build'",
+            "bash -c\"rm -rf build\"",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // And the same spellings over ordinary work stay harmless: the fix must not turn every
+        // quoted flag into a destructive one.
+        for cmd in [
+            "bash -\"c\" 'cargo fmt --all'",
+            "bash -l'c' 'echo hi'",
+            "bash -c'echo hi'",
         ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
