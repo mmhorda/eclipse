@@ -186,7 +186,10 @@ fn protected_from(history: &[Message], protect_last_n: usize) -> usize {
             .len()
             .checked_sub(keep)
             .and_then(|at| starts.get(at).copied())
-            .unwrap_or(history.len());
+            // `#2847`: fewer turns than `protect_last_n` protects **all** of them, so the index is
+            // 0. Answering `history.len()` here said "the protected slice is empty" and left the
+            // live turn in progress prunable — the one thing the doc above forbids.
+            .unwrap_or(0);
     }
     // One turn: protect the newest step. Walk back from the end to the last assistant message —
     // that message and every tool result answering it are the step in progress.
@@ -646,6 +649,35 @@ mod tests {
                 "nothing outside the tail was pruned at all with protect_last_n = {keep}"
             );
         }
+    }
+
+    /// `#2847`: a history with fewer turns than `protect_last_n` protects **all** of them. It used
+    /// to answer `history.len()`, so the protected slice was empty and every pass rewrote the live
+    /// turn in progress — the tool results the model had just been handed.
+    #[test]
+    fn a_history_shorter_than_protect_last_n_protects_every_turn() {
+        let h = history(3, &body());
+        for keep in [6usize, 10] {
+            assert_eq!(
+                protected_from(&h, keep),
+                0,
+                "with {keep} and three turns, nothing is prunable"
+            );
+            let cfg = PruneConfig {
+                protect_last_n: keep,
+                min_reclaim_tokens: 1,
+                ..PruneConfig::default()
+            };
+            let (pruned, _) = prune(&h, &cfg, &always("/tmp/s.txt"));
+            assert_eq!(
+                pruned, h,
+                "with protect_last_n = {keep} exceeding the turn count, the history is untouched"
+            );
+        }
+        // And the boundary: exactly `protect_last_n` turns still protects all of them, one more
+        // leaves the oldest prunable.
+        assert_eq!(protected_from(&history(6, &body()), 6), 0);
+        assert_eq!(protected_from(&history(7, &body()), 6), 3);
     }
 
     /// `#2683`: `context.prune = false` restores exactly today's behaviour, so the existing
