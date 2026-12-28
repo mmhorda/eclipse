@@ -20,6 +20,38 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// `#2810`: an index entry may only name a `git:` repository, so a test that installs from an
+/// index needs one. This makes a real repository holding `pdf-tools` at `version`, so the install
+/// path exercised is the one production takes — a clone, not a directory copy.
+#[cfg(unix)]
+fn git_plugin_repo(dir: &std::path::Path, name: &str, version: &str) -> String {
+    let repo = dir.join(format!("{name}-{version}"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("plugin.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"Read PDFs\"\napi = 2\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "t@example.com"],
+        vec!["config", "user.name", "t"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["add", "-A"],
+        vec!["commit", "-q", "-m", "plugin"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .expect("git must run in tests");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    format!("git:{}", repo.display())
+}
+
 /// `#2713`: a plugin index — one JSON file at a URL, so a plugin can be found, versioned and
 /// installed without already knowing its repository. Served from a loopback listener here, the
 /// way the release tests serve a tarball.
@@ -43,29 +75,18 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
       ]
     }"#;
     let home = tempfile::tempdir().unwrap();
-    // Two real plugin directories for the sources to point at: `plugins install` copies a path.
+    // `#2810`: an index entry may only name a `git:` repository, so each version is a real repo and
+    // the install path exercised is a clone rather than a directory copy.
     let plugins = home.path().join("src-plugins");
-    // A plugin directory's name must equal the manifest's `name`, so both versions live under
-    // `pdf-tools` in different parents.
-    for (dir, version) in [("v1", "1.1.0"), ("v2", "1.2.0")] {
-        let p = plugins.join(dir).join("pdf-tools");
-        std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(
-            p.join("plugin.toml"),
-            format!(
-                "name = \"pdf-tools\"\nversion = \"{version}\"\ndescription = \"Read PDFs\"\napi = 2\n"
-            ),
-        )
-        .unwrap();
-    }
+    std::fs::create_dir_all(&plugins).unwrap();
     let index_json = index_json
         .replace(
             "PLACEHOLDER_A",
-            &plugins.join("v1").join("pdf-tools").display().to_string(),
+            &git_plugin_repo(&plugins, "pdf-tools", "1.1.0"),
         )
         .replace(
             "PLACEHOLDER_B",
-            &plugins.join("v2").join("pdf-tools").display().to_string(),
+            &git_plugin_repo(&plugins, "pdf-tools", "1.2.0"),
         );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -129,6 +150,10 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
         "{said}"
     );
     assert!(said.contains("1.2.0"), "the recommended version: {said}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a trust signal"),
+        "an install resolved from an index says its claims were not checked: {out:?}"
+    );
     let installed = home.path().join(".eclipse/plugins/pdf-tools/plugin.toml");
     assert!(installed.exists(), "the plugin landed: {said}");
     assert!(
@@ -157,6 +182,41 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
     let why = String::from_utf8_lossy(&bad.stderr).into_owned();
     assert!(why.contains("9.9.9") && why.contains("1.2.0"), "{why}");
 
+    // The JSON surfaces keep stdout a bare payload, and say the same thing on stderr.
+    let warn = "not a trust signal";
+    let json_add = run(home.path(), &["plugins", "index", "add", &url, "--json"]);
+    assert!(json_add.status.success(), "{json_add:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json_add))
+        .unwrap_or_else(|e| panic!("index add --json is not JSON ({e}): {json_add:?}"));
+    assert_eq!(parsed["plugins"], 1, "{parsed}");
+    assert!(
+        String::from_utf8_lossy(&json_add.stderr).contains(warn),
+        "index add --json warns on stderr: {json_add:?}"
+    );
+
+    let json_list = run(home.path(), &["plugins", "index", "list", "--json"]);
+    assert!(json_list.status.success(), "{json_list:?}");
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&json_list))
+        .unwrap_or_else(|e| panic!("index list --json is not JSON ({e}): {json_list:?}"));
+    assert!(
+        listed.is_array(),
+        "index list --json stays a bare array: {listed}"
+    );
+    assert!(
+        String::from_utf8_lossy(&json_list.stderr).contains(warn),
+        "index list --json warns on stderr: {json_list:?}"
+    );
+
+    let json_search = run(home.path(), &["plugins", "search", "pdf", "--json"]);
+    assert!(json_search.status.success(), "{json_search:?}");
+    let hits: serde_json::Value = serde_json::from_str(&stdout(&json_search))
+        .unwrap_or_else(|e| panic!("search --json is not JSON ({e}): {json_search:?}"));
+    assert!(hits.is_array(), "search --json stays a bare array: {hits}");
+    assert!(
+        String::from_utf8_lossy(&json_search.stderr).contains(warn),
+        "search --json warns on stderr: {json_search:?}"
+    );
+
     // Remove: forget the index; the plugin already installed stays where it is.
     let out = run(home.path(), &["plugins", "index", "remove", &url]);
     assert!(out.status.success(), "{out:?}");
@@ -176,12 +236,9 @@ fn an_index_version_that_claims_another_eclipse_is_refused_and_an_unreadable_ran
     let home = tempfile::tempdir().unwrap();
     let plugins = home.path().join("src");
     std::fs::create_dir_all(&plugins).unwrap();
-    std::fs::write(
-        plugins.join("plugin.toml"),
-        "name = \"future\"\nversion = \"1.0.0\"\ndescription = \"x\"\napi = 2\n",
-    )
-    .unwrap();
-    let src = plugins.display().to_string();
+    // `#2810`: the source has to be a `git:` repository now, so the refusal under test is the
+    // compatibility claim and not the source shape.
+    let src = git_plugin_repo(&plugins, "future", "1.0.0");
     let index_json = format!(
         r#"{{"plugins":[{{"name":"future","versions":[{{"version":"1.0.0","source":"{src}","eclipse":">=99.0"}}]}}]}}"#
     );
@@ -2412,7 +2469,16 @@ fn a_once_job_fires_once_and_retires_itself() {
     )
     .unwrap();
 
-    let _ = run(home.path(), &["cron", "run", "--json"]);
+    let first = run(home.path(), &["cron", "run", "--json"]);
+    // `#2833`: the `--json` record carries the same outcome string `cron.json` does, so a `once`
+    // job reads `fired` here too. It used to hardcode `ok`/`failed` and contradict the state file
+    // the very next command reads back.
+    let firstdoc: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let ran_outcome = firstdoc["jobs"][0]["outcome"].as_str().unwrap_or_default();
+    assert!(
+        ran_outcome.starts_with("fired"),
+        "a once job's run record says it fired: {firstdoc}"
+    );
 
     let out = run(home.path(), &["cron", "list", "--json"]);
     assert!(out.status.success(), "{out:?}");

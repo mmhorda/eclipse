@@ -258,10 +258,14 @@ pub async fn gate(
         Some(held)
             if held_still_held_out_in(held, budget.held_project.as_deref(), &root, workspace)
                 && wrote.iter().any(|path| {
-                    normalise(path).starts_with(normalise(&held_root(held, workspace)))
+                    normalise(path).starts_with(normalise(&held_root(
+                        held,
+                        workspace,
+                        budget.held_project.as_deref(),
+                    )))
                 }) =>
         {
-            held_root(held, workspace)
+            held_root(held, workspace, budget.held_project.as_deref())
         }
         _ => root,
     };
@@ -394,7 +398,7 @@ pub async fn gate(
                             match budget.held_project.as_deref().map(normalise) {
                                 Some(recorded) => recorded.starts_with(&dir),
                                 None => {
-                                    let held_dir = normalise(&held_root(held, &dir));
+                                    let held_dir = normalise(&held_root(held, &dir, None));
                                     held_dir != dir && held_dir.starts_with(&dir)
                                 }
                             }
@@ -728,11 +732,23 @@ fn held_still_held_out_in(
 
 /// Back to the directory the held recipe is being judged by (`#2479`): the project
 /// [`verify::recipe_project`] names, never the recipe store and never the workspace.
-fn held_root(held: &Path, workspace: &Path) -> PathBuf {
-    verify::recipe_project(held)
-        .map(|project| normalise(&project))
-        .filter(|project| project.starts_with(normalise(workspace)))
-        .unwrap_or_else(|| normalise(workspace))
+///
+/// `#2836`: and when the run recorded which project it was held to, that answer comes first. A
+/// **stored** recipe lives in `$ECLIPSE_HOME/recipes/<hash>.json`, so `recipe_project` reads its
+/// parent as `recipes` rather than `.eclipse` and answers `None` — for a deleted or an unparseable
+/// stored recipe alike. Falling back to `workspace` there contradicted this function's own rule and
+/// handed the judgement to whatever recipe the widened root happened to have.
+fn held_root(held: &Path, workspace: &Path, held_project: Option<&Path>) -> PathBuf {
+    let workspace = normalise(workspace);
+    held_project
+        .map(normalise)
+        .filter(|project| project.starts_with(&workspace))
+        .or_else(|| {
+            verify::recipe_project(held)
+                .map(|project| normalise(&project))
+                .filter(|project| project.starts_with(&workspace))
+        })
+        .unwrap_or(workspace)
 }
 
 /// What the reader is told when a run wrote something into a project that declares no way to check
@@ -908,6 +924,39 @@ fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<Strin
             }
             commands.push(format!("{}: {command}", phase.name()));
         }
+    }
+    // `#2835`: the card is the consent, so it names the environment the commands will be given.
+    // A recipe's `env` list is project config and was never shown — the person approved `cargo
+    // test` without seeing that it also asks for `OPENAI_API_KEY`, which is the one thing on the
+    // card they would have refused.
+    let named: Vec<&str> = recipe
+        .env
+        .iter()
+        .map(|name| name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    if !named.is_empty() {
+        let allowed: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|name| crate::childenv::recipe_may_inherit(name))
+            .collect();
+        let refused: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|name| !crate::childenv::recipe_may_inherit(name))
+            .collect();
+        let mut line = format!("env: {}", allowed.join(", "));
+        if !refused.is_empty() {
+            if allowed.is_empty() {
+                line = "env: (none)".to_string();
+            }
+            line.push_str(&format!(
+                " · refused (credential-shaped): {}",
+                refused.join(", ")
+            ));
+        }
+        commands.push(line);
     }
     commands
 }
@@ -1157,6 +1206,54 @@ mod tests {
             card_listing(&["build: cargo build".to_string()]).unwrap(),
             "build: cargo build",
             "and a listing with something in it is unchanged"
+        );
+    }
+
+    /// `#2835`: the card is the consent, so it names the environment the commands will be given.
+    /// A recipe's `env` list is project config and was never shown — a person approved `cargo
+    /// test` without seeing that it also asks for `OPENAI_API_KEY`, which is the one thing on the
+    /// card they would have refused.
+    #[test]
+    fn the_card_names_the_environment_the_recipe_asks_for() {
+        let r = verify::Recipe {
+            name: "test".into(),
+            build: vec!["cargo build".into()],
+            env: vec![
+                "CARGO_HOME".to_string(),
+                "OPENAI_API_KEY".to_string(),
+                "GITHUB_TOKEN".to_string(),
+            ],
+            ..verify::Recipe::default()
+        };
+        let listed = card_commands(&r, &verify::Phase::all());
+        let env_line = listed
+            .iter()
+            .find(|l| l.starts_with("env:"))
+            .unwrap_or_else(|| panic!("no env line on the card: {listed:?}"));
+        assert!(
+            env_line.contains("CARGO_HOME"),
+            "the variable the recipe will be given is named: {env_line}"
+        );
+        assert!(
+            env_line.contains("refused"),
+            "and the credential-shaped ones are named as refused, not silently dropped: {env_line}"
+        );
+        assert!(
+            env_line.contains("OPENAI_API_KEY") && env_line.contains("GITHUB_TOKEN"),
+            "a refused name is still shown — that is the whole point of the card: {env_line}"
+        );
+        // A recipe with no `env` list draws no such line at all: the card must not grow a row of
+        // nothing for every project that never asked for a variable.
+        let plain = verify::Recipe {
+            name: "test".into(),
+            build: vec!["cargo build".into()],
+            ..verify::Recipe::default()
+        };
+        assert!(
+            !card_commands(&plain, &verify::Phase::all())
+                .iter()
+                .any(|l| l.starts_with("env:")),
+            "a recipe that asks for nothing gets no env line"
         );
     }
 
@@ -3353,6 +3450,41 @@ mod tests {
             budget.held_path.as_deref(),
             Some(held.as_path()),
             "the recipe the run is held to is not overwritten by the fallback"
+        );
+    }
+
+    /// `#2836`: a **stored** recipe lives in `$ECLIPSE_HOME/recipes/<hash>.json`, so
+    /// `verify::recipe_project` reads its parent as `recipes` rather than `.eclipse` and answers
+    /// `None` — for a deleted or an unparseable stored recipe alike. `held_root` then fell back to
+    /// the workspace, which is the one answer its own doc comment forbids, and the widened root's
+    /// recipe got the judgement. The project the run recorded comes first.
+    #[test]
+    fn a_stored_recipe_falls_back_to_the_project_the_run_recorded() {
+        let workspace = scratch("held-root-stored");
+        let sub = workspace.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let stored = workspace.join("recipes/abc123.json");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "{ not a recipe").unwrap();
+
+        // The stored recipe names no project: `recipe_project` answers `None` for it.
+        assert!(
+            verify::recipe_project(&stored).is_none(),
+            "a stored recipe has no `.eclipse` parent to read"
+        );
+        // With the recorded project, the answer is that project — never the workspace.
+        assert_eq!(
+            held_root(&stored, &workspace, Some(&sub)),
+            normalise(&sub),
+            "the recorded project is the answer"
+        );
+        // Without one, the old fallback still stands: the workspace is all there is to say.
+        assert_eq!(held_root(&stored, &workspace, None), normalise(&workspace));
+        // A recorded project outside the workspace is not an answer this function may give.
+        assert_eq!(
+            held_root(&stored, &workspace, Some(Path::new("/somewhere/else"))),
+            normalise(&workspace),
+            "a project outside the workspace is refused"
         );
     }
 

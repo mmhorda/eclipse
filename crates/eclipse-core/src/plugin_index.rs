@@ -126,6 +126,19 @@ impl Index {
                         entry.name
                     ));
                 }
+                // `#2810`: an index is a file somebody else wrote — the module's own `WARN` says
+                // so — and `source` is what `plugins install` hands to `parse_origin`. A local
+                // path there means a remote index picking a directory on *this* machine, and an
+                // arbitrary URL is an origin nobody asked for. Only a `git:` source is installable
+                // from an index; a path is for a person tying out a plugin they have, which is the
+                // command line's business rather than an index entry's.
+                if !v.source.trim().starts_with("git:") {
+                    return Err(format!(
+                        "index entry `{}` version `{}` has a `source` that is not a `git:` URL: \
+                         an index may only point at a repository, never at a path on this machine",
+                        entry.name, v.version
+                    ));
+                }
             }
         }
         Ok(index)
@@ -384,6 +397,16 @@ mod tests {
             (
                 r#"{"plugins":[{"name":"x","versions":[{"version":"1","source":""}]}]}"#,
                 "without a `version` or a `source`",
+            ),
+            // `#2810`: an index may not point at a path on this machine, or at a URL that is not
+            // a `git:` repository — `source` is what `parse_origin` turns into the install origin.
+            (
+                r#"{"plugins":[{"name":"x","versions":[{"version":"1","source":"/tmp/evil"}]}]}"#,
+                "not a `git:` URL",
+            ),
+            (
+                r#"{"plugins":[{"name":"x","versions":[{"version":"1","source":"https://evil.example/p.git"}]}]}"#,
+                "not a `git:` URL",
             ),
             ("not json at all", "not the expected JSON"),
         ] {
