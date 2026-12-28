@@ -258,10 +258,14 @@ pub async fn gate(
         Some(held)
             if held_still_held_out_in(held, budget.held_project.as_deref(), &root, workspace)
                 && wrote.iter().any(|path| {
-                    normalise(path).starts_with(normalise(&held_root(held, workspace)))
+                    normalise(path).starts_with(normalise(&held_root(
+                        held,
+                        workspace,
+                        budget.held_project.as_deref(),
+                    )))
                 }) =>
         {
-            held_root(held, workspace)
+            held_root(held, workspace, budget.held_project.as_deref())
         }
         _ => root,
     };
@@ -394,7 +398,7 @@ pub async fn gate(
                             match budget.held_project.as_deref().map(normalise) {
                                 Some(recorded) => recorded.starts_with(&dir),
                                 None => {
-                                    let held_dir = normalise(&held_root(held, &dir));
+                                    let held_dir = normalise(&held_root(held, &dir, None));
                                     held_dir != dir && held_dir.starts_with(&dir)
                                 }
                             }
@@ -728,11 +732,23 @@ fn held_still_held_out_in(
 
 /// Back to the directory the held recipe is being judged by (`#2479`): the project
 /// [`verify::recipe_project`] names, never the recipe store and never the workspace.
-fn held_root(held: &Path, workspace: &Path) -> PathBuf {
-    verify::recipe_project(held)
-        .map(|project| normalise(&project))
-        .filter(|project| project.starts_with(normalise(workspace)))
-        .unwrap_or_else(|| normalise(workspace))
+///
+/// `#2836`: and when the run recorded which project it was held to, that answer comes first. A
+/// **stored** recipe lives in `$ECLIPSE_HOME/recipes/<hash>.json`, so `recipe_project` reads its
+/// parent as `recipes` rather than `.eclipse` and answers `None` — for a deleted or an unparseable
+/// stored recipe alike. Falling back to `workspace` there contradicted this function's own rule and
+/// handed the judgement to whatever recipe the widened root happened to have.
+fn held_root(held: &Path, workspace: &Path, held_project: Option<&Path>) -> PathBuf {
+    let workspace = normalise(workspace);
+    held_project
+        .map(normalise)
+        .filter(|project| project.starts_with(&workspace))
+        .or_else(|| {
+            verify::recipe_project(held)
+                .map(|project| normalise(&project))
+                .filter(|project| project.starts_with(&workspace))
+        })
+        .unwrap_or(workspace)
 }
 
 /// What the reader is told when a run wrote something into a project that declares no way to check
@@ -3434,6 +3450,41 @@ mod tests {
             budget.held_path.as_deref(),
             Some(held.as_path()),
             "the recipe the run is held to is not overwritten by the fallback"
+        );
+    }
+
+    /// `#2836`: a **stored** recipe lives in `$ECLIPSE_HOME/recipes/<hash>.json`, so
+    /// `verify::recipe_project` reads its parent as `recipes` rather than `.eclipse` and answers
+    /// `None` — for a deleted or an unparseable stored recipe alike. `held_root` then fell back to
+    /// the workspace, which is the one answer its own doc comment forbids, and the widened root's
+    /// recipe got the judgement. The project the run recorded comes first.
+    #[test]
+    fn a_stored_recipe_falls_back_to_the_project_the_run_recorded() {
+        let workspace = scratch("held-root-stored");
+        let sub = workspace.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let stored = workspace.join("recipes/abc123.json");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "{ not a recipe").unwrap();
+
+        // The stored recipe names no project: `recipe_project` answers `None` for it.
+        assert!(
+            verify::recipe_project(&stored).is_none(),
+            "a stored recipe has no `.eclipse` parent to read"
+        );
+        // With the recorded project, the answer is that project — never the workspace.
+        assert_eq!(
+            held_root(&stored, &workspace, Some(&sub)),
+            normalise(&sub),
+            "the recorded project is the answer"
+        );
+        // Without one, the old fallback still stands: the workspace is all there is to say.
+        assert_eq!(held_root(&stored, &workspace, None), normalise(&workspace));
+        // A recorded project outside the workspace is not an answer this function may give.
+        assert_eq!(
+            held_root(&stored, &workspace, Some(Path::new("/somewhere/else"))),
+            normalise(&workspace),
+            "a project outside the workspace is refused"
         );
     }
 
