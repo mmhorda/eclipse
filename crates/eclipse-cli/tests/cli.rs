@@ -2451,7 +2451,16 @@ fn a_once_job_fires_once_and_retires_itself() {
     )
     .unwrap();
 
-    let _ = run(home.path(), &["cron", "run", "--json"]);
+    let first = run(home.path(), &["cron", "run", "--json"]);
+    // `#2833`: the `--json` record carries the same outcome string `cron.json` does, so a `once`
+    // job reads `fired` here too. It used to hardcode `ok`/`failed` and contradict the state file
+    // the very next command reads back.
+    let firstdoc: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let ran_outcome = firstdoc["jobs"][0]["outcome"].as_str().unwrap_or_default();
+    assert!(
+        ran_outcome.starts_with("fired"),
+        "a once job's run record says it fired: {firstdoc}"
+    );
 
     let out = run(home.path(), &["cron", "list", "--json"]);
     assert!(out.status.success(), "{out:?}");
