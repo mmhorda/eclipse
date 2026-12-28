@@ -485,17 +485,22 @@ pub async fn run(
             }
         }
         let finished = now_ms() as i64;
+        // `#1189`: a `once` job says it fired, because "ok" beside a disabled row reads as a
+        // job somebody paused rather than one whose moment has been spent.
+        //
+        // `#2833`: bound once and shared, so the state row, the notice and the `--json` record
+        // cannot disagree — the JSON used to hardcode `ok`/`failed` while `cron.json` said
+        // `fired` for the very same run.
+        let outcome = match (failed, once) {
+            (true, true) => "fired, failed".to_string(),
+            (false, true) => "fired".to_string(),
+            (true, false) => "failed".to_string(),
+            (false, false) => "ok".to_string(),
+        };
         {
             let entry = state.jobs.entry(job.name.clone()).or_default();
             entry.last_finished_ms = Some(finished);
-            // `#1189`: a `once` job says it fired, because "ok" beside a disabled row reads as a
-            // job somebody paused rather than one whose moment has been spent.
-            entry.last_outcome = Some(match (failed, once) {
-                (true, true) => "fired, failed".to_string(),
-                (false, true) => "fired".to_string(),
-                (true, false) => "failed".to_string(),
-                (false, false) => "ok".to_string(),
-            });
+            entry.last_outcome = Some(outcome.clone());
         }
         // Same shape as the start: this job's entry whole, on top of whatever the file says now.
         cron::put_job_state(
@@ -512,11 +517,7 @@ pub async fn run(
         // with a raised count, not 288 rows (`crate::notice::merge` holds that rule). Best effort:
         // a store that cannot take the notice must not fail a job that already ran.
         {
-            let outcome = state
-                .jobs
-                .get(&job.name)
-                .and_then(|s| s.last_outcome.clone())
-                .unwrap_or_default();
+            let outcome = outcome.clone();
             let severity = eclipse_core::notice::cron_severity(&outcome);
             // `info` is a record and is stored too, so "no notices" means "nothing happened"
             // rather than "only the interesting things are kept". A surface filters it out.
@@ -551,7 +552,9 @@ pub async fn run(
             records.push(serde_json::json!({
                 "name": job.name,
                 "ok": !failed,
-                "outcome": if failed { "failed" } else { "ok" },
+                // `#2833`: the same string `cron.json` and the notice carry, so a `once` job reads
+                // `fired` here too instead of contradicting the state file.
+                "outcome": outcome,
                 "started_ms": started,
                 "finished_ms": finished,
                 "log": path.as_ref().map(|p| p.display().to_string()),
