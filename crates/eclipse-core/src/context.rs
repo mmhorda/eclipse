@@ -900,7 +900,10 @@ fn fill_tail(
             if tail_budget_tokens > 0 && tail_spend + cost > tail_budget_tokens {
                 break;
             }
-            if !forced && tail_used + cost + reserve > budget_tokens {
+            // `#2849`: a `budget_tokens` of 0 is the token rail switched **off**, not a zero-sized
+            // one. The count rail can bring the plan here on its own, and a zero budget then broke
+            // after the second unit and collapsed the history to a single one.
+            if budget_tokens > 0 && !forced && tail_used + cost + reserve > budget_tokens {
                 break;
             }
         }
@@ -1036,7 +1039,10 @@ fn plan(
     // structural limit some endpoints enforce whatever the tokens say, so the answer is to compact
     // at least as hard as the ceiling needs, never to compact early.
     let over_count = max_messages > 0 && history.len() > max_messages;
-    if !forced && !over_count && used + total <= budget_tokens {
+    // `#2849`: `budget_tokens == 0` is the token rail switched off, so with no count ceiling firing
+    // either there is nothing to trim at all. Without this, a disabled token rail still fell
+    // through into the plan and filled a tail against a budget of zero.
+    if !forced && !over_count && (budget_tokens == 0 || used + total <= budget_tokens) {
         return nothing;
     }
     let starts = turn_starts(history);
@@ -1061,9 +1067,14 @@ fn plan(
         .iter()
         .map(estimate_message_tokens)
         .sum();
+    // `#2849`: a `budget_tokens` of 0 is the token rail switched off (`plan_windows`' own doc says
+    // so), so every token comparison below is *vacuously* satisfied rather than measured against
+    // zero. Without this the count rail brought the plan into a zero budget that then refused the
+    // ask, the head and every unit but one.
+    let unbounded = budget_tokens == 0;
     // The ask is paid for first only when it is not the whole point of the budget — and always,
     // when a person asked for the compaction instead of the budget.
-    let reserve = if forced || head_cost * 2 <= budget_tokens {
+    let reserve = if forced || unbounded || head_cost * 2 <= budget_tokens {
         head_cost
     } else {
         0
@@ -1073,7 +1084,7 @@ fn plan(
     // keeping it whole is still inside the rail and the tail's own budget.
     let newest_fits = |cost: usize| {
         (tail_budget_tokens == 0 || cost <= tail_budget_tokens)
-            && (forced || used + reserve + cost <= budget_tokens)
+            && (forced || unbounded || used + reserve + cost <= budget_tokens)
     };
     // `#2592`: two or more user messages cut at turn boundaries — except when the newest turn alone
     // is larger than the tail may keep. A count of turns is not a size either, so that turn is cut
@@ -1114,7 +1125,7 @@ fn plan(
 
     let head_end = if reserve > 0
         && first_end <= tail_start
-        && (forced || head_cost + tail_used <= budget_tokens)
+        && (forced || unbounded || head_cost + tail_used <= budget_tokens)
     {
         first_end
     } else {
@@ -1183,10 +1194,11 @@ fn plan(
         },
         // `#2688`: which ceiling the request was shortened for. The count rail wins when it is what
         // left the request over — the plan may have been under the token budget the whole time,
-        // which is exactly the session the issue was filed about.
+        // which is exactly the session the issue was filed about. `#2849`: and a token rail that
+        // is switched off never claims the trim, however long the history is.
         rail: if count_bound {
             Rail::Messages
-        } else if !forced && used + total > budget_tokens {
+        } else if !forced && !unbounded && used + total > budget_tokens {
             Rail::Tokens
         } else {
             Rail::None
@@ -1795,6 +1807,51 @@ mod tests {
             "the note says which rail fired: {note}"
         );
         assert!(!note.contains("context budget"), "{note}");
+    }
+
+    /// `#2849`: a disabled token rail (`budget_tokens == 0`) is not a budget of zero. With only the
+    /// count ceiling firing, the plan used to compare every unit against a zero budget, break after
+    /// the second one, drop the ask, keep nothing but a single unit — and then blame `Rail::Tokens`
+    /// for a trim the token rail was switched off for.
+    #[test]
+    fn a_disabled_token_rail_leaves_the_count_ceiling_alone() {
+        let h = history(10);
+        let sys = Message::system("s");
+        assert_eq!(
+            plan_windows(&sys, &h, 0, 0, DEFAULT_PROTECT_LAST_N, 0),
+            Windows::default(),
+            "with the token rail off and no ceiling, nothing is trimmed"
+        );
+        set_count_rail(20);
+        let w = plan_windows(&sys, &h, 0, 0, DEFAULT_PROTECT_LAST_N, 0);
+        set_count_rail(0);
+        assert!(w.drops_anything(), "the count ceiling still trims");
+        assert_eq!(
+            w.rail,
+            Rail::Messages,
+            "and the trim is the count rail's, not a token budget that is switched off"
+        );
+        let kept = history_len_after(&w, &h);
+        assert!(
+            kept <= 20,
+            "the request is at or under the ceiling: {kept} of 20"
+        );
+        // The ask is not collateral: `head_end` is the first turn, so it leads the request.
+        assert!(
+            w.head_end > 0,
+            "the ask survives a count trim, as it does under a token budget"
+        );
+        assert_eq!(
+            h[w.head_end].role,
+            Role::User,
+            "and the head ends on a turn boundary"
+        );
+        let note = trim_note(w.dropped, w.rail);
+        assert!(note.contains("max_messages"), "{note}");
+        assert!(
+            !note.contains("context budget"),
+            "no token budget was in force: {note}"
+        );
     }
 
     /// `#2688`: with a ceiling set the tail never drops below one unit — the turn in progress is
