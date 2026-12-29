@@ -110,6 +110,8 @@ pub struct Approval {
     /// When the card went up. `#855`: a `y` typed into the composer a moment before the card
     /// appeared was read as an answer to a question the person had not seen yet.
     pub opened: std::time::Instant,
+    /// `#2923`: whether one frame has put this card on the screen. See [`Approval::settled`].
+    pub painted: bool,
     pub reply: tokio::sync::oneshot::Sender<Choice>,
 }
 
@@ -121,6 +123,7 @@ impl Approval {
             // The cursor rests on Deny: an accidental Enter must not run a command.
             choice: Choice::Deny,
             opened: std::time::Instant::now(),
+            painted: false,
             reply,
         }
     }
@@ -135,8 +138,22 @@ impl Approval {
     ///
     /// `#855`: keys typed before the card appeared belong to whatever the person was writing, not
     /// to a question they had not seen. Enter (on the Deny row) and Esc are always live.
+    ///
+    /// `#2923`: the window was wall-clock alone — 300 ms from `Approval::new` — while the card is
+    /// *painted* within one frame of arriving (`FRAME`, 33 ms). So for the best part of a quarter
+    /// of a second the card was on screen taking none of the keys, and the audit's `2` pressed at
+    /// the first frame that showed `Allow shell?` went into the composer and came out in front of
+    /// the next prompt (`2SHORT_SHELL secod`). A card that has been drawn is a card the person can
+    /// answer, so being drawn settles it; the clock stays as the backstop for a card that has not
+    /// reached a frame yet, and as what the tests' `backdate()` moves.
     pub fn settled(&self) -> bool {
-        self.opened.elapsed() >= std::time::Duration::from_millis(300)
+        self.painted || self.opened.elapsed() >= std::time::Duration::from_millis(300)
+    }
+
+    /// `#2923`: the card is on screen — one `draw` has put it there. The keyboard is its own from
+    /// this moment, whatever the clock says.
+    pub fn mark_painted(&mut self) {
+        self.painted = true;
     }
 
     /// Move the cursor, wrapping at both ends.

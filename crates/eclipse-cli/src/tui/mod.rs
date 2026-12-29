@@ -3147,6 +3147,13 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
         }
     }
     terminal.draw(|f| view::draw(f, app, app.printed, room))?;
+    // `#2923`: this frame put the approval card on the screen, so the keyboard is its own from
+    // here — the person can see what they are answering. Without this the card sat on screen
+    // for the rest of its 300 ms grace window taking none of the keys, and a `2` typed at the
+    // first frame that showed `Allow shell?` went into the composer instead.
+    if let Some(card) = app.approval.as_mut() {
+        card.mark_painted();
+    }
     Ok(())
 }
 
@@ -4365,6 +4372,54 @@ mod tests {
             ],
             multi: false,
         }
+    }
+
+    /// `#2923`: a card that has been drawn takes the answer key at once. The grace window was
+    /// wall-clock alone (300 ms from `Approval::new`) while the card is on screen within one
+    /// frame, so for a quarter of a second the person answered a card they could see and the key
+    /// went into the composer — the audit's `2` came out as `2SHORT_SHELL secod`. Drawing the
+    /// card settles it; a card that has *not* been drawn keeps the `#855` window, so a key typed
+    /// into the composer a moment before the card appeared is still the composer's.
+    #[test]
+    fn a_painted_approval_card_takes_the_answer_key_at_once() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "rm -rf".into(), tx);
+        assert!(
+            !card.settled(),
+            "a card nobody has drawn is not settled yet"
+        );
+        assert!(
+            !card.settled(),
+            "and the clock alone has not moved it: {:?} ms since it went up",
+            card.opened.elapsed().as_millis()
+        );
+
+        // An unpainted card: the answer digit is type-ahead, the `#855` window.
+        let mut a = app();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx2));
+        act(&mut a, plain(KeyCode::Char('2')));
+        assert_eq!(
+            a.input, "2",
+            "an undrawn card leaks the digit into the composer (#855)"
+        );
+        assert!(a.approval.is_some(), "and the card is still up");
+
+        // Painted — one frame put it on the screen — the same digit answers it.
+        card.mark_painted();
+        assert!(card.settled(), "a drawn card is settled");
+        let mut a = app();
+        a.approval = Some(card);
+        act(&mut a, plain(KeyCode::Char('2')));
+        assert!(
+            a.input.is_empty(),
+            "the digit answered the card and never reached the line: {:?}",
+            a.input
+        );
+        assert!(
+            a.approval.is_none(),
+            "and the card is answered, not left waiting"
+        );
     }
 
     /// An app with `overlay` in front of the composer, built the way the loop builds it.
