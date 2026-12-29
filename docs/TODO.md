@@ -17,6 +17,12 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.15**, dated **2026-12-29** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). `develop` is deleted: `main` is the one
+  long-lived branch, every topic branch lands on it, and the `from-develop` required check and the
+  develop ruleset went with it. `Track::Develop`, `DEVELOP_LATEST_URL` and `install.sh`'s
+  checkout-switching block are gone, and `update.track` accepts `release` alone. Config shape
+  moved: **40**.
 - **0.41.14**, dated **2026-12-29** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). The first runtime batch of the 0.41.8
   whole-tree audit's minor pile, taken by file: six findings in `crates/eclipse-core/src/runtime.rs`
@@ -142,6 +148,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.15** | `develop` is deleted and `main` is the one long-lived branch: every topic branch lands on it, the `from-develop` required check and the develop ruleset are gone, `Track::Develop` / `DEVELOP_LATEST_URL` / `install.sh`'s checkout-switching block are removed, and `update.track` accepts `release` alone — config shape goes to **40** |
 | **0.41.14** | The first runtime batch of the 0.41.8 minor pile, taken by file: six findings in `crates/eclipse-core/src/runtime.rs`. `reply_reservation` and `turn_sees` read the *starting* route's config rather than the route in force, so a run that hopped to a fallback route subtracted the wrong `max_tokens` from the answering route's window (`#2759`) and let the endpoint's `advertised_visions` overrule a `vision = false` the person had set on that route (`#2758`); `pin_is_default_route` answered `true` for any route-less pin, handing it `[context] window_tokens` and skipping the probe (`#2757`); the warm-cache gate computed `reclaimable` and `request` from the un-pruned history while slicing with the pruned plan's indices (`#2756`); the identical-call streak keyed on name and arguments alone, so a `shell` whose output moved every time was warned and stopped as a repeat, pre-empting the poll guard (`#2755`); and `resume_tool_calls` recorded the transcript's arguments instead of the approved row's, so a change record described a file nobody wrote (`#2754`) — config shape does not move (**39**) | | **0.41.13** | The second batch of the 0.41.8 minor pile, taken by file: three findings in the TOML and `.env` text editing of `crates/eclipse-core/src/config.rs`. `classify` sent `[ provider ]` and `[tools ]` — valid TOML 1.0 headers — to `Header::Other` because `name.trim() != name`, so `header_state` answered `None`, `toml_value` found nothing, `toml_comment_out` left the key active and `place_line` appended a duplicate header at EOF (`#2786`); `key_value`, documented as returning the value unquoted, neither dropped a trailing `#` comment nor unquoted a TOML literal string, so `model = "a" # "b"` came back as `a" # "b"` and `'gpt-4o'` kept its quotes (`#2787`); and `save_dotenv_var` matched only `KEY=`, leaving `export KEY=old` and `KEY = old` in `.env` while it appended a second line whose read-back proved itself by last-one-wins (`#2788`) — config shape does not move (**39**) | | **0.41.12** | The first batch of the 0.41.8 whole-tree audit's minor pile, taken by file: three findings in `crates/eclipse-core/src/config.rs`. `NamedRoute::new` stripped `route`, `fallback`, `aux` and `delegate` but not the three role keys `#799` added, so every route carried `[provider]`'s `approver`, `title` and `judge` — a route table belonging to no route, while role resolution reads `self.provider.approver` directly and never needed them on a route (`#2785`); the `context.handoff_chars` floor refusal quoted a default of 6000 where `#2594` raised it to 12_000, so the one sentence read while fixing the key named half the number the shipped config uses — it interpolates `Default` now (`#2789`); and `global_context_dir`'s doc claimed the config directory `--config` does not move, contradicting its body, which `#867` had already made follow the config in force (`#2790`) — config shape does not move (**39**) | | **0.41.11** | A repair release for the full-screen interface: the six remaining majors from the 0.41.8 TUI behaviour audit, each reproduced with real keystrokes in tmux before and after. Typing at the startup banner echoed onto it and lost the Enter, because the banner is drawn before the interface takes the terminal and crossterm reads the tty's canonical `\n` as `Ctrl+J` — `term::StartupQuiet` clears `ECHO | ICANON | ICRNL` before the banner and restores with `TCSANOW` (`#2901`); a resize wiped the visible transcript and left the composer and read-out floating with dead rows under them, since the inline viewport's origin is computed once from the cursor — `redock` clears the screen, reprints the header and the tail of the finished transcript and re-anchors the live region at the bottom (`#2907`, `#2929`); the approval card cut a long command to one line with an ellipsis, spending the same rows on a decision made from the command's first seventy characters — it now wraps as far as the frame allows and says how many lines it hid (`#2917`); `/clear` was a silent no-op because `terminal.clear()` on an inline viewport clears from its own origin down, which is nothing the reader was reading (`#2924`); and a stop pressed mid-stream dropped every token already on screen, because `reply.content` does not exist until the request finishes — the runtime now stores the assembled deltas on a cancel, and Ctrl+D cancels and waits for the flush instead of dying with the run (`#2931`) — config shape does not move (**39**) | | **0.41.10** | A repair release for the dashboard's markdown renderer and one question card. A nested list item drew as `md-li-NaN` because `LineKind::ListItem { depth }` is a struct variant and the page read the payload as a number, so all three levels sat at 0 px (`#2886`); a ragged table scrambled every following cell diagonally, since a `display:contents` row has no box to end at and the browser placed the next row's cells into the free columns (`#2887`); a wide table never scrolled and crushed 15 columns into 17 px vertical letter-strips under `min-width: 0` + `overflow-wrap: anywhere` (`#2889`); a markdown link was an underlined `<span>` with no `href`, so it said click me and did nothing — the validated target now rides on the link's spans and the page emits a real anchor (`#2891`); a second click on the attach `+` closed the menu and immediately reopened it, because `e.target !== plus` compared the button's own `<path>` (`#2895`); and a free-text answer typed at a question card without `e` first was swallowed until an `e` opened the box, so `custom_region_eu` reached the model as `gion_eu` (`#2920`) — config shape does not move (**39**) | The sharpest is `#2764`: `rewrite_sudo` decided at the leading word, so a command that starts with `sudo` and reaches a `$(` or `<` later took the secret flow and the plaintext password sat on the stdin of the whole `sh -c`, where the substitution printed it into the tool result. Also: a history shorter than `protect_last_n` protected *zero* turns (`#2847`); a disabled token rail acted as a zero budget (`#2849`); `bash -"c" 'rm -rf build'` returned `danger() == None` (`#2765`); a verify recipe could pull `OPENAI_API_KEY` out of Eclipse's own environment, unseen on the approval card (`#2835`); an index could name a local path — and an index-resolved `git:` install had never worked (`#2810`); `/stop@bot` was dropped in a multi-bot lane (`#2813`); a multiline string closed on the first three quotes of its closing run (`#2782`); and clearing a typed scalar on an overlay answered 200 while the base value came back (`#2818`) — config shape does not move (**39**) |
 | **0.41.8** | A repair release: the stats row read `ctx 189K tokens · no budget` (no bar, no denominator) after a gateway restart, and pinned turns compacted against nothing. The window belief is per `endpoint|model` and in memory only, and every probe that filled it ran off the run path — startup for the lane's key, a `/model` pick, a dashboard pin — so a session pin, which is a store row that outlives the process, had no window until something else probed; `context_window() == 0` then makes `context_budget()` 0 as well. `run_pinned` now learns the window before the first turn with the pin in scope, once per key, and the startup and pick probes record the key they asked (`#2750`) — config shape does not move (**39**) |
 | **0.41.7** | A repair release: a GFM pipe table was drawn as a block of text with pipes in it on every surface — one run of prose per row, the ` │ ` floating wherever that row's text ended, and the column alignment the delimiter row asked for parked in a `dataset` no CSS rule read. `md::table_cells_of` now splits a row back into its cells on the `Bar` span kind (never on the glyph, so a cell containing `│` is one cell) and every surface draws columns: one `.md-table` grid per table in the dashboard with `display:contents` rows and `text-align` per cell, padded columns at the pane's width in the interface, and the same at stdout's terminal width in the printer — a table wider than the width it has stays as the parse wrote it, and a table's rows are buffered until the table ends because a column width belongs to the whole table (`#2746`) — config shape does not move (**39**) |
@@ -203,6 +210,8 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.15 is released**: `develop` is deleted and the tree runs on one long-lived branch. Every topic branch lands on `main` by a pull request, the `from-develop` check and the develop ruleset are gone with the branch, `Track::Develop` / `DEVELOP_LATEST_URL` / `install.sh`'s checkout-switching block are removed, and `update.track` accepts `release` alone — a file still carrying `track = "develop"` fails to load rather than falling back to the release track in silence. Config shape goes to **40**, with the starter key set unchanged. The stable path is the release tarball or crates.io; `main` is bleeding edge.
 
 **0.41.14 is released**: the first runtime batch of the 0.41.8 minor pile — six findings in `crates/eclipse-core/src/runtime.rs`. A hopped run now reserves its reply and decides its vision from the route that answers (`#2759`, `#2758`), a model-only pin on a named route is no longer called the default route (`#2757`), the warm-cache gate weighs the planned request (`#2756`), a call whose answer moves is not a repeat of itself (`#2755`), and a resumed call records the change of the row that ran rather than the transcript's (`#2754`). Config shape does not move (**39**).
 
@@ -340,10 +349,10 @@ open is in [HISTORY.md](HISTORY.md) with the rest of the sweep.
 
 ## How a round is done
 
-One branch, one topic, one pull request. `develop` is the integration branch and `main` is what is
-released; neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/…`,
-`docs/…`, `chore/…`), a pull request into `develop`, and a merge once `verify` is green; `main` moves
-only by a pull request from `develop`.
+One branch, one topic, one pull request. `main` is the one long-lived branch and takes no direct
+push; a change is a short-lived branch (`feat/…`, `fix/…`, `docs/…`, `chore/…`) and a pull request
+into `main`, merged once `verify` is green. There is no integration branch under `main` — a topic
+lands there and that is what the next release is cut from.
 
 1. Read the issue, then the code at the line it names. An issue that quotes a line is a claim to
    check, not a fact.
@@ -375,18 +384,13 @@ was at 0.31.5.
 
 In this order:
 
-1. `chore(release): X.Y.Z` on a branch off `develop` — the workspace version in `Cargo.toml` with the
+1. `chore(release): X.Y.Z` on a branch off `main` — the workspace version in `Cargo.toml` with the
    four internal pins (the CLI and the web crate on `eclipse-core`, the gateway on both), `Cargo.lock`,
-   and the dated `CHANGELOG.md` section. Merge into `develop`.
-2. A pull request `develop` → `main`, merged with a **merge commit** — the branch policy refuses
-   anything but `develop` or `hotfix/*`, and a squash loses the shared history. The body is written
-   outside the tree, `~/.hermes/cache/scratch/pr-body.md`, and handed over as `--body-file`: a
-   `.pr-body.md` beside `Cargo.toml` is one `git add -A` away from being published, which is how
-   0.38.11 shipped one (`#2598`).
-3. Tag that merge commit `vX.Y.Z` and push the tag. `release.yml` refuses a tag that is not an
+   and the dated `CHANGELOG.md` section. Merge into `main`.
+2. Tag that merge commit `vX.Y.Z` and push the tag. `release.yml` refuses a tag that is not an
    ancestor of `origin/main`, or one whose version disagrees with `Cargo.toml`.
-4. Wait for the workflow to attach the tarball and `SHA256SUMS`.
-5. `cargo publish` in dependency order — `eclipse-core`, `eclipse-web`, `eclipse-gateway`,
+3. Wait for the workflow to attach the tarball and `SHA256SUMS`.
+4. `cargo publish` in dependency order — `eclipse-core`, `eclipse-web`, `eclipse-gateway`,
    `eclipse-cli` — and read the four versions back off crates.io.
 
 `eclipse upgrade` follows `origin/main`, so a tag anywhere else is artefacts without an upgrade,

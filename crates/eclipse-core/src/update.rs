@@ -30,15 +30,11 @@ use std::time::Duration;
 pub const MARKER_FILE: &str = "install.json";
 pub const CACHE_FILE: &str = "update.json";
 
-/// The public repository's latest commit on `main`, which is the branch releases are cut from.
-/// GitHub answers with the bare id when asked for `application/vnd.github.sha`, and with a JSON
-/// object carrying `sha` otherwise; both are understood so `[update] remote` can point at either
-/// kind of server.
+/// The public repository's latest commit on `main`, which is the branch releases are cut from and
+/// the only one a source install follows. GitHub answers with the bare id when asked for
+/// `application/vnd.github.sha`, and with a JSON object carrying `sha` otherwise; both are
+/// understood so `[update] remote` can point at either kind of server.
 pub const DEFAULT_LATEST_URL: &str = "https://api.github.com/repos/mmhorda/eclipse/commits/main";
-
-/// The same question about `develop`, for a source install that follows that track
-/// (`[update] track = "develop"`): the commits that are coming, not the ones that were released.
-pub const DEVELOP_LATEST_URL: &str = "https://api.github.com/repos/mmhorda/eclipse/commits/develop";
 
 /// The commit question for a track: the branch the track names, unless the user pointed
 /// `[update] remote` somewhere of their own — an explicit URL is the escape hatch, and a track
@@ -48,7 +44,6 @@ fn latest_question(cfg: &UpdateConfig) -> (&str, Reach) {
         Some(remote) => (remote, Reach::Anywhere),
         None => match cfg.track {
             Track::Release => (DEFAULT_LATEST_URL, Reach::Public),
-            Track::Develop => (DEVELOP_LATEST_URL, Reach::Public),
         },
     }
 }
@@ -1121,19 +1116,15 @@ mod tests {
             latest_question(&cfg).0.to_string()
         };
         assert_eq!(asked(Track::Release, None), DEFAULT_LATEST_URL);
-        assert_eq!(
-            asked(Track::Develop, None),
-            DEVELOP_LATEST_URL,
-            "a develop checkout is asked about develop, never about main"
+        assert!(
+            DEFAULT_LATEST_URL.ends_with("/commits/main"),
+            "the one track asks about main, the only long-lived branch"
         );
-        assert!(DEVELOP_LATEST_URL.ends_with("/commits/develop"));
-        for track in [Track::Release, Track::Develop] {
-            assert_eq!(
-                asked(track, Some("http://mirror/latest")),
-                "http://mirror/latest",
-                "an explicit remote wins on either track"
-            );
-        }
+        assert_eq!(
+            asked(Track::Release, Some("http://mirror/latest")),
+            "http://mirror/latest",
+            "an explicit remote wins over the track's own URL"
+        );
     }
 
     #[test]

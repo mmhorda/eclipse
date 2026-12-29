@@ -143,15 +143,16 @@ The honest, longer version of this list is in [docs/USER.md](docs/USER.md) under
 
 ## Working on it
 
-`main` is what is released and moves only by a pull request from `develop`; `develop` is where work
-lands, one short-lived branch (`feat/`, `fix/`, `docs/`, `chore/`) and one pull request per topic.
-Both are protected — a pull request, a green `verify`, no force pushes — and a pull request into
-`main` must come from `develop` or from `hotfix/`.
+`main` is the one long-lived branch: every topic branch (`feat/`, `fix/`, `docs/`, `chore/`) is cut
+from it and merged back into it by a pull request, so `main` is bleeding edge rather than a release
+line. If you want a build that only moves when a release is cut, install the release tarball or
+`cargo install eclipse-cli` — that is the stable path, and neither follows `main`. The branch is
+protected — a pull request, a green `verify`, no force pushes.
 
 `./verify.sh` is the gate: format, `clippy` with warnings as errors, build, then the whole test
 suite, in the order CI runs them, because CI runs this script. A release is a `chore(release): X.Y.Z`
-pull request, a `develop` → `main` merge commit, and a tag on that commit; the workflow refuses a tag
-that is not on `main` or whose version disagrees with `Cargo.toml`. The long form is in
+pull request and a tag on the merge commit; the workflow refuses a tag that is not on `main` or
+whose version disagrees with `Cargo.toml`. The long form is in
 [docs/TODO.md](docs/TODO.md#cutting-a-release).
 
 ## License
