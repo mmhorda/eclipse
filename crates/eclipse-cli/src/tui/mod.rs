@@ -351,9 +351,16 @@ impl Terminal {
         // Hermes makes, and the one a reader already knows how to use. The transcript lives in the
         // ordinary buffer, so a wheel notch scrolls real history instead of a viewport this program
         // would have to invent.
-        let terminal = ratatui::init_with_options(ratatui::TerminalOptions {
+        //
+        // `#2933`: `init_with_options` is `try_init_with_options(..).expect(..)`, so a terminal
+        // that never answers the cursor-position query — a bare PTY, a harness, a wedged emulator
+        // — took the process out with a raw Rust panic and exit code 101, backtrace hint and all.
+        // The fallible call is the same initialisation with the error handed back, so the caller
+        // says what went wrong in a sentence and exits 1.
+        let terminal = ratatui::try_init_with_options(ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Inline(LIVE_HEIGHT),
-        });
+        })
+        .map_err(|e| TerminalInitError(e.to_string()))?;
         // Bracketed paste, because without it every newline inside a paste arrives as `Enter`,
         // and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts to
         // start a run, each one refused with "a run is in flight".
@@ -361,6 +368,27 @@ impl Terminal {
         Ok((Self, terminal))
     }
 }
+
+/// `#2933`: the terminal could not be initialised — a PTY that never answered the
+/// cursor-position query, a `TERM` with no terminfo, a tty that went away. Carried as its own
+/// error so `main` can print one actionable sentence and exit 1 rather than letting ratatui's
+/// `expect` turn it into a panic with a backtrace hint nobody can use.
+#[derive(Debug)]
+pub struct TerminalInitError(pub String);
+
+impl std::fmt::Display for TerminalInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not start the full-screen interface: {}. \
+             This usually means the terminal did not answer the cursor-position query; \
+             `eclipse --plain` runs the same session without it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TerminalInitError {}
 
 /// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
 ///
@@ -5199,6 +5227,40 @@ mod tests {
             "{}",
             crate::farewell::line(&s)
         );
+    }
+
+    /// `#2933`: a PTY that never answers the cursor-position query took the process out with a raw
+    /// ratatui panic and exit code 101 — `try_init_with_options(..).expect(..)` inside
+    /// `init_with_options`. The interface now asks the fallible call, so the failure is a sentence
+    /// naming `--plain` and exit 1.
+    ///
+    /// **What this does NOT prove:** that the panic is gone. Reproducing it needs a real PTY that
+    /// never answers `\x1b[6n`, which a unit test cannot make, so this asserts the sentence and
+    /// nothing else. The red-proof is a live probe (`t03_2933_silent_pty.py` in the audit dir)
+    /// against the built binary, run both ways: before the change `rc 101` with
+    /// `panicked at ratatui-0.30.2/src/init.rs:450` in the buffer, after it `rc 1` with
+    /// `error: could not start the full-screen interface: …` and no panic.
+    #[test]
+    fn a_terminal_that_cannot_be_initialised_says_so_instead_of_panicking() {
+        let e = TerminalInitError("The cursor position could not be read".to_string());
+        let said = e.to_string();
+        assert!(
+            said.starts_with("could not start the full-screen interface:"),
+            "it names what failed: {said}"
+        );
+        assert!(
+            said.contains("cursor-position query"),
+            "and the usual cause: {said}"
+        );
+        assert!(said.contains("--plain"), "and the way out of it: {said}");
+        // Both the raw cause and the sentence are there: the cause is what a bug report needs.
+        assert!(
+            said.contains("The cursor position could not be read"),
+            "the underlying error is kept: {said}"
+        );
+        // And it is an `Error`, so `?` into anyhow keeps the sentence in the chain.
+        let as_err: &dyn std::error::Error = &e;
+        assert_eq!(as_err.to_string(), said);
     }
 
     #[test]
