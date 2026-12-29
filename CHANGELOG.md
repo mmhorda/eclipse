@@ -6,6 +6,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.12] — 2026-12-29
+
+The first batch of the 0.41.8 whole-tree audit's minor pile, taken by file: three findings in
+`crates/eclipse-core/src/config.rs`. No config key moves, so the config shape does not move and
+this build ships **39**.
+
+### A named route carries no role keys (`#2785`)
+
+`NamedRoute::new` stripped `route`, `fallback`, `aux` and `delegate` and stopped there: `#799` added
+`approver`, `title` and `judge` afterwards and the constructor was never told. Every `NamedRoute`
+therefore carried the `[provider]` table's three role keys — a route table that belongs to no route,
+contradicting the doc comment's "what is left is exactly one provider's settings" and the
+`ProviderConfig` docs' "only meaningful directly under `[provider]`". Role resolution reads
+`self.provider.approver` directly, so none of them was ever needed on a route; all three are cleared
+alongside the other four.
+
+### The handoff floor refusal names the real default (`#2789`)
+
+`ContextPolicyConfig::validate` refused a short `context.handoff_chars` with "200 is the floor and
+6000 is the default". `#2594` raised the default to 12_000 and the message was not told, so the one
+sentence a person reads while fixing the key named half the number the shipped config uses. The
+message interpolates `Self::default().handoff_chars` now, so the two cannot drift apart again.
+
+### `global_context_dir`'s doc matches its body (`#2790`)
+
+The doc said "the config directory, whatever `--config` says" while the body delegates to
+`config_file_dir`, which `#867` had already made the answer for the config **in force** — the file
+this was loaded from first. `--config /other/x.toml` moves it, which is the whole point of `#867`.
+The behaviour was already pinned by `the_directories_follow_the_config_file_the_loader_was_given`;
+the doc now says what it does.
+
 ## [0.41.11] — 2026-12-29
 
 A repair release for the full-screen interface. Six issues from the 0.41.8 TUI behaviour audit —
