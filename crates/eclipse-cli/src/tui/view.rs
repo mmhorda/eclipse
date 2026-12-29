@@ -2262,41 +2262,58 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Activity::Retaining => " retaining".to_string(),
     };
 
-    let mut left = vec![
-        Span::styled(format!(" {glyph} "), Style::default().fg(ACCENT)),
-        Span::styled(s.model.clone(), Style::default().fg(DIM)),
-        Span::styled(state, Style::default().fg(WARN)),
+    // `#2911`: each field of the left end says whether the bar cannot do without it. The model and
+    // the effort are what the bar is *for*; the run clock, the queue, the notice count and the
+    // approval chip are news, and news is what goes when the pane is narrow. The activity glyph
+    // and the state word ride with the model — `muse-glimmer-1.5-30b write_file · 20.7s` is one
+    // sentence about one run.
+    let mut left: Vec<(Span, bool)> = vec![
+        (
+            Span::styled(format!(" {glyph} "), Style::default().fg(ACCENT)),
+            true,
+        ),
+        (
+            Span::styled(s.model.clone(), Style::default().fg(DIM)),
+            true,
+        ),
+        (Span::styled(state, Style::default().fg(WARN)), true),
     ];
     if let Some(seconds) = run_seconds(app) {
-        left.push(Span::styled(
-            format!(" · {seconds:.1}s"),
-            Style::default().fg(FAINT),
+        left.push((
+            Span::styled(format!(" · {seconds:.1}s"), Style::default().fg(FAINT)),
+            false,
         ));
     }
     // `#646`: words typed while the run works that it has not read yet. On the bar for as long as
     // they wait, because a message the model has not seen must never look like one it has.
     if !app.queued.is_empty() {
-        left.push(Span::styled(
-            if app.queued.len() == 1 {
-                " · 1 message queued for this run".to_string()
-            } else {
-                format!(" · {} messages queued for this run", app.queued.len())
-            },
-            Style::default().fg(WARN),
+        left.push((
+            Span::styled(
+                if app.queued.len() == 1 {
+                    " · 1 message queued for this run".to_string()
+                } else {
+                    format!(" · {} messages queued for this run", app.queued.len())
+                },
+                Style::default().fg(WARN),
+            ),
+            false,
         ));
     }
     if app.listing_models {
-        left.push(Span::styled(
-            " · listing models",
-            Style::default().fg(FAINT),
+        left.push((
+            Span::styled(" · listing models", Style::default().fg(FAINT)),
+            false,
         ));
     }
     // `#264`: the effort the next request carries, every frame. Amber only while the session is
     // the reason — the file's own level is the ordinary case and does not need shouting.
     if let Some(effort) = &s.effort {
-        left.push(Span::styled(
-            format!(" · effort {}", effort.label),
-            Style::default().fg(if effort.session { ACCENT } else { FAINT }),
+        left.push((
+            Span::styled(
+                format!(" · effort {}", effort.label),
+                Style::default().fg(if effort.session { ACCENT } else { FAINT }),
+            ),
+            true,
         ));
     }
     // `#2701` follow-on: how many notices want attention. The terminal cannot be told by a
@@ -2304,28 +2321,43 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     // above zero, because a row of a live readout is the scarcest thing in the pane. `/notices`
     // prints the feed; the acknowledge is `eclipse notices --ack`.
     if app.notices_unread > 0 {
-        left.push(Span::styled(
-            if app.notices_unread == 1 {
-                " · ⚠ 1 notice".to_string()
-            } else {
-                format!(" · ⚠ {} notices", app.notices_unread)
-            },
-            Style::default().fg(WARN),
+        left.push((
+            Span::styled(
+                if app.notices_unread == 1 {
+                    " · ⚠ 1 notice".to_string()
+                } else {
+                    format!(" · ⚠ {} notices", app.notices_unread)
+                },
+                Style::default().fg(WARN),
+            ),
+            false,
         ));
     }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
+    //
+    // `#2926`: at eighty columns the chip was the first thing the left end gave up, and it did
+    // not go away — it was cut to `· approvals:…`, so the one state the accent colour exists to
+    // shout about read as a truncated word. The label has a short spelling for a narrow bar
+    // (`auto`, which is the word the long one ends on) and the chip says that instead.
+    //
+    // The chip is the one field that is *always* kept: it is the state the accent colour exists to
+    // shout about, so it is never the field a narrow bar gives up — which is why it is the one
+    // field with a second spelling. Below the width the long label needs it says `· auto`, the
+    // word the long one ends on, rather than being cut to `· approvals:…` (`#2926`).
+    let chip = if area.width >= READOUT_CHIP_WIDTH {
+        " · approvals: auto"
+    } else {
+        " · auto"
+    };
     if app.yolo.on() {
-        left.push(Span::styled(
-            " · approvals: auto",
-            Style::default().fg(ACCENT),
-        ));
+        left.push((Span::styled(chip, Style::default().fg(ACCENT)), true));
     } else if s.judged {
         // `#340`: `smart` is on, so some calls run without a card. Silent for `ask`, which is the
         // default and the ordinary case — the word here means "something is deciding for you".
-        left.push(Span::styled(
-            " · approvals: judged",
-            Style::default().fg(ACCENT),
+        left.push((
+            Span::styled(" · approvals: judged", Style::default().fg(ACCENT)),
+            true,
         ));
     }
 
@@ -2369,38 +2401,84 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             ));
         }
     }
-    if s.totals.turns > 1 {
-        right.push(Span::styled(" · ", Style::default().fg(FAINT)));
-        right.push(Span::styled(
-            format!(
-                "Σ {}/{}",
-                status::short_tokens(s.totals.prompt_tokens),
-                status::short_tokens(s.totals.completion_tokens)
+    // `#2903`: `Σ 0/0` right after a reply that was plainly streamed says the backend counted
+    // nothing, and it said it as a fact — a server that sends no `usage` object, or sends one
+    // with two zeroes in it, is not a server that served nothing. The chip is the running total
+    // of what the provider reported, so with nothing reported there is nothing to total and the
+    // chip is left off rather than printing a zero it cannot vouch for.
+    let mut optional: Vec<Vec<Span>> = Vec::new();
+    if s.totals.turns > 1 && (s.totals.prompt_tokens > 0 || s.totals.completion_tokens > 0) {
+        optional.push(vec![
+            Span::styled(" · ", Style::default().fg(FAINT)),
+            Span::styled(
+                format!(
+                    "Σ {}/{}",
+                    status::short_tokens(s.totals.prompt_tokens),
+                    status::short_tokens(s.totals.completion_tokens)
+                ),
+                Style::default().fg(FAINT),
             ),
-            Style::default().fg(FAINT),
-        ));
+        ]);
     }
-    right.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    right.push(Span::styled(
-        if app.busy() {
-            "esc stop "
-        } else {
-            "/help · ⌃D quit "
-        },
-        Style::default().fg(FAINT),
-    ));
+    optional.push(vec![
+        Span::styled(" · ", Style::default().fg(FAINT)),
+        Span::styled(
+            if app.busy() {
+                "esc stop "
+            } else {
+                "/help · ⌃D quit "
+            },
+            Style::default().fg(FAINT),
+        ),
+    ]);
 
     // Right-align by measuring: a Paragraph has no "two ends" mode. `#1974`: what the left end may
     // spend is what the right end does not need, so a bar with no room left is cut on the left
     // instead of being pushed past `width` — on a narrow terminal that wrapped the status line
     // onto a second row and clipped its tail.
-    let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
-    let room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(right_text.as_str()));
+    //
+    // `#2911`: three things the old bar got wrong all come out of this one subtraction. It left no
+    // gap between the ends, so a cut left segment touched `ctx` — `effort lowctx 9.1K/524K`, the
+    // two fields reading as one word. It cut the *left* to fit the right, so the low-value badges
+    // (`Σ`, `/help · ⌃D quit`) were kept while the model name and the effort level — the two facts
+    // the bar exists for — were erased to nothing at eighty columns. So: the gap is reserved
+    // first, and the optional right-hand badges are shed, lowest value first, before the left is
+    // cut at all.
+    // The right end as it would be drawn with everything on it: the badges are shed from that,
+    // not from a bar that has not put them on yet.
+    let mut right_text: String = right
+        .iter()
+        .chain(optional.iter().flatten())
+        .map(|s| s.content.as_ref())
+        .collect();
+    let mut room = readout_room(area.width, &right_text);
+    // What the left end must still be able to say: the model it is talking to and at what effort.
+    // Everything after those two — the run clock, the queue, the notice count — is news that can
+    // wait for a wider terminal.
+    let must_say = essential_width(&left);
+    while !optional.is_empty() && room < must_say {
+        // `optional` is built in value order, so the last group is the one to give up first:
+        // the keys hint, then the totals. Each takes its own ` · ` with it.
+        optional.pop();
+        let mut kept: Vec<Span> = right.clone();
+        for group in &optional {
+            kept.extend(group.iter().cloned());
+        }
+        right_text = kept.iter().map(|s| s.content.as_ref()).collect();
+        room = readout_room(area.width, &right_text);
+    }
+    for group in &optional {
+        right.extend(group.iter().cloned());
+    }
+    // What the right end really costs *now*: the badges that were shed are not on the bar, and the
+    // ones that stayed are — the gap is measured against what is drawn, never against what was
+    // built before the shedding.
+    right_text = right.iter().map(|s| s.content.as_ref()).collect();
     // The activity word is empty at rest, and `fitting` stops at a zero-width span: dropping those
     // here keeps the queued/effort/approval fields that come after it.
     let fits: Vec<(String, Style)> = left
         .into_iter()
-        .map(|s| (s.content.to_string(), s.style))
+        .map(|(s, _)| (s.content.to_string(), s.style))
         .filter(|(text, _)| !text.is_empty())
         .collect();
     let mut spans: Vec<Span> = fitting(fits, room).spans;
@@ -2417,12 +2495,45 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
 /// padding has to be measured in the unit the terminal draws in: a `char` count short-changes every
 /// wide glyph — a CJK or emoji glyph is one `char` and two cells — and the line then overflows
 /// `width` and wraps, pushing the status bar onto a second row.
+/// The cells the bar keeps empty between its two ends, so a cut left end never runs into the
+/// right one (`#2911`).
+const READOUT_GAP: usize = 2;
+
+/// The narrowest pane that has room for the approvals chip's long label (`#2926`).
+const READOUT_CHIP_WIDTH: u16 = 96;
+
 fn readout_pad(left: &str, right: &str, width: u16) -> usize {
     let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
     // `#1974`: a bar already filled to `width` has no gap to spend. The `.max(1)` that used to be
     // here inserted a cell that did not exist, so a saturated bar ran one past the pane and the
     // terminal wrapped it onto a second row, clipping the keys at the end of it.
     (width as usize).saturating_sub(used)
+}
+
+/// The cells of the bar the left end may spend, once the right end and the gap are paid for
+/// (`#2911`).
+///
+/// The gap is reserved here rather than left to chance: the two ends sat against each other, so a
+/// bar with no room left drew `effort lowctx 9.1K/524K` — the last word of the left end and the
+/// first of the right end reading as one field. A cell of gap is worth one cell of the left end,
+/// and none at all when the pane has nothing to spare.
+fn readout_room(width: u16, right: &str) -> usize {
+    let width = width as usize;
+    let right = UnicodeWidthStr::width(right);
+    let gap = u16::from(width > right + READOUT_GAP) as usize * READOUT_GAP;
+    width.saturating_sub(right + gap)
+}
+
+/// How much of the left end the bar must be able to say before any optional badge on the right is
+/// kept: the model in use, its state, and the effort it is running at (`#2911`).
+///
+/// The point of measuring it is that `/help · ⌃D quit` and the running totals are never worth
+/// more cells than the model name and the effort level are.
+fn essential_width(left: &[(Span, bool)]) -> usize {
+    left.iter()
+        .filter(|(_, essential)| *essential)
+        .map(|(s, _)| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
 }
 
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
@@ -7219,5 +7330,143 @@ mod empty_list_tests {
             "the footer contradicts the row above it:\n{screen}"
         );
         assert!(screen.contains("esc close"), "{screen}");
+    }
+}
+
+/// `#2911`, `#2926`, `#2903`: the bottom bar — the gap between its two ends, which of the two
+/// gives way, and the running-total chip when the provider reported nothing to total.
+#[cfg(test)]
+mod readout_bar_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(
+            crate::status::Status::new("muse-glimmer-1.5-30b", "h:1", 1000, "/w".into()),
+            "muse-glimmer-1.5-30b",
+            "/w",
+            None,
+        )
+    }
+
+    /// The readout's own row, which is the last one the frame draws.
+    fn bar(app: &App, w: u16) -> String {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, crate::tui::LIVE_HEIGHT))
+            .expect("test terminal");
+        term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+        crate::tui::view::tests::rows_of(&term)
+            .pop()
+            .expect("the bar is the last row")
+    }
+
+    /// `#2911`: the two ends of the bar were right-aligned against each other with no gap, so a
+    /// left end that had been cut ran straight into `ctx` — `effort lowctx 9.1K/524K`, two fields
+    /// reading as one word — and at eighty columns the model name and the effort level were gone
+    /// entirely while `/help · ⌃D quit` stayed.
+    #[test]
+    fn the_bar_keeps_a_gap_and_gives_up_the_keys_before_the_model_name() {
+        let mut app = app();
+        app.status.effort = Some(eclipse_core::reasoning::InForce {
+            label: "medium".into(),
+            in_force: "medium".into(),
+            session: false,
+            by_default: false,
+            resolved: String::new(),
+        });
+        for w in [80u16, 100, 110] {
+            let row = bar(&app, w);
+            assert!(
+                row.contains("muse-glimmer-1.5-30b"),
+                "at {w} cols the model name is gone from the bar: {row:?}"
+            );
+            assert!(
+                row.contains("effort medium"),
+                "at {w} cols the effort level is gone from the bar: {row:?}"
+            );
+            // Never `…ctx`: whatever the left end was cut to, a cell of space stands between the
+            // two ends.
+            assert!(
+                !row.contains("ctx") || row.contains(" ctx") || row.contains("  ctx"),
+                "at {w} cols the left end runs into ctx with no gap: {row:?}"
+            );
+        }
+        // And no row is wider than the pane — a saturated bar used to wrap onto a second row.
+        for w in [40u16, 56, 66, 80, 96, 110] {
+            let row = bar(&app, w);
+            let cells: usize = row.chars().count();
+            assert!(
+                cells <= w as usize,
+                "at {w} cols the bar is {cells} cells: {row:?}"
+            );
+        }
+    }
+
+    /// `#2926`: at eighty columns `/yolo` truncated its own chip to `· approvals:…`, so the one
+    /// state the accent colour exists to shout about read as a cut-off word. The chip says `auto`.
+    #[test]
+    fn the_yolo_chip_stays_readable_on_a_narrow_bar() {
+        let app = app();
+        app.yolo.set(true);
+        // The audit's own width: eighty columns, the chip was cut to `· approvals:…` and so was
+        // the state it exists to announce.
+        let narrow = bar(&app, 80);
+        assert!(
+            !narrow.contains('…'),
+            "the bar is cut, so the chip is a truncated word again: {narrow:?}"
+        );
+        assert!(
+            narrow.contains(" · auto"),
+            "the auto-approval state is not readable on the narrow bar: {narrow:?}"
+        );
+        // A wide bar keeps the full label, because there is room to say what it is.
+        let wide = bar(&app, 110);
+        assert!(
+            wide.contains("approvals: auto"),
+            "the wide bar lost its long label: {wide:?}"
+        );
+    }
+
+    /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply
+    /// it had plainly streamed — a zero the interface cannot vouch for, next to `ctx 1.2K tokens`
+    /// saying the prompt was measured. Nothing reported is nothing to total, so no chip.
+    #[test]
+    fn the_running_total_chip_is_absent_when_the_provider_reported_no_usage() {
+        let mut app = app();
+        // The stand-in provider reports a `usage` object with nothing counted in it — the shape
+        // the audit saw. `UsageTotals::add` counts that as a turn (`#2792` only skips a turn that
+        // reported *nothing at all*), so `turns == 2` with both totals zero, which is exactly the
+        // state the old bar printed `Σ 0/0` for.
+        for _ in 0..2 {
+            app.status.record(eclipse_core::usage::TurnUsage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(0),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            app.status.totals.turns, 2,
+            "the fixture needs the chip's own gate open"
+        );
+        let silent = bar(&app, 110);
+        assert!(
+            !silent.contains('Σ'),
+            "the bar claims a total for turns that reported nothing: {silent:?}"
+        );
+        // Turns that DID report usage still total up.
+        app.status.record(eclipse_core::usage::TurnUsage {
+            prompt_tokens: Some(500),
+            completion_tokens: Some(50),
+            ..Default::default()
+        });
+        app.status.record(eclipse_core::usage::TurnUsage {
+            prompt_tokens: Some(700),
+            completion_tokens: Some(70),
+            ..Default::default()
+        });
+        let total = bar(&app, 110);
+        assert!(
+            total.contains("Σ 1.2K/120"),
+            "the chip is gone from a bar that has a real total: {total:?}"
+        );
     }
 }

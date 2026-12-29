@@ -208,10 +208,19 @@ impl Status {
 
 /// `10 turns · tools one at a time`: the loop's two numbers, in the same words everywhere
 /// they are shown (the panel, `/status`), so the CLI never says two things about one run.
+///
+/// `#2902`: no cap is `[agent] max_iterations = "unlimited"`, which the config parses to
+/// `usize::MAX` — so the default install printed `18446744073709551615 turns` on the one row a
+/// person reads to find out how long a run may go. The sentinel means *unlimited* and is named
+/// that, the way `/status` already names the other settings that are not numbers.
 pub fn loop_line(turns: usize, concurrency: usize) -> String {
+    let turns = if turns == usize::MAX {
+        "unlimited".to_string()
+    } else {
+        format!("{turns} turn{}", if turns == 1 { "" } else { "s" })
+    };
     format!(
-        "{turns} turn{} · tools {}",
-        if turns == 1 { "" } else { "s" },
+        "{turns} · tools {}",
         match concurrency {
             0 | 1 => "one at a time".to_string(),
             n => format!("{n} at a time"),
@@ -1391,6 +1400,10 @@ mod tests {
         assert_eq!(loop_line(10, 1), "10 turns · tools one at a time");
         assert_eq!(loop_line(1, 4), "1 turn · tools 4 at a time");
         assert_eq!(loop_line(3, 0), "3 turns · tools one at a time");
+        // `#2902`: `[agent] max_iterations = "unlimited"` is `usize::MAX` all the way down to here,
+        // and the row printed the sentinel as a turn count.
+        assert_eq!(loop_line(usize::MAX, 1), "unlimited · tools one at a time");
+        assert_eq!(loop_line(usize::MAX, 2), "unlimited · tools 2 at a time");
     }
 
     /// `#657`: the list is a segment of the line under the prompt — `plan 3/8 · next #550` — and a
