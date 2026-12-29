@@ -334,7 +334,8 @@ cargo build --workspace            # debug build
 cargo build --workspace --release  # optional optimised build
 ```
 
-The binaries are `target/<profile>/eclipse` and `target/<profile>/eclipse-web`.
+The binaries are `target/<profile>/eclipse`, `target/<profile>/eclipse-web` and
+`target/<profile>/eclipse-gateway`.
 Put them on your `PATH` or call them by path; the examples below use the bare names.
 
 ## Quickstart
@@ -1523,12 +1524,13 @@ loads.
 ### Provider options
 
 `top_p`, `seed`, `stop`, `reasoning_effort`, `parallel_tool_calls` and `tool_choice` are
-typed fields. **An unset one is not sent at all**, so a backend that rejects unknown fields
-is never handed one — which is why the default config sends none of them. `reasoning_effort`
-is the one with a shipped answer underneath: leave it out and the route's own profile decides
-(`medium` on both profiles this build ships, nothing on a backend that declares no default), so
-deleting the line is "let the backend decide" rather than "stop reasoning"; writing a level is
-the override, and `/reasoning` moves it for one session without touching the file.
+typed fields. **An unset one is not sent at all**, so a backend that rejects unknown fields is never
+handed one — five of the six ship unset, and `reasoning_effort` is the exception: `config init`
+writes it on a live line at `medium` (see *Models and reasoning*), and `omit` is how you suppress
+it. `reasoning_effort` is the one with a shipped answer underneath: leave it out and the route's own
+profile decides (`medium` on both profiles this build ships, nothing on a backend that declares no
+default), so deleting the line is "let the backend decide" rather than "stop reasoning"; writing a
+level is the override, and `/reasoning` moves it for one session without touching the file.
 `tool_choice` takes `auto`, `none`, `required`, or a bare tool name
 (`tool_choice = "read_file"`); leaving
 it unset keeps the profile's own default (`auto` for `openai`, nothing for `custom`), and
@@ -4017,10 +4019,11 @@ only if the front-end approver says yes; `allow` runs it without asking. A row t
 values gives what a fresh install's `config.toml` writes first and, after the slash, the
 built-in default for a file that sets nothing: `write_file` and `patch` are pinned to `ask` by
 `SHIPPED_SPELLING` (and `setup`'s `standard` preset), while `speak` and `generate_image` inherit
-`write_file` because they write. `plan` and `docs` are the built-ins with no key at all: `plan`
-writes a row in the store the session already owns and `docs` reads the manual that ships beside
-the config, so a gate would have nothing to refuse — and a preset that forgot to allow either
-would silently break a list or a citation the model relies on.
+`write_file` because they write. `plan` and `docs` are among the built-ins with no `[tools]` key at
+all (the tool list at the top of this guide names the rest): `plan` writes a row in the store the
+session already owns and `docs` reads the manual that ships beside the config, so a gate would have
+nothing to refuse — and a preset that forgot to allow either would silently break a list or a
+citation the model relies on.
 
 ### When a tool answer is longer than the cap
 
