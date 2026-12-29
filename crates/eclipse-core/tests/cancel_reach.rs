@@ -1,9 +1,19 @@
 //! What cancelling a run actually stops.
 //!
 //! A run's *state* is already right when the flag is set: it stops at its next checkpoint, and
-//! nothing half-written is recorded. This file is about the *work* — the model request that is in
-//! flight, and the child agent a `delegate` call started. Both have to stop, or "cancelled" means the
+//! nothing half-written is recorded. This file is about the *work* the cancel has to reach — the
+//! model request that is in flight, and the verify gate, which runs a shell command behind an
+//! approval card nobody may be sitting in front of. Both have to stop, or "cancelled" means the
 //! transcript says so while the machine keeps going.
+//!
+//! `#2876`: this header used to claim the file also proved the child agent a `delegate` call
+//! started. It does not — the two tests below are the in-flight request and the verify gate. The
+//! delegate half is proven where the delegate wiring lives, by
+//! `tools_delegate::tests::a_cancelled_parent_stops_the_child_run` in
+//! `crates/eclipse-core/src/tools_delegate.rs`: the child is parked inside its own model call when
+//! the parent's flag is set, and it stops, reports a failure naming the cancel, and marks its
+//! session unfinished. Said here so the next reader does not take this file's word for a fact it
+//! does not check.
 //!
 //! The provider side can only be proven one way: the client has to hang up. A server that ignores a
 //! closed socket and keeps generating is beyond a client's reach, and the honest thing is to know

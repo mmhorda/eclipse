@@ -527,15 +527,27 @@ async fn two_checks_of_one_path_never_overlap_and_two_paths_never_wait() {
     // `/w/one.rs` is kept alive across the other two locks now, and the second lock has to be
     // taken while it is still held — bounded, so a registry that serialises everything fails
     // instead of hanging.
+    //
+    // `#2877`: the holder was given a fixed 20 ms to reach its lock, and a scheduler that delayed
+    // the spawned task past it left this half proving nothing at all — both other paths were
+    // locked before `/w/one.rs` was, so a registry with one global mutex passed it in silence.
+    // The holder hands the test a permit the moment its guard is in hand; the timed block starts
+    // on that signal and not on a clock.
+    let holding = Arc::new(tokio::sync::Notify::new());
     let held = {
         let registry = Arc::clone(&registry);
         let file = file.clone();
+        let holding = Arc::clone(&holding);
         tokio::spawn(async move {
             let _guard = registry.lock_path(&file).await;
+            // `notify_one` and not `notify_waiters`: the permit is stored, so a test that has not
+            // reached its `notified()` yet still learns the guard is held rather than waiting for
+            // a second signal that never comes.
+            holding.notify_one();
             tokio::time::sleep(Duration::from_millis(400)).await;
         })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    holding.notified().await;
     let started = Instant::now();
     let took = tokio::time::timeout(Duration::from_millis(100), async {
         let _a = registry.lock_path(Path::new("/w/two.rs")).await;
