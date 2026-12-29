@@ -230,6 +230,10 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
 
 /// `#2713`: a compatibility claim refuses rather than warning, and an unreadable range is a note —
 /// a claim this build cannot parse is not a licence to refuse.
+///
+/// `#2858`: the name and this doc both promised the unreadable-range case and the body only ever
+/// built one index, with `eclipse = ">=99.0"` — the refusal. An unreadable range is the other half
+/// of the same rule: `satisfies` answers `None`, and the install goes ahead with a note saying so.
 #[cfg(unix)]
 #[test]
 fn an_index_version_that_claims_another_eclipse_is_refused_and_an_unreadable_range_is_a_note() {
@@ -239,8 +243,11 @@ fn an_index_version_that_claims_another_eclipse_is_refused_and_an_unreadable_ran
     // `#2810`: the source has to be a `git:` repository now, so the refusal under test is the
     // compatibility claim and not the source shape.
     let src = git_plugin_repo(&plugins, "future", "1.0.0");
+    // `#2858`: a second plugin whose claim this build cannot parse at all. `satisfies` reads
+    // `>=`, `<`, `x`-suffixes and an exact version, so `not-a-range` is `None` — a note.
+    let odd = git_plugin_repo(&plugins, "oddclaim", "1.0.0");
     let index_json = format!(
-        r#"{{"plugins":[{{"name":"future","versions":[{{"version":"1.0.0","source":"{src}","eclipse":">=99.0"}}]}}]}}"#
+        r#"{{"plugins":[{{"name":"future","versions":[{{"version":"1.0.0","source":"{src}","eclipse":">=99.0"}}]}},{{"name":"oddclaim","versions":[{{"version":"1.0.0","source":"{odd}","eclipse":"not-a-range"}}]}}]}}"#
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -276,6 +283,22 @@ fn an_index_version_that_claims_another_eclipse_is_refused_and_an_unreadable_ran
     assert!(
         !home.path().join(".eclipse/plugins/future").exists(),
         "and nothing was installed"
+    );
+
+    // The unreadable range: installed anyway, with the note saying what it could not read.
+    let out = run(home.path(), &["plugins", "install", "oddclaim"]);
+    assert!(
+        out.status.success(),
+        "an unreadable range is a note, not a refusal: {out:?}"
+    );
+    let note = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        note.contains("not-a-range") && note.contains("cannot read"),
+        "the note names the range it could not read: {note}"
+    );
+    assert!(
+        home.path().join(".eclipse/plugins/oddclaim").exists(),
+        "and the plugin is installed: {out:?}"
     );
 }
 
@@ -5271,9 +5294,31 @@ fn the_script_tool_is_in_tools_list_and_tools_schema() {
 
     let schema = stdout(&run(home.path(), &["tools", "schema"]));
     let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    // `#2859`: the assertion used to be `schema.to_string().contains("\"list\"")` and
+    // `.contains("\"script\"")` — across the whole document. Either string turns up somewhere in
+    // a 41-tool schema whatever the `script` entry does, so dropping the tool from `oneOf`, or
+    // dropping its `list` action, passed. The script branch is named by its `const`, and the
+    // definition it points at is the one that has to describe `list`.
+    let branch = schema["oneOf"]
+        .as_array()
+        .expect("oneOf is an array")
+        .iter()
+        .find(|b| b["properties"]["name"]["const"] == "script")
+        .unwrap_or_else(|| panic!("no `script` branch in oneOf: {schema}"));
+    assert_eq!(
+        branch["properties"]["arguments"]["$ref"], "#/$defs/script",
+        "the script branch has to point at its own definition: {branch}"
+    );
+    let def = &schema["$defs"]["script"]["properties"];
+    assert_eq!(
+        def["list"]["type"], "boolean",
+        "the `list` action is bool-typed and named: {def}"
+    );
     assert!(
-        schema.to_string().contains("\"list\"") && schema.to_string().contains("\"script\""),
-        "{schema}"
+        def["list"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("List the scripts")),
+        "the `list` action still says what it lists: {def}"
     );
 }
 

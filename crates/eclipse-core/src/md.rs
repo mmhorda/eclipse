@@ -272,13 +272,19 @@ impl Parser {
         // Inside a table every pipe row is a row, until one is not.
         if let Some(align) = self.align.clone() {
             match table_row(line) {
-                Some(cells) => {
+                Some(cells) if cells.len() == align.len() => {
                     return vec![Line::new(
                         LineKind::Table { align, head: false },
                         table_spans(&cells),
                     )]
                 }
-                None => self.align = None,
+                // `#2890`: two tables written one under the other. GFM absorbs any pipe row into
+                // the table it is inside, so the second table's `|---|---|---|` arrived as a row
+                // of `---` cells and both tables' columns scrambled into one. A row whose cell
+                // count is not the table's is not a row of it: the table ends here and this line
+                // goes through the ordinary pipe-row path, where a row followed by a delimiter
+                // row is the next table's head — the same reading `readme` prose gets.
+                Some(_) | None => self.align = None,
             }
         }
         // The held row is a header only when this line is its delimiter row.
@@ -401,6 +407,13 @@ pub fn table_aligns(line: &str, columns: usize) -> Option<Vec<Align>> {
 ///
 /// A `\|` inside a cell is a literal pipe, not a cell edge. The outer pipes are optional, which
 /// is what GFM says, so `a | b` and `| a | b |` are the same two cells.
+///
+/// A pipe inside an inline code span is cell text too (`#2888`): GFM splits a row on its pipes
+/// before it looks for code spans, which is what the dashboard's own table reader does, but this
+/// scan feeds a parser that *does* parse each cell as markdown — so a row counted one way and
+/// rendered the other lost its table altogether. The backticks are kept in the cell; `inline` is
+/// what turns them into a code span. A backtick run with no closing run of the same length is not
+/// a code span, so one stray backtick cannot swallow the rest of the row.
 fn table_row(line: &str) -> Option<Vec<String>> {
     let t = line.trim();
     if !t.contains('|') {
@@ -414,6 +427,24 @@ fn table_row(line: &str) -> Option<Vec<String>> {
             '\\' if chars.peek() == Some(&'|') => {
                 chars.next();
                 cur.push('|');
+            }
+            '`' => {
+                let mut run = String::from('`');
+                while chars.peek() == Some(&'`') {
+                    run.push(chars.next().unwrap_or('`'));
+                }
+                let n = run.chars().count();
+                cur.push_str(&run);
+                // When this run opens a code span, take the rest of it — backticks included — into
+                // the cell, so a pipe inside it is text rather than a cell edge.
+                let rest: String = chars.clone().collect();
+                if let Some(span) = code_span_text(&rest, n) {
+                    let tail = span.to_string();
+                    cur.push_str(&tail);
+                    for _ in 0..tail.chars().count() {
+                        chars.next();
+                    }
+                }
             }
             '|' => cells.push(std::mem::take(&mut cur)),
             _ => cur.push(c),
@@ -430,6 +461,32 @@ fn table_row(line: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(cells.iter().map(|c| c.trim().to_string()).collect())
+}
+
+/// How much of `rest` a code-span run of `run` backticks spans, when it spans anything: the
+/// closing run and everything between (`#2888`).
+///
+/// A code span is allowed to contain a `|`, which is the whole point — the run is paired with the
+/// next run of the *same length* anywhere on the line, and the pipes between them are its text.
+/// `None` when there is no such run, so a backtick that opens nothing leaves the row split on its
+/// pipes exactly as it was.
+fn code_span_text(rest: &str, run: usize) -> Option<&str> {
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == run {
+                return Some(&rest[..i]);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The alignments a `|---|:---:|---:|` delimiter row asks for, and only when it has exactly one
@@ -2129,6 +2186,117 @@ mod tests {
         // A held row at the end of a reply is still printed.
         let lines = parse("prose\n| last |");
         assert_eq!(text_of(&lines), vec!["prose", "| last |"]);
+    }
+
+    /// `#2888`: a pipe inside an inline code span is cell text, not a column edge — the backticks
+    /// stay in the cell so `inline` can still make a code span of it.
+    ///
+    /// The row is written over a two-column delimiter on purpose: counting `` `x | y` `` as two
+    /// cells makes the row three columns wide, which the delimiter refuses, so the whole pair came
+    /// out as raw prose — the dashboard, which counts its own, drew a 3-column table with the two
+    /// halves of one code span as separate cells.
+    #[test]
+    fn a_pipe_inside_inline_code_does_not_split_a_table_cell() {
+        let lines = parse("| `x | y` | pipe inside inline code |\n|---|---|");
+        assert!(
+            matches!(lines[0].kind, LineKind::Table { head: true, .. }),
+            "a pipe in a code span stopped the table forming: {:?}",
+            text_of(&lines)
+        );
+        let head = table_cells_of(&lines[0]);
+        assert_eq!(head.len(), 2, "{head:?}");
+        let first: String = head[0].iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(first, "x | y");
+        assert!(
+            head[0]
+                .iter()
+                .any(|s| s.kind == Kind::Code && s.text == "x | y"),
+            "the span is the code span, not two halves: {:?}",
+            head[0]
+        );
+        // A backtick that never closes is not a code span: the pipe in it is still an edge, so one
+        // stray backtick cannot swallow the rest of the row.
+        let lines = parse("| a ` b | c |\n|---|---|");
+        assert_eq!(table_cells_of(&lines[0]).len(), 2);
+        // Two code spans in one cell: both pipes are text, and the plain pipe between them is not.
+        let lines = parse("| `x | y` and `p | q` | second |\n|---|---|");
+        assert_eq!(table_cells_of(&lines[0]).len(), 2);
+        // The delimiter row's own cells are counted the same way, so its alignment still lands.
+        let lines = parse("| `a | b` | c |\n|:--|--:|");
+        assert!(
+            matches!(
+                lines[0].kind,
+                LineKind::Table {
+                    align: ref a,
+                    head: true
+                } if *a == vec![Align::Left, Align::Right]
+            ),
+            "{:?}",
+            lines[0].kind
+        );
+    }
+
+    /// `#2890`: a second table written directly under the first is its own table — a delimiter row
+    /// under a pipe row ends the table above it, rather than being drawn as `---` data cells.
+    #[test]
+    fn two_adjacent_tables_are_two_tables() {
+        let lines = parse(
+            "| T1A | T1B |\n|---|---|\n| 1 | 2 |\n| T2A | T2B | T2C |\n|---|---|---|\n| 3 | 4 | 5 |",
+        );
+        assert_eq!(
+            text_of(&lines),
+            vec!["T1A │ T1B", "1 │ 2", "T2A │ T2B │ T2C", "3 │ 4 │ 5"]
+        );
+        assert!(
+            lines.iter().all(|l| !l.text().contains("---")),
+            "a delimiter row was drawn as data: {:?}",
+            text_of(&lines)
+        );
+        let shape: Vec<(usize, bool)> = lines
+            .iter()
+            .map(|l| match &l.kind {
+                LineKind::Table { align, head } => (align.len(), *head),
+                _ => (0, false),
+            })
+            .collect();
+        assert_eq!(shape, vec![(2, true), (2, false), (3, true), (3, false)]);
+
+        // A mixed row — one dash cell beside real ones — is data, not a delimiter.
+        let lines = parse("| a | b |\n|---|---|\n| - | 1 |");
+        let shape: Vec<(usize, bool)> = lines
+            .iter()
+            .map(|l| match &l.kind {
+                LineKind::Table { align, head } => (align.len(), *head),
+                _ => (0, false),
+            })
+            .collect();
+        assert_eq!(shape, vec![(2, true), (2, false)]);
+
+        // A row of the table's own width stays a row even when it is all dashes: the rule is the
+        // column count, not the text, so no dash-filling data row can end a table by accident.
+        let lines = parse("| a |\n|---|\n| - |");
+        let shape: Vec<(usize, bool)> = lines
+            .iter()
+            .map(|l| match &l.kind {
+                LineKind::Table { align, head } => (align.len(), *head),
+                _ => (0, false),
+            })
+            .collect();
+        assert_eq!(shape, vec![(1, true), (1, false)], "{:?}", text_of(&lines));
+
+        // The trade this rule makes, pinned so it is a decision and not a surprise: a *ragged* row
+        // — fewer cells than the table has columns — is not a row of the table either. GFM pads a
+        // short row out; here the table ends at it, and the rows after it are prose because no
+        // delimiter row follows to make them a table. Two tables written flush against each other
+        // are the case worth that, and a short row inside a well-formed table is a broken table
+        // either way.
+        let lines = parse("| a | b | c |\n|---|---|---|\n| 1 | 2 |\n| 3 | 4 | 5 |");
+        assert_eq!(
+            text_of(&lines),
+            vec!["a │ b │ c", "| 1 | 2 |", "| 3 | 4 | 5 |"],
+            "expected the short row to end the table: {:?}",
+            text_of(&lines)
+        );
     }
 
     /// `#2720`: a nested list item is a depth, not four spaces of plain text.

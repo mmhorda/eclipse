@@ -42,15 +42,19 @@
   <p class="hint">{{HINT}}</p>
   <!-- `autocomplete` is the point of the two fields: a password manager can fill this, which it
        could never do for a 64-character token in a box called "Token". -->
+  <!-- `#2873`: `autofocus` belongs to exactly one field — the first one this shape *shows*. Both
+       inputs carried it, so in `token` mode the first of the two was inside a `display:none` row
+       and a browser could leave focus nowhere at all. The server says which field, because the
+       server is what knows the shape. -->
   <form method="post" action="/login">
     <div id="userrow">
       <label for="username">User</label>
-      <input id="username" name="username" type="text" autocomplete="username" autofocus>
+      <input id="username" name="username" type="text" autocomplete="username"{{AUTOFOCUS_USER}}>
     </div>
     <label for="password" class="pass">Password</label>
     <label for="password" class="tok">Token</label>
     <input id="password" name="password" type="password" autocomplete="current-password"
-           autofocus required>
+           {{AUTOFOCUS_PASS}} required>
     <button type="submit">Sign in</button>
   </form>
 </main>
