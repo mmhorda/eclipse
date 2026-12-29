@@ -274,16 +274,38 @@ impl SetupRecord {
     /// prints as one line rather than a write that loses a newer record.
     pub fn merge_and_write(state_dir: &Path, probes: Vec<Probe>) -> std::io::Result<Self> {
         let _lock = Lock::take(state_dir)?;
-        if let Some(version) = Self::version_on_disk(state_dir) {
-            if version > VERSION {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!(
-                        "{} was written by a newer eclipse (version {version}, this build reads \
-                         {VERSION}); leaving it as it is",
-                        Self::path(state_dir).display()
-                    ),
-                ));
+        // `#2791`: this used to refuse only a file from a *newer* build, so a `setup.json` whose
+        // `version` was missing, not an integer, or older than this one was `Ok(None)` out of
+        // `read_checked` and got replaced by this run's probes alone — every recorded answer gone.
+        // Any file that does not declare this version is not one this build can merge into: the
+        // newer case keeps its own wording, and the rest are refused all the same.
+        if Self::path(state_dir).exists() && Self::is_readable_json(state_dir) {
+            match Self::version_on_disk(state_dir) {
+                Some(version) if version == VERSION => {}
+                Some(version) if version > VERSION => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "{} was written by a newer eclipse (version {version}, this build \
+                             reads {VERSION}); leaving it as it is",
+                            Self::path(state_dir).display()
+                        ),
+                    ));
+                }
+                other => {
+                    let said = match other {
+                        Some(version) => format!("version {version}"),
+                        None => "no readable version".to_string(),
+                    };
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{} declares {said} and this build reads version {VERSION}; leaving \
+                             it as it is rather than merging into a shape it cannot read",
+                            Self::path(state_dir).display()
+                        ),
+                    ));
+                }
             }
         }
         // `#2185`: a file that exists but cannot be read or parsed is not an empty record. Merging
@@ -300,6 +322,18 @@ impl SetupRecord {
         let text = std::fs::read_to_string(Self::path(state_dir)).ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
         value.get("version").and_then(Value::as_u64)
+    }
+
+    /// Whether a file that exists on disk is JSON this build can read at all.
+    ///
+    /// `#2791` needs to tell a file whose *shape* it cannot read from one whose JSON is simply
+    /// broken: the first is refused for its version and names that, the second is refused by
+    /// [`read_checked`](Self::read_checked) for being unreadable (`#2185`).
+    fn is_readable_json(state_dir: &Path) -> bool {
+        std::fs::read_to_string(Self::path(state_dir))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some()
     }
 }
 
@@ -625,6 +659,45 @@ mod tests {
             truncated,
             "the unreadable file survives the refused merge byte for byte"
         );
+    }
+
+    /// `#2791`: a `setup.json` that exists but does not declare this version — the field missing,
+    /// not an integer, or older — was `Ok(None)` out of `read_checked` and got replaced by this
+    /// run's probes alone. Every answer an earlier run recorded went with it.
+    #[test]
+    fn an_older_or_unversioned_record_is_not_overwritten_by_a_merge() {
+        for (label, written) in [
+            (
+                "no version field at all",
+                serde_json::json!({"at_ms": 1, "probes": []}).to_string(),
+            ),
+            (
+                "a version that is not an integer",
+                serde_json::json!({"version": "1", "at_ms": 1, "probes": []}).to_string(),
+            ),
+            (
+                "an older version",
+                serde_json::json!({"version": VERSION - 1, "at_ms": 1, "probes": []}).to_string(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(SetupRecord::path(dir.path()), &written).unwrap();
+
+            let err = SetupRecord::merge_and_write(
+                dir.path(),
+                vec![Probe::search("http://searx.lan", true, None, 1)],
+            )
+            .expect_err("a record this build cannot read is not one it may merge into");
+            assert!(
+                err.to_string().contains("leaving it as it is"),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(SetupRecord::path(dir.path())).unwrap(),
+                written,
+                "{label}: the file survives the refused merge byte for byte"
+            );
+        }
     }
 
     /// `#2113`: a hand-edited `url` with a trailing slash is read back normalized, so `drift` sees
