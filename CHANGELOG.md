@@ -6,6 +6,55 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.17] — 2026-12-29
+
+Nine issues off the 0.41.8 minor pile, taken by file: one in `crates/eclipse-core/src/runtime.rs`
+(two issues), one in `crates/eclipse-core/src/session.rs` (two issues), and five in the shipped
+prose (`skills/eclipse-operations/SKILL.md`, `docs/TODO.md`, and the runtime note the 0.41.8 entry
+made about pick probes).
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### A failed describe route ends the turn on the fallback, not on an error (`#2763`)
+
+`budget_summary` awaited `self.sight(..)` with `?`, so a describe route that could not answer —
+after the iteration budget was already spent — returned `Err(Vision)` and threw away the run, its
+transcript and the sentence that says where it stopped. A non-cancel failure now sets
+`last_failure` and breaks, which is what `budget_fallback` reads; a `Cancelled` is still a cancel.
+
+The same function assembled its request with a bare `None` for the note, so a compaction that fired
+inside the budget summary dropped the middle turns out of the account the model was asked to write
+with nothing saying so — it now compiles the note through `compiled_note` like any other request.
+And the body-budget pass runs on it too: `reencode_older_pictures` first, then the eviction
+backstop, so a long screenshot history does not reach an endpoint's byte cap unfitted.
+
+### A silent pick probe is still a probe (`#2881`)
+
+`advertised_context_window` and `advertised_context_window_for` returned `seen.window` without
+marking the key probed, so a pick whose endpoint answered nothing left the key unasked — and the
+run the pick preceded spent a request asking the same silence again. The 0.41.8 note already said
+the pick probes record the key they asked; both now do, with the key resolved before the round
+trip.
+
+### A stored verdict is not walked backwards, and a missing session is refused (`#2803`)
+
+`set_last_verdict` overwrote `last_verdict` unconditionally, so a resumed or out-of-order writer
+replaying an older ending replaced a newer settled one — and a write naming a session that is not
+there answered `Ok(())`. The stored verdict's `at_ms` is read first and a newer one stands; a
+missing row is an error, the shape `set_pinned` and `set_archived` already answer.
+
+### The prose the audit found out of step (`#2806`, `#2863`, `#2864`, `#2865`, `#2860`, `#2861`)
+
+`tool_changes`' doc comment and schema comment called the column unified diff text; it holds the
+JSON-encoded `diff::Row` entries `Change::encode` writes (`#2806`). `eclipse-operations` said the
+command registry has 29 commands — it has 30 (`#2863`) — omitted the last recorded turn
+(`turn_routes`) from its "which setting wins" list, where it sits between the session pin and the
+lane default, superseded by `session_effort.model_cleared_at_ms` (`#2864`), and called the
+`/reasoning` override process-memory-only and lost on a restart, where the dashboard writes a
+durable per-session row into `session_effort` (`#2865`). In `docs/TODO.md`, the bullet labelled
+`0.40.0` was the `0.39.0` release (`context.prune`, shape 37) (`#2860`), and `What is next` still
+called `#2688`, `#2684` and `#2686` open after both releases closed them (`#2861`).
+
 ## [0.41.16] — 2026-12-29
 
 Four issues off the 0.41.8 minor pile — three findings in `crates/eclipse-core/src/runtime.rs` and
