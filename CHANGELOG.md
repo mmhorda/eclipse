@@ -6,6 +6,52 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.18] — 2026-12-29
+
+Four issues off the 0.41.8 minor pile: the test-guard quartet, one per file. Two of them are holes
+in the `docs_claims` gate itself — the parsers it runs every release — so the test file is the
+product there, and each new assertion was watched red against the unfixed parser before the parser
+moved. One is a lock test that proved nothing when the scheduler was slow, and one is a header
+that claimed coverage the file it heads does not have.
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### A `### ` heading names every issue group it carries (`#2874`)
+
+`heading_issues` read only the first `(`#…)` group on a heading line, so a heading naming two
+issues — ``### Fix A (`#2700`) and B (`#2701`)`` — lost `#2701` from both places that parse feeds:
+the duplicate check in `every_release_names_each_issue_and_each_shape_once`, and the `shipped` set
+`what_is_next_names_this_release_and_no_shipped_issue` builds. A release could name an issue twice
+through a second group, and the plan could advertise a shipped issue as work to do, with nothing
+saying so. Every group on the line is read now, each expanding its own sweep range.
+
+### Every shape claim in a section is read, wrapped or not (`#2875`)
+
+`shape_steps` lowercased one line at a time and called `split_once` on it, so a second
+`config shape goes to **N**` on the same line and a claim whose sentence wraps across a line break
+were both dropped from the list the duplicate-shape check is given. The section is unwrapped a
+paragraph at a time — a blank line still ends one, so no claim can be stitched together out of two
+paragraphs — and every occurrence of the marker is read.
+
+### The cancel header says what its two tests check (`#2876`)
+
+`crates/eclipse-core/tests/cancel_reach.rs` opened by claiming it covered the child agent a
+`delegate` call started. It does not: its two tests are the in-flight model request and the verify
+gate's approval card. The delegate half is proven, by
+`tools_delegate::tests::a_cancelled_parent_stops_the_child_run` in
+`crates/eclipse-core/src/tools_delegate.rs`, where the child is parked inside its own model call
+when the parent's flag is set. That is a header to correct and not a coverage gap, so the header is
+what changed — it now names both tests and points at the test that checks the rest.
+
+### The per-path lock test handshakes instead of sleeping (`#2877`)
+
+The `#2674` half of `two_checks_of_one_path_never_overlap_and_two_paths_never_wait` spawned a
+holder of `/w/one.rs` and slept a fixed 20 ms before timing `/w/two.rs` and `/w/three.rs`. A
+scheduler that delayed the spawned task past 20 ms left the half proving nothing: both other locks
+were taken before `/w/one.rs` was ever held, so a registry with one global mutex passed it in
+silence. The holder now notifies the test the moment its guard is in hand — `notify_one`, so the
+permit is stored — and the timed block starts on that signal.
+
 ## [0.41.17] — 2026-12-29
 
 Nine issues off the 0.41.8 minor pile, taken by file: one in `crates/eclipse-core/src/runtime.rs`
