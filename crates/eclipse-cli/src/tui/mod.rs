@@ -3764,11 +3764,20 @@ fn command(app: &mut App, cmd: &str) -> Command {
             return Command::Keep;
         }
         // `#854`: compaction rewrites the session a run is writing to.
+        // `#2927`: and a session with nothing in it has nothing to compact — it reported
+        // `compacted: …` on a brand-new screen, beside `/archive` saying `no session is open yet`.
         "/compress" => {
             if app.busy() {
                 app.note(
                     NoteKind::Warn,
                     "a run is in flight — /stop it (or esc) before compacting",
+                );
+                return Command::Keep;
+            }
+            if !app.has_turns() {
+                app.note(
+                    NoteKind::Warn,
+                    "nothing to compact yet: no turn has been sent in this session",
                 );
                 return Command::Keep;
             }
@@ -5156,6 +5165,55 @@ mod tests {
                 "{cmd} no longer sends the reader to the row above the prompt: {text}"
             );
         }
+    }
+
+    /// `#2927`: `/compress` on a session with no turns answered `compacted: …` — a transcript it
+    /// names does not exist yet. It says there is nothing to compact instead, and it does not fall
+    /// through to the loop, which would have armed compaction and printed the success text. Both
+    /// sides: a session with one turn still arms it, so the guard is not a command that never runs.
+    #[test]
+    fn compress_on_an_empty_session_says_there_is_nothing_to_compact() {
+        // A fresh screen: the welcome pane is what is there, and it is not a turn.
+        let mut a = app();
+        a.blocks.push(Block::Welcome(app::Welcome {
+            version: "0".into(),
+            model: "m".into(),
+            endpoint: "h:1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            groups: Vec::new(),
+            skills: Vec::new(),
+            approvals: false,
+        }));
+        assert_eq!(command(&mut a, "/compress"), Command::Keep);
+        let said = match a.blocks.last() {
+            Some(Block::Note { text, kind }) => (kind.clone(), text.clone()),
+            other => panic!("expected a note, got {other:?}"),
+        };
+        assert_eq!(said.0, NoteKind::Warn, "it is a refusal, not a success");
+        assert!(
+            said.1.contains("nothing to compact"),
+            "it says there is nothing to compact: {}",
+            said.1
+        );
+        assert!(
+            !said.1.contains("compacted"),
+            "and never the success text: {}",
+            said.1
+        );
+
+        // A note the interface itself wrote is not a turn either: the guard counts turns, not rows.
+        a.note(NoteKind::Info, "something the interface said");
+        assert_eq!(
+            command(&mut a, "/compress"),
+            Command::Keep,
+            "a note is not a turn: {}",
+            a.blocks.len()
+        );
+
+        // A question that was sent is a turn, and now the command arms compaction as before.
+        a.blocks.push(Block::User("hello".into()));
+        assert_eq!(command(&mut a, "/compress"), Command::Compress);
     }
 
     #[test]

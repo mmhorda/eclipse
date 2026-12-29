@@ -1718,6 +1718,16 @@ impl App {
         self.running
     }
 
+    /// Whether this session has had a turn at all — a question the reader sent, or an answer that
+    /// came back. `#2927`: `/compress` on a brand-new screen reported `compacted: …`, and the
+    /// transcript it names does not exist yet. The welcome pane is not a turn, and neither is a
+    /// note the interface itself wrote, so the blocks are asked what they are rather than counted.
+    pub fn has_turns(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, Block::User(_) | Block::Reply { .. }))
+    }
+
     /// The last thing the model said, for a `--until` check after a loop tick (`#173`). `None`
     /// before the model has said anything, and never the empty placeholder a fold leaves.
     pub fn last_reply(&self) -> Option<String> {
