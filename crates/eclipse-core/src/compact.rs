@@ -44,7 +44,7 @@ pub mod verify;
 
 /// Bumped when the rendered text changes shape: a handoff written by another version is
 /// recompiled rather than reused.
-pub const VERSION: &str = "2.1.0";
+pub const VERSION: &str = "2.2.0";
 
 pub const TASK_HEADING: &str = "## Historical Task Snapshot";
 pub const GOAL_HEADING: &str = "## Original Request";
@@ -2350,6 +2350,19 @@ fn render_with(
              call the agent made; '← tool ok/exit N: ...' is what that tool returned.)"
         )
     });
+    if !proj.dropped_sections.is_empty() {
+        // `#2804`: a section given up whole left no trace — the document read as if the session
+        // had never had one, which is the opposite of what the module promises ("Each removal
+        // says how much it removed"). The note sits beside the marker paragraph rather than in
+        // the prose: it is prose *about* the document, and `prose_len` stops at the log heading,
+        // so a note counted there would buy room by dropping the very sections it reports and
+        // then grow longer as it did. It starts with `(` so the merge parser skips it like the
+        // marker (re-importing it would stack a second note on top).
+        out.push(format!(
+            "(dropped to fit the budget: {} — a compile with more room restores them.)",
+            proj.dropped_sections.join(", ")
+        ));
+    }
     for line in lines {
         out.push(line.text.clone());
     }

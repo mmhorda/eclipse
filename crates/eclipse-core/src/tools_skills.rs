@@ -413,27 +413,45 @@ name, description and tags. Use it when the index says skills were left out, the
                 active.len()
             ));
         }
-        let mut out = format!("{} of {} skill(s) matched", found.len(), active.len());
-        if found.len() > limit {
-            out.push_str(&format!(" ({limit} shown)"));
-        }
-        out.push(':');
+        // `#2772`: the header claimed `({limit} shown)` while the byte-cap loop below could still
+        // break early — so a truncated list over-reported what it showed. Collect the entries that
+        // fit first, then write the count that is actually in the output.
+        //
         // `#2320`: the footer and the truncation notice are weighed before the first entry is
         // appended, so a page of long descriptions stops at the cap on a line boundary, naming the
         // cut, instead of being cut mid-line by the registry with nothing said.
         let footer = "\n\n`skill_view` loads one by name.";
+        let prefix_len = format!(
+            "{} of {} skill(s) matched ({} shown):",
+            found.len(),
+            active.len(),
+            limit
+        )
+        .len();
         let room = self
             .max_bytes
-            .saturating_sub(footer.len() + crate::tools::TRUNCATION_MARKER.len());
+            .saturating_sub(footer.len() + crate::tools::TRUNCATION_MARKER.len() + prefix_len);
+        let mut entries: Vec<String> = Vec::new();
+        let mut used = 0usize;
         let mut cut = false;
         for found in found.iter().take(limit) {
             let skill = found.skill().expect("active() yields loaded skills only");
             let entry = format!("\n{}", skills::entry_line(&skill.meta));
-            if out.len() + entry.len() > room {
+            if used + entry.len() > room {
                 cut = true;
                 break;
             }
-            out.push_str(&entry);
+            used += entry.len();
+            entries.push(entry);
+        }
+        let shown = entries.len();
+        let mut out = format!("{} of {} skill(s) matched", found.len(), active.len());
+        if found.len() > limit || shown < found.len() {
+            out.push_str(&format!(" ({shown} shown)"));
+        }
+        out.push(':');
+        for entry in &entries {
+            out.push_str(entry);
         }
         out.push_str(footer);
         if cut {
@@ -1162,6 +1180,62 @@ mod tests {
         assert!(
             out.contains("Linked files"),
             "the list of files it links survives the body's cap: {out}"
+        );
+    }
+
+    /// `#2772`: the header said `({limit} shown)` before the byte-cap loop ran, so a truncated
+    /// answer over-reported how many skills it actually showed. The count in the header is now the
+    /// number of entries that fit, and it matches the entries present.
+    #[tokio::test]
+    async fn the_shown_count_in_the_header_is_the_number_of_entries_actually_in_the_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let name = format!("pipeline-step-{i:02}");
+            write(
+                &tmp.path().join(format!("skills/{name}/SKILL.md")),
+                &format!(
+                    "---\nname: {name}\ndescription: {}\ntags: [media]\n---\nBody.\n",
+                    "the same long description of the media pipeline "
+                        .repeat(4)
+                        .trim_end()
+                ),
+            );
+        }
+        let out = SkillSearchTool::new(root(tmp.path()))
+            .with_max_bytes(600)
+            .call(json!({"query": "media pipeline", "limit": 10}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("[output truncated]"),
+            "the premise: the answer was cut by the cap: {out}"
+        );
+        let header = out.lines().next().unwrap_or_default();
+        let claimed: usize = header
+            .rsplit_once("(")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no `(N shown)` in the header: {header}"));
+        let entries = out.matches("\n- pipeline-step-").count();
+        assert_eq!(
+            claimed, entries,
+            "the header claims {claimed} shown but {entries} entries are in the answer: {out}"
+        );
+        assert!(
+            claimed < 10,
+            "the answer was cut, so the count must be below the limit: {out}"
+        );
+
+        // The other side: when everything fits, the header still counts correctly.
+        let whole = SkillSearchTool::new(root(tmp.path()))
+            .with_max_bytes(64 * 1024)
+            .call(json!({"query": "media pipeline", "limit": 5}))
+            .await
+            .unwrap();
+        let whole_header = whole.lines().next().unwrap_or_default();
+        assert!(
+            whole_header.contains("(5 shown)"),
+            "five of twenty with room for all five: {whole_header}"
         );
     }
 

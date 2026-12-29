@@ -1837,6 +1837,28 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                         )),
                     );
                 }
+            } else {
+                // `#2838`: the `Text` arm below already says an unknown `vision route` out loud
+                // (`#2480`). `Auto` returned here in silence, so a typo quietly stopped applying —
+                // `VisionRoute::resolve` treats a name that matches nothing as "no route set",
+                // which in `auto` is not a refusal but the default route's behaviour.
+                let route_list = routes
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "vision",
+                        format!(
+                            "`vision route = \"{route}\"` is not a route that exists, so it is \
+                             ignored and `mode = \"auto\"` falls back to the default route. \
+                             Routes: {route_list}"
+                        ),
+                    )
+                    .fix("set `vision route` to one of the routes that exist"),
+                );
             }
             return;
         }
@@ -4020,6 +4042,33 @@ model = "m"
             "{:?}",
             found.fix
         );
+    }
+
+    /// `#2838`: `Text` warned about a `vision route` that names nothing (`#2480`) while `Auto`
+    /// returned in silence — a typo there stopped applying without a word, and `auto` then quietly
+    /// ran on the default route.
+    #[test]
+    fn auto_warns_about_a_vision_route_that_does_not_exist() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nvision = true\n\
+             [vision]\nmode = \"auto\"\nroute = \"sight\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "vision")
+            .into_iter()
+            .find(|f| f.level == Level::Warn)
+            .expect("an unknown route is a warn in auto mode, not silence");
+        assert!(found.detail.contains("sight"), "{}", found.detail);
+        assert!(
+            found.detail.contains("not a route that exists"),
+            "{}",
+            found.detail
+        );
+        // The fix has to be actionable: the routes that do exist are named.
+        assert!(found.detail.contains("default"), "{}", found.detail);
     }
 
     /// #327: the sentence used to read "is held by pid X, which is not running", which sounds like a
