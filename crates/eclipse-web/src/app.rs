@@ -16657,7 +16657,7 @@ mod tests {
         assert_eq!(row("asked")["verdict"]["news"], true);
         assert_eq!(
             row("asked")["verdict"]["sentence"],
-            "the turn died mid-tool: its last call never ran"
+            "the turn died mid-tool: a call never ran or its result was never read"
         );
         assert_eq!(
             row("answered")["verdict"]["kind"],

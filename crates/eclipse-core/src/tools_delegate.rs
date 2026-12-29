@@ -1076,8 +1076,15 @@ impl DelegateTool {
             inner: approver,
             route: &outcome.route,
         };
-        let run =
-            crate::worker::run(spec, job.prompt, &workspace, &marked, cancel, Some(&sink)).await;
+        // `#2781`: `job.system` was dropped here, so the `WORKTREE_SYSTEM_NOTE` a `write: true`
+        // flare builds — edit only your own files, colliding writes are refused at merge — never
+        // reached the worker. `worker::run` has no system-prompt parameter, so the text goes in
+        // ahead of the prompt, where the child reads it as its instructions.
+        let prompt = match job.system.filter(|s| !s.trim().is_empty()) {
+            Some(system) => format!("{system}\n\n{}", job.prompt),
+            None => job.prompt.to_string(),
+        };
+        let run = crate::worker::run(spec, &prompt, &workspace, &marked, cancel, Some(&sink)).await;
         outcome.calls = run.calls;
         // The worker's own sentence already names its exit status and says what was wrong; what
         // `what()` adds is *who* it was, in the sentence the caller writes about a failure.
@@ -1313,6 +1320,100 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps({"type": "done", "text": "one call, then done"}) + "\n")
     sys.stdout.flush()
 "#;
+
+    /// `#2781`: `run_worker` dropped `job.system`, so the `WORKTREE_SYSTEM_NOTE` a `write: true`
+    /// flare builds — edit only the files your job owns, colliding writes are refused at merge —
+    /// never reached the worker. The worker that answers this echoes the prompt it was handed, so
+    /// the assertion is on what actually crossed the pipe.
+    #[tokio::test]
+    async fn a_workers_prompt_carries_the_system_text_it_was_given() {
+        const ECHOES: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": msg.get("text", "")}) + "\n")
+    sys.stdout.flush()
+"#;
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("echoes.py");
+        std::fs::write(&script, ECHOES).unwrap();
+        let workers = Arc::new(crate::worker::Set::from_config(&[crate::worker::Spec {
+            name: "fake".to_string(),
+            command: vec!["python3".to_string(), script.display().to_string()],
+            protocol: crate::worker::Protocol::Jsonl,
+            env: vec!["PATH".to_string()],
+            timeout_secs: Some(10),
+            policy: Policy::Allow,
+            disabled: false,
+        }]));
+        let providers = Fixed {
+            routes: Vec::new(),
+            default: "local".to_string(),
+        };
+        let tools = Arc::new(ToolRegistry::from_config(
+            &ToolsConfig::default(),
+            tmp.path().to_path_buf(),
+        ));
+        let store = SessionStore::new(tmp.path().join("sessions"));
+        store.append("parent", &Message::user("go")).unwrap();
+        let tool = DelegateTool::new(
+            Arc::new(providers),
+            Arc::clone(&tools),
+            store,
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                max_identical_calls: 0,
+                tool_concurrency: 1,
+                lock_wait: Duration::from_secs(1),
+            },
+            workers,
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
+        );
+        let outcome = tool
+            .run_child(
+                Arc::clone(&tools),
+                ChildJob {
+                    session_id: "child-sys",
+                    prompt: "the job's own prompt",
+                    system: Some("EDIT ONLY YOUR OWN FILES"),
+                    route: "",
+                    worker: Some("fake"),
+                    workspace: Some(tmp.path()),
+                    budget: 2,
+                    origin: ChildOrigin::Subagent {
+                        parent: "parent",
+                        route: "fake",
+                    },
+                },
+                &AllowAll,
+                &crate::cancel::Cancel::new(),
+            )
+            .await;
+        let said = outcome.answer.as_deref().unwrap_or_else(|e| e);
+        assert!(
+            said.contains("EDIT ONLY YOUR OWN FILES"),
+            "the worker never received the system text: {said}"
+        );
+        assert!(
+            said.contains("the job's own prompt"),
+            "the prompt itself must still be there: {said}"
+        );
+    }
 
     /// `#1188`: a job that names a worker runs that program instead of a child agent, and the rows
     /// it produced are in the child's session — the same assistant-tool-call and tool-result rows a

@@ -91,7 +91,7 @@ impl WebSearch {
         // `#2177`: this description is sent with every request, so the address in it is the
         // redacted one — `[search] url` can carry a basic-auth userinfo or a token in its query,
         // and the tool description is the one place a credential would be repeated unattended.
-        let printed = shown(base);
+        let printed = crate::http::shown(base);
         let description = format!(
             "Search the web through SearXNG at {printed}. Returns up to {results} result(s) by default \
              as rows of title, URL and snippet; read one with `fetch`. The instance is {printed} — \
@@ -120,7 +120,7 @@ impl WebSearch {
     }
 
     async fn ask(&self, url: &reqwest::Url) -> Result<Vec<Hit>, ToolError> {
-        fetch_hits(url, self.timeout, &shown(&self.base)).await
+        fetch_hits(url, self.timeout, &crate::http::shown(&self.base)).await
     }
 }
 
@@ -133,12 +133,16 @@ fn endpoint(
     safesearch: u8,
     time_range: &str,
 ) -> Result<reqwest::Url, String> {
-    let mut url = reqwest::Url::parse(base)
-        .map_err(|e| format!("`[search] url` = {} is not a URL: {e}", shown(base)))?;
+    let mut url = reqwest::Url::parse(base).map_err(|e| {
+        format!(
+            "`[search] url` = {} is not a URL: {e}",
+            crate::http::shown(base)
+        )
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "`[search] url` = {} must be http:// or https://",
-            shown(base)
+            crate::http::shown(base)
         ));
     }
     let path = format!("{}/search", url.path().trim_end_matches('/'));
@@ -165,7 +169,7 @@ fn endpoint(
 /// One `GET`, the instance's JSON, and the hits inside it. Errors carry `[search] url` and the
 /// address it names, because a sentence a person can act on starts with where to look.
 ///
-/// `#2177`: `printed` is that address as a sentence may show it — the callers pass `shown(base)`,
+/// `#2177`: `printed` is that address as a sentence may show it — the callers pass `crate::http::shown(base)`,
 /// never the raw `[search] url`, whose userinfo or query token must not reach the model in an error
 /// it will read and quote back.
 async fn fetch_hits(
@@ -188,7 +192,7 @@ async fn fetch_hits(
         //
         // `#2177`: what it keeps ends in `for url (…)` with the address the client was handed, and
         // that address is the configured one — so the detail is scrubbed, not printed as it came.
-        let why = quiet(&e.to_string());
+        let why = crate::http::quiet(&e.to_string());
         ToolError::Failed(if e.timed_out() {
             format!(
                 "`[search] url` = {printed} did not answer within {} s: {why}",
@@ -215,15 +219,17 @@ async fn fetch_hits(
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         ToolError::Failed(format!(
             "`[search] url` = {printed} cut the answer: {}",
-            quiet(&e.to_string())
+            crate::http::quiet(&e.to_string())
         ))
     })? {
-        body.extend_from_slice(&chunk);
-        if body.len() > READ_CAP {
+        // `#2776`: check before extending. Extending first copied an oversized chunk onto the heap
+        // and only then refused it — the same ceiling, paid for on every over-cap answer.
+        if chunk.len() > READ_CAP.saturating_sub(body.len()) {
             return Err(ToolError::Failed(format!(
                 "`[search] url` = {printed} sent more than {READ_CAP} bytes for one search"
             )));
         }
+        body.extend_from_slice(&chunk);
     }
     let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
         ToolError::Failed(format!(
@@ -296,7 +302,7 @@ pub async fn probe(base: &str, timeout: Duration) -> Result<usize, String> {
         return Err("`[search] url` is empty".into());
     }
     let url = endpoint(base, "eclipse", &[], 0, "")?;
-    match fetch_hits(&url, timeout, &shown(base)).await {
+    match fetch_hits(&url, timeout, &crate::http::shown(base)).await {
         Ok(hits) => Ok(hits.len()),
         Err(ToolError::Failed(why)) => Err(why),
         Err(other) => Err(other.to_string()),
@@ -366,7 +372,7 @@ impl Tool for WebSearch {
             // answered — that is what makes this different from the timeout above.
             return Ok(format!(
                 "no results for {query:?} from {}",
-                shown(&self.base)
+                crate::http::shown(&self.base)
             ));
         }
         let mut out = String::new();
@@ -396,7 +402,6 @@ impl Tool for WebSearch {
         Ok(out.trim_end().to_string())
     }
 }
-
 /// `categories` may arrive as an array (what the schema asks for) or as one word, because a model
 /// that has seen `categories=news` elsewhere writes a string. Neither is refused for its shape.
 fn categories_arg(args: &Value) -> Result<Option<Vec<String>>, ToolError> {
@@ -420,57 +425,6 @@ fn categories_arg(args: &Value) -> Result<Option<Vec<String>>, ToolError> {
             "`categories` must be an array of strings, e.g. [\"general\"]".into(),
         )),
     }
-}
-
-/// A configured address as a sentence may print it (`#2177`).
-///
-/// `[search] url` can carry a userinfo (`https://user:secret@search.example.com`) or a token in its
-/// query, and these sentences are read by the model, in a terminal, and in a bug report pasted from
-/// either. The redactor keeps the shape and drops the credential; the request itself still uses the
-/// configured URL, because that is what authenticates.
-fn shown(url: &str) -> String {
-    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
-}
-
-/// A `reqwest` detail with every URL inside it redacted (`#2177`).
-///
-/// `reqwest::Error`'s `Display` ends in `for url (…)` with the address the client was handed, so a
-/// sentence that quoted one repeated the raw `[search] url` — its userinfo and query token
-/// included — beside a redacted copy of the same address. The detail is scanned rather than
-/// trusted, because `reqwest` writes the URL's own spelling and this module cannot assume it is
-/// byte-for-byte the string it passed in. The same rule as `tools_browser` (`#2049`).
-fn quiet(text: &str) -> String {
-    /// Where a URL ends in prose: whitespace, and the quotes or brackets a sentence wraps it in.
-    ///
-    /// `#2323`: `)` `(` `,` and `;` are *not* terminators — `Url` leaves them literal in a
-    /// password or a query and `reqwest` prints the address that way, so cutting there handed back
-    /// half an address, which no longer parsed and so went out unredacted, with the rest of the
-    /// credential appended verbatim.
-    fn ends(c: char) -> bool {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        // The scheme is the run of URL characters before `://`; everything from there to the first
-        // character that cannot be part of a URL is one address. `#2323`: the step over the
-        // terminator is a whole character — a multi-byte space before the scheme used to be stepped
-        // over by one byte, and the slice that followed began inside it.
-        let start = match rest[..at].char_indices().rev().find(|(_, c)| ends(*c)) {
-            Some((i, c)) => i + c.len_utf8(),
-            None => 0,
-        };
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let end = tail.find(ends).unwrap_or(tail.len());
-        // The sentence's own punctuation — `reqwest`'s `for url (…)`, a trailing comma — belongs to
-        // the prose, so it is trimmed off the address and handed back to the remainder (`#2323`).
-        let url = tail[..end].trim_end_matches(['(', ')', ',', ';', '.']);
-        out.push_str(&shown(url));
-        rest = &tail[url.len()..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Whitespace collapsed: a snippet is a sentence, and the instance's newlines inside it would make
@@ -719,6 +673,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_over_the_cap_is_refused_by_the_cap_not_by_the_json() {
+        // `#2776`: the ceiling was checked *after* `body.extend_from_slice(&chunk)`, so one
+        // oversized chunk was copied onto the heap and only then refused.
+        //
+        // This pins the refusal and its wording, which is what a caller sees. It does **not**
+        // prove the chunk is not copied — both orders return the same sentence, so no black-box
+        // test can tell them apart. The evidence for that half is the code: the length is now
+        // compared before the bytes are kept.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            // A body one byte over the ceiling, sent as a single chunk.
+            let body = vec![b'x'; 1024 * 1024 + 1];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+        });
+        let out = dispatch(tool(&base), json!({"query": "x"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("more than"),
+            "the ceiling is named, not the JSON parser: {}",
+            out.output
+        );
+    }
+
+    #[tokio::test]
     async fn a_time_range_that_is_not_one_of_the_five_is_refused_by_name() {
         let tool = tool("http://127.0.0.1:9");
         let err = tool
@@ -779,7 +766,7 @@ mod tests {
     fn a_url_wrapped_in_punctuation_is_redacted_whole_and_widespace_does_not_panic() {
         let text =
             "error sending request for url (http://user:p,a;ss(wd)@search.internal:8080/x?t=1)";
-        let out = quiet(text);
+        let out = crate::http::quiet(text);
         assert!(
             !out.contains("p,a;ss(wd)"),
             "the credential was printed: {out}"
@@ -795,9 +782,9 @@ mod tests {
         // U+00A0 is whitespace in two bytes: stepping over it by one used to split the character.
         let wide = "failed\u{a0}http://user:pw@host/x";
         assert!(
-            quiet(wide).contains("http://<redacted>@host/x"),
+            crate::http::quiet(wide).contains("http://<redacted>@host/x"),
             "the address after a wide space is still redacted: {:?}",
-            quiet(wide)
+            crate::http::quiet(wide)
         );
     }
 

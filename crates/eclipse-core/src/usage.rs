@@ -127,6 +127,12 @@ pub struct UsageTotals {
 
 impl UsageTotals {
     pub fn add(&mut self, u: &TurnUsage) {
+        // `#2792`: a silent server reports nothing, and this counted it as a turn worth 0 tokens
+        // — the goodbye said "3 turns, 0 tokens". A turn that reported no usage at all is not a
+        // turn the totals know anything about.
+        if u.is_empty() {
+            return;
+        }
         // Saturating, not `+=`: a garbled body can report `u64::MAX` (`num` rounds a huge float
         // there), and a counter that overflows is worse than one that stops at the ceiling.
         self.turns = self.turns.saturating_add(1);
@@ -136,9 +142,16 @@ impl UsageTotals {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(u.completion_tokens.unwrap_or(0));
+        // `#2792`: cached tokens are a *part of* the prompt, so they belong in the total only for
+        // the turns that stated a prompt. Adding them on their own pushed `cache_ratio` past 1.0
+        // and made `cache_share_text` claim a 100% hit.
         self.cached_tokens = self
             .cached_tokens
-            .saturating_add(u.cached_tokens.unwrap_or(0));
+            .saturating_add(if u.prompt_tokens.is_some() {
+                u.cached_tokens.unwrap_or(0)
+            } else {
+                0
+            });
     }
 
     /// Share of prompt tokens that the server did not have to prefill, 0.0–1.0.
@@ -379,6 +392,45 @@ mod tests {
     fn decode_speed_falls_back_to_wall_time_without_timings() {
         let u = TurnUsage::from_body(&json!({"usage": {"completion_tokens": 50}}), 1000);
         assert_eq!(u.tokens_per_sec().unwrap(), 50.0);
+    }
+
+    /// `#2792`: a turn that reported no usage at all is not a turn the totals know anything
+    /// about, and a cache figure with no prompt beside it must not push the ratio past 1.0.
+    #[test]
+    fn a_silent_turn_is_not_counted_and_a_lone_cache_figure_is_not_either() {
+        let mut t = UsageTotals::default();
+        // A server that sent no usage object at all.
+        t.add(&TurnUsage::from_body(&json!({"choices": []}), 500));
+        assert_eq!(
+            t.turns, 0,
+            "a silent turn is not a turn the totals can show"
+        );
+        assert_eq!(t.prompt_tokens, 0);
+
+        // A real turn, then one that reports completion tokens but no prompt, plus a cache
+        // figure. `is_empty()` does not skip it, so the cache guard is what keeps the ratio sane.
+        t.add(&TurnUsage::from_body(
+            &json!({"usage": {"prompt_tokens": 100}}),
+            1000,
+        ));
+        t.add(&TurnUsage {
+            prompt_tokens: None,
+            completion_tokens: Some(5),
+            cached_tokens: Some(900),
+            latency_ms: 1000,
+            ..Default::default()
+        });
+        assert_eq!(
+            t.turns, 2,
+            "the second one did report something, so it is a turn"
+        );
+        assert_eq!(t.prompt_tokens, 100);
+        assert_eq!(t.completion_tokens, 5);
+        assert_eq!(
+            t.cached_tokens, 0,
+            "a cache figure with no prompt beside it is not a cached prompt"
+        );
+        assert!(t.cache_ratio().unwrap() <= 1.0, "{:?}", t.cache_ratio());
     }
 
     #[test]

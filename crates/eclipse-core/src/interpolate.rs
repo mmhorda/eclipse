@@ -143,11 +143,13 @@ fn substitute_at(
                 label(path)
             )));
         }
-        let found = lookup(&name).filter(|v| !v.is_empty());
-        match (found, default) {
-            (Some(v), _) => out.push_str(&v),
+        // `#2778`: `:-` is what treats empty as unset, not `${NAME}`. Filtering the lookup itself
+        // made a variable that is set to `""` fail with "is not set", which sent the reader
+        // looking for a variable that was right there in their environment.
+        match (lookup(&name), default) {
+            (Some(v), _) if !v.is_empty() => out.push_str(&v),
             // `:-` covers empty as well as unset, which is what a shell user expects.
-            (None, Some(d)) => {
+            (_, Some(d)) => {
                 if depth >= MAX_DEPTH {
                     return Err(Error::Config(format!(
                         "{}: {}: the default for {name} nests more than {MAX_DEPTH} references \
@@ -157,6 +159,14 @@ fn substitute_at(
                     )));
                 }
                 out.push_str(&substitute_at(&d, path, file, lookup, depth + 1)?);
+            }
+            (Some(_), None) => {
+                return Err(Error::Config(format!(
+                    "{}: {}: {name} is set but empty (referenced as ${{{name}}}) — give it a \
+                     value, or write ${{{name}:-fallback}} to accept the empty one",
+                    file.display(),
+                    label(path)
+                )))
             }
             (None, None) => {
                 return Err(Error::Config(format!(
@@ -290,6 +300,23 @@ mod tests {
         // A default may itself be empty, and may be more than one word.
         assert_eq!(sub("${X:-}", &[]).unwrap(), "");
         assert_eq!(sub("${X:-two words}", &[]).unwrap(), "two words");
+    }
+
+    #[test]
+    fn a_variable_set_to_empty_is_not_reported_as_unset() {
+        // `#2778`: `${NAME}` with no `:-` used to filter empty out of the lookup, so a variable
+        // that was plainly set failed with "is not set" and sent the reader hunting for a
+        // variable that was already in their environment.
+        let err = sub("${EMPTY_KEY}", &[("EMPTY_KEY", "")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("set but empty"), "{err}");
+        assert!(!err.contains("not set ("), "{err}");
+        // And `:-` still accepts the empty value, the way a shell does.
+        assert_eq!(
+            sub("${EMPTY_KEY:-fallback}", &[("EMPTY_KEY", "")]).unwrap(),
+            "fallback"
+        );
     }
 
     #[test]

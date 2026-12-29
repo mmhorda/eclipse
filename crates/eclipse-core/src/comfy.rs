@@ -981,19 +981,32 @@ pub fn image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.starts_with(&[0xff, 0xd8]) {
         // The frame header is one of the SOFn markers; several are "not a frame".
         let mut at = 2usize;
-        while at + 4 <= bytes.len() {
-            if bytes[at] != 0xff {
+        while at < bytes.len() {
+            // `#2846`: a marker is preceded by any number of `0xFF` fill bytes (`0xFF 0xFF
+            // 0xC0`), and a segment that is a marker on its own — `0x01` (TEM) and `0xD0`–`0xD9`
+            // (RSTn, SOI, EOI) — has no length field after it. Assuming `at + 1` is the marker
+            // and `at + 2..4` the length read a segment's own payload as a length.
+            while at < bytes.len() && bytes[at] == 0xff {
+                at += 1;
+            }
+            if at >= bytes.len() {
                 return None;
             }
-            let marker = bytes[at + 1];
-            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            let marker = bytes[at];
+            at += 1;
+            let standalone = marker == 0x01 || (0xd0..=0xd9).contains(&marker);
+            if standalone {
+                continue;
+            }
+            let len = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
             let is_frame = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
             if is_frame {
-                let h = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?);
-                let w = u16::from_be_bytes(bytes.get(at + 7..at + 9)?.try_into().ok()?);
+                // The frame header sits after the two length bytes: precision, height, width.
+                let h = u16::from_be_bytes(bytes.get(at + 3..at + 5)?.try_into().ok()?);
+                let w = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?);
                 return Some((u32::from(w), u32::from(h)));
             }
-            at += 2 + len;
+            at += len;
         }
         return None;
     }
@@ -2844,6 +2857,29 @@ mod tests {
 
         assert_eq!(image_dims(b"SECRET"), None);
         assert_eq!(image_dims(&[]), None);
+    }
+
+    /// `#2846`: a JPEG marker may be preceded by any number of `0xFF` fill bytes, and `0x01` /
+    /// `0xD0`–`0xD9` are segments with no length field. The walker read `at + 1` as the marker
+    /// and `at + 2..4` as a length, so a fill byte shifted everything and a standalone marker's
+    /// absence of a length was read as one.
+    #[test]
+    fn image_dims_reads_a_jpeg_whose_markers_carry_fill_bytes_or_no_length() {
+        // `0xFF 0xFF 0xC0` — the frame header behind a fill byte — with no APP0 before it.
+        let mut filled = vec![0xff, 0xd8, 0xff, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        filled.extend_from_slice(&1200u16.to_be_bytes());
+        filled.extend_from_slice(&1600u16.to_be_bytes());
+        filled.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(image_dims(&filled), Some((1600, 1200)));
+
+        // A restart marker (`0xD0`, no length) and TEM (`0x01`) sit before the frame header.
+        let mut standalone = vec![0xff, 0xd8, 0xff, 0xd0, 0xff, 0x01, 0xff, 0xe0, 0x00, 0x10];
+        standalone.extend_from_slice(&[0u8; 14]);
+        standalone.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
+        standalone.extend_from_slice(&1200u16.to_be_bytes());
+        standalone.extend_from_slice(&1600u16.to_be_bytes());
+        standalone.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(image_dims(&standalone), Some((1600, 1200)));
     }
 
     /// `#1868`: an edit with no source canvas is refused by name, and with one it never consults an
