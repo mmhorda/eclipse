@@ -2169,17 +2169,35 @@ impl Agent {
     /// `#2425` audit: recorded per model as well as process-wide, so a pick to a model that serves
     /// no window does not leave the previous model's 327,680 quoted on every later cost row.
     pub fn set_advertised_window(&self, tokens: usize) {
-        self.advertised_window
-            .store(tokens, std::sync::atomic::Ordering::Relaxed);
-        if let Some(key) = self.window_key() {
+        self.set_advertised_window_at(self.window_key().as_deref(), tokens, true);
+    }
+
+    /// [`Self::set_advertised_window`], filed under a key the caller resolved *before* the probe
+    /// it answers (`#2761`).
+    ///
+    /// A probe is an HTTP round trip, and a `/model` pick or a route change during it moved
+    /// `window_key()` — so model A's answer was filed under model B's key, and the probe the next
+    /// run saw as "already asked" was about the wrong model. The key is captured before the await
+    /// and handed here instead.
+    ///
+    /// `process_wide` is the other half of the same issue: only the lane's own probe may write the
+    /// process-wide atomic. A probe on behalf of a session pin is one model's window, and
+    /// `set_advertised_window` writing it there handed that pin's number to every later model with
+    /// none of its own — the rule `set_advertised_window_for` states at `#2449`.
+    fn set_advertised_window_at(&self, key: Option<&str>, tokens: usize, process_wide: bool) {
+        if process_wide {
+            self.advertised_window
+                .store(tokens, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(key) = key {
             if let Ok(mut map) = self.model_windows.lock() {
-                map.insert(key.clone(), tokens);
+                map.insert(key.to_string(), tokens);
             }
             // `#2750`: the key has been asked, whether or not it answered. A probe that returned
             // nothing is still a probe — and a run that re-asked it would spend a request on the
             // same silence (and, in a test stub that serves two replies, on the replies the turn
             // itself needs).
-            self.note_window_probed(&key);
+            self.note_window_probed(key);
         }
     }
 
@@ -2225,15 +2243,19 @@ impl Agent {
         // route 0's key to it pairs a secret with a host the config never paired it with — or 401s,
         // leaving the window unknown so compaction never fires.
         let key = self.effective_cfg().and_then(|route| route.api_key);
+        // `#2761`: the key this answer is filed under is resolved *before* the round trip. A
+        // `/model` pick or a route change during the await moved `window_key()`, so model A's
+        // answer landed on model B's key and B never got probed at all.
+        let probe_key = self.window_key();
         let seen =
             crate::provider::advertised_model(&endpoint, key.as_deref(), &model, timeout).await;
         let window = seen.window.unwrap_or(0);
-        self.set_advertised_window(window);
+        self.set_advertised_window_at(probe_key.as_deref(), window, true);
         // `#2438`: the same answer said whether this model can see a picture, on the routes whose
         // endpoint publishes that (`/api/show`). Recorded under this model's own key, so a claim
         // about one model cannot answer for the next.
         if let Some(sees) = seen.vision {
-            self.set_advertised_vision(sees);
+            self.set_advertised_vision_at(probe_key.as_deref(), sees);
         }
         self.context_budget()
     }
@@ -2244,9 +2266,16 @@ impl Agent {
     /// not overridden by a server's capability list. This is the answer for a route that stated
     /// nothing, and it is kept per model so a `/model` pick to a blind one does not inherit it.
     pub fn set_advertised_vision(&self, sees: bool) {
-        if let Some(key) = self.window_key() {
+        self.set_advertised_vision_at(self.window_key().as_deref(), sees);
+    }
+
+    /// [`Self::set_advertised_vision`] under a key the caller resolved before the probe it answers
+    /// (`#2761`): a `/model` pick during the round trip moved `window_key()`, so one model's
+    /// capability landed on another's key.
+    fn set_advertised_vision_at(&self, key: Option<&str>, sees: bool) {
+        if let Some(key) = key {
             if let Ok(mut map) = self.advertised_visions.lock() {
-                map.insert(key, sees);
+                map.insert(key.to_string(), sees);
             }
         }
     }
@@ -2650,7 +2679,7 @@ impl Agent {
         // of the same model do not both pay a probe. A poisoned lock is not a reason to skip
         // learning the window for a turn that is about to run — one extra probe is the worst case.
         if let Ok(mut asked) = self.probed_windows.lock() {
-            if !asked.insert(key) {
+            if !asked.insert(key.clone()) {
                 return;
             }
         }
@@ -2664,11 +2693,16 @@ impl Agent {
             std::time::Duration::from_secs(2),
         )
         .await;
+        // `#2761`: filed under the key taken *before* the probe, and `process_wide = false` —
+        // this is one session pin's model, and writing the process-wide atomic handed that pin's
+        // window to every later model with none of its own (`#2449`). The key was already inserted
+        // into `probed_windows` above, so `note_window_probed` is a no-op here; the entry belongs
+        // under the key that was actually asked.
         if let Some(sees) = seen.vision {
-            self.set_advertised_vision(sees);
+            self.set_advertised_vision_at(Some(&key), sees);
         }
         if let Some(window) = seen.window.filter(|w| *w > 0) {
-            self.set_advertised_window(window);
+            self.set_advertised_window_at(Some(&key), window, false);
         }
     }
 
@@ -2700,6 +2734,10 @@ impl Agent {
         if self.window_tokens > 0 && self.pin_is_default_route(session_id) {
             return Some(self.window_tokens);
         }
+        // `#2761`: the key the answer is filed under, resolved before the round trip — the pin row
+        // is a store row, so a `/pin` written during the await moved `pin_key()` and filed this
+        // model's capability under the next one's.
+        let probe_key = self.pin_key(session_id);
         let seen = crate::provider::advertised_model(
             &cfg.base_url,
             cfg.api_key.as_deref(),
@@ -2708,7 +2746,7 @@ impl Agent {
         )
         .await;
         if let Some(sees) = seen.vision {
-            self.set_advertised_vision_for(session_id, sees);
+            self.set_advertised_vision_at(probe_key.as_deref(), sees);
         }
         seen.window
     }
@@ -4499,12 +4537,14 @@ impl Agent {
         // `#2615`: and the same one a fallback hop moves — the report describes the answering route.
         let base = self.active_route_cfg()?;
 
-        let model = self
-            .model_override
-            .lock()
-            .ok()
-            .and_then(|m| m.clone())
-            .unwrap_or_else(|| base.model.clone());
+        // `#2760`: the model comes from `active_model()` — the pin, then the lane's pick, then the
+        // route's own — not from `model_override` alone. Reading the override paired the answering
+        // route's `base_url` with a model that may belong to another route, so `reasoning_report`
+        // (and the `TurnStats` event that carries it) resolved the reasoning policy for a model
+        // that was not answering the request — exactly what `#2615`'s comment above says it must
+        // not do. `active_model()` already falls back to the route's configured model, which is
+        // what the old `unwrap_or_else` here did by hand.
+        let model = self.active_model().unwrap_or_else(|| base.model.clone());
         Some((base, model))
     }
 
@@ -4642,8 +4682,11 @@ impl Agent {
         for call in missing {
             let Some(row) = recorded.iter().find(|row| row.call.call_id == call.id) else {
                 // Never recorded: the run died before the gate saw it. The old answer still holds.
-                let msg = Message::tool_result(call.id, "interrupted before the tool finished");
-                self.store.append(id, &msg)?;
+                let mut msg = Message::tool_result(call.id, "interrupted before the tool finished");
+                // `#2762`: the row's seq, so a later compaction can find it in the store and a
+                // stored handoff can cover the drop (`#2591`). Without it `span_of(history, …)`
+                // answered `(None, None)` and every request recompiled the handoff.
+                msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
                 history.push(msg);
                 continue;
             };
@@ -4796,8 +4839,11 @@ impl Agent {
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
-            let msg = Message::tool_result_with(&call.id, output, images);
-            self.store.append(id, &msg)?;
+            let mut msg = Message::tool_result_with(&call.id, output, images);
+            // `#2762`: the row's own seq, as the live loop sets it at `#8307`'s neighbour — a
+            // replayed result is in the transcript and a compaction may drop it, so `span_of`
+            // has to find it in the store or the handoff cannot cover the drop (`#2591`).
+            msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
             // `#2709`: a call that ran on resume is a call that changed something — record it the
@@ -9774,6 +9820,21 @@ mod tests {
             hits.load(Ordering::SeqCst) > 0,
             "the window had to be asked for, not invented"
         );
+        // `#2761`: the pinned probe filed that number under the pin's own key and left the
+        // process-wide atomic alone. Writing it handed one session's window to every later model
+        // with none of its own (`#2449`) — the lane's own route here states 524 288, and a model
+        // with nothing advertised must not inherit the pin's 1 MiB.
+        assert_eq!(
+            a.advertised_window
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a pinned probe is not the process-wide number"
+        );
+        assert_eq!(
+            a.context_window(),
+            524_288,
+            "the lane's own route still reads its own stated window, not the pin's"
+        );
         server.abort();
     }
 
@@ -9800,6 +9861,75 @@ mod tests {
             unknown.probe_advertised_window(&cfg, short).await,
             0,
             "a server that does not answer states no window, and none is guessed"
+        );
+    }
+
+    /// `#2761`: `learn_window_for_this_run` probed on behalf of a session pin and then called
+    /// `set_advertised_window(window)`, which writes the **process-wide** atomic — handing that
+    /// pin's number to every later model that has none of its own (`#2449`). The answer belongs
+    /// under the pin's own key, and the key is captured before the probe, not recomputed after it.
+    #[test]
+    fn a_pinned_probe_files_its_answer_under_the_pin_and_never_process_wide() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(vec![]), dir.path(), 3);
+        let key = "http://127.0.0.1:9/v1|pinned-model";
+
+        // What the pinned probe does now: file under the key it was asked about, process-wide off.
+        a.set_advertised_window_at(Some(key), 42_000, false);
+        assert_eq!(
+            a.advertised_window
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the process-wide atomic is not this pin's to write"
+        );
+        assert_eq!(
+            a.model_windows.lock().unwrap().get(key).copied(),
+            Some(42_000),
+            "and the number landed under the pin's own key"
+        );
+
+        // `set_advertised_window` (the lane's own probe) still writes both, so a `--model` pick
+        // and the startup probe keep working the way they did.
+        a.set_advertised_window_at(Some(key), 7_000, true);
+        assert_eq!(
+            a.advertised_window
+                .load(std::sync::atomic::Ordering::Relaxed),
+            7_000
+        );
+        assert_eq!(
+            a.model_windows.lock().unwrap().get(key).copied(),
+            Some(7_000)
+        );
+    }
+
+    /// `#2761`, the other half: the key is resolved before the round trip. A `/model` pick during
+    /// the await moved `window_key()`; the answer is filed under what was asked, not under
+    /// whatever names the lane afterwards.
+    #[test]
+    fn an_answer_is_filed_under_the_key_that_was_probed_and_not_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(vec![]), dir.path(), 3);
+        let probed = "http://127.0.0.1:9/v1|model-a";
+        let after_pick = "http://127.0.0.1:9/v1|model-b";
+
+        // The probe resolved its key, then the pick moved the current one.
+        a.set_advertised_window_at(Some(probed), 99_000, true);
+        a.set_advertised_window_at(Some(after_pick), 11_000, true);
+
+        let known = |k: &str| a.model_windows.lock().unwrap().get(k).copied();
+        assert_eq!(
+            known(probed),
+            Some(99_000),
+            "model A's own answer stayed under model A"
+        );
+        assert_eq!(
+            known(after_pick),
+            Some(11_000),
+            "and B's answer is B's, not A's overwritten"
+        );
+        assert!(
+            a.probed_windows.lock().unwrap().contains(probed),
+            "the key that was asked is the one marked asked"
         );
     }
 
@@ -13571,6 +13701,26 @@ mod tests {
             ]
         );
         assert_eq!(sent[3].tool_call_id.as_deref(), Some("c9"));
+        // `#2762`: the repaired result carries its store `seq`, as a live loop's result does. Every
+        // message in `history` needs one: `span_of(history, &dropped)` answers `(None, None)` for a
+        // message with no seq, so a compaction that dropped this one could not reuse a stored
+        // handoff and every later request recompiled it (`#2591`).
+        assert!(
+            sent[3].seq.is_some(),
+            "the resumed tool result is in the transcript, so it carries its row number: {:?}",
+            sent[3]
+        );
+        // And it is the row's own seq, not a number invented here: the stored row for this call is
+        // what the message was written as.
+        let rows = a.store().load("s").unwrap();
+        let stored = rows
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c9"))
+            .expect("the resumed result is a stored row");
+        assert_eq!(
+            sent[3].seq, stored.seq,
+            "the seq on the message is the row it was written as"
+        );
     }
 
     /// `#790`: a replayed call that defers again ended the replay with `Ok(())`, and the caller went
@@ -16256,6 +16406,7 @@ mod tests {
 
         // Second process resumes without the hook: the approved row is replayed.
         let p = Scripted::new(vec![Message::assistant("done")]);
+        let watcher = p.clone();
         let tools = ToolRegistry::from_config(
             &ToolsConfig {
                 write_file: Policy::Allow,
@@ -16298,6 +16449,19 @@ mod tests {
         assert!(
             !row.contains("orig.txt"),
             "the change record describes the transcript's call, not the one that ran: {row}"
+        );
+        // `#2762`: the replayed result carries its own row number in the *history the next request
+        // is built from*. The store row always had one; the message pushed into `history` did not,
+        // and `span_of(history, …)` answering `(None, None)` is what re-compiled a stored handoff
+        // on every later request (`#2591`).
+        let sent = &watcher.seen.lock().unwrap()[0];
+        let replayed = sent
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .expect("the replayed result is in the request");
+        assert!(
+            replayed.seq.is_some(),
+            "the replayed result carries its row number: {replayed:?}"
         );
     }
 
@@ -17724,6 +17888,64 @@ memory = {memory:?}
             agent.route_infos().first().map(|r| r.name.as_str()),
             Some("main")
         );
+    }
+
+    /// `#2760`: `report_route` paired the active route's `base_url` with `model_override`, so a
+    /// pin naming another model left `reasoning_report` (and the `TurnStats` event) resolving the
+    /// reasoning policy for a model that was not answering the request. The model now comes from
+    /// `active_model()` — the pin, then the lane's pick, then the route's own.
+    #[tokio::test]
+    async fn the_reported_model_is_the_one_the_pin_names_and_not_the_lanes_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let chain = |name: &str, model: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: model.into(),
+                ..Default::default()
+            },
+            provider: provider.clone(),
+        };
+        let a = agent(Arc::clone(&provider), dir.path(), 10).with_routes(
+            vec![chain("main", "main-model")],
+            crate::config::ChainSource::Fallback,
+        );
+        // The lane's own override names a model that is not the pin's.
+        *a.model_override.lock().unwrap() = Some("lane-override-model".into());
+        assert_eq!(
+            a.report_route().map(|(_, model)| model).as_deref(),
+            Some("lane-override-model"),
+            "with no pin the lane's override is the model in force"
+        );
+
+        // A pin naming a different model is what a run would actually send.
+        let pin = crate::session::SessionPin {
+            route: None,
+            model: Some("pinned-model".into()),
+            at_ms: 0,
+        };
+        SESSION_PIN
+            .scope(Some(pin), async {
+                assert_eq!(
+                    a.active_model().as_deref(),
+                    Some("pinned-model"),
+                    "the pin is the model in force"
+                );
+                assert_eq!(
+                    a.report_route().map(|(_, model)| model).as_deref(),
+                    Some("pinned-model"),
+                    "and the report names the pin's model, not the lane override"
+                );
+                assert_eq!(
+                    a.reasoning_control_for_target(None, Some("pinned-model"))
+                        .is_some(),
+                    a.reasoning_control().is_some(),
+                    "the control the report reads is the pinned model's"
+                );
+            })
+            .await;
     }
 
     /// `#2316`: a pinned off-chain route is the whole list, because `provider_for_run` builds a
