@@ -1009,7 +1009,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Models(route, Ok(models))) => {
                 app.listing_models = false;
+                let count = models.len();
                 app.set_models_from(route, models);
+                // `#2915`: the `…` becomes what the endpoint answered. Left as it was, the line said
+                // the interface was still asking after the list was already on screen.
+                settle_models_note(&mut app, count);
                 redraw = true;
             }
             Ok(UiEvent::Budget { window, budget }) => {
@@ -1017,11 +1021,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Sessions(Ok(items))) => {
+                let count = items.len();
                 app.set_sessions(items);
+                // `#2916`: same — the line settles to what the store answered.
+                settle_sessions_note(&mut app, count);
                 redraw = true;
             }
             Ok(UiEvent::Sessions(Err(why))) => {
-                app.note(NoteKind::Warn, format!("could not list sessions: {why}"));
+                app.settle_pending(NoteKind::Warn, format!("could not list sessions: {why}"));
                 redraw = true;
             }
             // `#761`: an answer that took a blocking call to produce. It arrives on the loop
@@ -1063,7 +1070,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Models(route, Err(why))) => {
                 app.listing_models = false;
-                app.note(
+                app.settle_pending(
                     NoteKind::Warn,
                     match &route {
                         Some(name) => format!("could not list models from `{name}`: {why}"),
@@ -1169,6 +1176,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             // it is; the drop is named when there was something to drop.
                             let dropped = flight.steer.clear();
                             app.queued.clear();
+                            // `#2904`: the index is remembered so the run's own end can settle
+                            // this row in place instead of leaving it above `✗ cancelled`.
+                            app.stopping = Some(app.blocks.len());
                             app.note(NoteKind::Warn, stop_line(dropped));
                         }
                         redraw = true;
@@ -1231,7 +1241,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     // next boundary to read it at.
                                     let dropped = flight.steer.clear();
                                     app.queued.clear();
-                                    app.note(NoteKind::Warn, stop_line(dropped));
+                                    // `#2904`: the index is remembered so the run's own end can settle
+                            // this row in place instead of leaving it above `✗ cancelled`.
+                            app.stopping = Some(app.blocks.len());
+                            app.note(NoteKind::Warn, stop_line(dropped));
                                 }
                                 None => app.note(NoteKind::Info, "nothing is running"),
                             },
@@ -1758,7 +1771,7 @@ fn queued_or_refused((said, queued): (String, bool)) -> Result<String, String> {
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
 fn ask_sessions(l: &Loop, app: &mut App) {
-    app.note(NoteKind::Info, "reading recent sessions…");
+    begin_sessions_note(app);
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
     l.handle.spawn(async move {
@@ -2109,13 +2122,7 @@ fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
 
 /// Ask one route what it serves, or the selected one when `route` is `None`.
 fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
-    app.note(
-        NoteKind::Info,
-        match &route {
-            Some(name) => format!("asking `{name}` which models it serves…"),
-            None => "asking the endpoint which models it serves…".to_string(),
-        },
-    );
+    begin_models_note(app, &route);
     app.listing_models = true;
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
@@ -3093,6 +3100,47 @@ enum Sent {
 struct Running {
     cancel: Cancel,
     steer: Steer,
+}
+
+/// `/model`'s in-progress line (`#2915`), armed so the answer can settle it in place rather than
+/// stacking under a row that still says the interface is asking.
+fn begin_models_note(app: &mut App, route: &Option<String>) {
+    app.note_pending(
+        NoteKind::Info,
+        match route {
+            Some(name) => format!("asking `{name}` which models it serves…"),
+            None => "asking the endpoint which models it serves…".to_string(),
+        },
+    );
+}
+
+/// What `/model`'s in-progress line settles to, once the endpoint has answered (`#2915`).
+fn settle_models_note(app: &mut App, count: usize) {
+    app.settle_pending(
+        NoteKind::Info,
+        match count {
+            0 => "the endpoint named no models".to_string(),
+            1 => "1 model served".to_string(),
+            n => format!("{n} models served"),
+        },
+    );
+}
+
+/// `/resume`'s in-progress line (`#2916`), armed the same way.
+fn begin_sessions_note(app: &mut App) {
+    app.note_pending(NoteKind::Info, "reading recent sessions…");
+}
+
+/// What `/resume`'s in-progress line settles to, once the store has answered (`#2916`).
+fn settle_sessions_note(app: &mut App, count: usize) {
+    app.settle_pending(
+        NoteKind::Info,
+        match count {
+            0 => "no sessions stored yet".to_string(),
+            1 => "1 session stored".to_string(),
+            n => format!("{n} sessions stored"),
+        },
+    );
 }
 
 /// What the interface says when a run is stopped, naming any words that went with it.
@@ -7228,5 +7276,83 @@ mod wheel_and_paste_tests {
         // Esc presses this one: proving the handle is the continuation's, not a stale copy.
         keep.cancel();
         assert!(armed.cancel.is_cancelled());
+    }
+}
+
+/// `#2915`, `#2916`: the two request lines — `/model`'s `· asking the endpoint which models it
+/// serves…` and `/resume`'s `· reading recent sessions…`. Both were written and never settled, so
+/// a transcript that had finished the work still said the interface was doing it.
+#[cfg(test)]
+mod request_note_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        )
+    }
+
+    fn notes(app: &App) -> Vec<String> {
+        app.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Note { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `#2915`: the `…` row the request armed is the row the answer settles — one row, and it says
+    /// what the endpoint actually served.
+    #[test]
+    fn the_models_request_line_settles_to_what_the_endpoint_served() {
+        let mut app = app();
+        app.blocks.clear();
+        begin_models_note(&mut app, &None);
+        assert_eq!(
+            notes(&app),
+            vec!["asking the endpoint which models it serves…"]
+        );
+        assert_eq!(app.blocks.len(), 1);
+
+        settle_models_note(&mut app, 3);
+        assert_eq!(
+            notes(&app),
+            vec!["3 models served"],
+            "the in-progress row survived its own answer"
+        );
+        assert_eq!(
+            app.blocks.len(),
+            1,
+            "the answer stacked under the `…`: {:?}",
+            app.blocks
+        );
+
+        // A named route's line names the route on the way in and is settled the same way.
+        app.blocks.clear();
+        begin_models_note(&mut app, &Some("pc1".into()));
+        settle_models_note(&mut app, 1);
+        assert_eq!(notes(&app), vec!["1 model served"], "{:?}", app.blocks);
+    }
+
+    /// `#2916`: the same for `/resume` — and a `/resume` run twice in a row leaves no `…` at all.
+    #[test]
+    fn the_sessions_request_line_settles_to_what_the_store_answered() {
+        let mut app = app();
+        app.blocks.clear();
+        begin_sessions_note(&mut app);
+        settle_sessions_note(&mut app, 4);
+        // A second `/resume`, as the audit did: two `…` lines used to stay on screen.
+        begin_sessions_note(&mut app);
+        settle_sessions_note(&mut app, 4);
+        assert_eq!(notes(&app), vec!["4 sessions stored", "4 sessions stored"]);
+        assert!(
+            notes(&app).iter().all(|t| !t.ends_with('…')),
+            "an in-progress row survived: {:?}",
+            notes(&app)
+        );
     }
 }
