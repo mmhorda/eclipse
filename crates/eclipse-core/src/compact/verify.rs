@@ -343,6 +343,17 @@ pub fn faithfulness(handoff: &str, rows: &[Message]) -> Faithfulness {
     let mut report = Faithfulness::default();
     let (_, sections) = split_sections(handoff);
     let Some((_, log)) = sections.iter().find(|(heading, _)| heading == LOG_HEADING) else {
+        // `#2805`: a handoff with no `## Session Log` section returned the default report, so
+        // `ok()` was `true` for a document nothing was ever checked on — a truncated or corrupted
+        // handoff read as verified. A structural violation says the check did not run.
+        if !rows.is_empty() {
+            report.violations.push(Violation {
+                at: 0,
+                line: String::new(),
+                fragment: LOG_HEADING.to_string(),
+                why: format!("the handoff has no `{LOG_HEADING}` section, so nothing was checked"),
+            });
+        }
         return report;
     };
 

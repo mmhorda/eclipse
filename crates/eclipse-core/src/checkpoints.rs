@@ -755,7 +755,7 @@ impl Checkpoints {
                 // which is the same state as "the snapshot has nothing here" and diffs as an
                 // addition from the work tree.
                 git_ok(&store, &dir, Some(&index), &["read-tree", "--empty"])?;
-                if let Some(blob) = self.blob_at(&store, &commit, rel)? {
+                if let Some((mode, blob)) = self.blob_at(&store, &commit, rel)? {
                     git_ok(
                         &store,
                         &dir,
@@ -764,7 +764,7 @@ impl Checkpoints {
                             "update-index",
                             "--add",
                             "--cacheinfo",
-                            &format!("100644,{blob},{rel}"),
+                            &format!("{mode},{blob},{rel}"),
                         ],
                     )?;
                 }
@@ -908,11 +908,21 @@ impl Checkpoints {
         Ok(!out.stdout.is_empty())
     }
 
-    /// The blob hash a snapshot holds for one path, or `None` when it holds nothing there.
+    /// The mode and blob hash a snapshot holds for one path, or `None` when it holds nothing there.
     ///
     /// One indexed `ls-tree` of one path — no work-tree read, no index. It is what lets [`diff`]
     /// seed a single-entry index instead of the whole tree (`#2709`).
-    fn blob_at(&self, store: &Path, commit: &str, rel: &str) -> Result<Option<String>, String> {
+    ///
+    /// `#2855`: the mode comes back with the hash. `update-index --cacheinfo` needs it, and a
+    /// hardcoded `100644` made an executable (`100755`) entry in the snapshot diff against a
+    /// regular file the moment a store read the mode from its index instead of the work tree
+    /// (`core.filemode = false`) — a mode change on a file nobody touched.
+    fn blob_at(
+        &self,
+        store: &Path,
+        commit: &str,
+        rel: &str,
+    ) -> Result<Option<(String, String)>, String> {
         let out = git(
             store,
             Path::new("."),
@@ -928,12 +938,19 @@ impl Checkpoints {
         let Some(entry) = text.split('\0').find(|r| !r.is_empty()) else {
             return Ok(None);
         };
-        let hash = entry
+        let mut meta = entry
             .split('\t')
             .next()
-            .and_then(|meta| meta.split_whitespace().nth(2))
-            .map(str::to_string);
-        Ok(hash.filter(|h| !h.is_empty()))
+            .unwrap_or_default()
+            .split_whitespace();
+        let (mode, hash) = (
+            meta.next().unwrap_or_default().to_string(),
+            meta.nth(1).unwrap_or_default().to_string(),
+        );
+        if mode.is_empty() || hash.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((mode, hash)))
     }
 
     // ------------------------------------------------------------------
@@ -2551,6 +2568,74 @@ mod tests {
         );
         let (added, removed) = crate::diff::change(&rows);
         assert!(added > 0 && removed > 0, "{added} added, {removed} removed");
+    }
+
+    /// `#2855`: the single-entry index was seeded with a hardcoded `100644`, so a snapshot entry
+    /// that is executable (`100755`) came back as a mode change nobody made.
+    ///
+    /// **What this test does and does not prove, measured while red-proofing it.** With the
+    /// store's own `core.filemode = true` — what `git init --bare` always writes, whatever the
+    /// global config says — `git diff <commit>` reads the work-tree mode straight out of `lstat`
+    /// and the seeded index mode is invisible; every snapshot/work-tree pairing (executable,
+    /// symlink, regular; unchanged, chmod'd, edited, deleted, retyped) prints the same diff with
+    /// either seed. Only a store whose `core.filemode` is `false` lets the index entry stand in
+    /// for the work-tree mode, and that is the store built here — so this pins the fix in the one
+    /// state where a hardcoded mode is observable, not in the default one.
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_snapshot_entry_is_not_diffed_as_a_mode_change() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("mode-diff");
+        let file = work.0.join("run.sh");
+        fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        // `git init --bare` probes the filesystem for an exec bit and writes its answer into the
+        // store's config, so on a noexec mount the entry would be `100644` and there would be no
+        // mode to lose. Init the store, then set it rather than assume it: the snapshot has to
+        // record `100755`.
+        cp.init().expect("init");
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &["config", "core.filemode", "true"],
+        )
+        .expect("config");
+        assert!(out.status.success(), "{out:?}");
+        assert!(cp.capture_file(&file, "before write_file"), "no snapshot");
+        let commit = cp.list(&work.0)[0].hash.clone();
+        let entry = {
+            let out = git(
+                &cp.store(),
+                &work.0,
+                None,
+                &["ls-tree", &commit, "--", "run.sh"],
+            )
+            .expect("ls-tree");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(entry.starts_with("100755"), "the snapshot entry: {entry}");
+
+        // A store on a filesystem that has no exec bit reads the mode back from the index.
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &["config", "core.filemode", "false"],
+        )
+        .expect("config");
+        assert!(out.status.success(), "{out:?}");
+
+        let text = cp
+            .diff(&work.0, &commit, Some("run.sh"))
+            .expect("the diff of an untouched file");
+        assert!(
+            text.trim().is_empty(),
+            "a file nobody touched was diffed as a mode change: {text}"
+        );
     }
 
     /// `#1611`: an empty store is an answer, not a shrug.

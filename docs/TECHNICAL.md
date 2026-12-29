@@ -2464,6 +2464,14 @@ refuses the request: `compact_at × window` past 0.8 of the window, or a route's
   section is on `DROPPABLE_SECTIONS` last, after the ledgers and the memory block, because a list
   of what is left is what the agent needs at a boundary; `VERSION` moved to `2.1.0` with the
   section.
+- **A section dropped for the budget is named (`#2804`):** `drop_section` recorded what it gave up
+  in `Projection::dropped_sections` and nothing ever read the field, so a section could vanish with
+  no trace and the document read as if the session had never had one. The renderer now prints one
+  note beside the log's marker paragraph — `(dropped to fit the budget: threads, error_names — a
+  compile with more room restores them.)`. It sits in the log's own block, not the prose, because
+  `prose_len` stops at the log heading: a note counted as prose would buy room by dropping the very
+  sections it reports and then grow longer doing it. It opens with `(` so `merge_previous` skips it
+  like the marker — re-importing it would stack a second note on top. `VERSION` moved to `2.2.0`.
 - **A judgement call refused as too long retries smaller (`#2582`):** if the judge request itself
   gets a context-overflow refusal, `Agent::judge` halves the digest limit and asks once more (at most
   two attempts); the deterministic handoff still ships either way.

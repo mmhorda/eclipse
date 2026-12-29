@@ -1825,3 +1825,58 @@ fn a_handoff_of_successful_source_reads_has_no_blocked_section() {
         "no call is labelled an error:\n{text}"
     );
 }
+
+/// `#2804`: a section given up whole left the document looking as if the session had never had
+/// one. `dropped_sections` was recorded and never read, while the module's own `//!` promises
+/// that "each removal says how much it removed".
+#[test]
+fn a_section_given_up_to_the_budget_is_named_in_the_handoff() {
+    // Enough asks and open threads that the budget has to give sections up: 24 threads is over
+    // `max_threads` and the ledgers carry a row each, so a small budget cannot keep them.
+    let mut messages = Vec::new();
+    for index in 0..24u32 {
+        messages.push(Message::user(format!(
+            "step {index}: read /etc/eclipse/conf.d/{index}.toml and check unit-{index}"
+        )));
+        messages.push(Message::assistant(format!(
+            "step {index} is done. TODO next step: still pending the reload of unit-{index}"
+        )));
+    }
+
+    // The probe range is measured, not guessed: the drop lands between 1200 and 1600 chars on
+    // this input, so a test pinned to one budget would stop proving anything the moment the
+    // renderer's own wording moved by a few characters (the `#2841` lesson).
+    let mut dropped_at = None;
+    let mut kept_at = None;
+    for budget in (800..=2_000).step_by(100) {
+        let text = compile(&messages, &Options::new("s", budget));
+        assert!(
+            text.chars().count() <= budget,
+            "the budget is still hard at {budget}: {} chars",
+            text.chars().count()
+        );
+        if text.contains(THREADS_HEADING) {
+            kept_at = kept_at.or(Some(budget));
+        } else if dropped_at.is_none() {
+            dropped_at = Some((budget, text));
+        }
+    }
+
+    let (budget, text) = dropped_at.expect(
+        "no budget in 800..=2000 dropped a section — the sweep stopped discriminating, so this \
+         test would pass without the note",
+    );
+    assert!(
+        kept_at.is_some(),
+        "no budget kept the section, so nothing shows the drop is budget-driven"
+    );
+    // The section is gone, and the document says so — naming the section, not just a count.
+    assert!(
+        text.contains("dropped to fit the budget"),
+        "a section was given up and the handoff said nothing about it at {budget} chars:\n{text}"
+    );
+    assert!(
+        text.contains("threads"),
+        "the note has to name the section that went:\n{text}"
+    );
+}

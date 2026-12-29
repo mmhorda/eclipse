@@ -225,6 +225,35 @@ fn a_result_line_whose_tool_does_not_match_the_call_it_answers_is_a_violation() 
     );
 }
 
+#[test]
+fn a_handoff_with_no_session_log_heading_is_not_ok() {
+    // `#2805`: a truncated handoff whose `## Session Log` heading is gone returned the default
+    // report with no violations, so `ok()` said a document was checked when zero lines were read.
+    let rows = transcript();
+    let handoff = compile(&rows, &Options::new("s1", 6000));
+    let at = handoff
+        .find(LOG_HEADING)
+        .expect("a compiled handoff carries the log heading");
+    let truncated = &handoff[..at];
+
+    let f = faithfulness(truncated, &rows);
+    assert!(
+        !f.ok(),
+        "a handoff with no `{LOG_HEADING}` section passed as verified: {f:?}"
+    );
+    assert_eq!(f.lines, 0, "the log was read from nowhere: {f:?}");
+    let violation = f
+        .violations
+        .iter()
+        .find(|v| v.fragment == LOG_HEADING)
+        .expect("the violation names the missing heading");
+    assert!(
+        violation.why.contains("nothing was checked"),
+        "{:?}",
+        violation.why
+    );
+}
+
 /// `#2341`: only a tool row carries a result. A `←` line moved onto a user row whose text happens
 /// to contain the excerpt used to pass, because the name check was skipped when `tool_call_id`
 /// was `None` — `check_role` and `check_call` both compare the row's kind.
