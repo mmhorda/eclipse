@@ -3394,7 +3394,7 @@ const KEY_HINTS: &str =
 /// with nothing saying what the glyph meant, and a reader took it for a second speed. The
 /// dashboard names each field in its own tooltip; this is the same sentence, where the terminal
 /// has a `/help` to read.
-const FIELD_HINTS: &str = "the row above the prompt: ctx = prompt tokens of the model's window \
+const FIELD_HINTS: &str = "the row below the prompt: ctx = prompt tokens of the model's window \
      (│ is where compaction begins) · first/wall = time to the first character and the whole \
      request · ↑ t/s = decode speed · ↺ = prompt tokens served from the server's KV/prefix \
      cache, and what share of the prompt that was (100% only when nothing was prefilled)";
@@ -5133,6 +5133,31 @@ mod tests {
         );
     }
 
+    /// `#2928`: the legend named `the row above the prompt` for the ctx/timing read-out, which is
+    /// drawn *below* the composer — the composer owns its row and the readout the last one
+    /// (`view::draw`'s vertical layout: badge, transcript, panel, rule, prompt, readout). A reader
+    /// sent to the wrong row is looking at the panel. Both places that print the sentence are
+    /// checked, and both sides: it has to name the row it is on *and* not the one above.
+    #[test]
+    fn the_legend_names_the_row_below_the_prompt_it_is_drawn_on() {
+        for cmd in ["/help", "/status"] {
+            let mut a = app();
+            command(&mut a, cmd);
+            let text = match a.blocks.last() {
+                Some(Block::Note { text, .. }) => text.clone(),
+                other => panic!("expected a note from {cmd}, got {other:?}"),
+            };
+            assert!(
+                text.contains("the row below the prompt: ctx = prompt tokens"),
+                "{cmd} names the row the read-out is drawn on: {text}"
+            );
+            assert!(
+                !text.contains("above the prompt: ctx"),
+                "{cmd} no longer sends the reader to the row above the prompt: {text}"
+            );
+        }
+    }
+
     #[test]
     fn new_session_starts_empty_and_forgets_the_id() {
         let mut a = app();
@@ -5640,6 +5665,68 @@ mod tests {
             answer >= lines.len() - 3,
             "the tail sits at the bottom of the rows above: {answer} of {}",
             lines.len()
+        );
+    }
+
+    /// `#2908`: a re-docked screen draws its rules at the width it is being drawn at, never at the
+    /// width they were first printed at. A rule is `"─".repeat(width)` baked into a `Line`
+    /// (`view::rule_line`), so a rule built for the old pane and re-shown under a resize comes back
+    /// short in a wider one and, printed wider than the pane, wraps into an `80 + 30` pair. The
+    /// rows above the live region are rebuilt by `above_lines` at the size the terminal reports
+    /// *now* (`#2907`/`#2929`), which is what makes the rule follow the pane in both directions.
+    ///
+    /// **What this does not show:** the fix is `redock` and it shipped in 0.41.19 (`189e523d`),
+    /// before this lane opened — so there is no edit of mine to revert as a red-proof. It is
+    /// red-proofed instead by asking for the rows at one width while drawing them at another,
+    /// which is exactly the old baked-width behaviour.
+    #[test]
+    fn a_re_docked_screen_draws_its_rules_at_the_width_it_is_drawn_at() {
+        let mut a = app();
+        a.blocks.push(Block::User("the question".into()));
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+
+        let rule_widths = |lines: &[ratatui::text::Line<'static>]| -> Vec<usize> {
+            lines
+                .iter()
+                .filter_map(|l| {
+                    let s: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                    let t = s.trim_end();
+                    let n = t.chars().count();
+                    (n > 1 && t.chars().all(|c| c == '─')).then_some(n)
+                })
+                .collect()
+        };
+
+        // Every terminal size the layout is specified at: the same blocks, drawn at three widths,
+        // each rule as wide as the pane it lands in and never as wide as the one before it.
+        for (cols, rows) in [(110usize, 40usize), (80, 24), (70, 20)] {
+            let above = rows.saturating_sub(rows.min(LIVE_HEIGHT as usize));
+            let lines = above_lines(&a, cols, rows, above);
+            let rules = rule_widths(&lines);
+            assert!(
+                !rules.is_empty(),
+                "at {cols}x{rows}: the rows above carry a rule to measure: {lines:?}"
+            );
+            for w in &rules {
+                assert_eq!(
+                    *w, cols,
+                    "at {cols}x{rows}: a rule is as wide as the pane it is drawn in: {rules:?}"
+                );
+            }
+        }
+
+        // And the width really is the argument, not a constant that happens to match: the same
+        // blocks at 110 and at 70 give rules of exactly those two widths, neither bleeding into
+        // the other.
+        let at_110 = rule_widths(&above_lines(&a, 110, 40, 27));
+        let at_70 = rule_widths(&above_lines(&a, 70, 20, 7));
+        assert!(
+            at_110.iter().all(|w| *w == 110) && at_70.iter().all(|w| *w == 70),
+            "the rules follow the width they are asked for: 110 -> {at_110:?}, 70 -> {at_70:?}"
         );
     }
 
