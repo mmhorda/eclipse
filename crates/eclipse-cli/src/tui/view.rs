@@ -461,6 +461,23 @@ pub fn reply_fragment(text: &str, from: usize, width: usize) -> Vec<Line<'static
     reply_lines(text, start, end, budget, indent)
 }
 
+/// One line of a tool body drawn in its own tokens (`#2981`).
+///
+/// The tokenizer is `eclipse_core::md`'s and the colours are `span_style`'s — the same two
+/// functions a reply goes through, so a shell command and a fenced block cannot come out in two
+/// different palettes on one screen. `gutter` is the frame's own indent and bar, drawn outside the
+/// tokens so it never gets coloured with them.
+fn body_line(indent: &str, line: &str, lang: md::Lang) -> Vec<Span<'static>> {
+    let mut spans = vec![
+        Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+        Span::styled("│ ", Style::default().fg(FAINT)),
+    ];
+    for span in md::code_spans(lang, line) {
+        spans.push(Span::styled(span.text, span_style(span.kind, span.style)));
+    }
+    spans
+}
+
 /// The style one span of a reply is drawn in (`#901`).
 ///
 /// The interface draws on whatever background the reader chose, so these are the colours `palette`
@@ -1266,13 +1283,37 @@ fn build_lines_from(
                     head.push_str(" · ");
                     head.push_str(&verdict);
                 }
-                out.push(Line::from(vec![
-                    Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
-                    Span::styled(
+                // `#2981` AC-4: the row carries the diff counts in colour — `+N` in OK and `−M`
+                // in BAD — so a folded edit says what it did at a glance, the same two numbers
+                // the dashboard draws as badges. Built as its own spans, because the rest of the
+                // head is one colour and these two are not.
+                let mut head_spans: Vec<Span> = Vec::new();
+                if !diff.is_empty() {
+                    let (added, removed) = eclipse_core::diff::change(diff);
+                    head_spans.push(Span::styled(
                         truncate(&crate::ui::sanitize(&head, false), room),
                         Style::default().fg(body),
-                    ),
-                ]));
+                    ));
+                    head_spans.push(Span::styled(
+                        format!(" · +{added} "),
+                        Style::default().fg(OK),
+                    ));
+                    head_spans.push(Span::styled(
+                        format!("\u{2212}{removed}"),
+                        Style::default().fg(BAD),
+                    ));
+                } else {
+                    head_spans.push(Span::styled(
+                        truncate(&crate::ui::sanitize(&head, false), room),
+                        Style::default().fg(body),
+                    ));
+                }
+                let mut line_spans = vec![Span::styled(
+                    format!("{indent}{glyph} "),
+                    Style::default().fg(colour),
+                )];
+                line_spans.extend(head_spans);
+                out.push(Line::from(line_spans));
                 // `#1626`: `tool_display = "full"` is the call **plus its arguments**. The ones a
                 // call already draws under itself — a command, a written file — are not repeated
                 // here: that would be the same content twice, which is the rule the dashboard
@@ -1297,15 +1338,12 @@ fn build_lines_from(
                 // makes the same point for the card the dashboard draws).
                 if open {
                     if let Some(block) = &phrase.block {
-                        let room = width.saturating_sub(indent.len() + 6);
+                        // `#2981`: the command's body is drawn in its own tokens — Bash, from the
+                        // core table — instead of one flat `DIM` run. `wrap` is skipped: a token
+                        // run cannot be wrapped without splitting a span, and the frame indents
+                        // the block anyway.
                         for line in block.lines() {
-                            for piece in wrap(&crate::ui::sanitize(line, false), room) {
-                                out.push(Line::from(vec![
-                                    Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
-                                    Span::styled("│ ", Style::default().fg(FAINT)),
-                                    Span::styled(piece, Style::default().fg(DIM)),
-                                ]));
-                            }
+                            out.push(Line::from(body_line(indent, line, md::Lang::Bash)));
                         }
                     }
                     // `#1611`: a write's file, or a program's code, while there is nothing better
@@ -1315,18 +1353,13 @@ fn build_lines_from(
                     // replaced.
                     if diff.is_empty() {
                         if let Some(preview) = &phrase.preview {
-                            let room = width.saturating_sub(indent.len() + 6);
+                            // `#2981`: the preview is a file's own code, so `Lang::from_path` picks
+                            // the language from the row's path — the same table the dashboard's
+                            // `Lang::from_path` uses. A tool whose phrase carries no path (a
+                            // `execute_code` body) keeps the flat colour.
+                            let lang = md::Lang::from_path(&phrase.words);
                             for line in preview.lines() {
-                                for piece in wrap(&crate::ui::sanitize(line, false), room) {
-                                    out.push(Line::from(vec![
-                                        Span::styled(
-                                            format!("{indent}  "),
-                                            Style::default().fg(FAINT),
-                                        ),
-                                        Span::styled("│ ", Style::default().fg(FAINT)),
-                                        Span::styled(piece, Style::default().fg(DIM)),
-                                    ]));
-                                }
+                                out.push(Line::from(body_line(indent, line, lang)));
                             }
                         }
                     }
@@ -4514,6 +4547,85 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    /// `#2981` AC-4: a folded edit's row carries the diff counts in colour — `+N` in the ok colour
+    /// and `−M` in the bad one — the same two numbers the dashboard draws as badges.
+    #[test]
+    fn a_folded_edit_row_carries_the_diff_counts_in_colour() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.tool_display = eclipse_core::config::ToolDisplay::Folded;
+        app.blocks.clear();
+        app.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "patch".into(),
+            args: r#"{"path":"a.rs"}"#.into(),
+            state: ToolState::Ok,
+            output: "exit code: 0\n".into(),
+            diff: eclipse_core::diff::parse("@@ -1,2 +1,3 @@\n context\n+added\n-removed\n"),
+        });
+        let lines = transcript_lines(&app, 60, usize::MAX);
+        let row = &lines[0];
+        let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("+1"), "the added count: {text}");
+        assert!(text.contains('\u{2212}'), "the removed count: {text}");
+        // The colours are the palette's two, not the row's own dim.
+        assert!(
+            row.spans
+                .iter()
+                .any(|s| s.content.contains("+1") && s.style.fg == Some(OK)),
+            "the added count is drawn in the ok colour: {row:#?}"
+        );
+        assert!(
+            row.spans
+                .iter()
+                .any(|s| s.content.contains('\u{2212}') && s.style.fg == Some(BAD)),
+            "the removed count is drawn in the bad colour: {row:#?}"
+        );
+    }
+
+    /// `#2981` AC-5: an unfolded tool body is drawn in its own tokens — a shell command's flags
+    /// and keywords come out of the core table, not out of one flat `DIM` run.
+    #[test]
+    fn an_unfolded_tool_body_is_drawn_in_its_own_tokens() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.tool_display = eclipse_core::config::ToolDisplay::Full;
+        app.blocks.clear();
+        app.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: r#"{"command":"ls -la | grep x"}"#.into(),
+            state: ToolState::Ok,
+            output: "exit code: 0\n".into(),
+            diff: Vec::new(),
+        });
+        let lines = transcript_lines(&app, 60, usize::MAX);
+        let body = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("ls")))
+            .expect("the command's block is drawn");
+        // A flag and an operator each carry a colour of their own, past the frame's own faint.
+        let coloured = body
+            .spans
+            .iter()
+            .filter(|s| {
+                s.style.fg.is_some() && s.style.fg != Some(FAINT) && s.style.fg != Some(DIM)
+            })
+            .count();
+        assert!(
+            coloured >= 2,
+            "the block is tokenized, not one flat run: {body:#?}"
+        );
     }
 
     /// `#1626`: the transcript's three ways of drawing a call. `folded` is the row this screen has

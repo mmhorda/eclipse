@@ -4976,6 +4976,13 @@ async fn get_session(
                             // `#1179`: the words are `present`'s — the same ones the chat lane
                             // and the terminal put on this call.
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
+                            // `#2981`: the command's own tokens, from the same table the model's
+                            // markdown goes through — the page draws them with `mdSpan`, so a
+                            // shell block is coloured like any other code on the surface.
+                            let block_spans = phrase
+                                .block
+                                .as_deref()
+                                .and_then(|b| calls::spans(eclipse_core::md::Lang::Bash, b));
                             let mut row = serde_json::json!({
                                 "phrase": phrase.words,
                                 // The one argument the card prints beside the tool's name —
@@ -4983,6 +4990,9 @@ async fn get_session(
                                 "subject": calls::subject(&c.function.name, &c.function.arguments),
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
+                                // `#2981`: that block's tokens. `null` when there was no block or
+                                // it was too big to send — the page then draws the text as it is.
+                                "block_spans": block_spans,
                                 // `#1611`: the file a write is writing, or the code a program is
                                 // running, clipped — a screen draws it, a text lane does not.
                                 "preview": phrase.preview,
@@ -9876,6 +9886,12 @@ impl RenderCtx {
                 // The card's headline comes from the one vocabulary every surface reads
                 // (`#1179`); `arguments` still travels whole for the toggle.
                 let phrase = calls::phrase(&name, &arguments);
+                // `#2981`: the live event carries the same tokens the replayed row does, so a
+                // row looks the same before and after a reload.
+                let block_spans = phrase
+                    .block
+                    .as_deref()
+                    .and_then(|b| calls::spans(eclipse_core::md::Lang::Bash, b));
                 if let Some(path) = calls::deliverable(&name, &arguments) {
                     files.insert(call_id.clone(), path);
                 }
@@ -9895,6 +9911,7 @@ impl RenderCtx {
                         // The one argument the card prints beside the tool's name.
                         "subject": calls::subject(&name, &arguments),
                         "block": phrase.block,
+                        "block_spans": block_spans,
                         "preview": phrase.preview,
                         "icon": phrase.icon,
                     }),
@@ -14123,10 +14140,61 @@ mod tests {
         );
     }
 
-    /// `#2231`: `full` draws every call card open (`#1626`), so a diff landing on the newest one
-    /// must not fold all the ones before it — `openNewest` is the `folded` rule, not `full`'s.
+    /// `#2981` AC-5: a tool body is drawn from the server's spans with `mdSpan`, the same function
+    /// the model's markdown uses — so nothing in the page decides what a keyword is.
     #[test]
-    fn a_diff_keeps_every_card_open_when_the_page_draws_full_cards() {
+    fn a_tool_body_is_drawn_from_the_servers_spans() {
+        let page = include_str!("index.html");
+        for needle in [
+            "function drawSpans(host, lines) {",
+            "for (const span of spans) line.append(mdSpan(span));",
+            "if (spans) drawSpans(block, spans);",
+            "const spans = c.block_spans || c.blockSpans;",
+            "blockSpans: info.block_spans,",
+            "blockSpans: data.block_spans,",
+        ] {
+            assert!(page.contains(needle), "the page draws {needle}");
+        }
+        // The fallback stays: a body too big to tokenize is drawn as its text.
+        assert!(
+            page.contains("else block.textContent = c.block;"),
+            "an untokenized block is still drawn"
+        );
+    }
+
+    /// `#2981` AC-4: a folded row's count is two coloured badges, the added count in `--ok` and
+    /// the removed one in `--bad` — the same two numbers the server already sent as
+    /// `added`/`removed`, so the page never reformats a rule core owns.
+    #[test]
+    fn a_folded_diff_row_colours_the_added_and_removed_counts() {
+        let page = include_str!("index.html");
+        for needle in [
+            "details.tool .change .diff-add { color:var(--ok); }",
+            "details.tool .change .diff-del { color:var(--bad); }",
+            "add.textContent = '+' + change.added",
+            "del.textContent = '\\u2212' + change.removed",
+            "details.tool[open] { background:color-mix(in srgb, var(--panel) 55%, transparent);",
+        ] {
+            assert!(page.contains(needle), "the page draws {needle}");
+        }
+        // The flat grey label is the fallback for a change with no counts, not the normal path.
+        let apply = page
+            .split("function applyChange(el, change, id) {")
+            .nth(1)
+            .and_then(|rest| rest.split("// `#812`").next())
+            .expect("applyChange is on the page");
+        assert!(
+            apply.contains("if (change.added || change.removed)"),
+            "the coloured badges are the branch that runs when there are counts"
+        );
+    }
+
+    /// `#2981`: under `folded` a diff arriving no longer opens its card, and `openNewest` is gone
+    /// with the rule that made it — every card starts closed and the badge on the summary row is
+    /// what says a diff is there. `full` still opens every card and keeps it open (`#2231`,
+    /// `#1626`).
+    #[test]
+    fn a_diff_leaves_its_card_folded_unless_the_page_draws_full_cards() {
         let page = include_str!("index.html");
         let apply = page
             .split("function applyChange(el, change, id) {")
@@ -14134,9 +14202,16 @@ mod tests {
             .and_then(|rest| rest.split("// `#812`").next())
             .expect("applyChange is on the page");
         assert!(
-            apply.contains("if (toolMode === 'full') { el.open = true; syncCaret(el); }")
-                && apply.contains("else if (toolMode !== 'hidden') openNewest(el);"),
-            "a diff in `full` mode must open its own card and leave the others alone"
+            apply.contains("if (toolMode === 'full') { el.open = true; syncCaret(el); }"),
+            "a diff in `full` mode must open its own card"
+        );
+        assert!(
+            !apply.contains("openNewest"),
+            "a diff must not open its card under `folded` any more"
+        );
+        assert!(
+            !page.contains("function openNewest"),
+            "the newest-opens rule went with #1611 — the function is gone"
         );
     }
 
@@ -18648,7 +18723,7 @@ mod tests {
     /// 421-line file never had. Both kinds of fold carry the panel's own caret, and a fold that is
     /// repainted (the thinking header, on every fragment) keeps it.
     #[test]
-    fn the_page_marks_its_folds_and_opens_only_the_newest() {
+    fn the_page_marks_its_folds_and_opens_only_what_full_asks_for() {
         for needle in [
             "function caretSpan",
             "function syncCaret",
@@ -18656,13 +18731,17 @@ mod tests {
             "line.append(caretSpan(), mark, toolname, cmd, verdict, count)",
             "summary.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
-            "function openNewest",
-            "openNewest(el);",
             "const DIFF_ROWS = 24;",
             "more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines'",
         ] {
             assert!(INDEX_HTML.contains(needle), "the page draws {needle}");
         }
+        // `#2981`: `openNewest` was the `folded` rule that opened the newest call; every card
+        // starts closed now.
+        assert!(
+            !INDEX_HTML.contains("function openNewest"),
+            "the newest-opens rule is gone"
+        );
         assert!(
             !INDEX_HTML.contains("body.parentElement.querySelector('summary').textContent"),
             "the thinking header is repainted without erasing its caret"
