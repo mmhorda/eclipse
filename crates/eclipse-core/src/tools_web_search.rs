@@ -218,12 +218,14 @@ async fn fetch_hits(
             quiet(&e.to_string())
         ))
     })? {
-        body.extend_from_slice(&chunk);
-        if body.len() > READ_CAP {
+        // `#2776`: check before extending. Extending first copied an oversized chunk onto the heap
+        // and only then refused it — the same ceiling, paid for on every over-cap answer.
+        if chunk.len() > READ_CAP.saturating_sub(body.len()) {
             return Err(ToolError::Failed(format!(
                 "`[search] url` = {printed} sent more than {READ_CAP} bytes for one search"
             )));
         }
+        body.extend_from_slice(&chunk);
     }
     let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
         ToolError::Failed(format!(
@@ -716,6 +718,39 @@ mod tests {
         let out = dispatch(tool(&base), json!({"query": "x"})).await;
         assert!(out.is_error, "{}", out.output);
         assert!(out.output.contains("format=json"), "{}", out.output);
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_cap_is_refused_by_the_cap_not_by_the_json() {
+        // `#2776`: the ceiling was checked *after* `body.extend_from_slice(&chunk)`, so one
+        // oversized chunk was copied onto the heap and only then refused.
+        //
+        // This pins the refusal and its wording, which is what a caller sees. It does **not**
+        // prove the chunk is not copied — both orders return the same sentence, so no black-box
+        // test can tell them apart. The evidence for that half is the code: the length is now
+        // compared before the bytes are kept.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            // A body one byte over the ceiling, sent as a single chunk.
+            let body = vec![b'x'; 1024 * 1024 + 1];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+        });
+        let out = dispatch(tool(&base), json!({"query": "x"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("more than"),
+            "the ceiling is named, not the JSON parser: {}",
+            out.output
+        );
     }
 
     #[tokio::test]
