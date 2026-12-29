@@ -6,6 +6,123 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.19] — 2026-12-29
+
+Seventeen issues off the 0.41.8 minor pile in three merged batches, plus #2981 — the calmer tool
+transcript — as its own PR. Every fix carries a test that was reverted to watch it fail before the
+fix went back in, except the two whose evidence is the code alone and which say so.
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### A tool body is tokenized from one core table (`#2981`)
+
+`md::code_spans` is public and `md::highlight_lines` wraps it per line, with `Lang::from_path`
+naming a language from a file path and shell text colouring `--flag` and the operators as tokens
+of their own. The dashboard and the TUI both draw a tool body through that table now, so a shell
+command reads the same in both and no second highlighter grew in JavaScript.
+
+Under `tool_display = folded` the dashboard stops opening the newest card — `openNewest` is gone
+with `#1611`'s rule — and a folded diff row carries `+N` in the ok colour and `−M` in the bad one.
+A failed call still opens itself. The TUI row carries the same two counts, and an unfolded body
+there goes through the same `span_style` a reply uses.
+
+### An atomic `/yolo` toggle (`#2793`)
+
+`Yolo::apply("")` was a load then a store on the shared `AtomicBool`, so two fronts sharing the flag
+could both read `off` and both write `on`, dropping one toggle. The flip is `fetch_xor` now — the
+test drives sixteen toggles from eight threads and counts the answers, which reads 9/7 against the
+old code and 8/8 here.
+
+### A set-but-empty variable is not "not set" (`#2778`)
+
+`${NAME}` filtered an empty value out of the lookup, so a variable plainly set to `""` failed with
+"is not set" and sent the reader hunting for it. It says "set but empty" and points at the `:-`
+form, which still accepts the empty value.
+
+### A run that died mid-tool is an interruption, whatever ended it (`#2801`, `#2802`)
+
+`TurnVerdict::of` asked `died_mid_tool` only about a cancel, so a stream that dropped and ended
+`Failed` recorded `Kind::Failed` — hiding the shape the next turn has to repair. `Failed` takes the
+same check and keeps its note. `Kind::Interrupted.sentence()` no longer claims the last call "never
+ran" when its result was in the transcript: it was false about side effects that had happened.
+
+### A `setup.json` this build reads is the only one it merges into (`#2791`)
+
+`SetupRecord::merge_and_write` refused only a file from a *newer* build, so one whose `version` was
+missing, not an integer, or older came back `Ok(None)` and was replaced by this run's probes alone —
+every recorded answer gone. Any existing file whose version is not this one is refused by name; the
+newer case keeps its wording, and broken JSON stays `read_checked`'s error.
+
+### Credentials stay out of the download path (`#2777`)
+
+`download()` formatted the raw URL and the unredacted `reqwest` error into its messages, so a
+failure on a URL with a userinfo or a signed query printed the credential. `shown()` and `quiet()`
+moved into `http.rs` — they were byte-identical copies in `tools_browser` and `tools_web_search` —
+and the two copies delegate.
+
+### A monitor URL keeps the approval card on one line (`#2774`)
+
+`CronTool::describe_call` printed a monitor URL raw, so a newline in it split the one-line summary
+the prompt above it is escaped to keep. It is `{:?}`, like the prompt.
+
+### A search answer is refused before it is copied (`#2776`)
+
+`fetch_hits` copied a chunk onto the heap and only then checked `READ_CAP`. The length is compared
+before the bytes are kept. The new test pins the refusal and its wording; it cannot prove the copy
+is gone, and its own comment says so.
+
+### A silent turn is not a token count (`#2792`)
+
+`UsageTotals::add` counted a turn that reported no usage at all, and added `cached_tokens` even when
+`prompt_tokens` was `None` — pushing `cache_ratio` past 1.0. A silent turn is skipped, and a lone
+cache figure contributes nothing.
+
+### A Windows path is the same program as its bare name (`#2799`)
+
+`normalise` stripped a `.exe` suffix but split only on `/`, so `C:\Python311\python.exe`
+normalised to the whole path and the refusal table could never match it.
+
+### A worker receives the system text it was given (`#2781`)
+
+`run_worker` dropped `job.system`, so the `WORKTREE_SYSTEM_NOTE` a `write: true` flare builds never
+reached the worker. `worker::run` has no system parameter, so the text is prepended to the prompt;
+the test drives a worker that echoes the prompt it received.
+
+### A wrong-typed argument is refused, not dropped (`#2845`)
+
+`transcribe` read the optional `language` with `and_then(Value::as_str)`, so a number or a boolean
+went as "omitted" and the audio was sent with no hint. It goes through `opt_str_arg`, as the
+sibling `SpeakTool` already did.
+
+### A JPEG marker behind a fill byte is read (`#2846`)
+
+The SOFn walker took `at + 1` as the marker and `at + 2..4` as its length. A fill byte
+(`0xFF 0xFF 0xC0`) shifted every field, and `0x01` / `0xD0`–`0xD9` — markers with no length field —
+had their absence of one read as data.
+
+### A job snapshot is built inside its ceiling (`#2767`)
+
+`JobSnapshot::render` formatted the whole snapshot into one `String` and only then capped it. The
+parts are appended to the room that is left, and the marker is held back from the budget. The test
+also pins `max = 0`, where the old `cap_lines` emitted the 19-byte marker under a zero-byte ceiling.
+
+### A bootstrap phase does not move the verdict (`#2837`)
+
+`Report::conclude` took the max over every phase outcome, `bootstrap` included — contradicting
+`Phase::is_evidence`, which says setup never counts. A bootstrap that failed, or that `--only`
+skipped, turned a passing build and test into `fail` or `unverified`. `start` still counts.
+
+### `edition.workspace = true` is read from its own manifest (`#2843`)
+
+`edition_of` applied its string test after the workspace fallback, so a manifest that is both a
+`[package]` with that table and the `[workspace]` declaring the edition evaluated the first branch
+to `None` and skipped the second — and `rustfmt` ran with no `--edition`.
+
+### The clamp docs name their floor (`#2800`)
+
+The reasoning module doc and the `LADDER` doc said clamping is "never upward", while `clamp()` has
+a floor fallback an existing test already asserted. Docs only.
+
 ## [0.41.18] — 2026-12-29
 
 Four issues off the 0.41.8 minor pile: the test-guard quartet, one per file. Two of them are holes
