@@ -6,6 +6,57 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.16] — 2026-12-29
+
+Four issues off the 0.41.8 minor pile — three findings in `crates/eclipse-core/src/runtime.rs` and
+the one major that was still open, in `crates/eclipse-core/src/stream.rs`.
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### The reported model is the one answering, and the probe files under the key it asked
+
+Three fixes in the runtime's view of "which route answered" (`#2760`, `#2761`) and one in the
+resumed transcript (`#2762`).
+
+`report_route` read `model_override` instead of `active_model()`, so a session pin naming a
+different model paired the answering route's `base_url` with the lane's override — and
+`reasoning_report`, and the `TurnStats` event that carries it, resolved the reasoning policy for a
+model that was not answering the request (`#2760`).
+
+The `endpoint|model` key a probe's answer is filed under was recomputed *after* the HTTP round
+trip, so a `/model` pick or a route change during the await filed model A's answer under model B's
+key and left B unprobed. It is captured before the await now. The same issue had
+`learn_window_for_this_run` — the probe on behalf of a session pin — calling
+`set_advertised_window`, which writes the **process-wide** atomic: one session's window was handed
+to every later model with none of its own (`#2761`).
+
+`resume_tool_calls` pushed its repaired and replayed tool results into `history` with `msg.seq`
+still `None`. `span_of(history, &dropped)` answers `(None, None)` for a message with no `seq`, so no
+stored handoff could cover a drop that started or ended on one — every later request recompiled it
+and re-paid the judgement call (`#2762`).
+
+### Every reasoning carrier a backend uses
+
+Eclipse recognised one: `reasoning_content`. An Ollama Cloud route delivers its thinking as
+`reasoning`, as `reasoning_details`, or inline as a think block inside the content, so its dashboard
+showed no reasoning block and `expand all thinking` stayed disabled (`#2971`).
+
+Inline think blocks are **moved out of the answer** into reasoning, by a state machine rather than a
+`replace`: a tag can be split across two deltas, so a tail that could still become one is held back
+rather than painted as text; a tag opens only at the start of the stream or right after a newline
+(mid-line it is the model's own prose about a tag); and a block that never closes swallows the rest
+of the stream as reasoning.
+
+The scalar fields — `reasoning_content`, `reasoning`, `reasoning_text` — are one value under three
+names, so the first non-empty one on a delta is it. `reasoning_details` is an array of objects
+rather than a string and is flattened in array order, `text` then `summary` then a bare string, with
+`encrypted` entries skipped — a signature to replay, not words to read — and read only when the same
+delta carried no scalar field.
+
+All three carriers go through one door, so the 8 MiB ceiling and the `Delta::Reasoning` event exist
+once. `message.rs`, `runtime.rs` and the dashboard needed no change: the stored field already
+serialises as `reasoning_content`.
+
 ## [0.41.15] — 2026-12-29
 
 `develop` is gone: one long-lived branch, one place for a change to land, and one word for the
