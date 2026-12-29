@@ -1647,15 +1647,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     if let Some(flight) = &running {
         flight.cancel.cancel();
     }
+    // `#2932`: the turn that was in flight when the reader quit is counted as *interrupted* —
+    // a cancelled run never reaches `TurnStats`, so `totals.turns` stayed 0 and this line said
+    // `no turns` about a session a question had been asked in and streamed into. Unless the flush
+    // wait below sees the run finish on its own, the turn is one that did not complete.
+    let mut finished_during_flush = false;
     if running.is_some() {
         let wait_until = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < wait_until {
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(UiEvent::Done(_)) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(UiEvent::Done(Ok(_))) => {
+                    finished_during_flush = true;
+                    break;
+                }
+                Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => break,
                 _ => {}
             }
         }
     }
+    note_interrupted_turn(&mut app.status, running.is_some(), finished_during_flush);
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
     // half-drawn screen reads exactly like a crash. So: give the terminal back (the guard's Drop
     // restores the cursor and paste mode), clear what this program drew — the scrollback stays
@@ -1665,6 +1675,20 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
     Ok(())
+}
+
+/// `#2932`: count the turn that was in flight when the interface quit, so the goodbye line says
+/// what happened rather than `no turns`.
+///
+/// A cancelled run never reaches `TurnStats` — `UsageTotals::add` skips an empty usage by design
+/// (`#2792`) — so `totals.turns` stays 0 for a session a question was asked in and streamed into.
+/// `in_flight` is the reader quitting mid-turn; `finished` is the flush wait having seen that run
+/// land its own `TurnStats`, in which case the tally is already right and nothing is added here.
+/// A free function over `&mut Status` so the rule is testable without a terminal.
+fn note_interrupted_turn(status: &mut crate::status::Status, in_flight: bool, finished: bool) {
+    if in_flight && !finished {
+        status.interrupted = status.interrupted.saturating_add(1);
+    }
 }
 
 /// The handles a turn needs: the runtime, the event channel, the agent and the answers
@@ -5147,6 +5171,36 @@ mod tests {
     /// (`view::draw`'s vertical layout: badge, transcript, panel, rule, prompt, readout). A reader
     /// sent to the wrong row is looking at the panel. Both places that print the sentence are
     /// checked, and both sides: it has to name the row it is on *and* not the one above.
+    /// `#2932`: the counting half of the goodbye line. A turn that was in flight when the reader
+    /// quit is one interrupted turn; a run the flush wait saw land its own `TurnStats` is already
+    /// counted, and adding it again would report two turns for one question. Both sides, because
+    /// a counter that always increments is as wrong as one that never does.
+    #[test]
+    fn an_in_flight_turn_is_counted_once_and_only_when_it_did_not_finish() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+
+        // Ctrl+D while a run streamed, and the flush wait never saw it finish.
+        note_interrupted_turn(&mut s, true, false);
+        assert_eq!(s.interrupted, 1, "the cut-off turn is counted");
+
+        // An idle quit (no run in flight) counts nothing.
+        note_interrupted_turn(&mut s, false, false);
+        assert_eq!(s.interrupted, 1, "no run in flight, no turn to count");
+
+        // The run finished on its own during the flush wait: `totals.turns` already has it.
+        s.totals.turns = 1;
+        note_interrupted_turn(&mut s, true, true);
+        assert_eq!(s.interrupted, 1, "a run that finished is not interrupted");
+        assert_eq!(s.totals.turns, 1, "and it is the one the tally already has");
+
+        // And the render says what the count says.
+        assert!(
+            crate::farewell::line(&s).contains("1 turn · 1 interrupted"),
+            "{}",
+            crate::farewell::line(&s)
+        );
+    }
+
     #[test]
     fn the_legend_names_the_row_below_the_prompt_it_is_drawn_on() {
         for cmd in ["/help", "/status"] {
@@ -5187,7 +5241,7 @@ mod tests {
         }));
         assert_eq!(command(&mut a, "/compress"), Command::Keep);
         let said = match a.blocks.last() {
-            Some(Block::Note { text, kind }) => (kind.clone(), text.clone()),
+            Some(Block::Note { text, kind }) => (*kind, text.clone()),
             other => panic!("expected a note, got {other:?}"),
         };
         assert_eq!(said.0, NoteKind::Warn, "it is a refusal, not a success");

@@ -2304,7 +2304,10 @@ async fn repl(
             }
             // Ctrl-C: the prompt stays in the session (it is not deleted), so the next
             // thing typed continues the same conversation.
+            // `#2932`: and a cancelled turn is still a turn the reader asked for — without this
+            // the goodbye line said `no turns` after a Ctrl+C mid-answer.
             Ok(PromptOutcome::Cancelled) => {
+                status.interrupted = status.interrupted.saturating_add(1);
                 println!("{}", out.dim("[cancelled]"));
             }
             // The REPL has a person at the terminal, so this means the interface went away
