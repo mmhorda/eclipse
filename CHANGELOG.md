@@ -45,6 +45,40 @@ reading: the refusal no longer offers `eclipse config set update.track` as the w
 there is no second value to set. It names the branch it found, the branch it follows and the
 command that switches the checkout. A checkout left on `develop` is refused by that same sentence.
 
+### The first fixes under the one-branch model
+
+With `main` the only branch a topic lands on, the 0.41.8 audit's minor pile started merging there
+directly. `docs/USER.md` lost three wrong claims: the build section named two binaries and omitted
+`eclipse-gateway` (`#2879`); "the default config sends none of them" was false, because
+`SHIPPED_SPELLING` writes `reasoning_effort = "medium"` on a live line (`#2878`); and "`plan` and
+`docs` are the built-ins with no key at all" ignored seven others with fixed policies (`#2880`).
+In `config.rs`, `key_of` rejected a dotted key, so
+`extra_body.chat_template_kwargs.enable_thinking = false` left the field unseen and every save on
+that route refused with `duplicate key extra_body` (`#2783`); `parse_text` validated before
+`apply_env` where the loader applies it first, so a writer could prove and save a config the next
+start refused (`#2784`); and `docs/TECHNICAL.md` still said `config_version = 3` (`#2862`).
+
+### An index read is bounded, its ranges are read, a repeated name is refused
+
+`plugin_index::fetch` read the body with `response.text()`, which grows a `String` for as long as
+the server keeps sending — an index URL answering an endless stream was memory the gateway held
+until the request failed. It is read chunk by chunk against `MAX_INDEX_BYTES` now (`#2807`).
+`satisfies` documented "an unparsable range answers `None`" and did not: the text after `>=` or
+`<` went straight to `version_gt`, whose `unwrap_or(0)` answered for it, so `">=abc"` satisfied
+and `">=1.0 || >=2.0"` refused (`#2808`). And `Index::parse` allowed two entries of one name,
+which `Index::find` then resolved to the first — an entry no command could select (`#2809`).
+
+### A press nobody could show, a `MEDIA:` file read whole, a table inside a fence
+
+In the Telegram lane, a gate-card press whose `editMessageText` fails denies the call at once —
+right, nobody saw the choice land — but the drop guard then painted `⌛ expired — nobody answered`
+over a press that had been made; it now says the press could not be shown on the card (`#2814`).
+`send_file` read a `MEDIA:` file whole with `std::fs::read` before any ceiling, so a large file or
+a directory was memory the gateway held until it died: the size comes from `metadata` first and is
+refused by name past `MAX_FILE_BYTES` (`#2816`). And `tables_for_markdown` had no fence state, so
+a GFM table inside a ``` fence was rewritten into bullets — the example a model shows, corrupted;
+the rule now comes from `md::Parser` (`#2817`).
+
 ## [0.41.14] — 2026-12-29
 
 The first runtime batch of the 0.41.8 whole-tree audit's minor pile, taken by file: six findings in
