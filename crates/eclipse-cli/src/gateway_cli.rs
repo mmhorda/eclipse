@@ -303,15 +303,12 @@ pub fn restart(style: &Style) -> Result<()> {
     let (sessions_dir, sessions) = match &cfg {
         Some(cfg) => match cfg.sessions_dir(&eclipse_core::config::process_env) {
             Ok(dir) => {
-                let count = eclipse_core::session::SessionStore::new(dir.clone())
-                    .list()
-                    .map(|rows| rows.len())
-                    .unwrap_or(0);
+                let count = session_count(&dir);
                 (Some(dir), count)
             }
-            Err(_) => (None, 0),
+            Err(_) => (None, Ok(Vec::new())),
         },
-        None => (None, 0),
+        None => (None, Ok(Vec::new())),
     };
     let shape = eclipse_core::maintenance::config_shape(&eclipse_core::config::process_env)
         .unwrap_or(eclipse_core::config::CONFIG_VERSION);
@@ -356,13 +353,23 @@ pub fn restart(style: &Style) -> Result<()> {
             );
             // `#2409`: the same facts the chat's back line carries, in one line on stdout.
             let turn_word = if turns == 1 { "turn" } else { "turns" };
-            let session_word = if sessions == 1 { "" } else { "s" };
+            // `#2831`: a store that cannot be read is said out loud, not reported as zero — the
+            // answer "0 sessions intact" beside sessions that exist on disk is the one that sends
+            // a person looking for lost work instead of at the store (`#789`).
+            let intact = match &sessions {
+                Ok(rows) => {
+                    let n = rows.len();
+                    let word = if n == 1 { "" } else { "s" };
+                    format!("{n} session{word} intact")
+                }
+                Err(e) => format!("sessions unreadable: {e}"),
+            };
             let health = match gateway_pid() {
                 Some(pid) => format!("gateway active (pid {pid})"),
                 None => "gateway active".to_string(),
             };
             println!(
-                "  {turns} live {turn_word} dropped, {sessions} session{session_word} intact, \
+                "  {turns} live {turn_word} dropped, {intact}, \
                  config unchanged ({shape}), {health}"
             );
             Ok(())
@@ -372,6 +379,23 @@ pub fn restart(style: &Style) -> Result<()> {
              `journalctl --user -u {SERVICE_NAME} --no-pager -n 30` says why"
         ),
     }
+}
+
+/// The sessions the restarted gateway will find in `dir` (`#2831`).
+///
+/// `SessionStore::new` creates and migrates the database on open, so a read path that is only
+/// reporting must not call it when nothing is there (`#2068`) — and an `unwrap_or(0)` turned a
+/// locked or corrupt store into "0 sessions intact" beside sessions that exist on disk, which is
+/// the one answer that sends a person looking for lost work instead of at the store (`#789`).
+/// So: count only when the store exists, and hand the error back rather than a zero.
+fn session_count(dir: &Path) -> Result<Vec<String>, String> {
+    if !eclipse_core::session::db_path(dir).exists() {
+        return Ok(Vec::new());
+    }
+    eclipse_core::session::SessionStore::new(dir.to_path_buf())
+        .list()
+        .map(|rows| rows.into_iter().map(|r| r.id).collect())
+        .map_err(|e| e.to_string())
 }
 
 /// The gateway unit's main pid, read from systemd (`#2409`).
@@ -829,6 +853,35 @@ mod tests {
         assert_eq!(
             enablement("Failed to connect to bus: No such file or directory"),
             None
+        );
+    }
+
+    /// `#2831`: `gateway restart` reported `0 sessions intact` for a store that could not be read,
+    /// and opened the store at all when none existed — the `#789` shape (an error printed as a
+    /// zero) on the `#2068` one (a read path that writes). A store that is there and unreadable is
+    /// named as unreadable; a directory with no store yet is read as no sessions, not created.
+    #[test]
+    fn a_restart_reports_an_unreadable_store_instead_of_zero_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // No database: no sessions, and none conjured — the count is a read.
+        let counted = session_count(&dir).expect("a directory with no store is not an error");
+        assert!(counted.is_empty());
+        assert!(
+            !eclipse_core::session::db_path(&dir).exists(),
+            "counting the sessions created the store"
+        );
+
+        // A file where the database goes, with bytes that are not a database: named as unreadable,
+        // never as zero.
+        std::fs::write(eclipse_core::session::db_path(&dir), b"not a database").unwrap();
+        let err = session_count(&dir).expect_err("a corrupt store is an error, not a count");
+        assert!(!err.is_empty(), "the error says why");
+        assert!(
+            !err.contains("0 sessions"),
+            "the failure must not read as zero sessions: {err}"
         );
     }
 }

@@ -116,7 +116,19 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             None
         };
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&recipe)?);
+            // `#2832`: every other `--json` path answers with `without_report`'s shape — `verdict`,
+            // `phases`, `root`, `error` — and this one printed the bare `Recipe`, so a caller that
+            // switches on `verdict` (as `without_report`'s own doc comment promises it can) got a
+            // missing field on the one path that had just succeeded. `--save`/`--detect-only` prove
+            // nothing, which is `unverified` and exit `2` below, so the envelope says exactly that.
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&without_report_recipe(
+                    &root,
+                    &recipe,
+                    written.as_deref()
+                ))?
+            );
         } else {
             describe(&recipe);
         }
@@ -309,6 +321,30 @@ fn without_report(root: &Path, error: &str, verdict: Verdict) -> serde_json::Val
         "writtenThisRun": false,
         "phases": [],
         "error": error,
+    })
+}
+
+/// The `--json` answer for `--save` and `--detect-only`: the same envelope as
+/// [`without_report`], with the recipe it proposes or wrote in place of the null.
+///
+/// `#2832`: this path printed the bare [`Recipe`] while every other `--json` path printed a report
+/// with a `verdict`, so the promise in [`without_report`]'s doc comment — a caller switches on
+/// `verdict` and needs no second code path — held everywhere except the one outcome that had
+/// succeeded. Nothing was proven here, so the verdict is `unverified`, the same one the exit code
+/// carries.
+fn without_report_recipe(
+    root: &Path,
+    recipe: &Recipe,
+    written: Option<&Path>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "root": root,
+        "recipe": recipe,
+        "verdict": Verdict::Unverified.name(),
+        "source": "detected",
+        "writtenThisRun": written.is_some(),
+        "phases": [],
+        "error": serde_json::Value::Null,
     })
 }
 

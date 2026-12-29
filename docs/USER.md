@@ -739,7 +739,9 @@ The exit code carries the verdict, so a script can tell "it works" from "nothing
 that read `0` as "verified" was wrong on exactly the trees that had no evidence. Under `--json` the
 `wrote <path>` line goes to stderr, because stdout is one JSON document on every path — a tree with
 no recipe and a recipe that will not parse both answer `verdict: unverified` with the reason in
-`error`, instead of two prose sentences and nothing.
+`error`, instead of two prose sentences and nothing. `--save --json` and `--detect-only --json` print
+the same envelope with the proposed recipe in `recipe` and `verdict: unverified`, so a caller
+switching on `verdict` needs no second code path for the path that succeeded.
 
 **`start` runs, and it is polled.** A recipe that declares `start` with a `port` — and optionally a
 `readiness_path` — has its command run in the project root, in its own process group, with its output
