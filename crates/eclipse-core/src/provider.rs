@@ -1692,12 +1692,18 @@ pub async fn advertised_model(
     let root = base.strip_suffix("/v1").unwrap_or(base);
     // No redirects (`#1069`): this one carries the key to `/props`, `/models` and `/api/show`, and
     // a `Location` naming another host is not a place `netguard` agreed to talk to.
-    let client = reqwest::Client::builder()
+    //
+    // `#2798`: `.ok().unwrap_or_default()` fell back to `reqwest::Client::default()`, which
+    // follows up to 10 redirects and applies no timeout — the exact client `#1069` argued against,
+    // carrying the route's bearer token. A build failure answers "the endpoint said nothing"
+    // instead; there is no client to ask with.
+    let Ok(client) = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()
-        .unwrap_or_default();
+    else {
+        return Advertised::default();
+    };
 
     // 1 & 2: llama.cpp's props, bare and per-model. `autoload=false` on both (`#2495`): llama-swap
     // treats a props request without it as a dispatch and starts the model it names, stopping
@@ -1880,18 +1886,31 @@ pub fn window_from_ollama_show(body: &serde_json::Value) -> Option<usize> {
             }
         }
         // Flat: `"<arch>.context_length"`.
+        //
+        // `#2797`: a payload with no `general.architecture` (or one spelled differently from the
+        // key prefix) fell through to `find_map` over the map in *key* order, so `clip.` — the
+        // vision encoder's 512 — won over `llama.`'s 131072 and the model was compacted at 512.
+        // The largest positive figure is this model's window; the auxiliary projector prefixes
+        // (`clip.`, `mmproj.`) are skipped outright, since they never carry it.
         if let Some(n) = info
             .iter()
-            .filter(|(k, _)| k.ends_with(".context_length") || k.as_str() == "context_length")
-            .find_map(|(_, v)| positive(v))
+            .filter(|(k, _)| {
+                (k.ends_with(".context_length") || k.as_str() == "context_length")
+                    && !k.starts_with("clip.")
+                    && !k.starts_with("mmproj.")
+            })
+            .filter_map(|(_, v)| positive(v))
+            .max()
         {
             return Some(n);
         }
-        // Nested: `{"<arch>": {"context_length": …}}`.
+        // Nested: `{"<arch>": {"context_length": …}}` — the same rule, and the same skip.
         if let Some(n) = info
-            .values()
-            .filter_map(|v| v.get("context_length"))
-            .find_map(positive)
+            .iter()
+            .filter(|(k, _)| !k.starts_with("clip.") && !k.starts_with("mmproj."))
+            .filter_map(|(_, v)| v.get("context_length"))
+            .filter_map(positive)
+            .max()
         {
             return Some(n);
         }
@@ -2065,6 +2084,65 @@ mod tests {
             hits.load(Ordering::SeqCst),
             0,
             "the redirect target received a request: the prompt and the key travelled"
+        );
+    }
+
+    /// `#2798`: the probe client's `Policy::none()` is the point — but `.ok().unwrap_or_default()`
+    /// meant a **build failure** silently handed back `reqwest::Client::default()`, which follows
+    /// ten redirects and applies no timeout, carrying the route's bearer token to whatever host
+    /// `Location` names.
+    ///
+    /// **What this test does not prove:** a `Client::builder().build()` failure is not inducible
+    /// from a test, so the old `.unwrap_or_default()` and the new `let Ok(..) else { return }`
+    /// answer identically here. What it *does* pin is the invariant the old fallback broke — that
+    /// a redirect answering the probe is a refusal, not a hop — so the redirect target is never
+    /// asked and no window is invented.
+    #[tokio::test]
+    async fn a_redirect_answer_to_the_probe_is_not_followed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bait = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bait_url = format!("http://{}/props", bait.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let watcher = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(500), bait.accept())
+                .await
+                .is_ok()
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {bait_url}\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        );
+        let redirector = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok(Ok((mut s, _))) =
+                    tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+                else {
+                    break;
+                };
+                let _ = read_request(&mut s).await;
+                let _ = s.write_all(response.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let seen =
+            advertised_model(&base, Some("sk-secret"), "m", Duration::from_millis(500)).await;
+        assert_eq!(seen.window, None, "a redirect is not a window");
+        assert_eq!(seen.vision, None);
+        redirector.await.ok();
+        watcher.await.ok();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the redirect target received a request: the probe followed a Location with the key"
         );
     }
 
@@ -4496,6 +4574,63 @@ mod tests {
                     "general.architecture": "llama",
                     "qwen35.context_length": 32_768_u64,
                 }
+            })),
+            Some(32_768)
+        );
+    }
+
+    /// `#2797`: with no `general.architecture` to name the right key, the fallback walked
+    /// `model_info` in key order and took the *first* `*.context_length` — a multimodal model's
+    /// `clip.` (512) over `llama.`'s 131072, under-reporting the window and compacting early.
+    /// The largest positive figure is the model's own, and the auxiliary projector prefixes never
+    /// carry it.
+    #[test]
+    fn without_a_named_arch_the_largest_context_length_wins_and_auxiliary_prefixes_are_skipped() {
+        // No `general.architecture` at all — the flat fallback.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "clip.context_length": 512_u64,
+                    "llama.context_length": 131_072_u64,
+                }
+            })),
+            Some(131_072),
+            "the vision encoder's 512 must not beat the model's real window"
+        );
+        // A `general.architecture` that matches no key prefix reaches the same fallback.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "general.architecture": "llama4",
+                    "clip.context_length": 512_u64,
+                    "llama.context_length": 131_072_u64,
+                }
+            })),
+            Some(131_072)
+        );
+        // The nested shape reaches the same fallback, with the same answer.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {
+                    "clip": {"context_length": 512_u64},
+                    "llama": {"context_length": 131_072_u64},
+                }
+            })),
+            Some(131_072)
+        );
+        // `clip.` alone is not this model's window, and nothing else is stated.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {"clip.context_length": 512_u64}
+            })),
+            None,
+            "the projector's window is not the model's"
+        );
+        // The other side: one stated key still answers, whatever its prefix, and a smaller one is
+        // not preferred — the rule is the largest, not any key.
+        assert_eq!(
+            window_from_ollama_show(&serde_json::json!({
+                "model_info": {"qwen35.context_length": 32_768_u64}
             })),
             Some(32_768)
         );

@@ -2822,23 +2822,73 @@ impl Agent {
         Some(format!("{}|{model}", cfg.base_url.trim_end_matches('/')))
     }
 
-    /// Whether a session's pin resolves to `[provider]` itself (`#2617`), the one route
-    /// `[context] window_tokens` still answers for — see [`Self::route_in_force_is_default`].
-    fn pin_is_default_route(&self, session_id: &str) -> bool {
-        let Some(pin) = self.store.session_pin(session_id).ok().flatten() else {
-            return false;
+    /// `#2821`, `#2822`: the window the route and model a **session's** target names will run
+    /// with, outside a run — what [`context_window`](Self::context_window) answers for the lane,
+    /// keyed to the session's target instead.
+    ///
+    /// `#2647` moved `/status`'s *model* onto `session_target`, and the window beside it stayed the
+    /// lane's: a session pinned to a route stating `window_tokens` (or whose endpoint advertised a
+    /// number) read the lane default — `"not stated by the endpoint"` on a lane that has none —
+    /// and the card `session_facts` repeated it. Same precedence as the lane path: the route's
+    /// stated window, else `[context] window_tokens` for `[provider]` itself, else what the
+    /// endpoint advertised for that `endpoint|model`, then a refusal's quoted limit.
+    ///
+    /// When the session resolves to the lane's own target the key is the lane's and this is
+    /// exactly `context_window()`, so an unpinned session is unchanged.
+    pub fn context_window_for_session(&self, session_id: Option<&str>) -> usize {
+        let (route, model) = self.session_target(session_id);
+        let Some((cfg, _, model)) = self.target_route(route.as_deref(), model.as_deref()) else {
+            return self.context_window();
         };
-        match pin.route.as_deref() {
-            // `#2757`: a model-only pin names no route, so the route in force is the lane's —
-            // which may be a fallback chain head or an off-chain pick, not `[provider]` itself.
-            // `true` here answered `[context] window_tokens` for a pin whose endpoint was a
-            // named route, skipping the probe and leaving it `[provider]`'s window.
+        let key = format!("{}|{model}", cfg.base_url.trim_end_matches('/'));
+        if self.window_key().as_deref() == Some(key.as_str()) {
+            return self.context_window();
+        }
+        let believed = if cfg.window_tokens > 0 {
+            cfg.window_tokens
+        } else if self.window_tokens > 0 && self.route_is_default(route.as_deref()) {
+            self.window_tokens
+        } else {
+            self.model_windows
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&key).copied())
+                .unwrap_or(0)
+        };
+        match self
+            .refused_windows
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+        {
+            Some(refused) if believed == 0 || refused < believed => refused,
+            _ => believed,
+        }
+    }
+
+    /// Whether a named route — or the lane's, when the name is `None` — is `[provider]` itself,
+    /// the one route `[context] window_tokens` answers for (see [`Self::route_in_force_is_default`]).
+    fn route_is_default(&self, route: Option<&str>) -> bool {
+        match route {
             None => self.route_in_force_is_default(),
             Some(name) => {
                 name == crate::config::DEFAULT_ROUTE
                     && !self.off_chain.iter().any(|r| r.name == name)
             }
         }
+    }
+
+    /// Whether a session's pin resolves to `[provider]` itself (`#2617`), the one route
+    /// `[context] window_tokens` still answers for — see [`Self::route_in_force_is_default`].
+    fn pin_is_default_route(&self, session_id: &str) -> bool {
+        let Some(pin) = self.store.session_pin(session_id).ok().flatten() else {
+            return false;
+        };
+        // `#2757`: a model-only pin names no route, so the route in force is the lane's —
+        // which may be a fallback chain head or an off-chain pick, not `[provider]` itself.
+        // `true` here answered `[context] window_tokens` for a pin whose endpoint was a
+        // named route, skipping the probe and leaving it `[provider]`'s window.
+        self.route_is_default(pin.route.as_deref())
     }
 
     /// Where the route chain came from.

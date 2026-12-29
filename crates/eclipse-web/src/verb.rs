@@ -697,7 +697,11 @@ fn status_readout(
         .or_else(|| agent.and_then(|a| a.model()))
         .or_else(|| st.current_model())
         .unwrap_or_else(|| "(none)".into());
-    let window = agent.map(|a| a.context_window()).unwrap_or(0);
+    // `#2821`: `agent.context_window()` is the *lane's* window, the same `#2647` gap one field
+    // over — a session pinned to a route that states (or advertised) a window read the lane's.
+    let window = agent
+        .map(|a| a.context_window_for_session(session))
+        .unwrap_or(0);
     let mut out = format!(
         "model: {model}\ncontext window: {}",
         match window {
@@ -779,14 +783,22 @@ pub fn session_facts(
     agent: &eclipse_core::runtime::Agent,
     session: Option<&str>,
 ) -> Vec<String> {
-    let model = agent.model().unwrap_or_else(|| "(none)".to_string());
-    let report = agent.reasoning_report();
+    // `#2822`: this card is `/status`'s fields for the same session (`#1463`), and it took the
+    // *lane's* model, effort and window — the `#2647` gap `status_readout` closed. Same resolvers,
+    // so the two read-outs a person compares cannot disagree.
+    let model = agent
+        .session_target(session)
+        .1
+        .or_else(|| agent.model())
+        .unwrap_or_else(|| "(none)".to_string());
+    let report = agent.reasoning_report_for_session(session);
+    let window = agent.context_window_for_session(session);
     vec![
         format!("provider: {} · model: {model}", provider_line(agent)),
         // `0` is not a window: the endpoint stated none, and printing the number would read as one.
         format!(
             "context: {}",
-            match agent.context_window() {
+            match window {
                 0 => "not stated by the endpoint".to_string(),
                 n => format!("{n} tokens"),
             }
@@ -1504,6 +1516,112 @@ mod tests {
                 .map(|(_, label)| label.clone())
                 .unwrap_or_default(),
             "the card names the route the picker draws"
+        );
+    }
+
+    /// `#2821`, `#2822`: `/status` and the card it repeats read the window, the model and the
+    /// effort of the **session's** target, not the lane's defaults. `#2647` closed this for
+    /// `/status`'s model; the window beside it and the whole of `session_facts` still read
+    /// `agent.context_window()` / `agent.model()` / `agent.reasoning_report()`, so a session
+    /// pinned to a route stating a window read the lane's — `"not stated by the endpoint"` here.
+    #[test]
+    fn a_pinned_session_reads_its_own_window_and_effort_in_status_and_the_card() {
+        use eclipse_core::config::{ChainSource, ProviderConfig};
+        use eclipse_core::runtime::AgentRoute;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let route = |name: &str, window_tokens: usize, effort: &str| AgentRoute {
+            name: name.into(),
+            label: name.into(),
+            config: ProviderConfig {
+                base_url: format!("http://127.0.0.1:1/{name}"),
+                model: format!("{name}-model"),
+                window_tokens,
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            },
+            provider: Arc::new(Stub),
+        };
+        // The lane's own route states no window and a low effort; the pinned route states both.
+        let agent = Arc::new(
+            eclipse_core::runtime::Agent::new(
+                Arc::new(Stub),
+                Arc::new(eclipse_core::tools::ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(ProviderConfig {
+                base_url: "http://127.0.0.1:1/main".into(),
+                model: "main-model".into(),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            })
+            .with_routes(
+                vec![route("main", 0, "low"), route("cloud", 200_000, "high")],
+                ChainSource::Fallback,
+            )
+            .with_route_dials(vec![
+                Arc::new(eclipse_core::reasoning::Dial::new(Some("low".into()))),
+                Arc::new(eclipse_core::reasoning::Dial::new(Some("high".into()))),
+            ]),
+        );
+        let st = AppState::new(
+            Some(Arc::clone(&agent)),
+            store.clone(),
+            "main-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+        let id = store.new_id();
+        store
+            .append(&id, &eclipse_core::message::Message::user("hi"))
+            .unwrap();
+        store
+            .save_session_pin(
+                &id,
+                &eclipse_core::session::SessionPin {
+                    route: Some("cloud".into()),
+                    model: Some("cloud-model".into()),
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
+
+        let status = status_readout(&st, Some(&agent), Some(&id));
+        assert!(
+            status.contains("context window: 200000 tokens"),
+            "`/status` reports the pinned route's stated window, not the lane's `not stated`: {status}"
+        );
+        assert!(status.contains("cloud-model"), "{status}");
+
+        let facts = session_facts(&st, &agent, Some(&id));
+        let line = |prefix: &str| {
+            facts
+                .iter()
+                .find(|l| l.starts_with(prefix))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(line("context: "), "context: 200000 tokens", "{facts:?}");
+        assert!(
+            line("provider: ").ends_with(" · model: cloud-model"),
+            "the card names the pinned model, not the lane's: {facts:?}"
+        );
+        assert!(
+            line("effort: ").starts_with("effort: high"),
+            "and the pinned route's effort: {facts:?}"
+        );
+
+        // The lane's target is unchanged: with no session named the window is the lane's none.
+        let lane = session_facts(&st, &agent, None);
+        assert!(
+            lane.iter()
+                .any(|l| l == "context: not stated by the endpoint"),
+            "an unpinned read is still the lane's: {lane:?}"
         );
     }
 }

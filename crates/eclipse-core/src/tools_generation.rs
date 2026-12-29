@@ -53,9 +53,33 @@ async fn read_picture(
             renderer.max_bytes
         )));
     }
-    let bytes = tokio::fs::read(&path).await.map_err(|e| {
-        ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
-    })?;
+    // `#2844`: the metadata gate above is advisory — the file can grow, or be swapped, between it
+    // and the read, and `tokio::fs::read` pulled however many bytes were there. Bound the read
+    // itself the way `#2659` does in `tools_audio.rs` and `ViewImage` does in `tools_image.rs`.
+    let bytes = {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| {
+                ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
+            })?
+            .take(renderer.max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| {
+                ToolError::Failed(format!("cannot read `{key}` at `{}`: {e}", path.display()))
+            })?;
+        if bytes.len() > renderer.max_bytes {
+            return Err(ToolError::Failed(format!(
+                "`{key}` is {} bytes, over the {}-byte `[generation] max_bytes` ceiling — pass a \
+                 picture, not the file you meant",
+                bytes.len(),
+                renderer.max_bytes
+            )));
+        }
+        bytes
+    };
     Ok(Some((path, bytes)))
 }
 
@@ -2238,5 +2262,64 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// `#2844`: `read_picture` gated on `metadata().len()` and then read the file **unbounded**, so
+    /// a file that grew — or a path whose reported length is not its length — crossed
+    /// `[generation] max_bytes` without the cap ever being consulted. `#2659` bounded the same read
+    /// in `tools_audio.rs`; this one was missed.
+    ///
+    /// `/proc/version` is the deterministic shape of the race: `metadata().len()` is **0** (the
+    /// gate passes) and the read yields ~200 bytes — so a 16-byte `max_bytes` had to refuse it.
+    /// The old `tokio::fs::read` returned every one of those bytes as a picture.
+    #[tokio::test]
+    async fn a_picture_that_outgrows_its_metadata_is_refused_at_the_cap_and_not_read_whole() {
+        let dir = std::env::temp_dir();
+        let renderer = Renderer::new(
+            crate::comfy::GenerationRoute {
+                route_name: "comfy".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                api_key: None,
+                timeout: std::time::Duration::from_secs(5),
+            },
+            crate::config::ImageGenerationConfig::default(),
+            crate::config::VideoGenerationConfig::default(),
+            crate::config::MusicGenerationConfig::default(),
+            dir.join("no-templates"),
+            None,
+            16,
+        )
+        .expect("the renderer builds");
+
+        let meta = std::fs::metadata("/proc/version").expect("/proc/version exists on Linux");
+        assert_eq!(
+            meta.len(),
+            0,
+            "the premise: the length the gate reads is zero"
+        );
+        assert!(
+            std::fs::read("/proc/version").map(|b| b.len()).unwrap_or(0) > 16,
+            "and the bytes it yields are past the 16-byte cap"
+        );
+
+        // The read root is `/` so the confined path is `/proc/version` itself.
+        let roots = ReadRoots::new(std::path::Path::new("/"), Vec::new());
+        let err = read_picture(
+            &renderer,
+            &roots,
+            &json!({"image": "proc/version"}),
+            "image",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("over the 16-byte `[generation] max_bytes` ceiling"),
+            "the read itself was bounded and refused: {err}"
+        );
+        assert!(
+            err.contains("213 bytes") || err.contains(" bytes"),
+            "and it says how many bytes arrived: {err}"
+        );
     }
 }
