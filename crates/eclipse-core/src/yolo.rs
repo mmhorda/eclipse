@@ -52,9 +52,12 @@ impl Yolo {
     pub fn apply(&self, arg: &str) -> Result<String, String> {
         match arg.trim() {
             "" => {
-                let on = !self.on();
-                self.set(on);
-                Ok(announce(on))
+                // `#2793`: the flip is one atomic, so two front ends sharing the flag cannot
+                // read the same old value and write the same new one — the toggle one of them
+                // asked for would be dropped. `fetch_xor` returns what was there before, which
+                // is exactly the "was it off a moment ago" this has to answer.
+                let was = self.0.fetch_xor(true, Ordering::AcqRel);
+                Ok(announce(!was))
             }
             "on" => {
                 self.set(true);
@@ -140,6 +143,45 @@ mod tests {
         assert!(!yolo.on());
         yolo.apply("off").unwrap();
         assert!(!yolo.on());
+    }
+
+    #[test]
+    fn a_toggle_from_two_fronts_drops_neither() {
+        // `#2793`: the bare `/yolo` was a load then a store, so two fronts sharing the flag could
+        // both read `off` and both write `on` — two toggles, one flip. Sixteen toggles from `off`
+        // must answer `auto` exactly eight times and `ask` exactly eight: an answer is the state
+        // that came out of the flip, so a duplicated word is a toggle that was dropped.
+        let yolo = Yolo::new(false);
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let y = yolo.clone();
+            let s = std::sync::Arc::clone(&said);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let word = y.apply("").expect("a bare `/yolo` is never a refusal");
+                    s.lock().unwrap().push(word);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("a toggling thread must not panic");
+        }
+        let answers = said.lock().unwrap();
+        let auto = answers
+            .iter()
+            .filter(|a| a.contains("approvals: auto"))
+            .count();
+        let ask = answers
+            .iter()
+            .filter(|a| a.contains("approvals: ask"))
+            .count();
+        assert_eq!(auto, 8, "half the toggles turn it on: {answers:?}");
+        assert_eq!(ask, 8, "and half turn it off again: {answers:?}");
+        assert!(
+            !yolo.on(),
+            "an even number of toggles from off leaves it off"
+        );
     }
 
     #[test]
