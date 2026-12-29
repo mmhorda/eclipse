@@ -1315,11 +1315,30 @@ fn build_lines_from(
                 // printed at, which is what `fold_for`'s frozen slot is for.
                 let open = app.tool_display == eclipse_core::config::ToolDisplay::Full
                     || app.fold_for(out_block_index);
+                // `#2922`: at eighty columns denying a long shell call dropped the command from the
+                // row completely — `⊘ 💻 Ran · the user declined to run \`shell\`: declined in the
+                // panel` — so the one thing the row exists to say (which command was refused) went
+                // missing exactly where the refusal message was longest. The command keeps a floor
+                // of its own cells, and it is the *verdict* that is clipped to pay for them: a
+                // clipped reason still reads as a reason, and a row with no command on it says
+                // nothing at all about what was declined.
+                const COMMAND_FLOOR: usize = 12;
+                let mut verdict = verdict;
                 if !open {
                     if let Some(block) = &phrase.block {
                         let one: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let spare =
+                        let full_room =
                             room.saturating_sub(head.chars().count() + verdict.chars().count() + 5);
+                        let spare = if full_room >= 8 {
+                            full_room
+                        } else {
+                            // The verdict gives way, down to whatever the row can still spend.
+                            let left =
+                                room.saturating_sub(head.chars().count() + COMMAND_FLOOR + 5);
+                            let take = left.min(verdict.chars().count().saturating_sub(2));
+                            verdict = truncate(&verdict, verdict.chars().count() - take);
+                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5)
+                        };
                         if spare >= 8 {
                             head.push_str(" · ");
                             head.push_str(&truncate(&crate::ui::sanitize(&one, false), spare));
@@ -7611,5 +7630,94 @@ mod tool_row_tests {
             row.contains("Running"),
             "a call in flight must still say so: {row}"
         );
+    }
+}
+
+/// `#2922`: what a folded tool row keeps when the pane is narrow — the command it ran, and only
+/// then the reason it was refused.
+#[cfg(test)]
+mod narrow_tool_row_tests {
+    use super::*;
+
+    fn declined_shell(command: &str) -> App {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks = vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: serde_json::json!({ "command": command }).to_string(),
+            state: ToolState::Failed,
+            output: "the user declined to run `shell`: declined in the panel".into(),
+            diff: Vec::new(),
+        }];
+        app
+    }
+
+    fn row_at(app: &App, width: usize) -> String {
+        lines_for_test(app, width, 40)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `#2922`: a denied long shell call lost its command on a narrow row — the row read
+    /// `⊘ 💻 Running · the user declined to run \`shell\`: declined in the panel` and named nothing it
+    /// had refused, because the command was only added when at least eight cells were left after
+    /// the verdict, and a refusal message is long. Swept rather than pinned to one width: whether
+    /// eight cells happen to be left is a property of the pane, the verb and the sentence, and the
+    /// defect is that the *command* was the field that went.
+    #[test]
+    fn a_denied_long_shell_call_keeps_its_command_at_every_narrow_width() {
+        let command = "rm -f /tmp/t04_nonexistent_FIRSTSEG_SECONDSEG_THIRDSEG_END_MARKER";
+        let app = declined_shell(command);
+        let wide = row_at(&app, 110);
+        assert!(
+            wide.contains("rm -f /tmp/t04"),
+            "the wide row names the command: {wide}"
+        );
+        for w in 70usize..=110 {
+            let row = row_at(&app, w);
+            assert!(
+                row.contains("rm -f"),
+                "at {w} cols the row dropped the command it refused: {row}"
+            );
+            // The reason is clipped to pay for the command, never dropped: on a narrow row it is
+            // cut to its first few words (`the use…`), which is still a reason somebody refused
+            // something. So the invariant is that a verdict segment *follows* the command — not
+            // that any particular word of it survives the clip.
+            let after_command = row
+                .split('·')
+                .nth(2)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            assert!(
+                !after_command.is_empty(),
+                "at {w} cols the refusal reason was dropped instead of clipped: {row}"
+            );
+            assert!(
+                row.contains('⊘'),
+                "at {w} cols the refusal lost its mark: {row}"
+            );
+        }
+        // Nothing runs past the pane, at any of those widths.
+        for w in [60usize, 70, 80, 100, 110] {
+            for line in row_at(&app, w).lines() {
+                assert!(
+                    line.chars().count() <= w,
+                    "at {w} cols the row is {} cells: {line:?}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 }
