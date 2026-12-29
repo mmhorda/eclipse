@@ -360,6 +360,10 @@ impl EventPrinter {
             AgentEvent::Steered { text, .. } => {
                 state.close_line(out);
                 state.reset();
+                // `#2824`: every other text-bearing arm here goes through `sanitize`; this one wrote
+                // the user's steered text raw, so a control sequence or a carriage return in it
+                // reached the terminal — the same defect `#2651` fixed for `Notice`.
+                let text = sanitize(text, false);
                 let _ = writeln!(err, "{}", style.dim(&format!("[you] {text}")));
             }
             // The status line owns this: printing here would fight with the prompt.
@@ -700,6 +704,23 @@ mod tests {
     fn unstreamed_reply_is_printed_from_the_final_message() {
         let (out, err) = render(&[AgentEvent::Message("whole".into())]);
         assert_eq!((out.as_str(), err.as_str()), ("whole\n", ""));
+    }
+
+    /// `#2824`: `Steered` was the one text-bearing arm of `handle_to` that wrote its text raw, while
+    /// `Notice` (`#2651`), `ToolCall` (`#2207`) and `Delta` all go through `sanitize`. A steered
+    /// message carrying an escape sequence could repaint the lines above it on stderr.
+    #[test]
+    fn steered_text_is_sanitized_before_it_reaches_stderr() {
+        let (out, err) = render(&[AgentEvent::Steered {
+            text: "do it\x1b[2Jnow".into(),
+            pending: 0,
+        }]);
+        assert_eq!(out, "");
+        assert!(
+            !err.contains('\x1b'),
+            "no escape sequence reaches the terminal: {err:?}"
+        );
+        assert!(err.contains("[you] do it\\u{1b}[2Jnow"), "{err:?}");
     }
 
     #[test]

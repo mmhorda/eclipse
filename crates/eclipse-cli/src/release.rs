@@ -228,7 +228,12 @@ pub fn run(
         crate::upgrade::refresh_manual(term, &marker.prefix)?;
         // `#2715`: and whether the install the swap produced is healthy. `doctor` answers, and a
         // finding is a notice, never a failed upgrade.
-        let version = marker.version.clone().unwrap_or_default();
+        //
+        // `#2827`: `marker.version` is the pre-upgrade version — `write_marker` below is what sets
+        // it to `latest.version`. The notice is filed under `upgrade:<version>:doctor` with that
+        // version in its sentence, so it named the release we just left and deduped against any
+        // earlier notice for it. `latest.version` is the one that was installed.
+        let version = latest.version.to_string();
         let sessions = setup
             .session_dirs
             .first()
@@ -920,17 +925,32 @@ mod tests {
     /// A tarball built here, shaped like the release workflow's: one directory holding the two
     /// binaries, each a stub that says what version it is. Named exactly as the asset the JSON
     /// advertises, because the download path is the name.
-    fn build_tarball(dir: &Path, name: &str, says: &str) -> PathBuf {
+    ///
+    /// `doctor_json`, when given, is what the `eclipse` stub answers `doctor --json --offline` with
+    /// instead of its version line, exiting `1` the way a `doctor` with a finding does (`#2827`).
+    fn build_tarball_answering_doctor(
+        dir: &Path,
+        name: &str,
+        says: &str,
+        doctor_json: Option<&str>,
+    ) -> PathBuf {
         let staging = dir.join("staging");
         let inside = staging.join(name);
         std::fs::create_dir_all(&inside).unwrap();
+        let eclipse = match doctor_json {
+            None => {
+                format!("#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\necho \"eclipse {says}\"\n")
+            }
+            Some(json) => format!(
+                "#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\n\
+                 if [ \"$1\" = doctor ]; then printf '%s\\n' '{json}'; exit 1; fi\n\
+                 echo \"eclipse {says}\"\n"
+            ),
+        };
         for (file, body) in [
             // Records how it was called: the upgrade runs `config migrate` through the binary it
             // just installed, so "was it called, and with what" is the only observable.
-            (
-                "eclipse",
-                format!("#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\necho \"eclipse {says}\"\n"),
-            ),
+            ("eclipse", eclipse),
             ("eclipse-web", "#!/bin/sh\nexit 0\n".to_string()),
             ("eclipse-gateway", "#!/bin/sh\nexit 0\n".to_string()),
         ] {
@@ -1038,6 +1058,27 @@ mod tests {
             says: &str,
             corrupt_sums: Option<String>,
         ) -> Install {
+            Self::build(installed, tag, says, corrupt_sums, None)
+        }
+
+        /// [`Install::new`], with the new binary answering `doctor --json --offline` with
+        /// `doctor_json` (`#2827`).
+        fn answering_doctor(
+            installed: &str,
+            tag: &'static str,
+            says: &str,
+            doctor_json: &'static str,
+        ) -> Install {
+            Self::build(installed, tag, says, None, Some(doctor_json))
+        }
+
+        fn build(
+            installed: &str,
+            tag: &'static str,
+            says: &str,
+            corrupt_sums: Option<String>,
+            doctor_json: Option<&'static str>,
+        ) -> Install {
             let serial = crate::repl::serial();
             let root = tempfile::tempdir().unwrap();
             let base = root.path().to_path_buf();
@@ -1050,7 +1091,7 @@ mod tests {
             std::fs::write(prefix.join("bin/eclipse-web"), "old web\n").unwrap();
 
             let name = format!("eclipse-{tag}-x86_64-unknown-linux-gnu");
-            let tarball = build_tarball(&assets, &name, says);
+            let tarball = build_tarball_answering_doctor(&assets, &name, says, doctor_json);
             let digest = corrupt_sums.unwrap_or_else(|| digest(&tarball));
             std::fs::write(
                 assets.join("SHA256SUMS"),
@@ -1589,6 +1630,63 @@ mod tests {
             "config migrate\nconfig docs\ndoctor --json --offline",
             "the binary that was just installed brings the file forward, writes the manual and \
              answers for its own health (#2715): {out}"
+        );
+    }
+
+    /// `#2827`: the post-upgrade `doctor` notice is filed under `upgrade:<version>:doctor` and its
+    /// sentence names the version — and the old code passed `marker.version`, which `write_marker`
+    /// had not yet moved off the version we were upgrading *from*. So upgrading `0.2.0` to `0.3.0`
+    /// filed `upgrade:0.2.0:doctor` and told the reader "Upgrade to 0.2.0 left 1 finding(s)", and
+    /// the notice deduped against any notice an earlier `0.2.0` upgrade had already raised.
+    #[test]
+    fn a_doctor_finding_after_a_release_upgrade_is_filed_under_the_installed_version() {
+        let i = Install::answering_doctor(
+            "0.2.0",
+            "v0.3.0",
+            "0.3.0",
+            r#"{"findings":[{"level":"warn","area":"config","detail":"a key is behind","fix":"eclipse config migrate"}]}"#,
+        );
+        let sessions = i.state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        // The store has to exist before the notice can land in it, which is the same order a real
+        // install has.
+        let store = eclipse_core::session::SessionStore::new(sessions.clone());
+        assert!(store.notices().expect("the store opens").is_empty());
+
+        let mut setup = i.setup();
+        setup.session_dirs = vec![sessions];
+        let marker = InstallMarker::load(&setup.marker).unwrap().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verdict = run(
+            &UPGRADE,
+            &setup,
+            &marker,
+            &SystemRunner,
+            &mut Term {
+                out: &mut out,
+                err: &mut err,
+                style: Style::plain(),
+                err_style: Style::plain(),
+            },
+        );
+        assert_eq!(
+            verdict.unwrap(),
+            Verdict::Upgraded,
+            "out: {} err: {}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        let feed = store.notices().expect("the feed reads");
+        assert_eq!(feed.len(), 1, "one notice: {feed:?}");
+        assert_eq!(
+            feed[0].id, "upgrade:0.3.0:doctor",
+            "filed under the version that was installed, not the one we came from: {:?}",
+            feed[0]
+        );
+        assert!(
+            feed[0].title.contains("Upgrade to 0.3.0"),
+            "and the sentence names it too: {:?}",
+            feed[0].title
         );
     }
 
