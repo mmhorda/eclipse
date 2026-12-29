@@ -133,8 +133,12 @@ fn endpoint(
     safesearch: u8,
     time_range: &str,
 ) -> Result<reqwest::Url, String> {
-    let mut url = reqwest::Url::parse(base)
-        .map_err(|e| format!("`[search] url` = {} is not a URL: {e}", crate::http::shown(base)))?;
+    let mut url = reqwest::Url::parse(base).map_err(|e| {
+        format!(
+            "`[search] url` = {} is not a URL: {e}",
+            crate::http::shown(base)
+        )
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "`[search] url` = {} must be http:// or https://",

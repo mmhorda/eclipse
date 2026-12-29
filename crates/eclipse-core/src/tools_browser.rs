@@ -98,8 +98,12 @@ impl Endpoint {
         // `#2049`: both refusals are printed — by `probe`, by `doctor`, by a bug report pasted
         // from either — so the address they quote is the redacted one, the same rule every other
         // sentence in this module follows.
-        let url = reqwest::Url::parse(&base)
-            .map_err(|e| format!("`[browser] url` is not a URL ({:?}): {e}", crate::http::shown(&base)))?;
+        let url = reqwest::Url::parse(&base).map_err(|e| {
+            format!(
+                "`[browser] url` is not a URL ({:?}): {e}",
+                crate::http::shown(&base)
+            )
+        })?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!(
                 "`[browser] url` is {:?}: a browser endpoint is reached over http(s) (its \
@@ -307,8 +311,8 @@ impl Endpoint {
 
     /// One `POST` with a JSON body — camoufox's shape for every verb but a screenshot.
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let payload =
-            serde_json::to_vec(body).map_err(|e| format!("{}: {e}", crate::http::shown(&self.http(path))))?;
+        let payload = serde_json::to_vec(body)
+            .map_err(|e| format!("{}: {e}", crate::http::shown(&self.http(path))))?;
         let (raw, response) = self
             .send(
                 reqwest::Method::POST,
@@ -414,7 +418,10 @@ pub async fn probe(cfg: &BrowserConfig) -> Result<String, String> {
                 crate::http::shown(&endpoint.base)
             ));
         }
-        return Ok(format!("{browser} at {} over CDP", crate::http::shown(&endpoint.base)));
+        return Ok(format!(
+            "{browser} at {} over CDP",
+            crate::http::shown(&endpoint.base)
+        ));
     }
     match camofox::health(&endpoint).await {
         Ok(health) if camofox::is_camoufox(&health) => {
