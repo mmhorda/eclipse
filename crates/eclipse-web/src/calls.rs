@@ -140,6 +140,27 @@ pub fn phrase(name: &str, arguments: &str) -> eclipse_core::present::Call {
     eclipse_core::present::call(name, arguments, None)
 }
 
+/// The spans of a tool body, for a surface that can colour them (`#2981`).
+///
+/// `lang` is the language the body is in — `Lang::Bash` for a `shell` command, the file's own
+/// language for a preview — and the tokenizer is `eclipse_core::md`'s, the same table the model's
+/// markdown goes through. Nothing here tokenizes: a second highlighter in JavaScript is how the
+/// dashboard and the terminal come to colour one file two ways.
+///
+/// `None` for a body that is empty or too big to be worth sending: a `read_file` of a 10 MB log
+/// would otherwise put a span list per line on the wire beside the text it already carries.
+pub fn spans(lang: eclipse_core::md::Lang, text: &str) -> Option<Vec<Vec<eclipse_core::md::Span>>> {
+    /// The most lines one body may carry, and the most bytes the tokenizer will look at. A body
+    /// past this is drawn as text: a surface that colour-coded half a file and cut the rest would
+    /// be lying about what it read.
+    const MAX_LINES: usize = 400;
+    const MAX_BYTES: usize = 64 * 1024;
+    if text.is_empty() || text.len() > MAX_BYTES || text.lines().count() > MAX_LINES {
+        return None;
+    }
+    Some(eclipse_core::md::highlight_lines(lang, text))
+}
+
 /// The change a result describes, when it describes one (`#656`).
 ///
 /// The rows are parsed once in core and travel beside the output, so the page draws what Rust
@@ -489,6 +510,31 @@ mod tests {
         assert_eq!(Outcome::Ok.as_str(), "ok");
         assert_eq!(Outcome::Refused.as_str(), "refused");
         assert_eq!(Outcome::Failed.as_str(), "failed");
+    }
+
+    /// `#2981`: the token spans a surface draws a tool body with, and the two limits that keep a
+    /// 10 MB body from being tokenized line by line on the wire.
+    #[test]
+    fn a_tool_body_is_tokenized_and_over_the_limits_is_not() {
+        let tok = spans(eclipse_core::md::Lang::Bash, "cargo test --lib")
+            .expect("a shell command is small enough to tokenize");
+        assert_eq!(tok.len(), 1);
+        assert!(
+            tok[0]
+                .iter()
+                .any(|s| s.kind == eclipse_core::md::Kind::Keyword && s.text == "cargo")
+                || tok[0]
+                    .iter()
+                    .any(|s| s.kind == eclipse_core::md::Kind::Number),
+            "the command is tokenized: {tok:?}"
+        );
+        // An empty body is not a body to colour.
+        assert!(spans(eclipse_core::md::Lang::Bash, "").is_none());
+        // Too many lines, and too many bytes.
+        let long = "x\n".repeat(500);
+        assert!(spans(eclipse_core::md::Lang::Bash, &long).is_none());
+        let wide = "x".repeat(70 * 1024);
+        assert!(spans(eclipse_core::md::Lang::Bash, &wide).is_none());
     }
 
     /// The row prints the tool's own name and the one argument it touched; a multi-line shell call

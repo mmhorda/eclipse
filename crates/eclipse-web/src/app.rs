@@ -4976,6 +4976,13 @@ async fn get_session(
                             // `#1179`: the words are `present`'s — the same ones the chat lane
                             // and the terminal put on this call.
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
+                            // `#2981`: the command's own tokens, from the same table the model's
+                            // markdown goes through — the page draws them with `mdSpan`, so a
+                            // shell block is coloured like any other code on the surface.
+                            let block_spans = phrase
+                                .block
+                                .as_deref()
+                                .and_then(|b| calls::spans(eclipse_core::md::Lang::Bash, b));
                             let mut row = serde_json::json!({
                                 "phrase": phrase.words,
                                 // The one argument the card prints beside the tool's name —
@@ -4983,6 +4990,9 @@ async fn get_session(
                                 "subject": calls::subject(&c.function.name, &c.function.arguments),
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
+                                // `#2981`: that block's tokens. `null` when there was no block or
+                                // it was too big to send — the page then draws the text as it is.
+                                "block_spans": block_spans,
                                 // `#1611`: the file a write is writing, or the code a program is
                                 // running, clipped — a screen draws it, a text lane does not.
                                 "preview": phrase.preview,
@@ -9876,6 +9886,12 @@ impl RenderCtx {
                 // The card's headline comes from the one vocabulary every surface reads
                 // (`#1179`); `arguments` still travels whole for the toggle.
                 let phrase = calls::phrase(&name, &arguments);
+                // `#2981`: the live event carries the same tokens the replayed row does, so a
+                // row looks the same before and after a reload.
+                let block_spans = phrase
+                    .block
+                    .as_deref()
+                    .and_then(|b| calls::spans(eclipse_core::md::Lang::Bash, b));
                 if let Some(path) = calls::deliverable(&name, &arguments) {
                     files.insert(call_id.clone(), path);
                 }
@@ -9895,6 +9911,7 @@ impl RenderCtx {
                         // The one argument the card prints beside the tool's name.
                         "subject": calls::subject(&name, &arguments),
                         "block": phrase.block,
+                        "block_spans": block_spans,
                         "preview": phrase.preview,
                         "icon": phrase.icon,
                     }),
@@ -14120,6 +14137,28 @@ mod tests {
         assert!(
             !page.contains("notice.textContent = 'the stop did not go through: '"),
             "a stop answered into the hidden update badge is a stop with no feedback"
+        );
+    }
+
+    /// `#2981` AC-5: a tool body is drawn from the server's spans with `mdSpan`, the same function
+    /// the model's markdown uses — so nothing in the page decides what a keyword is.
+    #[test]
+    fn a_tool_body_is_drawn_from_the_servers_spans() {
+        let page = include_str!("index.html");
+        for needle in [
+            "function drawSpans(host, lines) {",
+            "for (const span of spans) line.append(mdSpan(span));",
+            "if (spans) drawSpans(block, spans);",
+            "const spans = c.block_spans || c.blockSpans;",
+            "blockSpans: info.block_spans,",
+            "blockSpans: data.block_spans,",
+        ] {
+            assert!(page.contains(needle), "the page draws {needle}");
+        }
+        // The fallback stays: a body too big to tokenize is drawn as its text.
+        assert!(
+            page.contains("else block.textContent = c.block;"),
+            "an untokenized block is still drawn"
         );
     }
 
