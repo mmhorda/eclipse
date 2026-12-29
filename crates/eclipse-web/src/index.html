@@ -1118,6 +1118,17 @@
   details.tool .diff .ctx { color:var(--dim); }
   details.tool .diff .sep { color:var(--faint); }
   details.tool .change { color:var(--dim); }
+  /* `#2981`: the two numbers the server sends as `added`/`removed`, coloured the way the diff
+     rows beneath them are. `+N` in the ok colour and `−M` in the bad one, so a folded row says
+     what the change did without being opened. */
+  details.tool .change .diff-add { color:var(--ok); }
+  details.tool .change .diff-del { color:var(--bad); }
+  /* `#2981`: an unfolded card lifts off the column — a panel-tinted surface and a real border,
+     where a folded row is one line. Without this the opened body read as more of the same
+     paragraph. */
+  details.tool[open] { background:color-mix(in srgb, var(--panel) 55%, transparent);
+    border:1px solid var(--line); margin:4px 0 10px; }
+  details.tool[open] > summary { padding-bottom:6px; }
   /* `#1611`: a row's diff is capped, and the cap is a count rather than a silent cut — the same
      bargain the terminal's `… N more` row strikes. */
   details.tool .diff .more { margin-top:2px; padding:4px 8px 6px; border-top:1px solid var(--line);
@@ -2486,19 +2497,11 @@
     if (caret) caret.textContent = el.open ? '▾' : '▸';
   }
 
-  // One row open at a time (`#1611`). A turn with fifteen writes must not be a wall, and the call
-  // being waited on must not need a click: the newest previewable row opens, and every older one
-  // folds back to its caret line, one click away. On a reload the same rule runs from the top, so
-  // the last call in the session is the one left open.
-  function openNewest(el) {
-    for (const other of log.querySelectorAll('details.tool[open]')) {
-      if (other !== el) other.open = false;
-      syncCaret(other);
-    }
-    el.open = true;
-    syncCaret(el);
-  }
-
+  // `#2981`: `#1611`'s newest-opens rule is gone. It opened the newest previewable row and folded
+  // every older one — the call being waited on needed no click, but a turn with fifteen writes
+  // jumped the layout on every call and left the last diff hanging open. Under `folded` every
+  // card now starts closed, the verdict and the `+N −M` badge carry the state, and one click (or
+  // Enter on a focused summary) opens any of them.
   const DIFF_ROWS = 24;
 
   function addThinking(text) {
@@ -2640,11 +2643,13 @@
       return el;
     }
     log.appendChild(el);
-    // `#1626`: `full` draws the call with its arguments, and the arguments are the card's body —
-    // so every card opens. `folded` keeps `#1611`'s rule: the newest previewable call is the one
-    // being waited on, so it opens itself and the one before it goes back to its caret line.
+    // `#2981`: under `folded` every card starts closed. `#1611`'s newest-opens rule was the wall
+    // of open diffs this replaces — a turn with fifteen writes jumped the layout on every call
+    // and left the last diff hanging open. The caret and the verdict carry the state now, and a
+    // failed call opens itself so a red row is never one click away.
+    // `full` still opens every card and keeps it open (`#1626`).
     if (toolMode === 'full') el.open = true;
-    else if (c.preview) openNewest(el);
+    else if (toolMode === 'folded' && c.state === 'failed') el.open = true;
     follow();
     return el;
   }
@@ -2855,10 +2860,23 @@
   function applyChange(el, change, id) {
     if (!el || !change) return;
     const summary = el.querySelector('summary');
-    if (summary && change.label && !summary.querySelector('.change')) {
+    if (summary && !summary.querySelector('.change')) {
+      // `#2981`: the count was one flat `--dim` label. It is two badges now, the added count in
+      // `--ok` and the removed one in `--bad` — the same two numbers the server already sent as
+      // `added`/`removed`, so the folded row says what the diff did at a glance.
       const count = document.createElement('span');
       count.className = 'change';
-      count.textContent = ' · ' + change.label;
+      if (change.added || change.removed) {
+        const add = document.createElement('span');
+        add.className = 'diff-add';
+        add.textContent = '+' + change.added;
+        const del = document.createElement('span');
+        del.className = 'diff-del';
+        del.textContent = '\u2212' + change.removed;
+        count.append(' · ', add, ' ', del);
+      } else if (change.label) {
+        count.textContent = ' · ' + change.label;
+      }
       summary.appendChild(count);
     }
     // `#1689`: this call's own output and diff, never another call's — a collapsed row keeps one
@@ -2894,8 +2912,9 @@
     refreshCopy(el);
     // `#2231`: `full` opens every card and keeps it open (`#1626`), so a diff must not fold the
     // ones before it. `hidden` draws no card at all, so there is nothing here to open either.
+    // `#2981`: under `folded` a diff arriving no longer opens its card — the badge on the summary
+    // row says there is one, and the row stays closed like every other.
     if (toolMode === 'full') { el.open = true; syncCaret(el); }
-    else if (toolMode !== 'hidden') openNewest(el);
   }
 
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
