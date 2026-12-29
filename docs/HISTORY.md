@@ -11,12 +11,52 @@ when [CHANGELOG.md](../CHANGELOG.md).
 **These sections are records, frozen as written.** A "Now — 0.13.4" or a "40 open" inside them is
 the state on the day it was written, not today's; `TODO.md` says where we are now.
 
+**A bullet in a "not done" tail may have been closed since — read it as history, not as work.**
+Where a later release built the thing, the bullet is struck through and says **since done** and
+what did it; where it is still open, it names the issue now carrying it. Nothing here is a queue:
+the live list is the open issues on GitHub, and `docs/TODO.md` says where the tree stands.
+
 - **The milestone record** — M1 through M27, each with its design decisions, its "done when", and
   a `state` section naming what it deliberately did *not* deliver. Those tails are the honest
   backlog, and they stayed open when nothing later claimed them.
 - **The audit sweep** — the `agy` pass that turned the loop, the surfaces and the docs over and
   filed 228 issues, with the cluster order it was worked in.
 - **`eclipse verify`** — the command and the gate that runs after a run writes files.
+
+## Is it done? Read this table, not the sections
+
+Every milestone **shipped**; three of them still carry work, and the tails hold a handful of
+deliberate omissions. Checked against the tree on 2026-12-29. Anything here that is a gap has an
+issue; nothing in this file is work to pick up by reading it.
+
+| | state | what is still missing (issue) |
+|---|---|---|
+| M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M5.6, M7, M8, M9 (+M9b), M10, M11, M14, M15, M16, M19, M20, M21, M23, M24, M26, M27 | done | nothing outstanding but the deliberate omissions below |
+| **M6** | shipped, **partial** | no per-job `max_iterations`, no session continuity for a cron job (`#3004`) |
+| **M22** | shipped, **partial** | no digest-at-birth beside a tool result (`#3005`) |
+| **M25** | shipped, **partial** | channels are hardcoded, not plugins; no `--repair` for a stopped endpoint (`#3006`) |
+| M12 | done | aux tokens counted nowhere; no `[provider.roles]` (`#3007`); no per-turn model selection (`#3000`) |
+| M13 | done | no waiting-approval count on the dashboard, no resume from the panel (`#3008`) |
+| M17 | done | no `workspace` column on a session (`#2994`) |
+| M18 | done | `--dry-run` cannot show what is new; held-run check is a snapshot (`#3018`) |
+| M19 | done | `/clear`, `/resume`, `/model` missing from the plain REPL; no argument completion (`#3009`) |
+| M20 | done | no wildcard but a trailing `*`; `tool_search` ignores parameter descriptions (`#3010`) |
+| M9b | done | redaction scans tool results only (`#3011`) |
+| M4 | done | `requires` never enforced; a skill cannot ship a tool (`#3012`) |
+| M5 | done | `scripts run` has no timeout, no subdirectories, one policy for all (`#3013`) |
+| M10 | done | provider failure reaches the dashboard as prose; no capability table (`#3014`) |
+| M11 | done | no per-turn timeout (`#3015`) |
+| M23 | done | no export from the dashboard, no bulk delete, no tags/folders (`#3016`) |
+| M26 | done | no lineage dedup, no demotion of automation sources, no bank-memory recall (`#3017`) |
+| M24 | done | a malformed state file has no recovery path (`#3019`) |
+
+Deliberately omitted and **not** filed, because the design is right: `shell` has no tool bridge
+(M21); MCP resources/prompts/sampling/roots (M7); no JSON Schema validation (M15); `[tools] disabled`
+is a list of names, not a pattern (M3); `[tools] deferred` has no wildcard but a trailing `*` is
+filed (`#3010`) while the per-turn cache is not; no `eclipse resume` subcommand (M17, `-c` covers
+it); no app-side clipboard history (M27); no embeddings in recall (M26); no Windows binaries (M18,
+and `install.sh`'s cgroup work is Linux-only by intent); no multi-user accounts or TLS anywhere —
+loopback-only is the security model.
 
 ## Contents
 
@@ -53,7 +93,7 @@ looks secret never appears in `config show`, in an error message, or in a log.
 
 Verification for M1 as a whole is the "Done when" line at the end of the section.
 
-## M1 — Configuration: `.env`, per surface, per profile
+## M1 — Configuration: `.env`, per surface, per profile — DONE
 
 **Today:** one `config.toml` with `[agent]`, `[provider]`, `[tools]`, `[tools.shell]`,
 `[fetch]`, `[sessions]`, `[web]`, `[plugins]`. Secrets live in `config.toml`
@@ -92,7 +132,7 @@ produces `0600`; docs updated; tests for all of it.
 **Not** wanted: `${VAR}` inside `.env` (recursion), and secrets in `config.toml` remaining
 the recommended path — the guide should push people to `.env`.
 
-## M2 — Context files: `AGENT.md`, `USER.md`, `MEMORY.md`
+## M2 — Context files: `AGENT.md`, `USER.md`, `MEMORY.md` — DONE
 
 **Today:** `agent.system_prompt` is a single string in config; plugin prompt fragments are
 appended to it; per-session memory exists for trimmed turns only.
@@ -190,12 +230,12 @@ config plus a route lookup instead of surgery on the loop. Two tests pin it eith
 (`the_summary_is_an_auxiliary_task_and_can_go_to_another_provider`,
 `without_an_aux_provider_the_main_one_does_both`).
 
-Left for later, deliberately: skills (`SKILL.md`, M4) on top of this; a `[user]` overlay that
-differs per profile *surface* (CLI vs dashboard) — the section is one file today; and a
-`MEMORY.md` conflict strategy beyond "last writer wins inside the lock" (no merging, no
-provenance).
+Left for later, deliberately: ~~skills (`SKILL.md`, M4) on top of this~~ — **since done** (M4);
+a `[user]` overlay that differs per profile *surface* (CLI vs dashboard) — the section is one file
+today, **deliberate, not filed**; and a `MEMORY.md` conflict strategy beyond "last writer wins
+inside the lock" (no merging, no provenance) — **deliberate, not filed.**
 
-## M17 — Resume and switch sessions
+## M17 — Resume and switch sessions — DONE (workspace scoping open, `#2994`)
 
 **Done.** `eclipse -c` reopens the most recently used session for the profile; `/resume` lists
 the recent ones in the interface (age, size, id) and switches without a restart; `/new` starts a
@@ -221,12 +261,13 @@ Decisions:
   table has no `workspace` column, and `--continue` says it is per profile rather than guessing
   from a preview. Adding the column is a small migration, but old rows would have no value, so
   the rule needs deciding (probably: an unknown workspace matches, and the newest matching row
-  wins) rather than being bolted on.
-- **The dashboard has no session list.** It already has the store; it needs a pane, not a query.
+  wins) rather than being bolted on. **Still open — filed as `#2994`.**
+- ~~**The dashboard has no session list.**~~ — **since done** by M23: the rail is built from
+  `GET /api/sessions` and carries pin, rename, archive and delete (`#240`, `#2701`).
 - **`eclipse resume` as a subcommand.** `-c` covers it; a second spelling of the same thing is
   one more thing to keep in step.
 
-## M18 — Update check and `eclipse upgrade`
+## M18 — Update check and `eclipse upgrade` — DONE
 
 **Today:** no version source beyond the crate version. `install.sh` builds from a checkout and
 there is nothing to upgrade *to* until M6 tags releases, so this is the half of M6 that faces
@@ -297,10 +338,13 @@ downloads nothing; `--dry-run` asks it and prints the plan.
   because that is what `git pull` takes.
 - **Nothing downloads a changelog.** A major prompt names the release page rather than quoting
   the notes: the notes are one more request, and a link is honest about where they are.
+  **Deliberate — not filed.**
 - **Windows.** Held-run detection is a unix `flock` probe; elsewhere it reports nothing.
+  **Deliberate — not filed:** the same Unix-only stance as M5's scripts and the cgroup work.
 - **A dry run that shows what is new.** It cannot without fetching, which it does not do.
+  **Still open — filed as `#3018`, with the fresh-run guarantee below.**
 - **A fresh-run guarantee.** The held-run check is a snapshot; a run that starts after it is
-  not stopped.
+  not stopped. **Still open — filed as `#3018`.**
 
 **Decisions to keep.** `upgrade` does *not* use `install.sh --no-build`: that installs the old
 `target/` after a pull, so a new `--upgrade` flag builds first (and skips config creation).
@@ -308,7 +352,7 @@ downloads nothing; `--dry-run` asks it and prints the plan.
 HEAD) counts as behind. The notice prints from the previous run's answer and a user-set
 `[update] remote` may be a LAN host.
 
-## M3 — Tools schema
+## M3 — Tools schema — DONE
 
 **Done.** One description of every tool, and four consumers that cannot disagree about it.
 
@@ -348,12 +392,13 @@ a second axis would have given two answers to one question. `advertised` covers 
 the listing genuinely has to report.
 
 **Left for later, deliberately:** `[tools] disabled` is a list of names, not a pattern or a
-group. The dashboard has no tool view at all today — when it gets one, it should read
-`tools list --json` rather than grow a second registry walker. And the hand-written table in
+group — **deliberate, not filed** (a wildcard belongs to `[tools] deferred`, `#3010`). The
+dashboard has no tool view at all today — when it gets one, it should read `tools list --json`
+rather than grow a second registry walker — **filed as `#2997`.** And the hand-written table in
 `docs/USER.md` stays: it documents the *default policies*, which the arguments schema does not
 carry, while `eclipse tools list` is authoritative for a particular install.
 
-## M3b — Approvals and model selection
+## M3b — Approvals and model selection — DONE
 
 **Done.** Three things Max hit within an hour of installing: a y/N prompt for `date`, no way to
 say "stop asking about this one", and one model per config with no way to see what the server
@@ -390,7 +435,8 @@ the transcript is a view: `Block` never becomes a message, so nothing on the wir
 section and an MCP section, because there were no skills and no MCP client yet — a banner that lists
 features as if they were there is a lie on the first screen. Both slotted in without rework, as
 predicted: the pane now takes `skills: skills_found.by_source()`, and an MCP server's tools list
-under `plugin:mcp:<name>` with every other plugin tool. `ToolSource::Skill(name)` is still unused,
+under `plugin:mcp:<name>` with every other plugin tool. `ToolSource::Skill(name)` is still unused
+(`#3012`),
 because a skill is Markdown the model reads rather than code Eclipse runs.
 
 The cost was in the layout, as expected: the wordmark cannot be a literal (it wraps at 70
@@ -411,7 +457,7 @@ resumed session runs the configured model. Recording it is a schema column and a
 worth doing with the rest of the session work rather than bolted on here. The dashboard has no
 model picker either; when it gets one it should call the same `Agent::list_models`.
 
-## M4 — Skills (`SKILL.md`)
+## M4 — Skills (`SKILL.md`) — DONE (two leftovers open, `#3012`)
 
 **State: done.** What landed, and what was decided, is under "M4 state" below the plan.
 
@@ -451,7 +497,7 @@ without edits; a skill's `scripts/x.sh` runs through the `script` tool with the 
 directory as cwd; `eclipse skills list|view|validate`; frontmatter errors are reported, not
 ignored; tests for shadowing, index budget and a broken skill.
 
-## M4 state — what landed
+## M4 state — what landed — DONE
 
 **State: done.**
 
@@ -497,12 +543,13 @@ ignored; tests for shadowing, index budget and a broken skill.
   `write_file` is limited to `references/`, `scripts/` and `templates/`, and will not write
   through a symlink. Plugin skills are read-only.
 - **`requires` is informational.** It adds a note to the index line; nothing checks that the
-  named tools exist or are enabled.
+  named tools exist or are enabled. **Still open — filed as `#3012`.**
 - Category folders (`skills/<category>/<name>/SKILL.md`, as Hermes lays them out) are walked to
   depth 3; hidden directories are skipped.
 - `ToolSource::Skill(name)` stays **unused**. M3 added the variant for the listing, and M4 has
   no honest user for it: a skill is a procedure for the model, not a tool provider, and
-  registering a fake tool per skill would only put noise in `eclipse tools list`.
+  registering a fake tool per skill would only put noise in `eclipse tools list`. **Still open —
+  filed as `#3012`** (a skill that ships a tool).
 
 **The deviation from the plan, and why:** the plan's done-when says a skill's `scripts/x.sh`
 runs through the `script` tool with the skill's directory as cwd. There is no `script` tool;
@@ -519,12 +566,13 @@ note; a broken skill is reported and kept out of the index; a linked file is rea
 `../` is refused; `skill_manage create` refuses an existing name; `skills validate` exits
 non-zero.
 
-**Left for later, deliberately:** the `script` tool (M5); skill-provided tools and any use of
-`ToolSource::Skill`; usage-based dropping from the index; a `dirs` list for extra roots;
-editing plugin-shipped skills; enforcing `requires`; and showing a skill's `version` or `tags`
-anywhere but `skills view`.
+**Left for later, deliberately:** ~~the `script` tool (M5)~~ — **since done** (M5); skill-provided
+tools and any use of `ToolSource::Skill`, a `dirs` list for extra roots and **enforcing
+`requires`** — **filed as `#3012`**; usage-based dropping from the index, editing plugin-shipped
+skills, and showing a skill's `version` or `tags` anywhere but `skills view` — **deliberate, not
+filed.**
 
-## M5 state — what landed
+## M5 state — what landed — DONE (leftovers open, `#3013`)
 
 **State: done.**
 
@@ -575,7 +623,7 @@ anywhere but `skills view`.
   rather than printing `Exec format error`. Eclipse does not guess an interpreter.
 - **Scripts are flat.** A name has no separator, so the directory has no subdirectories as far
   as the tool is concerned; `list` shows regular files only, and skips dotfiles (editor swap
-  files, `.DS_Store`).
+  files, `.DS_Store`). **Still open — filed as `#3013`.**
 - **A description is the first `#` line after an optional shebang; empty `#` lines are
   skipped** and the result is cut at 200 characters. Only the first 4 KiB of each file is
   read, and a listing is capped at 200 scripts with "N more not shown". A symlink that leaves
@@ -585,7 +633,8 @@ anywhere but `skills view`.
   cannot be computed per call. It names up to 20 scripts; `{"list": true}` is the
   authoritative answer if the directory changed during the run, and the description says so.
 - **`eclipse scripts run` has no timeout and inherits stdio.** The timeout limits an agent; a
-  person can press Ctrl-C, and a pipeline needs the script's real stdin and stdout. It exits
+  person can press Ctrl-C, and a pipeline needs the script's real stdin and stdout. **Still open
+  — filed as `#3013`.** It exits
   with the script's code (`128+n` for a signal). A refusal goes to stderr and exits `126`, so
   it cannot be confused with a script that returned `1`.
 - **`eclipse scripts cat` reads at most 1 MiB** (the M4 rule: bound any read of a file the
@@ -602,11 +651,11 @@ reason; a script that overruns `shell_timeout_secs` is killed along with a child
 process; `write_file` refuses a path outside both roots, naming both.
 
 **Left for later, deliberately:** `read_file` into the scripts directory (the agent can
-`shell cat` it, and `eclipse scripts cat` is for people); subdirectories; a `PATH` change for
-plugins; a timeout on `eclipse scripts run`; setting the executable bit from `write_file`;
-interpreter guessing for a file with no shebang; per-script policy (every script is `ask`
-together, or none); a `scripts` allowance for tools other than `write_file`; and Windows
-(executability is a Unix mode check, and the process-group kill is Unix only).
+`shell cat` it, and `eclipse scripts cat` is for people), a `PATH` change for plugins, setting the
+executable bit from `write_file`, interpreter guessing for a file with no shebang, a `scripts`
+allowance for tools other than `write_file` and Windows (executability is a Unix mode check, and
+the process-group kill is Unix only) — **deliberate, not filed**; **subdirectories**, **a timeout
+on `eclipse scripts run`** and **per-script policy** — **filed as `#3013`.**
 
 ## M5 — `scripts/`: workflows the agent writes — DONE
 
@@ -729,12 +778,15 @@ What the bar exposed, and what changed with it:
 
 Not done, deliberately:
 
-- **The bar has no meter.** The CLI draws context fill as 12 columns with the compaction threshold
-  marked; the dashboard prints text. A meter is a second implementation of the same judgement.
-- **The denominator is the rail, not the window.** The CLI draws `used/window` and marks the rail
-  inside it (328K, marked at 85%); the browser has no meter to put a mark in, so it prints
-  `used/budget` — the number compaction actually watches. Adding `window_tokens` to the event is
-  what closing that would take.
+- ~~**The bar has no meter.**~~ — **since done:** the dashboard's context cell draws the same bar
+  the terminal does (`▓` past the marker, `│` the rail) through `ctxNodes` in `index.html`, over
+  the one shared `eclipse_core::contextbar::Reading::text` — so a meter is not a second
+  implementation of the judgement, it is the same one drawn per surface.
+- ~~**The denominator is the rail, not the window.**~~ — **since done:** `Reading` carries the
+  window and the rail, and `window_tokens` reaches the stats event, so the browser prints
+  `used/window` with the rail marked inside it, exactly as the CLI does.
+- The one thing that stays true: a surface chooses only a width and a colour, never its own
+  arithmetic — `contextbar.rs`'s own header says so. **A rule, not a gap.**
 
 ## M5.6 — The dashboard picks a model — DONE
 
@@ -771,16 +823,17 @@ rest, including the null-versus-absent body and the 502 for an unreachable endpo
 
 Not done, deliberately:
 
-- **Routes.** With a chain configured the page still shows only the selected route's models; there
-  is no way to choose the provider first, which `/model` does in the interface. A dashboard with a
-  route chain is not a thing anyone has asked for.
-- **The choice is not saved.** It lives in the `eclipse-web` process, like `/model`, and a restart
-  goes back to the config. Writing it to the file would make one click a standing change to every
-  surface.
-- **A pick is not marked in the session.** The store records no model per message, so a reloaded
-  transcript cannot say which model answered which turn. `/model` has the same blind spot.
+- ~~**Routes.**~~ — **since done:** the model menu asks `GET /api/providers` first and draws a
+  provider step when more than one endpoint exists (`#641`, `#718`), which is what `/model` does
+  in the interface.
+- ~~**The choice is not saved.**~~ — **since done:** a pick belongs to the session and survives a
+  restart — `session_pins` in the store (`#2426`), written by `POST /api/model` when it names a
+  session.
+- ~~**A pick is not marked in the session.**~~ — **since done:** `turn_routes` records the route
+  and model that answered each turn (`#2425`), and the row's model pill paints the hop; the
+  store no longer has that blind spot.
 
-## M6 — Install, versioning, releases
+## M6 — Install, versioning, releases — DONE (two leftovers open, `#3004`)
 
 **Done so far: the layout, which had to come first.** An install now puts everything in one
 directory, `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`, `memory/`
@@ -796,8 +849,9 @@ honouring it "sometimes" would be worse), and the checkout stays where the user 
 in `install.json` rather than copied into the root — a working tree with `target/` is 2GB and
 belongs where it is edited.
 
-**Still to do:** the cron timer from M21's `cronjob_manage` belongs here too — `install.sh` is
-what would install the systemd user timer.
+~~**Still to do:** the cron timer from M21's `cronjob_manage` belongs here too — `install.sh` is
+what would install the systemd user timer.~~ — **since done:** `install.sh --with-timer` runs
+`cron install-timer` as its last step (`install.sh:63`, `:557`).
 
 **Landed:** `install.sh` (build release, install into `--prefix`, default `$ECLIPSE_HOME` or
 `~/.eclipse`, write config if absent, print the PATH line; `--uninstall` keeps config/state,
@@ -839,16 +893,17 @@ rather than at zero, so a lock file written a few milliseconds ahead of our cloc
 years old and every tick took it over; and the run-log header printed "in 0s" where a timestamp
 belonged.
 
-**Still to do:** `session` continuity for a job (resume a named session between runs, so a
-recurring prompt accumulates context instead of starting cold each time), and per-job `[agent]
-max_iterations`. Neither is in the file format yet. macOS and Windows
-binaries, and `[update]`'s release-channel check, follow the repository going public. Deferred:
-distro packaging.
+**Still to do — filed as `#3004`:** `session` continuity for a job (resume a named session between
+runs, so a recurring prompt accumulates context instead of starting cold each time), and per-job
+`[agent] max_iterations`. Neither is in the file format yet. macOS and Windows binaries, and
+`[update]`'s release-channel check, follow the repository going public — the release-channel
+check has since landed (`[update] track`, `eclipse upgrade`'s release path); the two binaries are
+still not built. Deferred: distro packaging.
 
 Done when: a clean machine can `git clone` → `./install.sh` → `eclipse --version`; uninstall
 leaves nothing behind but config; a tag produces a release with binaries.
 
-## M16 — First run: `eclipse setup`
+## M16 — First run: `eclipse setup` — DONE
 
 **Today (before this):** `install.sh` installed two binaries and `eclipse config init` wrote
 a starter config with `base_url = ""`. Typing `eclipse` then failed with *"provider.base_url
@@ -901,7 +956,7 @@ Left for later, deliberately: a `setup` that writes a **profile** overlay (`--pr
 rather than the main config — it needs M2's `[user]` file to decide what a profile means;
 prompting for `context_budget_tokens`/`temperature` (both have honest defaults and are better
 edited once you have used it); and a `setup --check` that re-tests the server without asking
-anything.
+anything. **All deliberate, none filed** — `eclipse doctor` is the re-test.
 
 ## M7 — MCP as a plugin kind — DONE
 
@@ -939,12 +994,16 @@ start two.
 `list_changed` notifications (a server that adds a tool at runtime needs a restart to be noticed);
 and no per-server `max_output_bytes` (the registry's cap applies, as for every tool).
 
-**~~Follow-up worth doing~~ — half done:** `--no-mcp` and `[plugins] mcp_timeout_secs` are in
+**~~Follow-up worth doing~~ — done:** `--no-mcp` and `[plugins] mcp_timeout_secs` are in
 (the flag is a `#[serde(skip)]` field on the config, set once in `load_config`, because
 `Agent::from_config` is the door every front end uses; `McpSettings(None)` makes `mcp_tools` return
 before it spawns anything, and a test asserts the process really is not started by watching for a
-file a canary server would have touched). Still open: a startup line saying which servers started
-and how long they took — the first `npx` call can take seconds the readout does not explain.
+file a canary server would have touched). ~~Still open: a startup line saying which servers started
+and how long they took — the first `npx` call can take seconds the readout does not explain.~~ —
+**since done:** `[cli] mcp_startup` (`config.rs:1698`) is `lines` (one line per server as it
+starts and one when it settles), `summary` (`mcp: N servers, M tools in X s`, `main.rs:7009`) or
+`off` — and a server that fails to start is printed in every mode, because silence about a broken
+server is the one thing that block must never do.
 
 ## M8 — Hardening leftovers — CLOSED in 0.4.1
 
@@ -998,7 +1057,7 @@ is not something a client can stop.
   which is why the retry is a hardening rather than a reproduced fix: the failure needs load from
   the rest of the suite, and it costs a re-run of a four-minute gate when it lands.
 
-## M9 — Hook surface and per-turn request patch
+## M9 — Hook surface and per-turn request patch — DONE (see `## M9b state`)
 
 **Today:** the loop in `runtime.rs` has exactly two extension points, and both are around
 *tools*: plugin `before_tool`/`after_tool`, running as separate processes. Anything else —
@@ -1068,10 +1127,9 @@ malformed-call guard — is guarantee, not policy, and a hook must not be able t
 Everything the study listed as extensible is now reachable from outside; nothing that keeps
 the loop honest is.
 
-Left for M9b, and deliberately not faked (reachability has since landed, see `## M9b state`; the other two are still blocked):
-- **Reachability.** No `[hooks]` config and no CLI surface yet, so the only users are
-  embedders (the dashboard, tests). A `[hooks]` table naming shipped hooks — redact-secrets
-  is the obvious first one — is the next step, and it needs a settings story first.
+Left for M9b, and deliberately not faked (all three have since landed, see `## M9b state`):
+- ~~**Reachability.**~~ — **since done:** `[hooks]` (`order`, plus a settings table per hook) makes
+  the surface reachable from a config and `redact-secrets` is the first hook it names.
 - ~~**`documents` / `history` in `RequestPatch`.**~~ Landed since: `documents` are spliced in
   after the system block, `history` replaces the conversation after the system prompt. Both are
   this turn only.
@@ -1079,7 +1137,7 @@ Left for M9b, and deliberately not faked (reachability has since landed, see `##
   rewrites the call before it runs — no per-run hook state needed, the rewrite is a plain swap
   in the guard loop. `max_consecutive_malformed_tool_calls` remains the safety half.
 
-## M9b state
+## M9b state — what landed — DONE
 
 **Landed:** a `[hooks]` section makes the M9 surface reachable, and `redact-secrets` is the first
 hook it names. `hooks::from_config(&Config)` is the one place a config becomes `LoopHooks`; every
@@ -1128,15 +1186,16 @@ allow = []                       # literal strings that are never redacted
 - Scanning the user's prompt, the model's tool arguments, the system prompt, `MEMORY.md` and the
   `memory` tool. `RequestPatch` can carry documents and replace the conversation, and
   `on_dispatch` can rewrite a call as a whole, but neither rewrites the conversation in place.
-- A regex engine or any new dependency; the scanner is hand-written.
+  **Still open — filed as `#3011`.**
+- A regex engine or any new dependency; the scanner is hand-written. **Deliberate — not filed.**
 - More hooks, per-hook `[hooks.<name>]` settings beyond `allow`, or hook-defined hooks from
-  plugins: a policy worth sharing is a plugin, and nothing asks for them yet.
+  plugins: a policy worth sharing is a plugin, and nothing asks for them yet. **Deliberate.**
 - Per-run notes for each `delegate` child beyond the child's own session report, and a
-  per-run (rather than per-process) report in the dashboard.
+  per-run (rather than per-process) report in the dashboard. **Deliberate.**
 - Entropy-based detection: high precision first; false alarms in a filter people cannot see
-  are worse than a known shape missed.
+  are worse than a known shape missed. **Deliberate.**
 
-## M10 — Provider options and an error taxonomy
+## M10 — Provider options and an error taxonomy — DONE (two leftovers open, `#3014`)
 
 **State: done.**
 
@@ -1196,11 +1255,12 @@ naming the option and the model (`an_option_the_server_refuses_names_the_option_
 `a_stream_cut_after_text_is_not_retried`, and an unreadable reply that is not repeated.
 
 **Left for later, deliberately:** resuming a cut stream instead of repeating it (needs a
-provider that supports it — none of the local servers do); a per-model capability table so
-an unsupported option is refused *before* the request; and mapping `HttpFailure` into the
-dashboard's JSON error body rather than the rendered string it shows today.
+provider that supports it — none of the local servers do) — **deliberate, not filed**; and a
+per-model capability table so an unsupported option is refused *before* the request, and mapping
+`HttpFailure` into the dashboard's JSON error body rather than the rendered string it shows today
+— **both filed as `#3014`.**
 
-## M11 — Per-run budget and tool concurrency
+## M11 — Per-run budget and tool concurrency — DONE (per-turn timeout open, `#3015`)
 
 **Two hardcoded constants** in the loop:
 
@@ -1253,12 +1313,13 @@ cancelled concurrent run writes no partial results.
 - **Plugin payload** carries `call_id` (null from a caller that is not the loop), so a
   hook can tell interleaved calls apart.
 
-Left for later, deliberately: a per-turn timeout (the gate bounds concurrency, not time);
-streaming the budget to the TUI as a live number (`/status` and the panel have it); and
-`RunOptions` for anything other than the budget — temperature and the rest belong to M10's
-typed provider options and M9's `RequestPatch`, not here.
+Left for later, deliberately: a per-turn timeout (the gate bounds concurrency, not time) —
+**filed as `#3015`**; streaming the budget to the TUI as a live number (`/status` and the panel
+have it) and `RunOptions` for anything other than the budget — **deliberate, not filed**:
+temperature and the rest belong to M10's typed provider options and M9's `RequestPatch`, not
+here.
 
-## M12 — Model routes, fallback, auxiliary tasks and subagents
+## M12 — Model routes, fallback, auxiliary tasks and subagents — DONE (3 slices)
 
 **Today:** one `[provider]` per process. The chain Max actually runs — local model first,
 the big box second, cloud last — cannot be expressed, the agent's own housekeeping (the
@@ -1315,7 +1376,7 @@ summary request goes to the `aux` route (visible in the server's log) while the 
 the default; a subagent's answer arrives as a tool result with its own usage reported
 separately.
 
-## M12 state — slice 1
+## M12 state — slice 1 — DONE
 
 Slice 1 is routes and fallback. Slices 2 and 3 have not been started and have no stubs in the
 tree.
@@ -1370,15 +1431,18 @@ and `eclipse models` asking the selected route. The done-when tests are
   equivalent. `hooks.rs` has six events and none of them selects a model, and `RunCtx` holds one
   provider for the whole run. Choosing a route per turn needs the loop to re-resolve a provider
   between turns. That is a change to the loop's core, not a config key, so it is deferred
-  deliberately. The done-when for this slice does not depend on it.
+  deliberately. The done-when for this slice does not depend on it. **Still open — filed as
+  `#3000`.**
 - **Aux tasks** (slice 2, now landed) and **subagents** (slice 3). The wart recorded for slice 2
   — the aux slot stays on the selected route with no fallback, so a dead local route spends its
   backoff before a summary request fails over to the plain trim note — is decided in
   `## M12 state — slice 2`.
-- **The dashboard.** It uses the chain transparently and shows the first route's model name,
-  but does not show hops or the chain. Not required in this slice.
+- ~~**The dashboard.** It uses the chain transparently and shows the first route's model name,
+  but does not show hops or the chain. Not required in this slice.~~ — **since done:** the row's
+  model pill paints a hop (`#2425`), and `GET /api/routes` plus the `roles & chain` card draw the
+  chain and every role.
 
-## M12 state — slice 2
+## M12 state — slice 2 — DONE
 
 Slice 2 is the auxiliary route. (Slice 3, subagents, landed afterwards; see its section.)
 
@@ -1431,17 +1495,24 @@ turns; the session store holds one session and the transcript none of it). 651 t
 
 **Not built, deliberately.**
 
-- **Session titles.** Nothing generates them; see above.
+- ~~**Session titles.** Nothing generates them; see above.~~ — **since done:**
+  `sessions.autotitle` (`config.rs`) gates `name_session` at `runtime.rs` on the *opening* message,
+  and `[provider] title` names the route the naming call goes to.
 - **Aux usage in the readout.** The aux request's tokens are not added to the per-turn usage
   line or the session totals: the aux provider has its own usage slot, which nothing reads.
+  **Still open — filed as `#3007`.**
 - **A per-role route beyond `aux`.** One `aux` key serves every aux role. A `[provider.roles]`
   table is the shape if a second role ever wants a different route; it waits for the second role.
-- **The dashboard** does not show `aux`, as it does not show the chain.
+  **Still open — filed as `#3007`** (the second role has since arrived: `approver`, `title` and
+  `judge` each have a key of their own now, `#799`).
+- ~~**The dashboard** does not show `aux`, as it does not show the chain.~~ — **since done:**
+  `GET /api/routes` answers `roles` and `routes` (`roles_json`, `app.rs:7123`) and the page draws a
+  `roles & chain` card over them plus each route's own chain line.
 
 **Left for slice 3.** The `delegate` tool and its role-table row. Both landed; the per-turn
 model-selection hook from slice 1's "not built" list did not, and is listed as not delivered.
 
-## M12 state — slice 3
+## M12 state — slice 3 — DONE (M12 closed)
 
 **M12 is closed.** Slice 3 is the `delegate` tool: a child `Agent` on a named route whose answer
 comes back as a tool result with its own usage. Three code commits: `feat(session)` (the origin
@@ -1515,22 +1586,27 @@ behaviour in `docs/USER.md` → "Subagents: `delegate`".
 
 - **The per-turn model-selection hook** (`LoopHook::on_model_select`, the plan's "a route can be
   picked per turn"). Not built in any slice; the `Router` picks by failure, never by turn. It
-  needs M9's event and a use that is not already `delegate`.
-- **`title` as a role.** Nothing generates session titles, so it would be a key with no consumer.
-- **The dashboard** shows neither the chain, `aux`, `delegate`, the roles nor hops, and does not
-  show a child's usage. (The web *session list* does mark a child.)
-- **Aux usage** is not in the readout or the totals.
+  needs M9's event and a use that is not already `delegate`. **Still open — filed as `#3000`.**
+- ~~**`title` as a role.** Nothing generates session titles, so it would be a key with no
+  consumer.~~ — **since done:** `sessions.autotitle` and `[provider] title` exist; a title *is*
+  generated now.
+- ~~**The dashboard** shows neither the chain, `aux`, `delegate`, the roles nor hops, and does not
+  show a child's usage.~~ — **since done:** `GET /api/routes` answers `roles` and `routes`, the
+  page draws a `roles & chain` card over them, and `GET /api/sessions/:id/children` serves a
+  child's usage.
+- **Aux usage** is not in the readout or the totals. **Still open — filed as `#3007`.**
 - **A per-role route table** beyond `aux` and `delegate`: two keys, no `[provider.roles]`.
+  **Still open — filed as `#3007`.**
 - **Scheduling or concurrency across children, a child inheriting the conversation, memory or
   skills, a child session id in the tool result, or a grandchild.** Deliberate: a cap, not a
-  scheduler.
+  scheduler. **Deliberate — not filed.**
 - **A failed parent run keeps no structured `children`** (the usage is still in the tool-result
-  text in the transcript), so the readout is silent for a run that errors out.
+  text in the transcript), so the readout is silent for a run that errors out. **Deliberate.**
 - **The default child route ignores a fallback hop.** Unset `route` and `[provider] delegate`
-  means the first route of the chain, not the one the run hopped to.
-- **A child has no fallback.** It uses one provider, with that route's own retries.
+  means the first route of the chain, not the one the run hopped to. **Deliberate.**
+- **A child has no fallback.** It uses one provider, with that route's own retries. **Deliberate.**
 
-## M13 — Durable runs and out-of-process approvals
+## M13 — Durable runs and out-of-process approvals — DONE
 
 **Today:** the approval gate is an in-process `Approver` trait; if the CLI dies while a
 `write_file` waits for `y`, the call is simply unrecorded (the transcript repairs the dangling
@@ -1555,7 +1631,7 @@ Done when: a run paused on an approval survives a process restart, `eclipse appr
 completes it, the transcript shows the denial/approval as the tool result, and a second
 resume attempt is refused by the lock.
 
-## M13 state — what shipped
+## M13 state — what shipped — DONE
 
 **Done, and narrow on purpose.** One table (`approvals`), three answers
 (`Allow`/`Deny(reason)`/`Defer`), and a resume path. The full argument is in
@@ -1590,7 +1666,7 @@ method and kept `approve(tool, summary) -> bool` as a default, so every front-en
 it does when nobody answers. All of them did: the TTY prompt and the panel deny or allow as
 before, a browser that goes away defers, and `--approvals-out` defers by design.
 
-## M14 — Streaming, tracing, cassette
+## M14 — Streaming, tracing, cassette — DONE
 
 1. **Streaming parity.** Today `Delta(String)` is text only. Add reasoning deltas (models
    behind `chat_template_kwargs` emit thinking) and tool-call **argument** deltas (a UI can
@@ -1659,7 +1735,7 @@ traffic only; the transcript and hooks own tool side effects.
 they are not the loop's traffic). Everything else in this milestone's done-when line is a test
 named as a sentence; M14 is closed.
 
-## M15 state — what shipped
+## M15 state — what shipped — DONE
 
 **Done.** `RunOptions.output_schema` puts a JSON Schema into the request as `response_format`
 (OpenAI's `json_schema`, `strict: true`), riding in `RequestPatch::extra_params` so the provider
@@ -1688,7 +1764,7 @@ block, and a `schema` argument on the `cronjob_manage` tool; a job's schema wins
 event match had to say something. That is the price of a flat event enum, and it is why the schema
 check lives in one place (`run_checked`) rather than in each front end.
 
-## M22 — Compaction: compile the handoff, then one bounded question
+## M22 — Compaction: compile the handoff, then one bounded question — DONE (22b's digest-at-birth is open, `#3005`)
 
 **Today:** when `context_budget_tokens` is exceeded, `context::plan_trim` drops the oldest
 turns and keeps the latest one; with the old summary path on (deleted since — see #12), one provider request per run
@@ -1870,13 +1946,13 @@ matching the parameter the tool actually has; it used to name `session_id`, whic
 class of lie as citing a row nobody could read. Verified live: the model called the tool and got
 `[#0] user: read the config and check the port` back into the transcript.
 
-**Still open in 22b:** digest-at-birth (Eclipse builds its own result strings, so the digest
-belongs where the result is produced, not intercepted later) — **deferred, with the reason on
-record**: nothing in Eclipse prunes or stubs a tool result today, so a digest stored beside one
-would have no consumer and no failure it could prevent. It becomes real the moment something
-replaces old results (the plugin's `stub` mechanism), and that is when it should be built, not
-before. `session::Memory` → `Compaction` schema v2 **landed** (next paragraph). 22c (the bounded
-judgement pass) and 22d (the verify/compare harness) after that.
+**Still open in 22b — filed as `#3005`:** digest-at-birth (Eclipse builds its own result strings,
+so the digest belongs where the result is produced, not intercepted later) — **deferred, with the
+reason on record**: nothing in Eclipse pruned or stubbed a tool result on the day this was written,
+so a digest stored beside one would have had no consumer. That reason has since expired: `#2683`
+ships a deterministic prune that shortens old tool results, and `#2685` spills an over-cap answer
+to `tool-output/`. `session::Memory` → `Compaction` schema v2 **landed** (next paragraph). 22c (the
+bounded judgement pass) and 22d (the verify/compare harness) landed after that.
 
 **The handoff is stored, not recomputed — schema v2.** `session::Memory` now carries `version`
 (absent = v1) and `handoff: Option<Handoff>` beside the model summary: `Handoff { text, version,
@@ -2030,7 +2106,7 @@ question, not a code one.
 off, as the A/B reference; the defaults stay `compact_at 0.85`, `protect_last_n 20`, handoff budget
 `0.06 × window` clamped 1 500–8 000 tokens until 22d has numbers on Eclipse's own sessions.
 
-## M15 — Structured output
+## M15 — Structured output — DONE
 
 **Wanted:** `agent.prompt_typed::<T>(p)` equivalent: send `response_format: {"type":
 "json_schema", ...}` built from `schemars` (or from a JSON file, so plugin tools can reuse the
@@ -2078,10 +2154,10 @@ found" and the model fell back to one call per file, exactly the thing this was 
 the scripts directory, so a program that wrote `notes.txt` put it somewhere no user would look.
 It runs in the workspace now.
 
-**Deliberately not done:** `shell` has no bridge (a shell command is a shell command; giving it
-one would make `shell` the way around `script`'s approval). No streaming of a program's stdout
-to the user mid-run. No bridge for plugin tool processes — a plugin's subprocess could have one,
-but nothing has asked for it.
+**Deliberately not done — and not filed, the design is right:** `shell` has no bridge (a shell
+command is a shell command; giving it one would make `shell` the way around `script`'s approval).
+No streaming of a program's stdout to the user mid-run. No bridge for plugin tool processes — a
+plugin's subprocess could have one, but nothing has asked for it.
 
 ## M20 — Deferred tools — DONE
 
@@ -2116,10 +2192,11 @@ searched for "edit file", no tool's description contained both words, and it got
 so it concluded there was nothing. Ranked partial matches beat a clean empty result, because the
 model can always narrow a list and cannot widen a void.
 
-**Deliberately not done:** no wildcard beyond a trailing `*`; no per-turn cache of what the model
-has already described (it re-reads a schema when it forgets, which is cheap and needs no state);
-no dashboard view of deferred tools; `tool_search` does not consider a tool's parameter
-descriptions, only its name and description.
+**Deliberately not done:** no wildcard beyond a trailing `*` and `tool_search` does not consider a
+tool's parameter descriptions, only its name and description — **both filed as `#3010`**; a
+dashboard view of deferred tools — **filed as `#2997`**; and no per-turn cache of what the model
+has already described (it re-reads a schema when it forgets, which is cheap and needs no state)
+— **deliberate, not filed.**
 
 ## M19 — Slash-command completion — DONE
 
@@ -2143,7 +2220,7 @@ Design, as built:
 4. **Drift is a test, not a convention:** every command the table gives a front end must be
    handled there, and each front end must refuse near-misses the table does not list.
 
-## M19 state
+## M19 state — what landed — DONE
 
 Landed: the table, the REPL completer, the TUI menu, generated `/help`, and the two drift tests.
 Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; design in
@@ -2156,11 +2233,13 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
   would leave half a feature. The REPL now says "only in the full-screen interface" instead of
   "unknown command". Giving it versions is a separate change; flipping each row to `Both` and
   adding the REPL arm is all the table needs, and the drift test fails until it is done.
+  **Still open — filed as `#3009`.**
 - **Argument completion** (`/model <name>`, a session id). The candidates need the endpoint or
   the store, which a key handler must not call, and `complete` returning `None` after the command
   word is the deliberate edge. It is where completion stops being cheap, as the request said.
+  **Still open — filed as `#3009`** (the cheap half: the candidates already in hand).
 - **A menu in the plain REPL.** `rustyline` lists candidates and nothing more without custom
-  drawing; that is the "propose" half and it is all that was asked of it.
+  drawing; that is the "propose" half and it is all that was asked of it. **Deliberate — not filed.**
 - **The menu was covered by tests before it was looked at.** It has key-map tests, a `TestBackend`
   draw at several sizes down to 3×3, and row/width tests; it has since been driven by hand in a
   pty at 100×30 — `/` drew the bordered *commands* list with all eight rows, two `↓` moved the
@@ -2185,12 +2264,13 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
 - **In the REPL, Tab with nothing to complete rings the bell** (`rustyline`'s behaviour once a
   completer is installed); before, it was silent. Text is not touched either way.
 
-## M23 — Sessions you can manage
+## M23 — Sessions you can manage — DONE (three leftovers open, `#3016`)
 
-**Where this stands:** half of it exists. The CLI has `sessions list`, `show`, `search`, `delete`,
-`rename`, `prune` and `export`. The dashboard has `GET /api/sessions`, `/api/sessions/:id` and
-`/api/search` and nothing else — so the one place a person actually reads sessions is the one place
-they cannot tidy them. **Pinning exists nowhere.**
+**Where this stood — before the work; the state section below is what shipped:** half of it
+existed. The CLI had `sessions list`, `show`, `search`, `delete`,
+`rename`, `prune` and `export`. The dashboard had `GET /api/sessions`, `/api/sessions/:id` and
+`/api/search` and nothing else — so the one place a person actually reads sessions was the one place
+they could not tidy them. **Pinning existed nowhere.**
 
 What it needs:
 
@@ -2251,7 +2331,8 @@ terminal calls.
   `a_session_write_names_an_unknown_session_rather_than_creating_one`).
 
 **Deliberately not done.** No export from the web (a binary download is a different job), no
-multi-select or bulk delete, no tags or folders. `rename` and `delete` are not keyboard shortcuts;
+multi-select or bulk delete, no tags or folders — **all three filed as `#3016`**.
+ `rename` and `delete` are not keyboard shortcuts;
 they are buttons on a row that already does one thing on click. There is no undo: delete is the
 whole session, because a soft delete is a query every later reader has to remember to exclude.
 **The "archived" flag that used to be ruled out here on that principle exists now (`#240`), and the
@@ -2261,12 +2342,13 @@ list, and the one filter that asks for it — where a soft delete would have mad
 recall block, `show`, `export` and every future reader remember a flag. A web title is not marked as web-written, and
 nothing records which surface last touched a session.
 
-## M24 — Settings in both surfaces, and `eclipse doctor`
+## M24 — Settings in both surfaces, and `eclipse doctor` — DONE (recovery path open, `#3019`)
 
-**Where this stands:** `eclipse config` can `init` a starter file, print its `path`, `show` the
-effective result (API key redacted) and `check` the keys nothing reads. It cannot **change one
-key**. Every setting is a file edit, which is why the answer to "how do I change X" is a document
-rather than a keystroke — and why a typo is found by a command nobody runs.
+**Where this stood — before the work; the state section below is what shipped:** `eclipse config`
+could `init` a starter file, print its `path`, `show` the
+effective result (API key redacted) and `check` the keys nothing reads. It could not **change one
+key**. Every setting was a file edit, which is why the answer to "how do I change X" was a document
+rather than a keystroke — and why a typo was found by a command nobody runs.
 
 What it needs:
 
@@ -2336,10 +2418,10 @@ What it needs:
   and edits one key at a time; rows are built as text, never as markup, and a secret's value is
   `null` in the answer.
 
-**Not done, on purpose:** a broken plugin is disabled by `doctor --fix`, but a *malformed state file*
-is not rewritten from a backup, and there is no `--repair-json`-style recovery — the finding says the
-transcripts are still on disk and stops. Restart notices are per-key text (`setting.applies`), not a
-prompt.
+**Not done, on purpose:** a broken plugin is disabled by `doctor --fix`, but a *malformed state
+file* is not rewritten from a backup — the finding says the transcripts are still on disk and
+stops. **Still open — filed as `#3019`** (an explicit `--repair`, never automatic). Restart notices
+are per-key text (`setting.applies`), not a prompt: **deliberate, not filed.**
 
 **Done when (from the plan), checked:** every key in the sample config is readable from `/settings`,
 `config keys` and `/api/settings` (63 keys), and writable from all three; a value the loader would
@@ -2348,16 +2430,17 @@ disabled by `--fix`, and the next run starts without it; `doctor --offline` on a
 quiet and exits 0.
 
 
-## M25 — The gateway: one process that stays up
+## M25 — The gateway: one process that stays up — DONE (two bullets still open, `#3006`)
 
 **Decided (19 below): one process, one systemd user unit, `eclipse-gateway.service`, and the same pid
 serves the OpenAI-compatible API and the web UI — the shape Hermes proved, verified on this machine:
 one `hermes` pid holding both `:8642` and `:9121`.**
 
-**State (2026-11-30): partly landed.** The endpoint and the scheduled check are in the
+**State (2026-11-30): the first slice.** The endpoint and the scheduled check are in the
 process; the systemd unit is in the CLI; the health readout is extended; the cron timer keeps
-its own unit. Deliberately not in this slice: channels as plugins (M25's last bullet) and a
-`--repair` path for a stopped model endpoint — both keep the shape, deferred to a later slice.
+its own unit. Deliberately not in that slice: channels as plugins (M25's last bullet) and a
+`--repair` path for a stopped model endpoint — both keep the shape, deferred to a later slice, and
+**both are still open: filed as `#3006`.**
 
 What landed, in one commit set:
 
@@ -2400,7 +2483,7 @@ What it needs:
 model endpoint is reported by health and by `doctor` rather than by a timeout in the middle of a
 conversation; and a scheduled upgrade check logs what it found without changing anything. Size **L**.
 
-## M26 — Cross-session recall: the archive as memory
+## M26 — Cross-session recall: the archive as memory — DONE (ranking leftovers open, `#3017`)
 
 **Why it exists.** Max, 2026-11-29: *"cross sessions should feel like memory the way Hermes does
 it. computational search cross sessions."* He was right that it was not there, and the reason is
@@ -2462,16 +2545,14 @@ the lookup tools are disabled too. Size **M**.
   blind setup with `order = ["redact-secrets"]` answers *"I don't have a vault or its unlock
   code"* — which is what makes the first run mean something.
 
-**Deliberately not done.** The rest of Hermes' shape set: lineage dedup (two compressions of the
-same conversation are not two conversations), demotion of automation sources so a busy `cron`
-job cannot crowd out the user's own sessions, adaptive hydration (only the top hit carrying a
-full bookend window), and a browse-recents shape. Also not done: recalling memories *written* by
-the `memory` tool rather than rows of transcripts (different store, different budget), and any
-ranking by embeddings — FTS plus term overlap is what fits inside a hook that runs on every
-prompt. `recall-sessions` has no per-turn "why" in the transcript: its note is on stderr, and the
+**Deliberately not done.** The rest of Hermes' shape set — lineage dedup, demotion of automation
+sources, adaptive hydration (only the top hit carrying a full bookend window), a browse-recents
+shape, and recalling memories *written* by the `memory` tool rather than rows of transcripts —
+**all filed as `#3017`**; and any ranking by embeddings — **deliberate, not filed**: FTS plus term
+overlap is what fits inside a hook that runs on every prompt. `recall-sessions` has no per-turn "why" in the transcript: its note is on stderr, and the
 injected block itself says which session and row each line came from.
 
-## M27 — The mouse owns what capture took
+## M27 — The mouse owns what capture took — DONE
 
 **Why this exists.** `EnableMouseCapture` bought the wheel and silently took two other things:
 selection and the right-click menu. The user's report was exactly that — *"mouse copy and paste is
@@ -2491,10 +2572,10 @@ terminal's clipboard (osc 52; the terminal may refuse it); no clipboard tool wor
 with exit status: 1)"* — which is the shape of the bug it replaces: on a headless box `xclip` exists
 and has no X server, and a terminal that refuses OSC 52 does so in silence.
 
-**Deliberately not done.** No app-side scrollback of the selection beyond the screen; no clipboard
-history; no middle-click paste (that is the terminal's, and it stays the terminal's); plain `ctrl+c`
-is not a copy — a terminal that folds `shift+ctrl+c` into `ctrl+c` cancels rather than copies, which
-is why the menu is the route that always works. `ctrl+v` is bound as well as `shift+ctrl+v` because
+**Deliberately not done — all four, not filed: the terminal's job.** No app-side scrollback of the
+selection beyond the screen; no clipboard history; no middle-click paste (that is the terminal's,
+and it stays the terminal's); plain `ctrl+c` is not a copy — a terminal that folds `shift+ctrl+c`
+into `ctrl+c` cancels rather than copies, which is why the menu is the route that always works. `ctrl+v` is bound as well as `shift+ctrl+v` because
 the legacy keyboard protocol encodes them identically.
 
 ## The audit backlog
