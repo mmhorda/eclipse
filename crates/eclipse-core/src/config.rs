@@ -7280,12 +7280,17 @@ pub(crate) fn classify(trimmed: &str) -> Header<'_> {
     let Some(end) = rest.find(']') else {
         return Header::Other;
     };
-    let name = &rest[..end];
+    let name = rest[..end].trim();
     let after = rest[end + 1..].trim_start();
     if !after.is_empty() && !after.starts_with('#') {
         return Header::Other;
     }
-    if name.contains(['[', ']']) || name.trim() != name || name.is_empty() {
+    // `#2786`: `[ provider ]` and `[tools ]` are valid TOML 1.0 headers, and the name is trimmed
+    // above rather than refused below. `name.trim() != name` sent them to `Header::Other`, so
+    // `header_state` answered `None`, `toml_value` found nothing, `toml_comment_out` left the key
+    // active and `place_line` appended a duplicate `[provider]` at EOF — unparseable TOML. The
+    // bracket check is the one that has to stay: `[[a]]` is an array header, not a section.
+    if name.contains(['[', ']']) || name.is_empty() {
         return Header::Other;
     }
     Header::Section(name)
@@ -7312,12 +7317,44 @@ pub(crate) fn key_value(trimmed: &str) -> Option<(&str, String)> {
     if k.is_empty() || k.contains([' ', '"', '\\']) {
         return None;
     }
-    let v = v.trim();
-    let unquoted = match v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        Some(inner) => inner.replace("\\\"", "\"").replace("\\\\", "\\"),
-        None => v.to_string(),
+    // `#2787`: the value's trailing `#` comment goes first, and only outside quotes. Cutting it
+    // after unquoting ate everything from the first `"` inside a comment to the end — and a value
+    // that is `"a" # "b"` came back as `a" # "b`. The doc's promise is the *unquoted* value, so a
+    // literal `'...'` string is unquoted too, and without the escape pass a basic string needs.
+    let v = strip_trailing_comment(v.trim()).trim();
+    let unquoted = if let Some(inner) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else if let Some(inner) = v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        // A TOML literal string: no escapes at all, which is what makes `'C:\path'` one value.
+        inner.to_string()
+    } else {
+        v.to_string()
     };
     Some((k, unquoted))
+}
+
+/// `v` cut before a trailing `#` comment, and only when that `#` is outside quotes (`#2787`).
+///
+/// A `#` inside a string is part of the value — `model = "a#b"` names a model with a hash in it,
+/// and `[tools] # sandbox` is a comment on a header. The quote walk is what tells the two apart;
+/// `None` and no `#` both mean the whole value stands.
+fn strip_trailing_comment(v: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, ch) in v.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if q == c => quote = None,
+            (None, '"') | (None, '\'') => quote = Some(ch),
+            (None, '#') => return &v[..at],
+            _ => {}
+        }
+    }
+    v
 }
 
 fn join_lines(lines: Vec<String>) -> String {
@@ -7672,10 +7709,14 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
     let mut out = String::new();
     let mut replaced = false;
     for l in existing.lines() {
-        let is_key = l
-            .trim_start()
-            .strip_prefix(key)
-            .map(|rest| rest.starts_with('='))
+        // `#2788`: the line is identified the way `crate::dotenv` *reads* it — `export KEY=v` and
+        // `KEY = v` are both an assignment to `key` there, and only `KEY=` matched here. A save
+        // that missed them appended a second line and proved itself by last-one-wins, leaving the
+        // old secret on disk in `.env`. Same `strip_export`, same `trim`, so the two cannot
+        // disagree about which line is which key.
+        let is_key = crate::dotenv::strip_export(l.trim_start())
+            .split_once('=')
+            .map(|(k, _)| k.trim() == key)
             .unwrap_or(false);
         if is_key {
             out.push_str(&line);
@@ -8082,6 +8123,105 @@ model = "qwen-3.6-35b-a3b"
             src.contains("Where the global `AGENT.md` lives"),
             "the method still documents where the file lives"
         );
+    }
+
+    /// `#2786`: `[ provider ]` and `[tools ]` are valid TOML 1.0 headers, and `classify` sent them
+    /// to `Header::Other` because `name.trim() != name`. The name is trimmed now; everything that
+    /// walks a config through `header_state` — `toml_value`, `toml_comment_out`, `place_line` —
+    /// reads the section as what it is instead of appending a duplicate header at EOF.
+    #[test]
+    fn a_header_padded_with_spaces_is_still_its_section() {
+        assert!(matches!(
+            classify("[ provider ]"),
+            Header::Section("provider")
+        ));
+        assert!(matches!(classify("[tools ]"), Header::Section("tools")));
+        assert!(matches!(
+            classify("[  tools  ] # sandbox"),
+            Header::Section("tools")
+        ));
+        // The cases that must keep going to `Other`: an array header, a doubled bracket, an empty
+        // name, and trailing text that is not a comment.
+        assert!(matches!(classify("[[provider.route]]"), Header::Array));
+        assert!(matches!(classify("[a[b]"), Header::Other));
+        assert!(matches!(classify("[]"), Header::Other));
+        assert!(matches!(classify("[tools] junk"), Header::Other));
+
+        let text = "[ provider ]\nmodel = \"gpt-4o\"\n";
+        assert_eq!(
+            toml_value(text, "provider", "model").as_deref(),
+            Some("gpt-4o"),
+            "a spaced header's keys are readable"
+        );
+    }
+
+    /// `#2787`: `key_value` promises the value "unquoted", and it neither dropped a trailing `#`
+    /// comment nor unquoted a TOML literal string. `model = "a" # "b"` came back as `a" # "b"` —
+    /// the comment's own quote unquoted the value — and `'gpt-4o'` kept its quotes.
+    #[test]
+    fn a_value_drops_its_comment_and_reads_a_literal_string() {
+        let kv = |line: &str| key_value(line).map(|(_, v)| v);
+        assert_eq!(
+            kv("model = \"gpt-4o\" # primary").as_deref(),
+            Some("gpt-4o"),
+            "a trailing comment is not part of the value"
+        );
+        assert_eq!(
+            kv("model = \"a\" # \"b\"").as_deref(),
+            Some("a"),
+            "the comment's own quote must not unquote the value"
+        );
+        assert_eq!(
+            kv("model = 'gpt-4o'").as_deref(),
+            Some("gpt-4o"),
+            "a TOML literal string is unquoted too"
+        );
+        assert_eq!(
+            kv("model = 'C:\\path\\to'").as_deref(),
+            Some("C:\\path\\to"),
+            "and a literal string keeps its backslashes, which is what makes it a literal"
+        );
+        // A `#` inside a string is part of the value, not a comment.
+        assert_eq!(kv("model = \"a#b\"").as_deref(), Some("a#b"));
+        assert_eq!(kv("model = \"a#b\" # tail").as_deref(), Some("a#b"));
+        // And the unquoted forms still read as they did.
+        assert_eq!(kv("model = gpt-4o").as_deref(), Some("gpt-4o"));
+        assert_eq!(kv("model = \"a\\\"b\"").as_deref(), Some("a\"b"));
+    }
+
+    /// `#2788`: `save_dotenv_var` identified an existing line as `KEY=` and nothing else, so
+    /// `export KEY=old` and `KEY = old` were left in `.env` while a new line was appended —
+    /// last-one-wins proved the read back and the old secret stayed on disk. The line is matched
+    /// the way `crate::dotenv` reads it.
+    #[test]
+    fn a_dotenv_save_replaces_the_line_the_parser_would_read() {
+        for (existing, want) in [
+            ("export OPENAI_API_KEY=old\n", "OPENAI_API_KEY=new\n"),
+            ("OPENAI_API_KEY = old\n", "OPENAI_API_KEY=new\n"),
+            ("export   OPENAI_API_KEY = old\n", "OPENAI_API_KEY=new\n"),
+            ("OPENAI_API_KEY=old\n", "OPENAI_API_KEY=new\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".env");
+            std::fs::write(&path, existing).unwrap();
+            save_dotenv_var(&path, "OPENAI_API_KEY", "new").unwrap();
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(got, want, "from {existing:?}");
+            assert!(
+                !got.contains("old"),
+                "the old secret is still on disk: {got:?}"
+            );
+        }
+        // A variable literally named `export` is its own key, and a key that merely starts with
+        // this one is another line.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "OPENAI_API_KEY_OLD=keep\nexport=keep\n").unwrap();
+        save_dotenv_var(&path, "OPENAI_API_KEY", "new").unwrap();
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(got.contains("OPENAI_API_KEY_OLD=keep"), "{got:?}");
+        assert!(got.contains("export=keep"), "{got:?}");
+        assert!(got.contains("OPENAI_API_KEY=new"), "{got:?}");
     }
 
     /// `#958`: the doctor's role filter must not narrow the picker. A route a role names is still
@@ -8960,7 +9100,10 @@ timeout_secs = 900
         ));
         assert!(matches!(classify("[[provider.route]]"), Header::Array));
         assert!(matches!(classify("[a.b]"), Header::Section("a.b")));
-        assert!(matches!(classify("[ spaced ]"), Header::Other));
+        // `#2786`: `[ spaced ]` is a valid TOML 1.0 header for the section `spaced` — `toml` reads
+        // it as `{ spaced = { … } }` — so this used to be the wrong answer, not the right one.
+        assert!(matches!(classify("[ spaced ]"), Header::Section("spaced")));
+        assert!(matches!(classify("[]"), Header::Other));
         assert!(matches!(classify("[provider"), Header::Other));
         assert!(matches!(classify("key = 1"), Header::Other));
         assert_eq!(header_state("[provider]", "provider"), Some(true));

@@ -6,6 +6,40 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.13] — 2026-12-29
+
+The second batch of the 0.41.8 whole-tree audit's minor pile, taken by file: three findings in the
+TOML and `.env` text editing of `crates/eclipse-core/src/config.rs`.
+
+No config key moves, so the config shape does not move and this build ships **39**.
+
+### A TOML header padded with spaces is still its section (`#2786`)
+
+`[ provider ]` and `[tools ]` are valid TOML 1.0 headers — `toml` reads the first as
+`{ provider = { … } }` — and `classify` sent them to `Header::Other` because `name.trim() != name`.
+So `header_state` answered `None`, `toml_value` found nothing, `toml_comment_out` left the key
+active, and `place_line` appended a duplicate `[provider]` at EOF: unparseable TOML from an edit
+that reported success. The name is trimmed now; the bracket check stays, because `[[a]]` is an array
+header and not a section. An existing assertion had `classify("[ spaced ]") == Header::Other`, which
+was the bug written down; it is `Section("spaced")` now.
+
+### A value drops its comment and reads a literal string (`#2787`)
+
+`key_value` promises the value "unquoted" and stripped only surrounding double quotes after
+trimming. `model = "a" # "b"` came back as `a" # "b"` — the quote inside the comment unquoted the
+value across the comment — and `model = 'gpt-4o'` kept its quotes. The trailing `#` comment is cut
+first and only outside quotes, so a `#` inside a string stays part of the value, and a TOML literal
+`'...'` is unquoted without the escape pass a basic string needs.
+
+### A `.env` save replaces the line the parser reads (`#2788`)
+
+`save_dotenv_var` found an existing line by `trim_start().strip_prefix(key)` then `=`, so only
+`KEY=` matched. `export OPENAI_API_KEY=old` and `OPENAI_API_KEY = old` are both assignments to that
+key as far as `crate::dotenv` reads them, and the save appended a second line instead of replacing
+the first: its read-back proof passed on last-one-wins while the old secret stayed on disk. The line
+is identified through the same `crate::dotenv::strip_export` and `split_once('=')`/`trim` the parser
+uses, so the two cannot disagree about which line is which key.
+
 ## [0.41.12] — 2026-12-29
 
 The first batch of the 0.41.8 whole-tree audit's minor pile, taken by file: three findings in
