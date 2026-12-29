@@ -657,22 +657,47 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         }
         k
     };
-    let mut j = quoteless(b, name_end);
-    j = run(b, j, blank);
-    if !matches!(b.get(j), Some(b'=' | b':')) {
-        return None;
-    }
-    j += 1;
+    // `#2796`: the fold between a name and its value — or between the separator and the value — is
+    // spelled `\n`, `\r` or `\t` inside a JSON string, and `blank` covers the raw bytes only, so
+    // the walk stopped on the `n`/`r`/`t` of the escape and the value read as one byte long (or
+    // swallowed the escape's letter). The same two bytes [`between_forward`] and [`between_back`]
+    // step over. `#2795`: a name and its value that survived a URL encode spell the `=` or `:`
+    // between them `%3D` or `%3A`, and only the literal bytes were read as a separator — so a
+    // secret in a percent-encoded query string or redirect parameter went out in the clear. The
+    // same escape [`after_authorization`] reads for the header's colon.
+    let gap = |b: &[u8], mut k: usize| -> usize {
+        loop {
+            if fold_escape(b, k) {
+                k += 2;
+                continue;
+            }
+            let next = run(b, k, blank);
+            if next == k {
+                return k;
+            }
+            k = next;
+        }
+    };
+    let separator = |b: &[u8], k: usize| match pct_byte(b, k) {
+        Some(b'=' | b':') => Some(k + 3),
+        _ if matches!(b.get(k), Some(b'=' | b':')) => Some(k + 1),
+        _ => None,
+    };
+    let mut j = quoteless(b, gap(b, name_end));
+    let sep = separator(b, j)?;
     // `==` is a comparison and `::` a path, not an assignment.
-    if matches!(b.get(j), Some(b'=' | b':')) {
+    if matches!(b.get(sep), Some(b'=' | b':')) {
         return None;
     }
-    j = quoteless(b, run(b, j, blank));
+    j = sep;
+    j = quoteless(b, gap(b, j));
     // `#2105`: a query value that survived a URL encode spells the space after `=` as `%20`, so
     // the value began at the escape and read as the empty run in front of it —
     // `?token=%20abcdef…` redacted nothing at all.
     while pct_byte(b, j).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
         j += 3;
+        // `#2796`: a fold escaped behind the `%20` is the same blank.
+        j = gap(b, j);
     }
     // A password is a password whatever it looks like: `hunter2` and `Sup3r$ecret!` are the shapes
     // a `cat .env` actually produces, and both were missed because the value was scanned as a
@@ -1722,6 +1747,46 @@ mod tests {
             "{\"refresh_token\": \"1\\/0abcdef01234567\"}",
             "{\"refresh_token\": \"[redacted:token]\"}",
         );
+    }
+
+    /// `#2795`: a name and its value that survived a URL encode spell the `=` or `:` between them
+    /// `%3D` or `%3A`, and `assignment` read only the literal bytes — so every generic assignment
+    /// inside a percent-encoded query string or redirect parameter went out in the clear. The
+    /// header's colon had been read through the escape since `#2105`; the assignment's had not.
+    #[test]
+    fn a_percent_encoded_assignment_separator_is_redacted() {
+        fires(
+            "next=%2Fcb%3Ftoken%3Dabcdef0123456789",
+            "next=%2Fcb%3Ftoken%3D[redacted:token]",
+        );
+        fires("api_key%3Aabcdef0123456789", "api_key%3A[redacted:api_key]");
+        fires("password%3Dhunter2", "password%3D[redacted:password]");
+        // `%3D%3D` is a comparison spelled in an escape, exactly as `==` is spelled in bytes, so
+        // nothing is redacted here — the escape must not relax the double-separator rule.
+        passes("if%20a%3D%3Db%20then%20c");
+    }
+
+    /// `#2796`: `assignment` skipped the gap around its separator with the raw blank bytes only,
+    /// while the header walks ([`between_forward`]/[`between_back`]) had skipped the `\n`, `\r` and
+    /// `\t` a JSON string spells them with since `#2336`/`#2466`. A secret assignment serialized in
+    /// a JSON body therefore read a one-byte value (`n`, `r`, `t`) and went out in the clear.
+    #[test]
+    fn a_json_escaped_fold_around_the_separator_is_still_an_assignment() {
+        fires(
+            "{\"log\": \"\\\"api_key\\\":\\n  \\\"abcdef0123456789\\\"\"}",
+            "{\"log\": \"\\\"api_key\\\":\\n  \\\"[redacted:api_key]\\\"\"}",
+        );
+        fires(
+            "{\"log\": \"password:\\r\\n  hunter2scout\"}",
+            "{\"log\": \"password:\\r\\n  [redacted:password]\"}",
+        );
+        fires(
+            "{\"log\": \"password:\\t  hunter2scout\"}",
+            "{\"log\": \"password:\\t  [redacted:password]\"}",
+        );
+        // An escape is not a blank on its own: `\n` between the name and a non-separator still
+        // leaves no assignment, so the fold must not turn `api_key\nvalue` into one.
+        passes("{\"log\": \"api_key\\nx\"}");
     }
 
     /// `#2105`: `bearer` and `after_authorization` read a header and a token as bytes a URL encode
