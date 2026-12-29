@@ -109,9 +109,10 @@ impl Tool for TranscribeTool {
             .ok_or_else(|| {
                 ToolError::InvalidArgs("`path` is required and cannot be empty".into())
             })?;
-        let language = args
-            .get("language")
-            .and_then(Value::as_str)
+        // `#2845`: a wrong-typed `language` was read with `and_then(Value::as_str)`, so a number
+        // or a boolean was silently treated as omitted and the audio went out with no hint. The
+        // sibling `SpeakTool` below already reads its arguments through `opt_str_arg`.
+        let language = crate::tools::opt_str_arg(&args, "language")?
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
@@ -1451,5 +1452,38 @@ mod tests {
         let facts = tool.facts(&json!({"text": "hello", "path": "out/reply.wav"}));
         assert_eq!(facts.len(), 1, "{facts:?}");
         assert!(facts[0].contains("reply.wav"), "{facts:?}");
+    }
+
+    /// `#2845`: `transcribe` read `language` with `and_then(Value::as_str)`, so a wrong-typed one
+    /// was silently dropped and the audio went out with no hint. The sibling `speak` above already
+    /// refuses these through `opt_str_arg`.
+    #[tokio::test]
+    async fn transcribe_refuses_a_non_string_language() {
+        let ws = tempfile::tempdir().unwrap();
+        let route = route_at("http://127.0.0.1:1/v1".into());
+        let tool = Arc::new(TranscribeTool::new(
+            route,
+            ReadRoots::new(ws.path(), []),
+            600,
+            32 * 1024,
+        ));
+        for bad in [json!(123), json!(true), json!(["en"])] {
+            let out = dispatch(
+                tool.clone(),
+                "transcribe",
+                json!({"path": "memo.wav", "language": bad}),
+            )
+            .await;
+            assert!(out.is_error, "{bad} was accepted: {}", out.output);
+            assert!(
+                out.output.contains("`language` must be a string"),
+                "{bad}: {}",
+                out.output
+            );
+        }
+        // A string one still passes the typed reader — this is not a refusal for every call.
+        let args = json!({"language": " en "});
+        let ok = crate::tools::opt_str_arg(&args, "language").unwrap();
+        assert_eq!(ok.map(str::trim), Some("en"));
     }
 }
