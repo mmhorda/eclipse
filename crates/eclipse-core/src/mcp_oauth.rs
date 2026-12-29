@@ -347,6 +347,33 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// `#2811`: the ceiling on what one OAuth answer may put in memory. `mcp.rs` caps a reply at its own
+/// `MAX_LINE` (8 MiB); this module had no ceiling at all — `register`, `get_json` and
+/// `post_token_form` each called `response.text().await`, which buffers the whole body before the
+/// timeout can fire.
+const MAX_OAUTH_BODY: usize = 1024 * 1024;
+
+/// An HTTP answer's body, read in bounded chunks and refused past [`MAX_OAUTH_BODY`].
+///
+/// Chunked rather than `text()` because the whole point is not to hold what the endpoint sends: a
+/// body that arrives in pieces is counted as it comes and abandoned the moment it crosses the
+/// ceiling, so a hostile or misbehaving discovery, registration or token endpoint cannot grow this
+/// process's memory. The bytes are decoded as UTF-8 lossily, exactly as `text()` would.
+async fn bounded_text(response: reqwest::Response, what: &str) -> Result<String, String> {
+    let mut body = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("{what}: {e}"))? {
+        if body.len() + chunk.len() > MAX_OAUTH_BODY {
+            return Err(format!(
+                "{what} sent more than the {}-byte limit on an OAuth answer",
+                MAX_OAUTH_BODY
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// What the server's metadata says about where to send a person and where to redeem a code.
 struct ServerMetadata {
     authorization_endpoint: String,
@@ -490,10 +517,8 @@ async fn register(
         .await
         .map_err(|e| format!("POST {endpoint}: {e}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("POST {endpoint}: {e}"))?;
+    // `#2811`: `response.text()` buffered the whole answer; a bounded chunked read now.
+    let text = bounded_text(response, &format!("POST {endpoint}")).await?;
     if !status.is_success() {
         return Err(format!(
             "dynamic registration (RFC 7591) at {endpoint} answered HTTP {}: {}",
@@ -526,10 +551,8 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> 
         .await
         .map_err(|e| format!("GET {url}: {e}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("GET {url}: {e}"))?;
+    // `#2811`: bounded, as in `register`.
+    let text = bounded_text(response, &format!("GET {url}")).await?;
     if !status.is_success() {
         return Err(format!(
             "GET {url} answered HTTP {}: {}",
@@ -730,10 +753,8 @@ async fn post_token_form(
         .await
         .map_err(|e| format!("POST {endpoint}: {e}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("POST {endpoint}: {e}"))?;
+    // `#2811`: bounded, as in `register`.
+    let text = bounded_text(response, &format!("POST {endpoint}")).await?;
     if !status.is_success() {
         return Err(format!(
             "the token endpoint answered HTTP {}: {}",
@@ -1123,6 +1144,42 @@ mod tests {
             Ok(meta) => panic!("the document was accepted: issuer = {:?}", meta.issuer),
             Err(why) => why,
         }
+    }
+
+    /// `#2811`: `register`, `get_json` and `post_token_form` each called `response.text().await`,
+    /// which buffers the whole body before the timeout can fire — `mcp.rs` caps its replies at
+    /// `MAX_LINE`, and this module had no ceiling at all. The shared `bounded_text` reads in chunks
+    /// and refuses past `MAX_OAUTH_BODY`; `discover` reaches it through `get_json`.
+    #[tokio::test]
+    async fn an_oauth_answer_past_the_body_ceiling_is_refused_rather_than_buffered() {
+        // A metadata document well past the 1 MiB ceiling — padded in a JSON string so the body is
+        // otherwise a perfectly valid document the code would happily have parsed.
+        let why = discovery_refusal(|origin| {
+            let pad = "p".repeat(MAX_OAUTH_BODY + 4096);
+            format!(
+                r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}/token","pad":"{pad}"}}"#
+            )
+        })
+        .await;
+        assert!(
+            why.contains("limit on an OAuth answer") || why.contains("more than"),
+            "an oversized answer is refused by the ceiling and not parsed: {why}"
+        );
+        assert!(
+            why.contains(&MAX_OAUTH_BODY.to_string()),
+            "and the refusal names the ceiling: {why}"
+        );
+
+        // The other side: an ordinary document inside the ceiling is still accepted — the bound
+        // did not break discovery.
+        let fine = discovery_with(|origin| {
+            format!(
+                r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}/token"}}"#
+            )
+        })
+        .await
+        .expect("a document inside the ceiling is accepted");
+        assert!(fine.issuer.is_some());
     }
 
     /// `#976`: RFC 8414 §3.3 says the document *has to* name the issuer it was fetched for. One
