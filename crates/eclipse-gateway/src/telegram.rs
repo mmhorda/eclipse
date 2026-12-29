@@ -2926,6 +2926,22 @@ async fn send_file(
     path: &str,
 ) -> Result<(), String> {
     let file = std::path::Path::new(path);
+    // `#2816`: the size is read from the metadata *before* the bytes are, the way the inbound
+    // `ingest` does it. `std::fs::read` grew the whole file into a `Vec` first, and the only
+    // ceiling in sight — `MAX_VOICE_SOURCE_BYTES` — was checked afterwards and gated `ffmpeg`
+    // rather than the read, so a `MEDIA:` line naming a very large file or an unbounded special
+    // file was memory the gateway held until it died.
+    let meta = std::fs::metadata(file).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "{path} is {} MiB, over the {} MiB a chat can take",
+            meta.len() / (1024 * 1024),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
     let bytes = std::fs::read(file).map_err(|e| format!("{path}: {e}"))?;
     if bytes.is_empty() {
         return Err(format!("{path} is empty"));
@@ -3650,7 +3666,19 @@ fn tables_for_markdown(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0;
+    // `#2817`: a fenced code block is literal, and a GFM table example inside one is the model
+    // showing a table rather than drawing one. This rewrite had no fence state at all, so every
+    // pipe row in a ```` ``` ```` or `~~~` block came out as `*head · col*` and `• row · val`
+    // inside the fence. The fence rule lives in `md::Parser` — one place, and the one the parser
+    // the surfaces draw from uses — so it is driven here instead of restated.
+    let mut fence = eclipse_core::md::Parser::default();
     while i < lines.len() {
+        fence.line(lines[i]);
+        if fence.in_fence() || is_fence_line(lines[i]) {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
         let head = eclipse_core::md::table_cells(lines[i]);
         let aligns = head.as_ref().and_then(|cells| {
             lines
@@ -3674,6 +3702,17 @@ fn tables_for_markdown(text: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+/// Whether a line is a fence's own opening or closing run — read as a fence by `md::Parser`, so
+/// the caller can emit it verbatim without asking whether a fence just opened or just closed
+/// (`#2817`).
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    trimmed.chars().take_while(|&c| c == ch).count() >= 3
 }
 
 /// A card's text, clipped to `max` UTF-16 units with the size of the cut said in the body
@@ -4794,7 +4833,14 @@ async fn press(
             // `#1770`: the press *is* the answer to the run, and the run used to be answered before
             // the card said so — a message Telegram refused to edit left the tool running while the
             // chat still showed the buttons that asked. `deliver_press` runs this only once the card
-            // took the answer, so a failed edit leaves the run to its deadline instead.
+            // took the answer.
+            //
+            // `#2814`: so a card that refuses the edit does *not* leave the run to its deadline —
+            // the press has already taken the entry out of `CARDS`, and the sender dropping with
+            // `after` wakes `Lane::gate` at once with the fail-closed denial. That is the answer we
+            // want; what was wrong is what the chat was told, because `settled` stayed false and the
+            // drop guard painted `expired` — "nobody answered" — over a press that had been made.
+            // `gate` now rewrites the expiry sentence for this case.
             //
             // `#2139`: the answer can also fail. `send` is refused exactly when the run stopped
             // waiting, and the deadline can land between the card edit and this line — so the
@@ -7605,7 +7651,8 @@ struct PendingGate {
     /// The card's message, once it is in the chat; `None` while the send is in flight.
     message_id: Option<i64>,
     lane: Lane,
-    /// What the card says when the wait ends without a press.
+    /// What the card says when the wait ends without a press — or, `#2814`, when a press could
+    /// not be shown on the card and the run therefore refused the call.
     expired: String,
     /// Set once the wait ended on its own terms — a press, which rewrites the card itself.
     settled: bool,
@@ -7786,6 +7833,17 @@ impl Lane {
                 // The press has already taken the entry and is rewriting the card itself.
                 card.settled = true;
                 Some(index)
+            }
+            // `#2814`: the sender was dropped without an answer, which is a press that *was* made
+            // and a card that refused the edit (`deliver_press` skips `after` when the edit
+            // fails, dropping the sender with it). The fail-closed denial this returns is the
+            // right answer — nobody saw the choice land, so the call must not run — but the
+            // sentence the guard paints is not: "nobody answered" blames the person who pressed.
+            Ok(Err(_)) => {
+                card.expired = "⌛ the press could not be shown on the card, so the call was \
+                                refused"
+                    .to_string();
+                None
             }
             // The deadline, and a cancelled run, land here together: the guard writes the expiry.
             _ => None,
@@ -13385,6 +13443,111 @@ mod tests {
         assert!(edits[0].1.contains("expired"), "{}", edits[0].1);
     }
 
+    /// `#2814`: a press whose card edit is refused still denies the call — that is the right
+    /// answer, because nobody saw the choice land — but the sentence the drop guard paints must
+    /// not blame the person who pressed. It said `⌛ expired — nobody answered, so the call was
+    /// refused`, over a press that had been made.
+    #[tokio::test]
+    async fn a_press_whose_card_edit_is_refused_does_not_say_nobody_answered() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_at(&sent[0], 0).expect("an Allow button");
+        let token = data.split(':').next().unwrap_or_default().to_string();
+
+        // The card refuses to take the answer: `deliver_press` then skips `after`, dropping the
+        // oneshot sender, and the run wakes with the fail-closed denial.
+        tg.refuse_method("editMessageText");
+        let client = reqwest::Client::new();
+        let transport = Transport {
+            client: client.clone(),
+            api_base: tg.base_url.clone(),
+            token: "[redacted:token]".into(),
+            timeout: Duration::from_secs(2),
+            message_id: Some(1),
+        };
+        let query: CallbackQuery = serde_json::from_value(serde_json::json!({
+            "id": "press-2814",
+            "data": data,
+            "message": { "message_id": 1, "chat": { "id": 42, "type": "private" } },
+        }))
+        .expect("a callback query");
+        let pressed = press(
+            test_state_with_bots(
+                tempfile::tempdir().unwrap().path(),
+                vec![("nox", Arc::new(AtomicUsize::new(0)))],
+            ),
+            Some(transport),
+            42,
+            &tg.base_url,
+            &data,
+        )
+        .await;
+        deliver_press(
+            &PressTarget {
+                client: &client,
+                api_base: &tg.base_url,
+                token: "[redacted:token]",
+                timeout: Duration::from_secs(2),
+            },
+            "nox",
+            &query,
+            pressed,
+            true,
+        )
+        .await;
+
+        let answered = waiting.await.expect("the run finished");
+        assert!(
+            matches!(answered.decision, Decision::Deny(_)),
+            "a press nobody could be shown fails closed: {:?}",
+            answered.decision
+        );
+
+        // The drop guard's edit is spawned, so it lands after `answer` returns: poll for the
+        // sentence rather than reading whatever had arrived.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let edits = loop {
+            let arrived = tg.edited.lock().unwrap().clone();
+            if arrived
+                .iter()
+                .any(|(_, text)| text.contains("could not be shown"))
+            {
+                break arrived;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the card never said what went wrong: {arrived:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let last = edits.last().expect("the card was never rewritten");
+        assert!(
+            !edits
+                .iter()
+                .any(|(_, text)| text.contains("nobody answered")),
+            "the card blames a person who did press: {edits:?}"
+        );
+        assert!(
+            last.1.contains("could not be shown"),
+            "the card says what went wrong: {edits:?}"
+        );
+        // The card is dead either way: the token is gone from `CARDS`.
+        assert!(
+            !cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&token),
+            "the card is no longer live"
+        );
+    }
+
     /// `#1095`: the question tool's menu as buttons. The answer is the *label*, which is what a
     /// model can read — an index means nothing once the list is reordered.
     #[tokio::test]
@@ -13964,6 +14127,31 @@ mod tests {
         assert_eq!(
             tables_for_markdown("before\n| a |\n|---|\n| 1 |\nafter"),
             "before\n*a*\n• 1\nafter"
+        );
+        // `#2817`: a fenced code block is literal. A GFM table the model is *showing* — the
+        // classic "write it like this" example — came out as `*head · col*` and `• row · val`
+        // inside the fence, which is the example corrupted rather than drawn.
+        let fenced = "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```";
+        assert_eq!(
+            tables_for_markdown(fenced),
+            fenced,
+            "a table inside a ``` fence is code, and code is not rewritten"
+        );
+        let tilde = "~~~markdown\n| a | b |\n|---|---|\n| 1 | 2 |\n~~~";
+        assert_eq!(
+            tables_for_markdown(tilde),
+            tilde,
+            "the same for a ~~~ fence"
+        );
+        // A real table after a closed fence is still drawn — the fence state has to end.
+        assert_eq!(
+            tables_for_markdown("```\nnot a table\n```\n| a | b |\n|---|---|\n| 1 | 2 |"),
+            "```\nnot a table\n```\n*a · b*\n• 1 · 2"
+        );
+        // And a real table above a fence is drawn before the fence opens.
+        assert_eq!(
+            tables_for_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n```\n| x |"),
+            "*a · b*\n• 1 · 2\n```\n| x |"
         );
     }
 
@@ -16263,6 +16451,56 @@ allowed_chats = [42]
             plain.contains("   \u{2714} exit 0 \u{00B7} 1 line"),
             "{plain}"
         );
+    }
+
+    /// `#2816`: the size is read before the bytes are. `send_file` grew the whole `MEDIA:` file
+    /// into a `Vec` with `std::fs::read` and only then looked at a ceiling — and the one ceiling
+    /// in sight gated `ffmpeg`, not the read. A file past `MAX_FILE_BYTES`, or something that is
+    /// not a regular file at all, was memory the gateway held until it died.
+    #[tokio::test]
+    async fn a_file_past_the_ceiling_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+
+        // A sparse file: `set_len` costs no disk and no time, and the metadata still says the
+        // size — which is the whole point, since the refusal has to come before the read.
+        let big = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let why = send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            big.to_str().unwrap(),
+        )
+        .await
+        .expect_err("a file past the 50 MiB ceiling is refused");
+        assert!(
+            why.contains("over the 50 MiB"),
+            "the refusal names the ceiling it applied: {why}"
+        );
+        assert!(
+            tg.uploaded.lock().unwrap().is_empty(),
+            "nothing was uploaded"
+        );
+
+        // And a directory is not a file to hand a chat, even though `metadata` succeeds on one.
+        let why = send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            dir.path().to_str().unwrap(),
+        )
+        .await
+        .expect_err("a directory is not a regular file");
+        assert!(why.contains("not a regular file"), "{why}");
+        assert!(tg.uploaded.lock().unwrap().is_empty());
     }
 
     /// `#1174`: speech leaves as a bubble. `sendVoice` is the round player a phone puts under a
