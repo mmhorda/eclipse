@@ -5951,17 +5951,27 @@ fn splice_block_diff(
         }
         match key_of(&block[first], array.as_deref()) {
             Some(key) => {
+                // `#2783`: a dotted key (`extra_body.chat_template_kwargs.enable_thinking = false`)
+                // and the inline `extra_body = { … }` the renderer writes are the *same* field.
+                // Replacing both would leave TOML defining one key twice — a file that no longer
+                // loads — so the first occurrence takes the rendered line and the rest of the
+                // field's spellings go, exactly as a cleared key's line goes.
+                let already = seen.contains(&key);
                 seen.push(key.clone());
-                match (old.get(&key), new.get(&key)) {
-                    // Unchanged: the file's own line(s), byte for byte.
-                    (Some(was), Some(is)) if was == is => {
-                        rebuilt.extend(block[first..i].iter().cloned())
+                // Nothing is kept for a later spelling: the loop cursor `i` already sits past this
+                // span, so the field simply contributes no second line.
+                if !already {
+                    match (old.get(&key), new.get(&key)) {
+                        // Unchanged: the file's own line(s), byte for byte.
+                        (Some(was), Some(is)) if was == is => {
+                            rebuilt.extend(block[first..i].iter().cloned())
+                        }
+                        // Explicit default that was not edited: keep it untouched.
+                        (None, None) => rebuilt.extend(block[first..i].iter().cloned()),
+                        (_, Some(is)) => rebuilt.push(is.clone()),
+                        // Cleared back to its default: the line goes, and nothing else moves.
+                        (Some(_), None) => {}
                     }
-                    // Explicit default that was not edited: keep it untouched.
-                    (None, None) => rebuilt.extend(block[first..i].iter().cloned()),
-                    (_, Some(is)) => rebuilt.push(is.clone()),
-                    // Cleared back to its default: the line goes, and nothing else moves.
-                    (Some(_), None) => {}
                 }
             }
             // A line that names no key is somebody's text; it is never dropped.
@@ -6245,6 +6255,11 @@ pub fn mcp_update(
 /// spelled one level deeper. Reading the last segment instead made the nested table a key the
 /// renderer never writes: it was never marked seen, a duplicate inline `extra_body` was spliced in
 /// above it, and the read-back refused the save (`#1930`, `#2324`).
+///
+/// A dotted *key* is the same field spelled horizontally (`#2783`):
+/// `extra_body.chat_template_kwargs.enable_thinking = false` sets `extra_body`, exactly as the
+/// header above it does. Returning `None` for it left the field unseen, so the same duplicate
+/// inline `extra_body` was spliced in and the read-back refused every save on that entry.
 fn key_of(line: &str, array: Option<&str>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.starts_with('#') {
@@ -6266,12 +6281,20 @@ fn key_of(line: &str, array: Option<&str>) -> Option<String> {
     }
     let (key, _) = trimmed.split_once('=')?;
     let key = key.trim();
-    let plain = !key.is_empty()
-        && !key.contains(char::is_whitespace)
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    plain.then(|| key.to_string())
+    // Every dot-separated segment has to be a bare key, and there has to be one of them: `a.b = 1`
+    // names `a`, the field a renderer would write inline, while `a..b` and a quoted segment
+    // (`"a.b".c`) are left alone — the first is not TOML, the second names one key that happens to
+    // contain a dot, which no entry field of this build's does.
+    let mut segments = key.split('.');
+    let first = segments.next()?;
+    let bare = |s: &str| {
+        !s.is_empty()
+            && !s.contains(char::is_whitespace)
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    let plain = bare(first) && segments.all(bare);
+    plain.then(|| first.to_string())
 }
 
 /// How many brackets a line opens: a value that ends above zero continues on the next line.
@@ -7586,6 +7609,15 @@ pub fn set_and_prove(
 /// same lookup (the process environment over the `.env` chain, where an empty value is a gap).
 /// Without it, every config that keeps a secret in `.env` failed to prove an edit it had just
 /// made, while a `${MISSING}` in an unchecked field proved fine here and refused the next start.
+///
+/// `#2784`: the loader also runs [`Config::apply_env`] — `ECLIPSE_BASE_URL`, `ECLIPSE_MODEL`,
+/// `ECLIPSE_API_KEY` and an `api_key_env` resolved from the environment — *before* it validates,
+/// and this did not. A writer could therefore prove and save a config that the next start refused:
+/// `base_url` from the environment pointing somewhere the routes do not accept, or a `model` the
+/// file leaves empty and `ECLIPSE_MODEL` fills. The override runs on a **clone**, because the
+/// returned `Config` is compared field by field against the un-expanded entry by
+/// [`readback_route`] and [`readback_mcp`] — expanding `api_key` there would make a route with
+/// `api_key_env` read back unequal to itself and refuse every save on it.
 pub fn parse_text(text: &str) -> Result<Config> {
     // The loader takes the profile name from `ECLIPSE_PROFILE` when no argument names one, and the
     // `.env` chain follows that name — so a profile's own secret resolves here too.
@@ -7605,14 +7637,17 @@ pub fn parse_text(text: &str) -> Result<Config> {
     let cfg: Config = parsed
         .try_into()
         .map_err(|e: toml::de::Error| Error::Config(format!("invalid config: {e}")))?;
-    cfg.validate_routes()?;
-    cfg.memory.validate()?;
-    cfg.context.validate()?;
-    cfg.audio.validate()?;
-    cfg.generation.validate()?;
-    cfg.tools.validate()?;
-    cfg.lsp.validate()?;
-    cfg.validate_bots()?;
+    // The checks below read the config the *loader* would build, environment overrides and all.
+    let mut effective = cfg.clone();
+    effective.apply_env(&lookup);
+    effective.validate_routes()?;
+    effective.memory.validate()?;
+    effective.context.validate()?;
+    effective.audio.validate()?;
+    effective.generation.validate()?;
+    effective.tools.validate()?;
+    effective.lsp.validate()?;
+    effective.validate_bots()?;
     crate::hooks::validate(&cfg.hooks)
         .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
     Ok(cfg)
@@ -12475,6 +12510,124 @@ enable_thinking = false
         );
         let cfg = parse_text(&cleared).expect("the result loads");
         assert!(cfg.provider.route[0].config.extra_body.is_none());
+    }
+
+    /// `#2783`: a dotted key sets a field the same way a nested sub-table header does. `key_of`
+    /// rejected it, so `extra_body` was never marked seen, an inline `extra_body = { … }` was
+    /// spliced above it and the read-back refused every save on that entry.
+    #[test]
+    fn a_dotted_key_is_the_field_it_belongs_to() {
+        let before = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8081/v1"
+model = "m1"
+extra_body.chat_template_kwargs.enable_thinking = false
+"#;
+        let updated = route_update(before, "local", |r| r.config.model = "m2".into())
+            .expect("a route whose extra_body is a dotted key is editable");
+        assert_eq!(
+            updated.matches("extra_body").count(),
+            1,
+            "one definition of the field, no inline duplicate spliced above the dotted key:\n{updated}"
+        );
+        assert!(
+            updated.contains("extra_body.chat_template_kwargs.enable_thinking = false"),
+            "the dotted key is untouched:\n{updated}"
+        );
+        let cfg = parse_text(&updated).expect("the result loads");
+        assert_eq!(cfg.provider.route[0].config.model, "m2");
+        assert_eq!(
+            cfg.provider.route[0]
+                .config
+                .extra_body
+                .as_ref()
+                .and_then(|body| body.get("chat_template_kwargs"))
+                .and_then(|kwargs| kwargs.get("enable_thinking"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "and the entry still carries the dotted value"
+        );
+
+        // A dotted `[mcp]` policy key is the same shape on the other array entry.
+        let mcp = r#"[[mcp]]
+name = "mine"
+command = "npx"
+policies.read = "allow"
+"#;
+        let edited = mcp_update(mcp, "mine", |spec| spec.command = "node".into())
+            .expect("an mcp entry whose policies are a dotted key is editable");
+        assert_eq!(
+            edited.matches("policies").count(),
+            1,
+            "one definition of policies, no inline duplicate:\n{edited}"
+        );
+        let cfg = parse_text(&edited).expect("the result loads");
+        assert_eq!(cfg.mcp[0].name, "mine");
+        assert_eq!(
+            cfg.mcp[0].policies.get("read"),
+            Some(&Policy::Allow),
+            "and the dotted policy key survived the edit"
+        );
+    }
+
+    /// `#2784`: `parse_text` proves the config the *loader* would build, not the file alone.
+    /// `Config::load_layers` runs `apply_env` before it validates, so `ECLIPSE_BASE_URL` pointing
+    /// off this machine while `[generation] comfyui = "default"` and `allow_cloud = false` is a
+    /// config the next start refuses — and a writer that only parsed the file proved and saved it.
+    /// The one part of this that has to touch the process environment, because `parse_text` takes
+    /// no `EnvFn`; the `Guard` is the same shape `parse_text_normalises_the_profile_...` uses.
+    #[test]
+    fn parse_text_validates_the_environment_the_loader_would_apply() {
+        let text = "\
+[provider]
+base_url = \"http://127.0.0.1:8080/v1\"
+model = \"m\"
+
+[generation]
+comfyui = \"default\"
+allow_cloud = false
+";
+        // Locally: the file as written is fine, and stays fine.
+        parse_text(text).expect("a local base_url with a default comfyui route loads");
+
+        // The same file with the `default` route pointed at a cloud host: the loader applies the
+        // override before validating, so this is the refusal it gives.
+        let exported = |k: &str| match k {
+            "ECLIPSE_BASE_URL" => Some("https://api.example.com/v1".to_string()),
+            _ => None,
+        };
+        let mut effective = parse_text(text).expect("the file alone still parses");
+        effective.apply_env(&exported);
+        let refusal = effective
+            .validate_routes()
+            .expect_err("a remote base_url under a non-local comfyui route is refused")
+            .to_string();
+        assert!(
+            refusal.contains("allow_cloud") && refusal.contains("api.example.com"),
+            "{refusal}"
+        );
+
+        // And the proof itself sees the same thing: with that variable exported, `parse_text` has
+        // to refuse, because `Config::load_layers` would.
+        struct Guard(&'static str, Option<String>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _url = Guard("ECLIPSE_BASE_URL", std::env::var("ECLIPSE_BASE_URL").ok());
+        std::env::set_var("ECLIPSE_BASE_URL", "https://api.example.com/v1");
+        let err = parse_text(text)
+            .expect_err("parse_text applies the environment the loader applies")
+            .to_string();
+        assert!(err.contains("allow_cloud"), "{err}");
     }
 
     /// `#2325`: an array element written as a `"""` block may hold a `]`. `value_end` counted that

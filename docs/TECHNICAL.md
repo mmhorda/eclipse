@@ -760,10 +760,13 @@ same for the variables, and a source scan
 literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
-`CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
-not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
-0.16.0 added `[search]`, to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`, and
-to 19 when `#1487` gave a bot `reactions` and `#1486` gave `[memory]` its three `bank_recall` keys —
+`CONFIG_VERSION` is stamped as `config_version = <n>` at the top of the file — the shape of the file,
+not the release, and metadata rather than a setting (`config set` refuses it). The number lives in
+`crates/eclipse-core/src/config.rs` and is the one the shipped starter writes; it is not quoted
+here because a copy of it goes stale the day it moves (`#2862`: it read `3` for eleven shapes). It
+moved to 2 when 0.16.0 added `[search]`, to 3 when `#509` slice 3 added `[gateway]
+telegram_poll_timeout_secs`, and to 19 when `#1487` gave a bot `reactions` and `#1486` gave
+`[memory]` its three `bank_recall` keys —
 one bump for both, because they shipped together (`tests/config_shape.rs` freezes the shipped key list per
 version, so a key
 added without the bump fails the suite instead of shipping as a no-op (`#702`).
