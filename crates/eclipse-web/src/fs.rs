@@ -156,6 +156,16 @@ fn delivered_file(scope: &Scope, asked: &str) -> Option<PathBuf> {
     kept.then_some(real)
 }
 
+/// `#2823`: whether a canonical path is one the reader would actually open — inside a read root, or
+/// a `MEDIA:`-delivered file. The listing asks before it classifies a symlink, so an entry `resolve`
+/// refuses is never advertised as a usable `"dir"`/`"file"` and its target is never probed.
+fn within_a_root(scope: &Scope, real: &Path) -> bool {
+    scope.roots.iter().any(|root| real.starts_with(root))
+        || scope.delivered.iter().any(|path| {
+            path == real || std::fs::canonicalize(path).is_ok_and(|canonical| canonical == real)
+        })
+}
+
 /// The file or directory a *write* names, or the sentence that refuses it (`#1434`).
 ///
 /// The same rule as [`resolve`] with one difference: the root. A read searches `scope.roots`, which
@@ -385,11 +395,22 @@ fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Va
             // `#1006`: the page draws a directory it can open and a file it can read, and has no
             // third row — a symlinked directory rendered as a file and refused to expand. Report
             // what the link resolves to; a broken link keeps its own name.
-            Ok(t) if t.is_symlink() => match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => "dir",
-                Ok(_) => "file",
-                Err(_) => "link",
-            },
+            Ok(t) if t.is_symlink() => {
+                // `#2823`: `std::fs::metadata` followed the link with no confinement check, so a
+                // link pointing out of `scope.roots` — and out of `hidden` — was probed and
+                // advertised as an ordinary `"dir"` or `"file"`, even though `resolve` refuses to
+                // open it via `confine_read`. That is exactly what `drawable`'s doc forbids: "an
+                // entry the reader would refuse must not appear usable". A link whose target is
+                // not inside a root (or a delivered file) stays a plain `"link"`, unprobed.
+                match std::fs::canonicalize(&path) {
+                    Ok(real) if within_a_root(scope, &real) => match std::fs::metadata(&real) {
+                        Ok(meta) if meta.is_dir() => "dir",
+                        Ok(_) => "file",
+                        Err(_) => "link",
+                    },
+                    _ => "link",
+                }
+            }
             _ => "file",
         };
         // `#1350`: the row's date. `DirEntry::metadata` is the link's own (it does not follow), which
@@ -1624,6 +1645,67 @@ mod tests {
             "the parent is not hidden: {root_names:?}"
         );
         assert!(root_names.contains(&"real.txt"), "{root_names:?}");
+    }
+
+    /// `#2823`: `list_dir` classified a symlink with a plain `std::fs::metadata(&path)` — following
+    /// it with no confinement check — so a link pointing out of `scope.roots` (and out of `hidden`)
+    /// was probed outside the workspace and advertised as an ordinary `"dir"` or `"file"`, though
+    /// `resolve` refuses to open it. `drawable`'s own doc: "an entry the reader would refuse must
+    /// not appear usable".
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_that_leaves_the_read_roots_is_listed_as_a_link_and_not_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("passwd"), "root:x:0:0\n").unwrap();
+        std::fs::create_dir(outside.path().join("etc")).unwrap();
+        std::fs::write(dir.path().join("ordinary.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("passwd"), dir.path().join("escape.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("etc"), dir.path().join("out")).unwrap();
+        // A link that stays inside the workspace must still be classified by what it points at
+        // (`#1006`: a symlinked directory expands in the pane).
+        std::fs::create_dir(dir.path().join("inner")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("inner"), dir.path().join("inside")).unwrap();
+
+        let scope = Scope {
+            root: dir.path().to_path_buf(),
+            roots: vec![dir.path().to_path_buf()],
+            delivered: Vec::new(),
+            hidden: Vec::new(),
+        };
+        let listing = list_dir(&scope, ".", false).expect("a listing");
+        let kind_of = |name: &str| -> String {
+            listing["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .find(|e| e["name"].as_str() == Some(name))
+                .and_then(|e| e["kind"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        assert_eq!(
+            kind_of("escape.txt"),
+            "link",
+            "a link out of the roots must not be advertised as a readable file"
+        );
+        assert_eq!(
+            kind_of("out"),
+            "link",
+            "nor a link to a directory outside as a `dir`"
+        );
+        assert_eq!(
+            kind_of("inside"),
+            "dir",
+            "a link inside the root still expands"
+        );
+        assert_eq!(kind_of("ordinary.txt"), "file");
+        // And the reader really does refuse the escaping link, which is why it must not be drawn
+        // as usable.
+        assert!(resolve(&scope, "escape.txt").is_err());
+        assert!(resolve(&scope, "out").is_err());
     }
 
     /// `#943`: a FIFO in the workspace used to hold a `spawn_blocking` worker in `open` forever.

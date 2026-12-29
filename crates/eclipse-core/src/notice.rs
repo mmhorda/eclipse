@@ -57,6 +57,24 @@ pub type Source = String;
 /// The sources this build writes itself, so a surface can name them the same way twice.
 pub const SOURCE_CRON: &str = "cron";
 pub const SOURCE_TURN: &str = "turn";
+
+/// `#2853`: how much of a notice's `body` is kept. The module doc's "at most one sentence" is these
+/// characters: enough for a sentence that names what happened and where, not enough for a page.
+pub const BODY_CAP: usize = 240;
+
+/// `#2853`: a body is one line of at most `limit` characters. Whitespace — newlines included —
+/// collapses to one space, and a body past the cap is cut on a character boundary with an ellipsis,
+/// so no surface has to guess where the text ends.
+fn one_line(body: String, limit: usize) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// `#2715`: an install that an upgrade left with something `eclipse doctor` would call unhealthy.
 pub const SOURCE_UPGRADE: &str = "upgrade";
 
@@ -117,7 +135,12 @@ impl Notice {
     }
 
     pub fn with_body(mut self, body: impl Into<String>) -> Self {
-        self.body = body.into();
+        // `#2853`: the module doc promises "at most one sentence of `body`", and this stored
+        // whatever it was handed — a turn's `verdict.note` is a whole error message, newlines and
+        // all, and it goes out to every front (dashboard, `eclipse notices`, the Android
+        // notification). Flattened to one line and bounded here, where the rule lives, so a caller
+        // cannot leak a page of text into the feed.
+        self.body = one_line(body.into(), BODY_CAP);
         self
     }
 
@@ -419,6 +442,53 @@ mod tests {
         assert_eq!(v.kind, crate::verdict::Kind::Cancelled);
         assert!(v.kind.is_news());
         assert!(from_verdict("s", "x", &v).is_none());
+    }
+
+    /// `#2853`: the module doc promises "at most one sentence of `body`", and `with_body` stored
+    /// whatever it was handed. A turn's `verdict.note` is a whole error message — newlines and all
+    /// — and a notice goes to every front, so an unbounded body was a page of text in the
+    /// dashboard, `eclipse notices` and an Android notification.
+    #[test]
+    fn a_verdict_note_with_newlines_and_pages_of_text_becomes_one_bounded_line() {
+        let long = format!(
+            "the tool died:\n{}\nand the tail",
+            "a great deal of output ".repeat(40)
+        );
+        let v = TurnVerdict::of(Ended::Stopped, 2_000, None, Some(long.clone()));
+        let notice = from_verdict("s", "x", &v).unwrap();
+        assert!(
+            !notice.body.contains('\n'),
+            "the body is one line: {:?}",
+            notice.body
+        );
+        assert!(
+            notice.body.chars().count() <= BODY_CAP,
+            "and at most {} characters: {} chars",
+            BODY_CAP,
+            notice.body.chars().count()
+        );
+        assert!(
+            notice.body.contains("the tool died:"),
+            "and it still says what happened: {}",
+            notice.body
+        );
+        assert!(
+            notice.body.ends_with('…'),
+            "the cut is announced, not silent: {}",
+            notice.body
+        );
+
+        // The other side: a short body is left whole, and `with_body` is the one place that
+        // enforces the rule, whoever calls it.
+        let short = Notice::new("cron:j", Severity::Bad, SOURCE_CRON, "job failed", 1)
+            .with_body("one sentence here");
+        assert_eq!(short.body, "one sentence here");
+        let bounded = Notice::new("cron:j", Severity::Bad, SOURCE_CRON, "job failed", 1)
+            .with_body("line one\nline two");
+        assert_eq!(
+            bounded.body, "line one line two",
+            "a newline is flattened, not kept"
+        );
     }
 
     #[test]

@@ -1286,6 +1286,17 @@ pub async fn run(
     sink: Option<&Sink>,
 ) -> Outcome {
     let name = spec.name.clone();
+    // `#2779`: a token already cancelled when `run` is called — a flare job whose `job_cancel` was
+    // set by `watch_cancel` while it waited on the semaphore permit in `flares::gated` — used to
+    // spawn the worker binary and write `opening` + `prompt` to its stdin before the first
+    // `next_line` noticed. A run that is already over costs nothing.
+    if cancel.is_cancelled() {
+        return Outcome {
+            answer: Err(format!("worker `{name}` was cancelled before it started")),
+            calls: 0,
+            exit: None,
+        };
+    }
     let mut worker = match Worker::start(spec, workspace) {
         Ok(worker) => worker,
         Err(why) => {
@@ -2346,6 +2357,44 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(self.0)).await;
             Decision::Allow
         }
+    }
+
+    /// `#2779`: `run` spawned the worker binary and wrote `opening` + `prompt` to its stdin before
+    /// any `cancel.is_cancelled()` check — so a token already cancelled (a flare job whose
+    /// `job_cancel` was set by `watch_cancel` while it waited on the semaphore permit in
+    /// `flares::gated`) still paid the spawn and whatever side effects the program has. The
+    /// sleeper's pid file is the evidence: it is written by the program itself, so its absence
+    /// proves nothing started.
+    #[tokio::test]
+    async fn an_already_cancelled_run_never_starts_the_worker_program() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let mut spec = fake(tmp.path(), "sleeper", SLEEPER, Protocol::Jsonl);
+        spec.command.push(pid_file.display().to_string());
+        let cancel = Cancel::new();
+        cancel.cancel();
+
+        let outcome = run(&spec, "do the job", tmp.path(), &Slow(500), &cancel, None).await;
+        assert!(
+            outcome.answer.is_err(),
+            "a run that never started cannot report an answer: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .answer
+                .as_ref()
+                .err()
+                .is_some_and(|why| why.contains("cancelled")),
+            "and it says it was cancelled: {outcome:?}"
+        );
+        assert_eq!(outcome.calls, 0);
+        assert!(
+            !pid_file.exists(),
+            "the worker program was spawned for a run that was already cancelled"
+        );
     }
 
     /// `#1296`: `/stop` and the deadline have to reach a question nobody has answered yet.
