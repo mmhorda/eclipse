@@ -108,17 +108,28 @@ fn releases(document: &str) -> Vec<String> {
 fn shape_steps(section: &str) -> Vec<u32> {
     // `#2489`: a claim at the start of a sentence is capitalised, and the duplicate check
     // must see it too — matching case-sensitively let a second claim slip past unseen.
-    section
-        .lines()
-        .filter_map(|line| {
-            let lowered = line.to_ascii_lowercase();
-            lowered
-                .split_once("config shape goes to **")
-                .map(|(_, rest)| rest.to_string())
-        })
-        .filter_map(|rest| rest.split_once("**").map(|(number, _)| number.to_owned()))
-        .filter_map(|number| number.trim().parse().ok())
-        .collect()
+    //
+    // `#2875`: a claim was read off one line at a time with `split_once`, so a second claim on the
+    // same line and a claim whose sentence wraps across a line break were both dropped from the
+    // list — and the duplicate-shape check is only as good as the list it is given. A paragraph is
+    // unwrapped first (a line break inside one is layout, not meaning; a blank line still ends it,
+    // so a claim cannot be stitched together out of two paragraphs) and then every occurrence of
+    // the marker on it is read.
+    let mut steps = Vec::new();
+    for paragraph in section.split("\n\n") {
+        let unwrapped = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+        // `to_ascii_lowercase` keeps byte offsets, so the match indices below still index this.
+        let lowered = unwrapped.to_ascii_lowercase();
+        for (at, marker) in lowered.match_indices("config shape goes to **") {
+            let rest = &lowered[at + marker.len()..];
+            if let Some((number, _)) = rest.split_once("**") {
+                if let Ok(number) = number.trim().parse() {
+                    steps.push(number);
+                }
+            }
+        }
+    }
+    steps
 }
 
 /// `#1855`: a release commit resolved a merge in `CHANGELOG.md` and committed the markers. Nothing
@@ -152,6 +163,12 @@ fn the_changelog_carries_no_merge_markers() {
 /// `#2302`: a sweep section heads a contiguous range the way the file writes it everywhere else,
 /// ``(`#2164`–`#2172`)``; it expands to every issue in the span, so the duplicate check still sees
 /// each one instead of only the range's first tag.
+///
+/// `#2874`: a heading may name more than one issue, ``### Fix A (`#2700`) and B (`#2701`)``, and
+/// reading only the first `(`#…)` group dropped the rest from the duplicate check above and from
+/// the `shipped` set `what_is_next_names_this_release_and_no_shipped_issue` builds — so a release
+/// could name an issue twice through a second group, and the plan could advertise it as work. Every
+/// group on the line is read now.
 fn heading_issues(section: &str) -> Vec<String> {
     let headings: Vec<&str> = section
         .lines()
@@ -162,16 +179,15 @@ fn heading_issues(section: &str) -> Vec<String> {
         .into_iter()
         .flat_map(|line| {
             // A heading names its issue the way the file does everywhere else: ``(`#1639`)``.
-            let issues = line
+            let issues: Vec<String> = line
                 .match_indices("(`#")
-                .next()
-                .and_then(|(open, _)| {
+                .flat_map(|(open, _)| {
                     line[open + 3..]
                         .find(')')
-                        .map(|end| &line[open + 3..open + 3 + end])
+                        .map(|end| expand_issue_span(&line[open + 3..open + 3 + end]))
+                        .unwrap_or_default()
                 })
-                .map(expand_issue_span)
-                .unwrap_or_default();
+                .collect();
             let by_hand = line.match_indices('#').any(|(at, _)| {
                 line[at + 1..]
                     .chars()
@@ -354,6 +370,61 @@ fn a_heading_without_an_issue_tag_fails_the_reader() {
     assert!(
         heading_issues("### Added\n### Fixed\n").is_empty(),
         "a section from before the convention names no issue to check"
+    );
+}
+
+/// `#2874`: a heading that names more than one issue names all of them.
+///
+/// `heading_issues` read only the first ``(`#…)`` group on the line, so a second group's issue
+/// never reached the duplicate check in `every_release_names_each_issue_and_each_shape_once` — a
+/// release that named `#2700` twice, once as the second group of a heading, passed it — and it
+/// never reached the `shipped` set in `what_is_next_names_this_release_and_no_shipped_issue`
+/// either, so the plan could advertise it as work still to do.
+#[test]
+fn a_heading_names_every_issue_group_it_carries() {
+    assert_eq!(
+        heading_issues("### Fix A (`#2700`) and B (`#2701`)\n"),
+        ["2700", "2701"],
+        "the second issue group on a heading line is read, not only the first"
+    );
+    // The point of reading it: a duplicate that hides in a second group is now a duplicate the
+    // release test sees, because the issue reaches the list twice.
+    assert_eq!(
+        heading_issues("### Fix B (`#2701`) and A (`#2700`)\n\n### A again (`#2700`)\n"),
+        ["2701", "2700", "2700"],
+        "an issue named in a second group reaches the duplicate check like any other"
+    );
+    // A sweep range is still one span wherever on the line it sits.
+    let range: Vec<String> = (2164..=2172).map(|n| n.to_string()).collect();
+    let mut wanted = vec!["2700".to_string()];
+    wanted.extend(range);
+    assert_eq!(
+        heading_issues("### Fix A (`#2700`) and the sweep (`#2164`–`#2172`)\n"),
+        wanted,
+        "a range in a second group expands to every issue in the span"
+    );
+}
+
+/// `#2875`: every shape claim in a section is read, however it is laid out on the page.
+///
+/// `shape_steps` lowercased one line at a time and called `split_once`, so a second claim on the
+/// same line and a claim whose text wraps across a line break both vanished from the list — and
+/// the duplicate-shape check in `every_release_names_each_issue_and_each_shape_once` is only as
+/// good as the list it is given.
+#[test]
+fn every_shape_claim_in_a_section_is_read() {
+    assert_eq!(
+        shape_steps(
+            "no key moves, and the config shape goes to **40**. A later step in the same release \
+             says the config shape goes to **41**.\n"
+        ),
+        [40, 41],
+        "a second claim on one line is a step of its own"
+    );
+    assert_eq!(
+        shape_steps("no key moves, so the config shape goes to\n**40** and stays there.\n"),
+        [40],
+        "a claim wrapped across a line break is still a claim"
     );
 }
 
