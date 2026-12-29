@@ -1177,7 +1177,7 @@ pub fn about(path: &str) -> &'static str {
         ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
         ("update.releases", "Mirror URL for release checks/downloads; empty = public GitHub repository"),
         ("update.remote", "Mirror URL for latest-commit checks; empty = public GitHub repository"),
-        ("update.track", "Which branch a source install follows: `release` is main, `develop` is the branch work lands on"),
+        ("update.track", "Which branch a source install follows: `release` is main, the only long-lived branch"),
         // [user]
         ("user.file", "The user model file, relative to the config directory unless absolute"),
         ("user.memory_budget_chars", "Character ceiling for `MEMORY.md`; the `memory` tool refuses writes past it"),
@@ -1427,7 +1427,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
         "update.check" => &["daily", "weekly", "off"],
-        "update.track" => &["release", "develop"],
+        "update.track" => &["release"],
         _ => &[],
     }
 }

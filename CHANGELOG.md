@@ -6,6 +6,45 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.15] — 2026-12-29
+
+`develop` is gone: one long-lived branch, one place for a change to land, and one word for the
+track a source install follows. The config shape goes to **40** — `update.track` takes `release`
+alone, because the second word named a branch that no longer exists.
+
+### One branch: `main` is where work lands and what is released
+
+Every topic branch now goes straight to `main`, and `develop` is deleted on GitHub along with its
+protection ruleset and the `from-develop` check the main ruleset required. The branch model was
+two integration steps for one release: a topic merged into `develop`, then `develop` merged into
+`main`, with a required check that refused any pull request into `main` from anywhere else. It also
+cost the issues: GitHub honours `Closes #N` only on a merge into the default branch, so every fix
+merged into `develop` shipped green and left its issue reading `OPEN`. `main` is bleeding edge now,
+and the stable path for anyone who wants one is the release tarball or crates.io.
+
+### `update.track` takes `release`, the only branch there is
+
+`Track::Develop`, its branch arm and `DEVELOP_LATEST_URL` (`commits/develop`) are deleted, and
+`update.track` accepts `release` alone: a file still carrying `track = "develop"` fails to load and
+says what it read and what it takes, rather than falling back to the release track in silence. The
+key itself stays — a file from the two-branch shape carries it, and a key that disappeared would be
+a file that no longer loads. The starter key set is unchanged: shape 40 has every key shape 39 has
+— the setting is the same, the values it accepts are not.
+
+### `install.sh --track` writes `release` and switches nothing
+
+The `follow_track_branch` block is deleted with the branch it moved a checkout onto. `--track`
+still writes `[update] track` into the config, refuses `--upgrade`, and refuses any value but
+`release`, naming it. A release tarball has no branch to follow, so the tarball refusal that used
+to explain the develop track went with it.
+
+### `eclipse upgrade` follows `main` with nothing else to name
+
+`followed_branch` refuses a checkout on any other branch the same way, with one difference worth
+reading: the refusal no longer offers `eclipse config set update.track` as the way out, because
+there is no second value to set. It names the branch it found, the branch it follows and the
+command that switches the checkout. A checkout left on `develop` is refused by that same sentence.
+
 ## [0.41.14] — 2026-12-29
 
 The first runtime batch of the 0.41.8 whole-tree audit's minor pile, taken by file: six findings in

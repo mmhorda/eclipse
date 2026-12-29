@@ -3,8 +3,6 @@
 #
 #   ./install.sh                        # install into ~/.eclipse
 #   ./install.sh --prefix /opt/eclipse  # install elsewhere (needs write access)
-#   ./install.sh --track develop        # follow develop: check the checkout out onto it and
-#                                       # write [update] track into the config
 #   ./install.sh --uninstall            # remove the binaries and the symlinks
 #   ./install.sh --uninstall --purge    # remove the whole directory
 #
@@ -59,10 +57,9 @@ Usage: ./install.sh [options]
   --upgrade        refresh an existing install: build, replace the binaries, rewrite
                    install.json. Never creates a config; prints no first-run hints.
                    This is what `eclipse upgrade` runs.
-  --track WHICH    which branch `eclipse upgrade` and the update notice follow: `release`
-                   (the default: main) or `develop` (the branch work lands on). Writes
-                   [update] track into the config, and for `develop` checks the checkout out
-                   onto that branch first. A release tarball has no develop track.
+  --track WHICH    which branch `eclipse upgrade` and the update notice follow. `release`
+                   is the only value and the default: main, the one long-lived branch.
+                   Writes [update] track into the config.
   --with-timer     also install and enable the systemd user timer that runs
                    `eclipse cron run` every minute (jobs you add run without you)
   --dry-run        print what would happen, change nothing
@@ -99,7 +96,7 @@ while [ $# -gt 0 ]; do
         --debug)     PROFILE="debug"; shift ;;
         --no-build)  SKIP_BUILD=1; shift ;;
         --upgrade)   UPGRADE=1; shift ;;
-        --track)     [ $# -ge 2 ] || die "--track needs a value: release or develop"; TRACK="$2"; shift 2 ;;
+        --track)     [ $# -ge 2 ] || die "--track needs a value: release"; TRACK="$2"; shift 2 ;;
         --track=*)   TRACK="${1#*=}"; shift ;;
         --with-timer) WITH_TIMER=1; shift ;;
         --dry-run)   DRY_RUN=1; shift ;;
@@ -146,14 +143,9 @@ if [ -x "$here/$NAME" ] && [ -x "$here/$WEB" ] && [ -x "$here/$GATEWAY" ] && [ !
 fi
 
 case "$TRACK" in
-    "" | release | develop) ;;
-    *) die "--track takes release or develop, not '$TRACK'" ;;
+    "" | release) ;;
+    *) die "--track takes release, not '$TRACK': main is the only long-lived branch" ;;
 esac
-# A track names a branch, and a release tarball has none: the release workflow builds a tag and
-# attaches its artefacts to it, so there is no develop build to download.
-if [ "$TRACK" = "develop" ] && [ "$CHANNEL" = "release" ]; then
-    die "this is a release tarball, and there is no develop track for one: the release workflow builds tags only, so there is no develop build to download. Install from a clone of the repository with --track develop to follow develop"
-fi
 # `--track` writes the setting, and `--upgrade` promises never to touch the config.
 if [ -n "$TRACK" ] && [ "$UPGRADE" = 1 ]; then
     die "--track writes [update] track into $CONFIG_DIR/config.toml, and --upgrade never touches the config. Run '$BIN_DIR/$NAME config set update.track $TRACK' when this finishes, or install without --upgrade"
@@ -391,39 +383,6 @@ do_uninstall() {
     say "Done. Binaries removed from $BIN_DIR."
 }
 
-# `--track develop` follows the branch work lands on, and `eclipse upgrade` refuses a checkout
-# that is on any other branch — so the tree is moved onto `develop` now, while a person is
-# watching, rather than leaving an install whose first upgrade refuses. Never over edits: a dirty
-# tree is a refusal naming the command to run, not a stash.
-follow_track_branch() {
-    command -v git >/dev/null 2>&1 || die "--track develop needs git: it checks the checkout out onto develop"
-    local top cur
-    top="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" ||
-        die "--track develop records a track this checkout cannot follow: $here is not a git checkout"
-    [ "$(cd "$top" && pwd -P)" = "$(pwd -P)" ] ||
-        die "--track develop needs $here to be the top of its own checkout, not a directory inside another one"
-    cur="$(git -C "$here" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    if [ "$cur" = "develop" ]; then
-        say "  checkout is on develop"
-        return 0
-    fi
-    if [ -n "$(git -C "$here" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-        die "the checkout at $here has local changes on ${cur:-no branch}, and --track develop will not switch over them. Commit or discard them and run this again, or switch yourself: git -C $here switch develop"
-    fi
-    if git -C "$here" rev-parse --verify --quiet refs/heads/develop >/dev/null; then
-        run git -C "$here" switch develop
-    elif git -C "$here" rev-parse --verify --quiet refs/remotes/origin/develop >/dev/null; then
-        run git -C "$here" switch -c develop --track origin/develop
-    else
-        die "the checkout at $here has no develop branch to switch to, and no origin/develop to make one from. Run: git -C $here fetch origin develop"
-    fi
-    if [ "$DRY_RUN" = 1 ]; then
-        say "  would switch the checkout from ${cur:-a detached HEAD} to develop"
-    else
-        say "  switched the checkout from ${cur:-a detached HEAD} to develop"
-    fi
-}
-
 do_install() {
     local v src
     if [ "$CHANNEL" = "release" ]; then
@@ -623,9 +582,5 @@ EOF
 if [ "$ACTION" = "uninstall" ]; then
     do_uninstall
 else
-    if [ "$TRACK" = "develop" ]; then
-        step "update track: develop"
-        follow_track_branch
-    fi
     do_install
 fi

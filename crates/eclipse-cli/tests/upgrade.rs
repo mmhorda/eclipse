@@ -277,58 +277,38 @@ fn a_dirty_tree_is_refused_naming_the_files_and_nothing_is_fetched_or_changed() 
     assert_eq!(git(&i.ws, &["stash", "list"]), "", "nothing was stashed");
 }
 
-/// `[update] track` is a config key, and the binary follows it: a checkout on `develop` is
-/// reported against `develop` and never against `main`, and a checkout the track does not name
-/// is refused with both branches named.
+/// `[update] track` is a config key and the binary follows it to the one branch there is:
+/// `release` is `main`, a checkout on another branch is refused by name, and a file that still
+/// carries the retired `develop` word is a load error rather than a silent fall back.
 #[test]
-fn the_develop_track_reaches_the_binary_and_another_branch_is_refused() {
+fn the_track_reaches_the_binary_and_another_branch_is_refused() {
     let i = Install::new();
-    // A `develop` on the remote, a commit on it, and the checkout following it.
-    git(&i.seed, &["branch", "-f", "develop", "main"]);
-    git(&i.seed, &["push", "-q", "origin", "develop"]);
-    git(&i.ws, &["fetch", "-q", "origin"]);
-    git(
-        &i.ws,
-        &[
-            "checkout",
-            "-q",
-            "-b",
-            "develop",
-            "--track",
-            "origin/develop",
-        ],
-    );
-    git(&i.seed, &["checkout", "-q", "develop"]);
-    std::fs::write(i.seed.join("README"), "tomorrow\n").unwrap();
-    git(&i.seed, &["commit", "-q", "-am", "tomorrow's commit"]);
-    git(&i.seed, &["push", "-q", "origin", "develop"]);
-    git(&i.seed, &["checkout", "-q", "main"]);
-    i.publish("a release that is already out");
-    i.write_marker("source", Some(&git(&i.ws, &["rev-parse", "HEAD"])));
+    i.publish("add the thing");
 
+    // A checkout the track does not name is refused, not pulled.
+    git(&i.ws, &["checkout", "-q", "-b", "feat/whatever"]);
+    let refused = i.upgrade(&["--check"]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let err = text(&refused.stderr);
+    assert!(
+        err.contains("feat/whatever") && err.contains("main"),
+        "the refusal names the branch it found and the one it follows: {err}"
+    );
+
+    // And the retired word for the second branch does not load.
+    git(&i.ws, &["checkout", "-q", "main"]);
     std::fs::create_dir_all(i.home.join(".eclipse")).unwrap();
     std::fs::write(
         i.home.join(".eclipse/config.toml"),
         "[update]\ntrack = \"develop\"\n",
     )
     .unwrap();
-
-    // The setting decides the ref: develop's commits, and never main's.
-    let behind = i.upgrade(&["--check"]);
-    assert_eq!(behind.status.code(), Some(1), "{behind:?}");
-    let out = text(&behind.stdout);
-    assert!(out.contains("origin/develop"), "{out}");
-    assert!(out.contains("tomorrow's commit"), "{out}");
-    assert!(!out.contains("a release that is already out"), "{out}");
-
-    // And a checkout on a branch the track does not name is refused, not pulled.
-    git(&i.ws, &["checkout", "-q", "-b", "feat/whatever"]);
-    let refused = i.upgrade(&["--check"]);
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-    let err = text(&refused.stderr);
+    let broken = eclipse(&i.home, &["config", "check"]);
+    assert_ne!(broken.status.code(), Some(0), "{broken:?}");
+    let err = text(&broken.stderr);
     assert!(
-        err.contains("feat/whatever") && err.contains("develop"),
-        "the refusal names the branch it found and the one it follows: {err}"
+        err.contains("develop") && err.contains("release"),
+        "the parse error names what it read and what it takes: {err}"
     );
 }
 
