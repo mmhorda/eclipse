@@ -612,7 +612,12 @@ impl Router {
             // `#2635`: the whole chain failed for a reason that is not a rate limit. The primary
             // is benched briefly (seconds, not minutes) so the next run does not start by paying
             // the same dead route's timeout again — `Bench::Exhausted` was never written anywhere.
-            if stop == Some(RouteStop::Exhausted) && !after_text {
+            //
+            // `#2794`: `stop == Exhausted` is also reached on a 429 from a *fallback* hop, and the
+            // doc rule at `route_health.rs:40-41` is that a rate limit is the fallback's problem,
+            // not the primary's — so a 429 must not bench the primary at all.
+            let rate_limited = failure.status() == Some(429);
+            if stop == Some(RouteStop::Exhausted) && !after_text && !rate_limited {
                 if let (Some(log), Some(primary)) = (&self.health, self.entries.first()) {
                     log.fail(
                         &primary.name,
@@ -1299,6 +1304,58 @@ mod tests {
             "the hop says why the route was skipped: {said}"
         );
         assert!(said.contains('a'), "and names the route: {said}");
+    }
+
+    /// `#2794`: `stop == RouteStop::Exhausted` is reached on a 429 from a *fallback* hop too, and
+    /// the rule at `route_health.rs:40-41` is that a rate limit is the fallback's problem — not the
+    /// primary's. The router still applied `Bench::Exhausted` to the primary, which then shrank its
+    /// far longer cooldown. A 429 from the chain must leave the primary's row alone.
+    #[tokio::test]
+    async fn a_rate_limited_chain_exhaustion_does_not_bench_the_primary() {
+        let log = Arc::new(MemoryHealth::default());
+        // The primary is out of credit: a 3600 s window.
+        log.bench("a", crate::route_health::Bench::Billing, "HTTP 402");
+        let before_row = log.read("a").expect("a has a row");
+        let before = before_row.open_until_ms;
+        // Both hops answer 429 — the chain exhausts on a rate limit.
+        let a = Scripted::new(vec![status(429)]);
+        let b = Scripted::new(vec![status(429)]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log));
+        assert!(r.chat(&[], &[]).await.is_err(), "the run still fails");
+
+        let after = log.read("a").expect("a still has a row");
+        assert!(
+            after.open_until_ms >= before,
+            "a 429 from the chain shortened the primary's billing window: {} < {before}",
+            after.open_until_ms
+        );
+        // The guard's own footprint: the primary's row is not *touched* by a 429 from a fallback —
+        // no extra trip, and its own out-of-credit error is not replaced with the fallback's words.
+        assert_eq!(
+            after.trips, before_row.trips,
+            "a 429 from the chain counted a trip against the primary"
+        );
+        assert_eq!(
+            after.last_error, before_row.last_error,
+            "the primary's own error was replaced with the fallback's 429"
+        );
+
+        // The other side: a chain that exhausts on a 503 still benches the primary — briefly.
+        let log2 = Arc::new(MemoryHealth::default());
+        let a = Scripted::new(vec![status(503)]);
+        let b = Scripted::new(vec![status(503)]);
+        let r = router_with(&[("a", &a), ("b", &b)], Arc::clone(&log2));
+        assert!(r.chat(&[], &[]).await.is_err());
+        let row = log2.read("a").expect("a was benched");
+        assert!(
+            row.is_open(crate::route_health::now_ms()),
+            "a 503 exhaustion still benches the primary: {row:?}"
+        );
+        assert!(
+            row.remaining_secs(crate::route_health::now_ms()) < 60,
+            "and briefly: {} s",
+            row.remaining_secs(crate::route_health::now_ms())
+        );
     }
 
     /// A route already benched from an earlier run is skipped without a call at all when there is

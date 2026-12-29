@@ -1040,8 +1040,24 @@ async fn monitor_text_capped(
                     .map(|_| out)
             };
             let read_stderr = async {
+                // `#2852`: stdout is capped at `cap` (`#2395`), and this was a plain `read_to_end`
+                // — a command flooding stderr inside the 20 s window grew the tick's memory with no
+                // ceiling. The pipe still has to be *drained* or the child blocks on a full one, so
+                // the first `cap` bytes are kept for the failure sentence and the rest is read into
+                // a scratch buffer and thrown away: bounded memory, no stalled child.
                 let mut err = Vec::new();
-                stderr.read_to_end(&mut err).await.map(|_| err)
+                let mut scratch = [0u8; 8192];
+                loop {
+                    match stderr.read(&mut scratch).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let room = cap.saturating_sub(err.len());
+                            let keep = n.min(room);
+                            err.extend_from_slice(&scratch[..keep]);
+                        }
+                    }
+                }
+                Ok::<Vec<u8>, std::io::Error>(err)
             };
             let (out, err) = match tokio::time::timeout(MONITOR_SCRIPT_TIMEOUT, async {
                 tokio::join!(read_stdout, read_stderr)
@@ -3244,5 +3260,53 @@ mod tests {
             .to_string();
         assert!(err.contains("63 bytes"), "{err}");
         assert!(err.contains("/bin/cat"), "{err}");
+    }
+
+    /// `#2852`: `Monitor::Script` capped `stdout` at `cap` (`#2395`) and left `stderr` a plain
+    /// `read_to_end` — so a command flooding stderr inside the 20 s window grew the tick's memory
+    /// with no ceiling. The pipe still has to be drained or the child blocks on a full one, so the
+    /// fix keeps the first `cap` bytes for the failure sentence and discards the rest. The error
+    /// sentence is the observable: it carries `err`, and it must stay small.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_floods_stderr_is_bounded_to_the_cap_in_the_failure_sentence() {
+        let root = temp_root();
+        // 200 KiB to stderr, then a non-zero exit so the sentence carries what was kept.
+        let monitor = Monitor::Script(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "yes EEEEEEEEEEEE | head -c 204800 >&2; exit 3".to_string(),
+        ]);
+        let err = monitor_text_capped(&monitor, &root, 1024)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exited") || err.contains("exited 3"),
+            "the failure is the exit status: {err}"
+        );
+        assert!(
+            err.len() < 4_000,
+            "the failure sentence kept the whole 200 KiB of stderr: {} bytes",
+            err.len()
+        );
+        assert!(
+            err.len() > 100,
+            "and some of the stderr was kept for the sentence: {} bytes",
+            err.len()
+        );
+
+        // The other side: a command that floods stderr and *succeeds* still returns its stdout, so
+        // the drain did not stall the child on a full pipe.
+        let ok = Monitor::Script(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "yes EEEEEEEEEEEE | head -c 204800 >&2; printf fine".to_string(),
+        ]);
+        let text = monitor_text_capped(&ok, &root, 1024).await.unwrap();
+        assert_eq!(
+            text, "fine",
+            "the child was not blocked on a full stderr pipe"
+        );
     }
 }

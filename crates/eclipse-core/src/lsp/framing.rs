@@ -111,6 +111,16 @@ impl Decoder {
                 }
                 return Ok(None);
             };
+            // `#2842`: the size test above only ran when the terminator was *missing*, so a header
+            // block past `MAX_HEADER_BYTES` was accepted whenever `\r\n\r\n` arrived in the read
+            // that crossed the limit — the stream was out of step and got parsed as a frame
+            // instead of being called desynchronised.
+            if end > MAX_HEADER_BYTES {
+                self.buf.clear();
+                return Err(FrameError::Header(format!(
+                    "a {end}-byte header block, over the {MAX_HEADER_BYTES}-byte ceiling"
+                )));
+            }
             let header = match std::str::from_utf8(&self.buf[..end]) {
                 Ok(text) => text.replace("\r\n", "\n"),
                 Err(_) => {
@@ -224,6 +234,46 @@ mod tests {
     /// The header block's own length, header and blank line included.
     fn header_len(frame: &[u8]) -> usize {
         find(frame, b"\r\n\r\n").expect("a header") + 4
+    }
+
+    /// `#2842`: `MAX_HEADER_BYTES` was only checked when `\r\n\r\n` had *not* been found in the
+    /// buffer, so a header block past the ceiling was accepted whenever the blank line arrived in
+    /// the read that crossed the limit — a desynchronised stream parsed as a frame instead of being
+    /// called out. Both shapes must be a `FrameError::Header`.
+    #[test]
+    fn a_header_block_past_the_ceiling_is_refused_even_when_its_terminator_arrives() {
+        // A header block over the ceiling with its terminator in the same read.
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(b"X-Pad: ");
+        oversized.extend_from_slice(&vec![b'a'; MAX_HEADER_BYTES + 64]);
+        oversized.extend_from_slice(b"\r\nContent-Length: 2\r\n\r\n{}");
+
+        let mut decoder = Decoder::new();
+        decoder.push(&oversized);
+        let err = decoder
+            .next_frame()
+            .expect_err("a header past the ceiling is refused");
+        assert!(
+            matches!(&err, FrameError::Header(_)),
+            "it is a header failure, not a parse of the body: {err}"
+        );
+        assert!(
+            err.to_string().contains("ceiling") || err.to_string().contains("over the"),
+            "the sentence says which limit it crossed: {err}"
+        );
+        assert_eq!(
+            decoder.buffered(),
+            0,
+            "and the desynchronised bytes are dropped, not kept for the next scan"
+        );
+
+        // The other side: a header block *inside* the ceiling still parses.
+        let mut fine = Decoder::new();
+        fine.push(&encode(&json!({"jsonrpc": "2.0", "id": 1, "result": null})));
+        assert!(
+            fine.next_frame().expect("no error").is_some(),
+            "an ordinary frame is unaffected by the new ceiling check"
+        );
     }
 
     #[test]

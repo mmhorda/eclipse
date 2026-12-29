@@ -450,17 +450,36 @@ pub fn sanitize(text: &str, cap: usize) -> String {
     }
     let trimmed = out.trim_end();
     let mut cut: String = String::with_capacity(cap + 4);
-    for (index, ch) in trimmed.chars().enumerate() {
-        if index == cap {
-            cut.push('…');
+    // `#2840`: `cap` is documented on `PATH_CAP` / `MESSAGE_CAP` as the length *after* escaping
+    // (`"after escaping"`), and this counted the pre-escape characters — so `&amp;` (5) tripled a
+    // path's length and the output reached `5 * cap + 1`. Count what is actually pushed.
+    let mut written = 0usize;
+    let mut short = false;
+    for ch in trimmed.chars() {
+        let escaped: &str = match ch {
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '&' => "&amp;",
+            other => {
+                if written >= cap {
+                    short = true;
+                    break;
+                }
+                cut.push(other);
+                written += 1;
+                continue;
+            }
+        };
+        if written + escaped.chars().count() > cap {
+            short = true;
             break;
         }
-        match ch {
-            '<' => cut.push_str("&lt;"),
-            '>' => cut.push_str("&gt;"),
-            '&' => cut.push_str("&amp;"),
-            other => cut.push(other),
-        }
+        cut.push_str(escaped);
+        written += escaped.chars().count();
+    }
+    if short {
+        // The `…` marks the cut, and is the one character the cap allows over itself.
+        cut.push('…');
     }
     cut
 }
@@ -475,6 +494,21 @@ pub fn sanitize(text: &str, cap: usize) -> String {
 /// findings, but a future bound might); whatever [`MAX_PER_FILE`] and [`MAX_BLOCK_CHARS`] drop is
 /// added to it.
 pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize>) -> String {
+    render_reserving(findings, checked, truncated, 0)
+}
+
+/// [`render`], with `reserve` characters the caller has already committed to — the `build failed:`
+/// line [`failed`] puts in front of the block (`#2841`).
+///
+/// The ceiling is on the *block*, so a line spliced in afterwards still has to be paid for: the
+/// `build failed:` line was pushed onto an already-budgeted block, taking the fenced answer past
+/// `MAX_BLOCK_CHARS` by its own length (up to ~1,015 chars once escapes are counted).
+fn render_reserving(
+    findings: &[Finding],
+    checked: &[PathBuf],
+    truncated: Option<usize>,
+    reserve: usize,
+) -> String {
     let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by(|a, b| {
         a.severity
@@ -503,7 +537,8 @@ pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize
         + 1
         + fence_open().chars().count()
         + format!("</{FENCE}>").chars().count()
-        + TRAILER_CHARS;
+        + TRAILER_CHARS
+        + reserve;
     let mut over_cap = false;
     for finding in &ordered {
         let count = match per_file.iter_mut().find(|(path, _)| *path == finding.path) {
@@ -577,7 +612,15 @@ pub fn failed(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
     });
-    let mut inner = render(findings, checked, truncated);
+    // `#2841`: the `build failed:` line goes in front of the block and is part of the block's
+    // ceiling, so its length is reserved before `render` budgets a single finding.
+    let failure_line = format!("build failed: {}", sanitize(failure, 200));
+    let mut inner = render_reserving(
+        findings,
+        checked,
+        truncated,
+        failure_line.chars().count() + 1,
+    );
     // Drop the fence's opening line so the failure can be the block's first line — and its closing
     // line too (`#1661`): stripping only the opening one left the block ending in two
     // `</diagnostics>` tags, and the second was the fence `fenced` adds below.
@@ -588,9 +631,7 @@ pub fn failed(
     if let Some(rest) = inner.trim_end().strip_suffix(&close) {
         inner = rest.trim_end().to_string();
     }
-    let mut body = Vec::new();
-    body.push(format!("build failed: {}", sanitize(failure, 200)));
-    body.push(inner.trim_end().to_string());
+    let body = vec![failure_line, inner.trim_end().to_string()];
     fenced(&body)
 }
 
@@ -1249,6 +1290,102 @@ mod tests {
         assert!(short.ends_with('…'), "{short}");
         assert!(!short.contains('\n'));
         assert!(!short.chars().any(char::is_control));
+    }
+
+    /// `#2840`: `sanitize` capped the *pre-escape* character count, while `PATH_CAP` and
+    /// `MESSAGE_CAP` are documented as the length **after** escaping — so a path of `&`s came out at
+    /// up to `5 * cap + 1` characters and the documented ceiling could not hold.
+    #[test]
+    fn the_cap_counts_what_is_emitted_after_escaping() {
+        // Every character escapes to five (`&amp;`), so a pre-escape count overruns by 5x.
+        let amps = "&".repeat(200);
+        let out = sanitize(&amps, PATH_CAP);
+        assert!(
+            out.chars().count() <= PATH_CAP + 1,
+            "escaped output past the cap: {} chars for a {PATH_CAP} cap",
+            out.chars().count()
+        );
+        assert!(out.ends_with('…'), "the cut is marked: {out}");
+        // No escape is split by the cut: everything before the ellipsis is a whole `&amp;`.
+        let body = out.trim_end_matches('…');
+        assert!(
+            body.chars().count() % 5 == 0,
+            "an escape was cut in half: {} chars before the ellipsis",
+            body.chars().count()
+        );
+        assert!(
+            body.chars().all(|c| c == '&' || "amp;".contains(c)),
+            "{body}"
+        );
+
+        // The same for a message, and the other side: an ordinary path is not clipped at all.
+        let out = sanitize(&"<".repeat(500), MESSAGE_CAP);
+        assert!(
+            out.chars().count() <= MESSAGE_CAP + 1,
+            "{} chars for a {MESSAGE_CAP} cap",
+            out.chars().count()
+        );
+        assert_eq!(sanitize("src/main.rs", PATH_CAP), "src/main.rs");
+        // And an escape that *fits* is still emitted whole rather than cut in half: `a`, `&amp;`
+        // is exactly six characters, so a cap of 6 keeps it and 5 does not.
+        let small = sanitize("a&", 6);
+        assert_eq!(small, "a&amp;", "an escape that fits is not split: {small}");
+        let tight = sanitize("a&", 5);
+        assert_eq!(
+            tight, "a…",
+            "and one that does not fit is dropped whole: {tight}"
+        );
+    }
+
+    /// `#2841`: `failed` pushed a `build failed: …` line in front of an already-budgeted `render`
+    /// block, so the fenced answer went past `MAX_BLOCK_CHARS` by that line's own length (up to
+    /// ~216 chars once the failure is sanitised to its 200-char cap).
+    ///
+    /// The sweep is the point: the reserve only changes the outcome when a finding line's boundary
+    /// lands inside that ~216-char window, so one message length can pass against the old code by
+    /// luck. Every length from 380 to 400 is checked.
+    #[test]
+    fn a_failed_block_stays_under_the_ceiling_including_its_failure_line() {
+        let checked: Vec<PathBuf> = (0..40)
+            .map(|i| PathBuf::from(format!("src/file{i}.rs")))
+            .collect();
+        let failure = "f".repeat(400);
+        let mut worst = 0usize;
+        for len in 380..=400usize {
+            let message = "m".repeat(len);
+            let findings: Vec<Finding> = (0..40)
+                .map(|i| Finding {
+                    path: format!("src/file{i}.rs"),
+                    line: 1,
+                    col: 1,
+                    severity: Sev::Error,
+                    message: message.clone(),
+                })
+                .collect();
+            let block = failed(&failure, &findings, &checked, None);
+            let chars = block.chars().count();
+            worst = worst.max(chars);
+            assert!(
+                chars <= MAX_BLOCK_CHARS,
+                "with a {len}-char message the block is {chars} chars, over the {MAX_BLOCK_CHARS} ceiling"
+            );
+        }
+        assert!(
+            worst > MAX_BLOCK_CHARS - 512,
+            "the sweep never came close to the ceiling, so it proved nothing: worst {worst}"
+        );
+        // The failure line is still the block's first line, not dropped to make room.
+        let findings: Vec<Finding> = (0..40)
+            .map(|i| Finding {
+                path: format!("src/file{i}.rs"),
+                line: 1,
+                col: 1,
+                severity: Sev::Error,
+                message: "m".repeat(400),
+            })
+            .collect();
+        let block = failed(&failure, &findings, &checked, None);
+        assert!(block.contains("build failed: ffff"), "{}", &block[..80]);
     }
 
     /// `#1661`: `failed` takes the fence's opening line off so the failure can lead the block — and it

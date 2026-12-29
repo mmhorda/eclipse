@@ -222,7 +222,15 @@ pub fn after_failure(
             Some(s) if s > 0 => s,
             _ => cooldown_secs(bench, next.trips, cooldown_override),
         };
-        next.open_until_ms = now_ms + secs * 1000;
+        // `#2794`: this set `open_until_ms = now_ms + secs` unconditionally, so a `Bench::Exhausted`
+        // from a *fallback* hop clobbered a far longer cooldown the primary already had — a 3600 s
+        // `Billing` or a 1800 s ladder rung shrank to 30 s and the dead route re-entered rotation.
+        // An existing open window is the later of the two, and a terminal row keeps its own error.
+        if before.terminal {
+            next.last_error = before.last_error.clone();
+            return next;
+        }
+        next.open_until_ms = before.open_until_ms.max(now_ms + secs * 1000);
         return next;
     }
 
@@ -607,6 +615,90 @@ mod tests {
             "a brief bench, not a minute-long one: {}",
             h.remaining_secs(now)
         );
+    }
+
+    /// `#2794`: `after_failure` set `open_until_ms = now_ms + secs` unconditionally, so a
+    /// `Bench::Exhausted` from a fallback hop **shrank** a far longer cooldown the primary already
+    /// had (a 3600 s `Billing`, an 1800 s ladder rung) back to 30 s and re-entered a dead route —
+    /// and it replaced a terminal row's own error with the fallback's. The later window wins, and a
+    /// terminal row is left alone.
+    #[test]
+    fn an_exhausted_bench_never_shortens_a_longer_cooldown_or_rewrites_a_terminal_row() {
+        let now = 1_000_000;
+        // A primary benched for Billing: 3600 s out.
+        let billing = after_failure(
+            &health("default"),
+            Bench::Billing,
+            now,
+            "out of credit",
+            DEFAULT_SOFT_TRIP_AFTER,
+            0,
+            None,
+        );
+        let long_left = billing.remaining_secs(now);
+        assert!(long_left >= 3_000, "the premise: {long_left} s");
+
+        // A fallback hop fails and the chain exhausts: the primary must keep its own window.
+        let after = after_failure(
+            &billing,
+            Bench::Exhausted,
+            now + 1_000,
+            "fallback said 503",
+            DEFAULT_SOFT_TRIP_AFTER,
+            0,
+            None,
+        );
+        assert!(
+            after.remaining_secs(now + 1_000) >= long_left - 1,
+            "a 30 s exhaustion bench shrank a {long_left} s cooldown to {} s",
+            after.remaining_secs(now + 1_000)
+        );
+        assert!(
+            after.open_until_ms >= billing.open_until_ms,
+            "the window moved backwards: {} < {}",
+            after.open_until_ms,
+            billing.open_until_ms
+        );
+
+        // A revoked (terminal) route keeps its own error rather than the fallback's words.
+        let revoked = after_failure(
+            &health("default"),
+            Bench::Revoked,
+            now,
+            "the credential was revoked",
+            DEFAULT_SOFT_TRIP_AFTER,
+            0,
+            None,
+        );
+        assert!(revoked.terminal);
+        let clobbered = after_failure(
+            &revoked,
+            Bench::Exhausted,
+            now + 1_000,
+            "fallback said 503",
+            DEFAULT_SOFT_TRIP_AFTER,
+            0,
+            None,
+        );
+        assert!(clobbered.terminal, "a terminal row stays terminal");
+        assert_eq!(
+            clobbered.last_error.as_deref(),
+            Some("the credential was revoked"),
+            "the revocation error was replaced with the fallback's"
+        );
+
+        // The other side: an exhausted bench with no prior window still benches the route briefly.
+        let fresh = after_failure(
+            &health("default"),
+            Bench::Exhausted,
+            now,
+            "every route failed",
+            DEFAULT_SOFT_TRIP_AFTER,
+            0,
+            None,
+        );
+        assert!(fresh.is_open(now));
+        assert_eq!(fresh.remaining_secs(now), EXHAUSTION_BENCH_SECS);
     }
 
     /// A wrong key, a refused option or an unknown model is a config error, not an outage.
