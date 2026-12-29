@@ -724,7 +724,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     let to_label = if new_version.is_empty() {
         short(&now).to_string()
     } else {
-        new_version
+        new_version.clone()
     };
     writeln!(
         term.out,
@@ -771,9 +771,29 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     refresh_manual(term, &marker.prefix)?;
     // `#2715`: after the swap, say whether the install is healthy. Never fatal — the binaries are
     // in place and the upgrade has succeeded whatever `doctor` finds.
-    let version = marker.version.clone().unwrap_or_default();
-    doctor_after_upgrade(term, &marker.prefix, &version, sessions_dir(setup))?;
+    //
+    // `#2828`: the notice is filed under `upgrade:<version>:doctor`, and `marker.version` is the
+    // version that was installed *before* the swap (it is read at the top and never rewritten in
+    // this scope) — so the notice named the release we just left, and collided with any notice an
+    // earlier upgrade to that same version had already filed. `new_version` is what the swapped-in
+    // binaries answered, read back after the build.
+    doctor_after_upgrade(term, &marker.prefix, &new_version, sessions_dir(setup))?;
     Ok(Verdict::Upgraded)
+}
+
+/// Run the install's own binary with a deadline (`#2830`).
+///
+/// The module's `//!` rule is that every process it starts goes through [`Runner`] and
+/// [`COMMAND_TIMEOUT`]. The three post-swap helpers — `doctor`, `config migrate`, `config docs` —
+/// spawned `std::process::Command` directly, so a child that hung held `eclipse upgrade` for ever.
+fn run_install_binary(
+    binary: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Out> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(args);
+    run_with_timeout(&mut cmd, timeout)
 }
 
 /// `#2715`: after the swap, ask whether the install is now *healthy* — and say so.
@@ -796,14 +816,26 @@ pub(crate) fn doctor_after_upgrade(
     version: &str,
     sessions: &Path,
 ) -> Result<usize> {
+    doctor_after_upgrade_within(term, prefix, version, sessions, COMMAND_TIMEOUT)
+}
+
+/// [`doctor_after_upgrade`] with the deadline handed in, so a test can prove a hung `doctor` is cut
+/// off (`#2830`) without waiting two minutes for it.
+pub(crate) fn doctor_after_upgrade_within(
+    term: &mut Term,
+    prefix: &Path,
+    version: &str,
+    sessions: &Path,
+    timeout: std::time::Duration,
+) -> Result<usize> {
     let binary = prefix.join("bin").join("eclipse");
     if !binary.is_file() {
         return Ok(0);
     }
-    let out = match std::process::Command::new(&binary)
-        .args(["doctor", "--json", "--offline"])
-        .output()
-    {
+    // `#2830`: through the deadline, like every other process this module starts. A `doctor` that
+    // hangs on a wedged endpoint or a slow filesystem used to hold `eclipse upgrade` for ever; the
+    // module's own `//!` rule is that every child goes through [`Runner`] and `COMMAND_TIMEOUT`.
+    let out = match run_install_binary(&binary, &["doctor", "--json", "--offline"], timeout) {
         Ok(out) => out,
         Err(e) => {
             writeln!(
@@ -819,7 +851,7 @@ pub(crate) fn doctor_after_upgrade(
     // body is what says what it found. A build that answers something else (a binary that cannot
     // run its own `doctor`, an older one that has no `--offline`) is not a finding of this
     // upgrade — the upgrade already succeeded.
-    let body = String::from_utf8_lossy(&out.stdout);
+    let body = out.stdout.clone();
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
         return Ok(0);
     };
@@ -933,13 +965,11 @@ pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Resul
     if !binary.is_file() {
         return Ok(false);
     }
-    let output = std::process::Command::new(&binary)
-        .arg("config")
-        .arg("migrate")
-        .output();
+    // `#2830`: through the deadline, like every other process this module starts.
+    let output = run_install_binary(&binary, &["config", "migrate"], COMMAND_TIMEOUT);
     let moved = match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
+        Ok(out) if out.success => {
+            let text = out.stdout;
             // Only say something when the file actually moved: "already current" every time makes
             // an upgrade's output noise, and this runs on every upgrade.
             let moved = text.contains("migrated:");
@@ -953,10 +983,9 @@ pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Resul
         Ok(out) => {
             writeln!(
                 term.out,
-                "{} `config migrate` failed ({}); the config is unchanged and still loads: {}",
+                "{} `config migrate` failed; the config is unchanged and still loads: {}",
                 term.style.yellow("warning:"),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                out.stderr.trim()
             )?;
             false
         }
@@ -993,21 +1022,19 @@ pub(crate) fn refresh_manual(term: &mut Term, prefix: &std::path::Path) -> Resul
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let page =
         eclipse_core::config::config_path(&env).map(|config| crate::docs_cli::page_path(&config));
-    match std::process::Command::new(&binary)
-        .args(["config", "docs"])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
+    // `#2830`: through the deadline, like every other process this module starts.
+    let docs = run_install_binary(&binary, &["config", "docs"], COMMAND_TIMEOUT);
+    match docs {
+        Ok(out) if out.success => {
             if let Some(page) = page {
                 writeln!(term.out, "{} {}", term.style.dim("manual:"), page.display())?;
             }
         }
         Ok(out) => writeln!(
             term.out,
-            "{} `config docs` failed ({}); the manual is the one the last install wrote: {}",
+            "{} `config docs` failed; the manual is the one the last install wrote: {}",
             term.style.yellow("warning:"),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         )?,
         Err(e) => writeln!(
             term.out,
@@ -1208,6 +1235,53 @@ mod tests {
         let out = run_with_timeout(&mut cmd, std::time::Duration::from_secs(10)).unwrap();
         assert!(out.success);
         assert_eq!(out.stdout, "hello");
+    }
+
+    /// `#2830`: the three post-swap helpers — `doctor`, `config migrate`, `config docs` — spawned
+    /// `std::process::Command` directly, ignoring the module's own rule that every process goes
+    /// through [`Runner`] and `COMMAND_TIMEOUT`. A `doctor` that hangs on a wedged endpoint or a
+    /// slow filesystem therefore held `eclipse upgrade` for ever instead of being cut off with a
+    /// warning. The deadline is handed in here so the test does not wait the real 120 s.
+    #[test]
+    fn a_hung_doctor_is_cut_off_at_the_deadline_instead_of_holding_the_upgrade() {
+        let _serial = crate::repl::serial();
+        let dir = std::env::temp_dir().join(format!("eclipse-hungdoctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let script = dir.join("bin").join("eclipse");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        let started = std::time::Instant::now();
+        let count = doctor_after_upgrade_within(
+            &mut term,
+            &dir,
+            "0.41.9",
+            &dir.join("sessions"),
+            std::time::Duration::from_millis(200),
+        )
+        .expect("a hung doctor is a warning, never a failure");
+        let took = started.elapsed();
+        assert_eq!(count, 0, "nothing was found, because nothing answered");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the upgrade did not wait the child out: {took:?}"
+        );
+        let said = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            said.contains("could not run") && said.contains("did not finish within"),
+            "the warning says the child was cut off: {said}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
@@ -1486,6 +1560,31 @@ mod tests {
         }
     }
 
+    /// Set an environment variable for the length of a test and put it back afterwards — the same
+    /// guard `config.rs` uses for `ECLIPSE_HOME`, because `installed_version()` reads the record
+    /// through `process_env` and the variable is process-wide.
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     fn sh(dir: &Path, program: &str, args: &[&str]) -> String {
         let out = Command::new(program)
             .current_dir(dir)
@@ -1577,7 +1676,21 @@ mod tests {
         }
 
         fn write_marker(&self, channel: &str, commit: Option<&str>, build: Option<&str>) {
-            let json = serde_json::json!({
+            self.write_marker_version(channel, commit, build, None);
+        }
+
+        /// [`Fixture::write_marker`] with an explicit `version` in the record (`#2828`).
+        ///
+        /// `None` leaves the key out entirely — the record an `install.sh` from before the marker
+        /// carried a version writes, which one test needs to be exactly that.
+        fn write_marker_version(
+            &self,
+            channel: &str,
+            commit: Option<&str>,
+            build: Option<&str>,
+            version: Option<&str>,
+        ) {
+            let mut json = serde_json::json!({
                 "channel": channel,
                 "prefix": self.prefix,
                 "workspace": self.ws,
@@ -1585,6 +1698,9 @@ mod tests {
                 "installed_at": "2026-01-01T00:00:00Z",
                 "build": build,
             });
+            if let Some(version) = version {
+                json["version"] = serde_json::json!(version);
+            }
             std::fs::write(&self.marker, json.to_string()).unwrap();
         }
 
@@ -1596,6 +1712,17 @@ mod tests {
                 "git",
                 &["commit", "-q", "--allow-empty", "-m", subject],
             );
+            sh(&seed, "git", &["push", "-q", "origin", "main"]);
+        }
+
+        /// Publish a new `install.sh` on the remote (`#2828`): what the upgrade runs after the
+        /// fast-forward, so a stub that records the version it installed is a commit, not a local
+        /// edit the upgrade would refuse for being uncommitted.
+        fn publish_install_sh(&self, body: &str, subject: &str) {
+            let seed = self.ws.parent().unwrap().join("seed");
+            std::fs::write(seed.join("install.sh"), body).unwrap();
+            sh(&seed, "git", &["add", "install.sh"]);
+            sh(&seed, "git", &["commit", "-q", "-m", subject]);
             sh(&seed, "git", &["push", "-q", "origin", "main"]);
         }
 
@@ -1677,6 +1804,72 @@ mod tests {
             run.calls.borrow().is_empty(),
             "a release install runs no git and no build: {:?}",
             run.calls.borrow()
+        );
+    }
+
+    /// `#2828`: `doctor_after_upgrade` was handed `marker.version` — the version that was installed
+    /// *before* the swap, since `load_marker` reads the record at the top and nothing rewrites the
+    /// in-memory copy. The notice it then filed was `upgrade:<old>:doctor` with "Upgrade to <old>",
+    /// deduping against any notice an earlier upgrade to that same version had raised. The new
+    /// version is what the swapped-in binaries answered (`installed_version()` at line 718).
+    #[test]
+    fn a_doctor_finding_after_a_source_upgrade_is_filed_under_the_installed_version() {
+        let f = Fixture::new();
+        // The record says `0.9.0`; the stub `install.sh` rewrites it to `1.0.0` on the way through,
+        // and `installed_version()` reads `$ECLIPSE_HOME/state/install.json` — which is this
+        // fixture's own record once `ECLIPSE_HOME` names the root.
+        f.write_marker_version("source", Some(&f.head()), None, Some("0.9.0"));
+        let _home = EnvGuard::set("ECLIPSE_HOME", &f.root);
+        // `<prefix>/bin/eclipse` has to be a real program: `doctor_after_upgrade` runs it.
+        let script = f.prefix.join("bin/eclipse");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$1\" = doctor ]; then\n\
+               printf '%s\\n' '{\"findings\":[{\"level\":\"warn\",\"area\":\"config\",\
+             \"detail\":\"a key is behind\",\"fix\":\"eclipse config migrate\"}]}'\n\
+               exit 1\n\
+             fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // And the notice needs a store to land in, at the sessions dir the setup resolves.
+        let sessions = f.root.join("state").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let store = eclipse_core::session::SessionStore::new(sessions);
+        assert!(store.notices().expect("the store opens").is_empty());
+        // The stub `install.sh` writes the version the new build reports, the way the real one
+        // rewrites the record after a build. It goes in as a commit: a local edit would be a
+        // checkout the upgrade refuses to touch.
+        let marker = f.marker.clone();
+        f.publish_install_sh(
+            &format!(
+                "#!/bin/sh\ncd \"$(dirname \"$0\")\"\n\
+                 echo \"$@\" >> install-calls\n\
+                 python3 -c \"import json,sys; p=sys.argv[1]; d=json.load(open(p)); \
+                 d['version']='1.0.0'; json.dump(d,open(p,'w'))\" {}\n",
+                marker.display()
+            ),
+            "record the version the rebuild installed",
+        );
+
+        let (verdict, out, _) = f.go(UPGRADE, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "{out}");
+        let feed = store.notices().expect("the feed reads");
+        assert_eq!(feed.len(), 1, "one notice: {feed:?}");
+        assert_eq!(
+            feed[0].id, "upgrade:1.0.0:doctor",
+            "filed under the version that was installed, not the one we came from: {:?}",
+            feed[0]
+        );
+        assert!(
+            feed[0].title.contains("Upgrade to 1.0.0"),
+            "and the sentence names it too: {:?}",
+            feed[0].title
         );
     }
 
