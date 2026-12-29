@@ -2693,14 +2693,7 @@ impl App {
 
     /// Freeze everything before `upto` at the fold state it is about to be printed with.
     pub fn freeze_printed(&mut self, upto: usize) {
-        if self.fold.len() < self.blocks.len() {
-            self.fold.resize(self.blocks.len(), None);
-        }
-        for slot in self.fold.iter_mut().take(upto) {
-            if slot.is_none() {
-                *slot = Some(self.show_thinking);
-            }
-        }
+        self.freeze_fold(upto);
         // The display mode is frozen with it, and only for the blocks being printed now: `/reasoning
         // hide` after a turn must not retract lines the terminal already holds, and `/reasoning
         // full` must not claim to open them.
@@ -2720,6 +2713,25 @@ impl App {
         }
         self.printed = upto;
         self.forget_tail();
+    }
+
+    /// The fold half of [`App::freeze_printed`] and nothing else — every block before `upto` takes
+    /// the state it is about to be printed at, and the watermark does not move (`#2910`).
+    ///
+    /// Split out because the promise a folded summary row prints (`^T shows it all` while the block
+    /// is still on screen, `^T prints it below` once it is in the scrollback, which `view` reads as
+    /// `fold[i] == Some(false)`) is decided at *layout* time, and the layout happens before the
+    /// watermark moves. Freezing only afterwards printed the row promising a toggle the freeze was
+    /// about to take away.
+    pub fn freeze_fold(&mut self, upto: usize) {
+        if self.fold.len() < self.blocks.len() {
+            self.fold.resize(self.blocks.len(), None);
+        }
+        for slot in self.fold.iter_mut().take(upto) {
+            if slot.is_none() {
+                *slot = Some(self.show_thinking);
+            }
+        }
     }
 }
 

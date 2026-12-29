@@ -1705,6 +1705,34 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     Ok(())
 }
 
+/// The rows a paint owes the scrollback, and the state they are printed in (`#758`, `#2910`).
+///
+/// Three steps that have to happen in this order, extracted so a test drives the same sequence the
+/// paint does rather than a copy of it:
+///
+/// 1. **Freeze the fold** of every block being printed. The fold decides both the height a block is
+///    printed at and the promise its summary row carries — `view` reads `fold[i] == Some(false)`
+///    for `^T prints it below`, else `^T shows it all`. Frozen *after* the layout (which is where
+///    this used to sit), the row went into the scrollback promising an in-place toggle for a block
+///    the freeze was about to make un-openable: the second `^T` did nothing while the label said it
+///    would open it (`#2910`).
+/// 2. **Lay the rows out** — at the watermark the *last* frame printed, not the new one.
+///    `repeated_calls` reads `app.printed` during the layout and has to see the same value it saw
+///    on the previous frame, which is why the freeze here is [`App::freeze_fold`] and not
+///    [`App::freeze_printed`]: the latter moves the watermark as its last act.
+/// 3. **Move the watermark**, which is `freeze_printed` and its frozen display mode.
+fn print_chunk(
+    app: &mut App,
+    finished: usize,
+    width: usize,
+    room: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    app.freeze_fold(finished);
+    let rows = view::transcript_lines_between(app, app.printed, finished, width, room);
+    app.freeze_printed(finished);
+    rows
+}
+
 /// `#2932`: count the turn that was in flight when the interface quit, so the goodbye line says
 /// what happened rather than `no turns`.
 ///
@@ -3084,15 +3112,7 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
         // `#758`: only the blocks being printed are laid out. The prefix is in the scrollback and
         // its height is never needed — `app.printed` and `finished` are block counts, which is why
         // they survive a `^T` or a resize without being recomputed into lines.
-        chunk.extend(view::transcript_lines_between(
-            app,
-            app.printed,
-            finished,
-            width,
-            room,
-        ));
-        // Frozen at the fold state it is printed with, so the next frame cannot change its height.
-        app.freeze_printed(finished);
+        chunk.extend(print_chunk(app, finished, width, room));
         if !chunk.is_empty() {
             let height = chunk.len() as u16;
             terminal.insert_before(height, move |buf| {
@@ -5587,6 +5607,55 @@ mod tests {
                 "so the next frame would print nothing"
             );
         }
+    }
+
+    /// `#2910`: the summary row a block is printed with has to promise what `^T` will actually do
+    /// with it. The fold state is decided at layout time, and the watermark moves afterwards, so a
+    /// block laid out before its fold was frozen went into the scrollback saying `^T shows it all` —
+    /// a toggle it cannot have. `view` reads the frozen fold for that label (`Some(false)` means
+    /// `^T prints it below`) and `last_folded_printed_reasoning` for what a `^T` will echo. The two
+    /// are asserted together, because the bug was that they disagreed.
+    #[test]
+    fn a_printed_summary_row_promises_the_echo_it_will_actually_get() {
+        let mut a = app();
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("thought {i}\n")).collect(),
+            done: true,
+        });
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+
+        // Drive the paint's own sequence — `print_chunk` is what `paint()` calls — so the test
+        // cannot pass by reproducing the ordering itself.
+        let finished = view::finished_blocks(&a);
+        let rows: String = print_chunk(&mut a, finished, 80, 24)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rows.contains("^T prints it below"),
+            "the row says what ^T will do with a block it cannot open: {rows}"
+        );
+        assert!(
+            !rows.contains("^T shows it all"),
+            "and never promises a toggle: {rows}"
+        );
+
+        // And that is what `^T` does: it asks for the echo, not an in-place open.
+        assert_eq!(
+            view::last_folded_printed_reasoning(&a),
+            Some(0),
+            "the block the label points at is the one ^T echoes"
+        );
     }
 
     /// `^T` after a finished run has nothing on screen to open, so it asks for the echo — and
