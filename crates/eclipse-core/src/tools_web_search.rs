@@ -147,10 +147,28 @@ fn endpoint(
     }
     let path = format!("{}/search", url.path().trim_end_matches('/'));
     url.set_path(&path);
+    // `#2775`: a query on `[search] url` is part of the address — a token a gated SearXNG instance
+    // wants on every request — and this cleared it outright, so the configured credential was
+    // dropped from every search and every `probe` (`#2178` fixed the same bug on `[browser] url`).
+    // The pairs the query needs are appended *after* the configured ones, and the two names the
+    // query owns are replaced rather than duplicated.
+    let configured: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "q" | "format" | "pageno" | "safesearch" | "categories" | "time_range"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
     url.set_query(None);
     url.set_fragment(None);
     {
         let mut query_pairs = url.query_pairs_mut();
+        for (key, value) in &configured {
+            query_pairs.append_pair(key, value);
+        }
         query_pairs
             .append_pair("q", query)
             .append_pair("format", "json")
@@ -505,6 +523,46 @@ mod tests {
         ] {
             assert!(line.contains(want), "missing {want}: {line}");
         }
+    }
+
+    /// `#2775`: `endpoint` cleared the query on `[search] url`, so a token a gated instance wants on
+    /// every request — `https://host?token=…` — was dropped from every search and every `probe`.
+    /// `#2178` had fixed exactly this shape on `[browser] url`.
+    #[tokio::test]
+    async fn a_token_in_the_search_url_query_survives_into_the_request() {
+        let (base, request) = mock("200 OK", ANSWER).await;
+        let with_token = format!("{base}?token=s3cr3t-instance-token&lang=en");
+        let out = dispatch(tool(&with_token), json!({"query": "eclipse rust"})).await;
+        let request = request.await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        let line = request.lines().next().unwrap_or_default();
+        assert!(
+            line.contains("token=s3cr3t-instance-token"),
+            "the configured query pair reached the instance: {line}"
+        );
+        assert!(
+            line.contains("lang=en"),
+            "and every other configured pair with it: {line}"
+        );
+        // The query's own parameters are still set, and exactly once.
+        assert!(line.contains("q=eclipse+rust"), "{line}");
+        assert!(line.contains("format=json"), "{line}");
+        assert_eq!(
+            line.matches("format=").count(),
+            1,
+            "a configured `format` must not be duplicated beside the query's own: {line}"
+        );
+
+        // A configured `q` is the query's, not the stale value from the config.
+        let (base, request) = mock("200 OK", ANSWER).await;
+        let with_q = format!("{base}?q=stale&token=keep-me");
+        let out = dispatch(tool(&with_q), json!({"query": "fresh"})).await;
+        let request = request.await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        let line = request.lines().next().unwrap_or_default();
+        assert!(line.contains("q=fresh"), "{line}");
+        assert!(!line.contains("q=stale"), "{line}");
+        assert!(line.contains("token=keep-me"), "{line}");
     }
 
     #[tokio::test]
