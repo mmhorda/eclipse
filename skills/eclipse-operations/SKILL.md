@@ -19,8 +19,11 @@ One rule, resolved at turn time, highest first:
 1. **the session pin** — a row in `state/sessions/sessions.db` (`session_pins`), written by
    `/model` and `/route`; a pick in a conversation with no session yet mints the row it will use,
    so it is still that conversation's pin rather than a lane-wide slot
-2. **the lane default** — the process's own in-memory pick, what a session with no pin answers on
-3. **the config file** — `[provider] model`, the `[[provider.route]]` chain, `config.toml`
+2. **the last recorded turn** — the newest `turn_routes` row, unless a model pick cleared it
+   (`session_effort.model_cleared_at_ms`), so a resumed session answers on the route that answered
+   it last rather than falling back the moment the gateway restarts
+3. **the lane default** — the process's own in-memory pick, what a session with no pin answers on
+4. **the config file** — `[provider] model`, the `[[provider.route]]` chain, `config.toml`
 
 A pin names a *route* and a *model*, never a credential, and a session that pinned anything answers
 from its own pin alone: a pin with a route and no model means "that route's configured model",
@@ -36,7 +39,7 @@ cannot be read is a `warn` and a notice in the reply, not a silent drop to the d
 
 ## Command semantics
 
-The single registry is `commands::COMMANDS` (`crates/eclipse-core/src/commands.rs`) — 29 commands,
+The single registry is `commands::COMMANDS` (`crates/eclipse-core/src/commands.rs`) — 30 commands,
 and each one lists the fronts that have it. `/help` and completion walk that table, so the table is
 the authority on what exists and where. State-bearing ones:
 
@@ -47,7 +50,7 @@ the authority on what exists and where. State-bearing ones:
 | `/new` | TUI, repl, web, telegram | Opens a fresh session and **starts unpinned** → the configured default. The previous conversation's pick is not inherited (its pin stays with that session). |
 | `/resume [n\|id]` | TUI, telegram | Opens a stored session; its **pin comes back with it**, because the pin lives in the store, not in memory. |
 | `/set <key> <value>` | TUI, repl, web, telegram | Writes `config.toml` (a key set to null is commented out), keeping a stamped backup and logging one line per changed key. Applies to the **next run**; some keys reload the live runtime, the refusal keeps the previous runtime and says so. |
-| `/reasoning [level]` | TUI, repl, web, telegram | Overrides the effort **in this process, on every route**. `--global <level>` writes `provider.reasoning_effort` instead and persists. `default` drops the override. |
+| `/reasoning [level]` | TUI, repl, web, telegram | Overrides the effort **in this process, on every route**. `--global <level>` writes `provider.reasoning_effort` instead and persists. `default` drops the override. Where a surface has a session to attach it to, the level is also kept per session in `sessions.db` (`session_effort`) — the dashboard writes that row, and `session_effort_scope` reads it back after a restart. |
 | `/yolo [on\|off]` | TUI, repl, web, telegram | Toggles approval bypass **in memory only** — dies with the process. |
 | `/compress` | TUI, repl, web, telegram | Arms a compaction on this agent: every later request compacts until the process restarts, not just the next one, and `rail=forced` labels those compactions. The handoff is a row in the session store. |
 | `/goal <text>` | TUI, repl, web, telegram | A standing goal as a row the runtime judges at the end of every turn (gateway can carry it with the tab closed). |
@@ -66,7 +69,7 @@ sentence that came back says the configuration file is unchanged — quote it.
 |---|---|---|---|
 | session pin (route + model) | `state/sessions/sessions.db`, table `session_pins` | **survives** | not inherited; the new session starts on the config default |
 | lane default pick | agent memory (`model_override` / `route_override`) | **lost** | inherited while the process lives |
-| reasoning override | agent memory (`reasoning::Session`) | **lost** unless `--global` wrote the file | same |
+| reasoning override | the in-process dial (`reasoning::Session`) — **and**, per session, `sessions.db`, table `session_effort` (the dashboard writes it) | **survives** where `session_effort` holds the row; the dial alone is lost unless `--global` wrote the file | the new session starts with no row of its own |
 | `/yolo` | agent memory | **lost** | same |
 | config keys | `config.toml` (+ profile overlay) | survives | survives |
 | a config write | the file, plus `<config>.toml.bak-config-write.<ms>` per changing write | — | — |

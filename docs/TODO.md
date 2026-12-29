@@ -104,7 +104,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
   session row in the dashboard names the model and effort its last turn actually used (`#2697`),
   and opening that session continues on exactly that model and effort. Config shape unchanged:
   **39**.
-- **0.40.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
+- **0.39.0**, dated **2026-12-27** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). Three of the six context-hygiene issues:
   a tool answer past `tools.max_output_bytes` spilled to a file the cut text names (`#2685`), an
   over-budget picture re-encoded smaller before its pixels are given up (`#2687`), and a
@@ -300,8 +300,9 @@ one request may carry, beside the token rails (`#2688`). Config shape **38**.
 `tools.max_output_bytes` is spilled to a file the cut text names (`#2685`); an over-budget picture
 is re-encoded smaller before its pixels are given up (`#2687`); and a deterministic prune shortens
 old tool results before the planner compiles the middle away (`#2683`) — config shape **37**
-(`context.prune`). The remaining three of that batch are still open: the message-count rail
-(`#2688`), the warm-cache gate on compaction (`#2684`) and a learned price per picture (`#2686`).
+(`context.prune`). The other three of that batch shipped later: the message-count rail in 0.40.0
+(`#2688`), the warm-cache gate on compaction and the learned price per picture in 0.41.0
+(`#2684`, `#2686`).
 
 **0.38.20** was released: the whole-tree `audit-0.38.19` batch — 64 findings fixed and closed, plus
 the two filed while the batch ran. A shell command before `sudo` no longer receives the password;

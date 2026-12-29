@@ -2634,8 +2634,13 @@ impl Agent {
         // sending its key to the switched route's host is the same bug `#1002` fixed in
         // `probe_advertised_window`.
         let (base_url, api_key, model) = self.window_probe_target()?;
+        // `#2881`: the key this answer belongs to, taken before the round trip, and marked asked
+        // whether or not the endpoint answered — a pick probe that came back silent left the key
+        // unprobed, so the first run on the pick spent a request asking the same silence again.
+        let probe_key = format!("{}|{model}", base_url.trim_end_matches('/'));
         let seen =
             crate::provider::advertised_model(&base_url, api_key.as_deref(), &model, timeout).await;
+        self.note_window_probed(&probe_key);
         if let Some(sees) = seen.vision {
             self.set_advertised_vision(sees);
         }
@@ -2747,6 +2752,11 @@ impl Agent {
         .await;
         if let Some(sees) = seen.vision {
             self.set_advertised_vision_at(probe_key.as_deref(), sees);
+        }
+        // `#2881`: a pin's pick probe that came back silent is still a probe — the key is marked
+        // asked, so the run it preceded does not spend a request asking the same silence again.
+        if let Some(key) = &probe_key {
+            self.note_window_probed(key);
         }
         seen.window
     }
@@ -8624,18 +8634,63 @@ impl Agent {
                 self.protect_last_n,
                 self.tail_budget(),
             );
-            let mut messages = crate::context::assemble(&system, history, windows, None);
+            // `#2763`: the summary is planned like any other request, so a drop it makes has to
+            // say so — assembling it with no note cut the middle turns out of the account the
+            // model was asked to write, silently.
+            let note = if windows.drops_anything() {
+                let (n, _judgement, _memory) = self
+                    .compiled_note(
+                        Some(session_id),
+                        history,
+                        windows.dropped(),
+                        windows.dropped,
+                        windows.rail,
+                        cancel,
+                    )
+                    .await?;
+                Some(n)
+            } else {
+                None
+            };
+            let mut messages = crate::context::assemble(&system, history, windows, note.as_deref());
             // `#2452`: the summary is a request like any other — a backend that refuses
             // pictures gets descriptions here too, and its cost and route are filed below.
-            self.sight(
-                Some(session_id),
+            // `#2763`: and a describe route that cannot answer is a failed summary call, not a
+            // dead turn: the fallback below names the budget and the way forward. A stop stays
+            // a stop.
+            if let Err(e) = self
+                .sight(
+                    Some(session_id),
+                    &mut messages,
+                    described,
+                    self.turn_sees(provider),
+                    false,
+                    cancel,
+                )
+                .await
+            {
+                if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
+                    return Err(Error::Cancelled);
+                }
+                last_failure = Some(e.to_string());
+                break;
+            }
+            // `#2763`: the second ceiling — bytes. A long screenshot history fits the token rail
+            // and still reaches an endpoint's body cap, so the send path's own order applies
+            // here too: the same pictures smaller first (`#2687`), eviction as the backstop
+            // (`#2530`). The store keeps every picture either way.
+            let reencoder = &self.reencoder;
+            crate::context::reencode_older_pictures(
                 &mut messages,
-                described,
-                self.turn_sees(provider),
-                false,
-                cancel,
-            )
-            .await?;
+                self.body_budget,
+                crate::context::PICTURE_FLOOR,
+                &|url, step| reencoder.shrink(url, step),
+            );
+            crate::context::evict_older_pictures(
+                &mut messages,
+                self.body_budget,
+                crate::context::PICTURE_FLOOR,
+            );
             let hops_before = router.map(|r| r.hops().len()).unwrap_or(0);
             // No tools: the cap is on tool-calling iterations, so the way out is to say what
             // happened rather than to spend one more call (`#2431`).
@@ -9861,6 +9916,70 @@ mod tests {
             unknown.probe_advertised_window(&cfg, short).await,
             0,
             "a server that does not answer states no window, and none is guessed"
+        );
+    }
+
+    /// `#2881`: a pick probe that comes back silent is still a probe, so the key is marked asked —
+    /// otherwise the run the pick preceded spent a request asking the same silence again, which is
+    /// what the 0.41.8 note promised for the pick probes too.
+    #[tokio::test]
+    async fn a_silent_pick_probe_marks_the_key_it_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "http://127.0.0.1:1/nothing-here";
+        let cfg = crate::config::ProviderConfig {
+            base_url: base.into(),
+            model: "quiet".into(),
+            ..Default::default()
+        };
+        let a = agent_with(Scripted::new(vec![]), dir.path(), 3).with_provider_config(cfg.clone());
+        let key = format!("{}|quiet", base.trim_end_matches('/'));
+        assert!(
+            !a.probed_windows.lock().unwrap().contains(&key),
+            "nothing has asked this key yet"
+        );
+
+        // The endpoint is a closed port: the probe answers nothing at all.
+        let window = a
+            .advertised_context_window(std::time::Duration::from_millis(200))
+            .await;
+        assert_eq!(window, None, "a silent endpoint states no window");
+        assert!(
+            a.probed_windows.lock().unwrap().contains(&key),
+            "and the key it asked is marked asked: {:?}",
+            a.probed_windows.lock().unwrap()
+        );
+    }
+
+    /// `#2750`: the pinned probe on the run path already marks its key; `#2761` fixed where the
+    /// answer lands. `#2881`, the other half: the pin's *pick* probe marks it too.
+    #[tokio::test]
+    async fn a_silent_pin_pick_probe_marks_the_key_it_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(Scripted::new(vec![]), dir.path(), 3);
+        let session = seeded(&a, "asked something");
+        let route = AgentRoute {
+            name: "cloud".into(),
+            label: "cloud".into(),
+            config: crate::config::ProviderConfig {
+                model: "cloud-model".into(),
+                base_url: "http://127.0.0.1:1/cloud".into(),
+                ..Default::default()
+            },
+            provider: Scripted::new(vec![]),
+        };
+        let a = a.with_routes(vec![route], crate::config::ChainSource::Fallback);
+        a.pin_session(&session, Some("cloud"), None).unwrap();
+        let key = a.pin_key(&session).expect("the pin has a key");
+        assert!(!a.probed_windows.lock().unwrap().contains(&key));
+
+        let window = a
+            .advertised_context_window_for(&session, std::time::Duration::from_millis(200))
+            .await;
+        assert_eq!(window, None);
+        assert!(
+            a.probed_windows.lock().unwrap().contains(&key),
+            "the pin's key is marked asked: {:?}",
+            a.probed_windows.lock().unwrap()
         );
     }
 
@@ -13362,6 +13481,156 @@ mod tests {
             history.last().and_then(|m| m.content.as_deref()),
             Some(summary),
             "and the answer is on disk as the chat reads it"
+        );
+    }
+
+    /// `#2763`: a describe route that cannot answer during the budget summary is a *failed summary
+    /// call*, which the run reports as [`budget_fallback`] — not an `Err` that discards the turn
+    /// and everything it did. The `?` on `sight` in `budget_summary` did exactly that.
+    #[tokio::test]
+    async fn a_describe_route_that_fails_during_the_budget_summary_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+
+        struct Shot;
+        #[async_trait]
+        impl crate::tools::Tool for Shot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "take a picture"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<crate::tools::ToolOutput, crate::tools::ToolError>
+            {
+                Ok(crate::tools::ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                    )],
+                })
+            }
+        }
+
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), home.join("ws"));
+        reg.register(Arc::new(Shot), Policy::Allow);
+
+        // One request: the picture rides only in the history the summary request is built from.
+        let provider = Scripted::new(vec![tool_call("c1", "shot", "{}")]);
+        // The describe route answers nothing at all: it is a route that failed, not one refused.
+        let describer = Scripted::new(Vec::new());
+        let describe_route = AgentRoute {
+            name: "sight".into(),
+            label: "sight".into(),
+            config: crate::config::ProviderConfig {
+                base_url: "http://sight.invalid/v1".into(),
+                model: "sight".into(),
+                ..Default::default()
+            },
+            provider: Arc::clone(&describer) as Arc<dyn ChatProvider>,
+        };
+        let a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            1,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_sight(
+            crate::config::VisionConfig {
+                mode: crate::config::VisionMode::Auto,
+                ..Default::default()
+            },
+            Some((
+                describe_route,
+                crate::vision::Describe {
+                    route: "sight".into(),
+                    profile: "openai".into(),
+                    sees: true,
+                    local: true,
+                },
+            )),
+        );
+
+        let run = a
+            .run(None, "take a picture", &AllowAll, &|_| {})
+            .await
+            .expect("a failed describe is a failed summary call, not a dead run");
+        assert_eq!(run.ended, RunEnd::BudgetReached);
+        assert!(
+            run.reply.contains("all 1 model request"),
+            "the fallback names the budget: {}",
+            run.reply
+        );
+        assert!(
+            run.reply.contains("max_iterations"),
+            "and the way to raise it: {}",
+            run.reply
+        );
+    }
+
+    /// `#2763`: the summary request is planned like any other, so a compaction that drops the
+    /// middle of the history is *said* in the request rather than assembled with a bare `None`.
+    #[tokio::test]
+    async fn the_budget_summary_request_carries_the_note_for_what_it_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![tool_call("c1", "nope", "{}")]);
+        let a = agent(Arc::clone(&p), dir.path(), 1).with_context_budget(600);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("what was decided"))
+            .unwrap();
+        for i in 0..30 {
+            store
+                .append(
+                    "s",
+                    &Message::user(format!("filler {i} {}", "x".repeat(200))),
+                )
+                .unwrap();
+            store
+                .append("s", &Message::assistant(format!("ok {i}")))
+                .unwrap();
+        }
+        let run = a
+            .run(Some("s"), "next", &DenyAll, &|_| {})
+            .await
+            .expect("the budget summary runs");
+        assert_eq!(run.ended, RunEnd::BudgetReached);
+
+        let seen = p.seen.lock().unwrap();
+        let summary = seen
+            .iter()
+            .find(|request| {
+                request
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| c == BUDGET_SUMMARY_NUDGE)
+            })
+            .expect("the summary call was made");
+        let system = summary
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or_default();
+        assert!(
+            system.contains("compiled") || system.contains("trimmed"),
+            "the summary request says what it left out: {system}"
         );
     }
 
