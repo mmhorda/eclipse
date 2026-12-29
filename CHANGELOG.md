@@ -6,6 +6,62 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.11] — 2026-12-29
+
+A repair release for the full-screen interface. Six issues from the 0.41.8 TUI behaviour audit —
+the six remaining majors, each reproduced with real keystrokes in tmux before and after. No config
+key moves, so the config shape does not move and this build ships **39**.
+
+### Typing during startup no longer echoes above the banner (`#2901`)
+
+The banner is printed before the MCP servers start (`#1251`), so for a moment this process is an
+ordinary program on an echoing tty: what is typed there is echoed onto the banner and held in
+canonical mode until `Enter`. The interface then reads the whole line, `\n` included — and crossterm
+reads a `\n` in raw mode as `Ctrl+J` (`#371`), so the submit became a letter in the composer. The
+prompt stayed typed and unsent and its echo was stranded above the banner for good.
+`term::StartupQuiet` arms before the banner and drops immediately before `tui::run`: it clears
+`ECHO | ICANON | ICRNL`, keeps `OPOST` (the banner is written with plain `\n`) and `ISIG`, arms the
+restore-and-reraise handlers `EchoOff` already uses, and restores with `TCSANOW` rather than
+`TCSAFLUSH` — the keystrokes typed at the banner are the ones the guard exists to keep.
+
+### A resize re-anchors the composer and puts the transcript back (`#2907`, `#2929`)
+
+One root cause from two audit slices. The inline live region's origin is computed once from the
+cursor, and `autoresize` keeps the cursor at the same *relative* row inside it — so a horizontal
+shrink, which clears the screen, left the visible transcript gone and the composer and read-out
+floating with dead rows under them; growing back kept the old 80-column rules above the active one.
+`redock` runs on `UiEvent::Resized` and on the `/clear` wipe: it clears the visible screen (the
+scrollback is the reader's and is not touched), prints the header and the tail of the *finished*
+transcript at the new width, and recreates the inline terminal so the live region anchors at the
+bottom. `above_lines` builds exactly as many rows as there are above the live region, so the count
+can never leave the viewport short of the bottom.
+
+### The approval card wraps a long command (`#2917`)
+
+`#609` cut the summary to one line because a wrapped command pushed `Deny` off the bottom of the
+card — which spent the same rows on a decision made from a command's first seventy characters: the
+trailing flags, the path, the redirect were exactly what the ellipsis hid. `approval_summary` wraps
+the command to the card's inner width, bounded by the rows the frame can spare, and says
+`… N more lines` when the bound bites. The title, labels and key hint stay one row each (`#2080`),
+so `Deny` and `enter confirm` stay on the card.
+
+### `/clear` empties the screen (`#2924`)
+
+`terminal.clear()` on an inline viewport clears from the *viewport origin* down — the live region
+and everything under it, which is nothing the reader had been reading. The transcript is printed
+above the viewport, into the ordinary screen, so `/clear` left every line of it in place and looked
+like a command that did nothing at all. The wipe now goes through the same repair a resize does.
+
+### A cancelled stream keeps the partial reply (`#2931`)
+
+`reply.content` does not exist until the request finishes, so a stop pressed mid-stream dropped
+every token already on screen: the store never heard of them and `--continue` reopened on the
+question alone. The runtime assembles the deltas in `streamed_text` and, when the request is
+cancelled with prose on screen, stores that prose as the turn's answer — the verdict already reads
+`cancelled`, so a reopened session can tell a whole answer from a half one. Ctrl+D cancelled nothing
+before: leaving with a run in flight killed the spawned run with the process, so the loop now
+cancels and waits up to three seconds for the `Done` that carries the flush.
+
 ## [0.41.10] — 2026-12-28
 
 A repair release for the dashboard's markdown renderer and one question card. Six issues from the

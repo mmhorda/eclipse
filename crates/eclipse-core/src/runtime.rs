@@ -7240,6 +7240,12 @@ impl Agent {
             // answers in one piece and calls nothing, so a turn that carries tool calls needs this
             // to know it still owes every front-end the commentary that introduced them.
             let text_streamed = std::sync::atomic::AtomicBool::new(false);
+            // `#2931`: the prose that has actually reached a screen, assembled from the deltas.
+            // `reply.content` only exists once the request has finished, so a stop pressed mid
+            // stream dropped every token the person had already read: the store never heard of
+            // them and `--continue` reopened on the question alone. This is the copy the flush
+            // below writes when the request is cancelled.
+            let streamed_text = std::sync::Mutex::new(String::new());
             let on_delta = |d: crate::stream::Delta| {
                 let ms = started.elapsed().as_millis() as u64;
                 let _ = first_delta.compare_exchange(
@@ -7251,6 +7257,9 @@ impl Agent {
                 match d {
                     crate::stream::Delta::Text(t) => {
                         text_streamed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut seen) = streamed_text.lock() {
+                            seen.push_str(&t);
+                        }
                         on_event(AgentEvent::Delta(t));
                     }
                     crate::stream::Delta::Reasoning(r) => on_event(AgentEvent::ReasoningDelta(r)),
@@ -7490,6 +7499,37 @@ impl Agent {
                 Ok(reply) => reply,
                 Err(e) => {
                     note_hops();
+                    // `#2931`: a stop pressed while the answer was still arriving used to drop every
+                    // token already on the screen. `reply.content` does not exist until the request
+                    // finishes, so the store never heard of the prose the person had read: `--continue`
+                    // reopened on the question alone and the half-sentence they were looking at was gone.
+                    // The deltas are assembled in `streamed_text` for this: when the run was cancelled
+                    // with prose on screen, that prose is stored as the turn's answer — marked by the
+                    // turn's own verdict, which already reads `cancelled` — so the reopened session says
+                    // what the screen said.
+                    if matches!(e, Error::Cancelled) || cancel.is_cancelled() {
+                        let partial = streamed_text
+                            .lock()
+                            .map(|seen| seen.clone())
+                            .unwrap_or_default();
+                        if !partial.trim().is_empty() {
+                            if let Err(why) = self
+                                .store
+                                .append(session_id, &Message::assistant(partial.clone()))
+                            {
+                                tracing::debug!(
+                                    session = %session_id,
+                                    error = %why,
+                                    "the partial reply a cancel cut off was not stored"
+                                );
+                            } else {
+                                // The same text the screen already holds, as the settled message: a
+                                // front that drew the deltas now draws the block it stored, and the two
+                                // cannot disagree about what was said.
+                                on_event(AgentEvent::Message(partial));
+                            }
+                        }
+                    }
                     return Err(e);
                 }
             };
@@ -10805,6 +10845,78 @@ mod tests {
         assert!(
             a.store.notices().unwrap().is_empty(),
             "an answered turn is not something to be told about"
+        );
+    }
+
+    /// `#2931`: a stop pressed while the answer is still streaming keeps the prose the person had
+    /// already read. `reply.content` does not exist until the request finishes, so the store used
+    /// to never hear of it: the screen showed half a sentence and `--continue` reopened on the
+    /// question alone.
+    #[tokio::test]
+    async fn a_cancelled_stream_keeps_the_partial_reply_in_the_store() {
+        /// Streams two pieces, then hangs so the cancel lands mid-answer.
+        struct SlowStream;
+        #[async_trait]
+        impl ChatProvider for SlowStream {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("unused"))
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                on_delta: crate::stream::DeltaFn<'_>,
+            ) -> Result<Message> {
+                on_delta(crate::stream::Delta::Text("PARTIAL_ONE ".into()));
+                on_delta(crate::stream::Delta::Text("PARTIAL_TWO ".into()));
+                // The stop arrives here, between two deltas — which is the only moment a person
+                // can actually press it.
+                std::future::pending::<()>().await;
+                Ok(Message::assistant("never"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_cfg(Arc::new(SlowStream), dir.path(), 4, ToolsConfig::default());
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let outcome = a
+            .run_cancellable(
+                Some("v-partial"),
+                "the question",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(Error::Cancelled)),
+            "the stop is the answer: {:?}",
+            outcome.err()
+        );
+
+        let stored = a.store.load("v-partial").unwrap();
+        let prose: Vec<&str> = stored
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant)
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert!(
+            prose
+                .iter()
+                .any(|t| t.contains("PARTIAL_ONE") && t.contains("PARTIAL_TWO")),
+            "the reply the screen showed was dropped from the store: {prose:?}"
+        );
+        // The verdict still says the turn was cancelled, so a reopened session can tell a whole
+        // answer from a half one.
+        let v = a.store.last_verdict("v-partial").unwrap();
+        assert_eq!(
+            v.expect("a cancelled turn leaves a verdict").kind,
+            crate::verdict::Kind::Cancelled
         );
     }
 

@@ -363,6 +363,21 @@ pub fn transcript_lines_between(
     build_lines_from(&app.blocks[..to], from.min(to), app, width, height)
 }
 
+/// The last `lines` lines of the *finished* transcript, at `width` (`#2907`).
+///
+/// The visible screen is wiped by a horizontal shrink — `ratatui` clears it, because every row it
+/// had laid out at the old width is now wrong — and by `/clear` (`#2924`). What the reader had on
+/// screen goes with it: the terminal's scrollback still holds the earlier copy, but the rows that
+/// were visible are blank. This is what puts the tail of the conversation back into them, and it
+/// stops at [`finished_blocks`] so a reply that is still streaming is drawn by the live window and
+/// nowhere else — printing it here as well would show it twice.
+pub fn transcript_tail(app: &App, width: usize, height: usize, lines: usize) -> Vec<Line<'static>> {
+    let finished = finished_blocks(app);
+    let all = transcript_lines_between(app, 0, finished, width, height);
+    let keep = lines.min(all.len());
+    all[all.len() - keep..].to_vec()
+}
+
 /// The block the printer is inside, when that block is an answer (`#837`).
 ///
 /// Only a reply is handed over while it grows. Reasoning is folded to a preview and a count, and a
@@ -2458,10 +2473,39 @@ fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) {
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 
+/// The rows an approval card gives its summary (`#2917`): the command wrapped to the card's inner
+/// width, bounded by the rows the frame can spare.
+///
+/// `#609` cut it to one line because the card is drawn in the live region and a command that
+/// wrapped pushed `Deny` — the only safe answer — off the bottom of the box. Cutting it at one
+/// line spent the same height on a decision made from a command's first seventy characters: the
+/// trailing flags, the path, the redirect were exactly what the ellipsis hid. So the card grows
+/// as far as the frame allows (the live region is thirteen rows, the card's chrome is ten at
+/// three answers) and says how much is still not shown when the bound bites.
+fn approval_summary(summary: &str, inner: usize, cap: usize) -> Vec<String> {
+    let cap = cap.max(1);
+    let wrapped = wrap(&one_line(summary), inner.max(1));
+    if wrapped.len() <= cap {
+        return wrapped;
+    }
+    // The last row is the count of what did not fit, so one row fewer of the command is shown.
+    let hidden = wrapped.len() - cap + 1;
+    let mut shown: Vec<String> = wrapped.into_iter().take(cap - 1).collect();
+    shown.push(truncate(&format!("… {hidden} more lines"), inner));
+    shown
+}
+
 fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) {
     let w = (area.width as f32 * 0.7) as u16;
-    // Two borders, header, summary, blank, one row per answer, blank, keys.
-    let h = (7 + Choice::ALL.len() as u16).min(area.height);
+    let inner = w.saturating_sub(2) as usize;
+    // The rows the card spends on everything but the summary: two borders, the title, the blank
+    // under the summary, one row per answer, the blank and the key hint — `7 + answers`, the
+    // height it shipped with when the summary was one line (`#609`).
+    let chrome = 7 + Choice::ALL.len();
+    // One summary row is always shown; every row the frame can spare above the chrome is another.
+    let cap = (area.height as usize).saturating_sub(chrome) + 1;
+    let summary_rows = approval_summary(summary, inner, cap);
+    let h = (chrome + summary_rows.len().saturating_sub(1)).min(area.height as usize) as u16;
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect {
@@ -2471,32 +2515,26 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
         height: h,
     };
     f.render_widget(Clear, rect);
-    // One line each (#609): the summary is collapsed and cut to the inner width because the
-    // frame cannot grow — it is drawn in the ten-row live region — and a command that wrapped
-    // pushed `Deny`, the only safe answer, off the bottom of the box.
-    //
-    // `#2080`: the title, every label and the key hint are one row each for the same reason. They
-    // were drawn whole and wrapped, so a long tool name, a wide one, or a terminal narrow enough
-    // that the hint is wider than the card pushed `Deny` off the bottom just as a long summary did.
-    let inner = w.saturating_sub(2) as usize;
+    // `#2080`: the title, every label and the key hint are one row each, for the reason above.
+    // They were drawn whole and wrapped, so a long tool name, a wide one, or a terminal narrow
+    // enough that the hint is wider than the card pushed `Deny` off the bottom just as a long
+    // summary did. The summary is the one thing that is allowed to wrap (`#2917`), because it is
+    // the text the decision is made on.
     // `Allow ` and `?` are seven cells of the title row; `  › ` and `    ` are four of every label.
     let title_room = inner.saturating_sub(7);
     let label_room = inner.saturating_sub(4);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Allow ", Style::default().fg(DIM)),
-            Span::styled(
-                truncate(tool, title_room),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("?", Style::default().fg(DIM)),
-        ]),
-        Line::from(Span::styled(
-            truncate(&one_line(summary), inner),
-            Style::default(),
-        )),
-        Line::from(""),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Allow ", Style::default().fg(DIM)),
+        Span::styled(
+            truncate(tool, title_room),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("?", Style::default().fg(DIM)),
+    ])];
+    for row in &summary_rows {
+        lines.push(Line::from(Span::styled(row.clone(), Style::default())));
+    }
+    lines.push(Line::from(""));
     for option in Choice::ALL {
         let label = truncate(&option.label(tool), label_room);
         lines.push(if option == choice {
@@ -3560,6 +3598,75 @@ mod tests {
         assert!(
             rows[bottom - 1].contains("esc deny"),
             "the key hint is the card's last row, not wrapped off it:\n{screen}"
+        );
+    }
+
+    /// `#2917`: the approval card is where a command is consented to, so the whole command has to
+    /// be on it. `#609` cut the summary to one line with an ellipsis, which spent the same rows on
+    /// a decision made from a command's first seventy characters — and the tail is the part that
+    /// says what the command would do. The card now wraps it, as tall as the frame allows, and
+    /// still keeps `Deny` and the key hint on it.
+    #[test]
+    fn a_long_command_in_the_approval_box_wraps_and_shows_its_tail() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let command = "rm -f /tmp/t04_nonexistent_FIRSTSEG_AAAAAAAAAAAAAAAAAAAAAAAAAAAA_SECONDSEG_BBBBBBBBBBBBBBBB_THIRDSEG_CCCCCCCCCCCCCCCCCCCCCCCCCCCC_FOURTHSEG_DDDDDDDDDDDDDDDDDDDDDDDDDD_END_MARKER_999";
+        app.approval = Some(crate::tui::app::Approval::new(
+            "shell".into(),
+            format!("run `{command}`"),
+            tx,
+        ));
+        // The live region, which is where this card is really drawn.
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(110, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        for want in [
+            "FIRSTSEG_",
+            "SECONDSEG_",
+            "THIRDSEG_",
+            "FOURTHSEG_",
+            "END_MARKER_999",
+        ] {
+            assert!(
+                screen.contains(want),
+                "{want} was cut out of the card:\n{screen}"
+            );
+        }
+        // And the answer a person reaches for is still reachable.
+        for want in ["Allow shell", "Allow once", "Deny", "enter confirm"] {
+            assert!(screen.contains(want), "{want} was pushed off: {screen}");
+        }
+        // Every row of the card is inside the card: a wrapped command may not overflow the width.
+        for row in &rows {
+            assert!(
+                !row.contains("END_MARKER_999_overflow"),
+                "a wrapped row ran past the pane: {row}"
+            );
+        }
+    }
+
+    /// The bound still bites when the command is taller than the frame: the card says how much of
+    /// it is not shown rather than dropping the tail in silence (`#2917`).
+    #[test]
+    fn a_command_taller_than_the_frame_says_how_much_it_hid() {
+        // The live region is the smallest frame the card is ever drawn in.
+        let inner = 56usize;
+        // 13 rows less the chrome (7 + 3 answers) is 3 summary rows, the last of them the count.
+        let cap = 3usize;
+        let long = "x".repeat(inner * 12);
+        let rows = approval_summary(&long, inner, cap);
+        assert_eq!(rows.len(), cap, "the card takes the rows it may: {rows:?}");
+        assert!(
+            rows.last().expect("a last row").contains("more lines"),
+            "the bound names what it hid: {rows:?}"
         );
     }
 

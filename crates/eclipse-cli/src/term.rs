@@ -167,6 +167,143 @@ impl Drop for Quiet {
     }
 }
 
+/// Echo and line editing off for the startup window, before the interface owns the terminal
+/// (`#2901`).
+///
+/// The pane is printed before the MCP servers start (`#1251`), so there is a moment — with a slow
+/// server, seconds — during which this process is still an ordinary program. The tty echoes what is
+/// typed in that window onto the banner, and sits on it in canonical mode until `Enter`; the line
+/// is handed over all at once with its `\n` still attached. By the time the interface reads it raw
+/// mode is on, and crossterm reads that `\n` as `Ctrl+J` (`#371`), so the `Enter` that was meant to
+/// submit became a letter in the composer: the prompt stayed typed and unsent, and its echo was
+/// left stranded above the banner for good.
+///
+/// Only `ECHO` and `ICANON` go. `OPOST` stays on, because the banner and the `starting mcp …` lines
+/// are written with plain `\n` and would staircase without it; `ISIG` stays on, so Ctrl-C still
+/// ends the process. The guard arms the same restore-and-reraise handlers [`EchoOff`] arms, for the
+/// reason that module doc records, and restores with `TCSANOW` rather than `TCSAFLUSH`: the
+/// keystrokes typed at the banner are the ones this guard exists to keep.
+pub struct StartupQuiet {
+    #[cfg(unix)]
+    fd: libc::c_int,
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+    #[cfg(unix)]
+    handlers: Vec<(libc::c_int, libc::sighandler_t)>,
+}
+
+impl StartupQuiet {
+    /// Quiet the terminal, or stay inert when stdin is not a terminal.
+    pub fn new() -> Self {
+        #[cfg(unix)]
+        {
+            Self::on(libc::STDIN_FILENO)
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// [`new`](Self::new) against one descriptor, so a test can hand it a terminal of its own
+    /// instead of asking what `cargo test` happened to be given on stdin.
+    #[cfg(unix)]
+    fn on(fd: libc::c_int) -> Self {
+        // SAFETY: `tcgetattr` fills a correctly sized `termios`, the value is kept in the guard,
+        // and `Drop` writes it back to this same descriptor. Every `signal` call hands over a
+        // handler that only reads the slot filled below.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut term) != 0 {
+                return Self {
+                    fd,
+                    saved: None,
+                    handlers: Vec::new(),
+                };
+            }
+            let saved = term;
+            // The slot and the handlers first and the mute second, for the reason `Quiet::arm`
+            // records: a signal in the other order finds a quiet terminal with the default
+            // disposition.
+            *SAVED.0.get() = std::mem::MaybeUninit::new(saved);
+            ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut handlers = Vec::new();
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                let previous =
+                    libc::signal(sig, restore_then_reraise as *const () as libc::sighandler_t);
+                if previous != libc::SIG_ERR {
+                    handlers.push((sig, previous));
+                }
+            }
+            term.c_lflag &= !(libc::ECHO | libc::ICANON);
+            // `#2901`: `ICRNL` too. Left on, the tty hands the interface a `\n` for the Enter
+            // key, and crossterm reads a `\n` while raw mode is on as `Ctrl+J` (`#371`) — the
+            // submit becomes a letter in the composer, which is the second half of this bug.
+            // Cleared here, Enter arrives as `\r` and survives the handover as Enter.
+            term.c_iflag &= !libc::ICRNL;
+            if libc::tcsetattr(fd, libc::TCSANOW, &term) != 0 {
+                for (sig, previous) in handlers.drain(..) {
+                    libc::signal(sig, previous);
+                }
+                ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Self {
+                    fd,
+                    saved: None,
+                    handlers: Vec::new(),
+                };
+            }
+            Self {
+                fd,
+                saved: Some(saved),
+                handlers,
+            }
+        }
+    }
+
+    /// Whether the terminal really was quieted — a test's question, and the only caller: a guard
+    /// that could not quiet its descriptor (a pipe) is inert rather than an error.
+    #[cfg(test)]
+    pub fn armed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.saved.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Default for StartupQuiet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StartupQuiet {
+    fn drop(&mut self) {
+        // SAFETY: the attributes written back are the ones read in `new`, and the handlers put back
+        // are the ones this guard replaced. Disarmed last, so a signal in either window still finds
+        // a slot holding the real attributes.
+        if let Some(saved) = self.saved.take() {
+            unsafe {
+                // `TCSANOW`, not `TCSAFLUSH`: anything typed between the last frame and here is
+                // the reader's, and flushing it is how a keystroke goes missing on the way out.
+                libc::tcsetattr(self.fd, libc::TCSANOW, &saved);
+                ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        for (sig, previous) in self.handlers.drain(..) {
+            // SAFETY: `previous` is a disposition `signal` returned for this same signal.
+            unsafe {
+                libc::signal(sig, previous);
+            }
+        }
+    }
+}
+
 /// `#2208`: the line a terminal that was found and would not go quiet is told.
 ///
 /// Written to a handed-in stream so the sentence is a fact a test can hold: the state itself —
@@ -187,6 +324,31 @@ fn warn_echo_left_on(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::IsTerminal as _;
+
+    /// The two ends of a fresh pty, for a test that needs a terminal it did not inherit.
+    fn pty() -> (libc::c_int, libc::c_int) {
+        let mut master = -1;
+        let mut slave = -1;
+        // SAFETY: `openpty` writes the two descriptors and reads nothing this process owns.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "could not open a pty: {}",
+            std::io::Error::last_os_error()
+        );
+        (master, slave)
+    }
+
     #[test]
     fn a_terminal_that_will_not_go_quiet_says_the_secret_is_visible() {
         let mut said = Vec::new();
@@ -194,5 +356,86 @@ mod tests {
         let said = String::from_utf8(said).unwrap();
         assert!(said.contains("could not turn terminal echo off"), "{said}");
         assert!(said.contains("visible"), "{said}");
+    }
+
+    /// `#2901`: the startup guard quiets a terminal — echo and line editing off, `ICRNL` off with
+    /// them — and gives back exactly what it found on the way out.
+    ///
+    /// A pty of its own, never the ambient stdin: `cargo test` runs with a pty when it is started
+    /// from one and with a pipe otherwise, and a test that asserted about which would pass here and
+    /// fail on a runner. The descriptor is handed in explicitly, so the same code runs either way.
+    #[test]
+    fn the_startup_guard_quiets_a_terminal_and_restores_it() {
+        let (master, slave) = pty();
+        // SAFETY: `termios` for a descriptor this process just opened.
+        let before = unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(slave, &mut term),
+                0,
+                "a fresh pty has attributes"
+            );
+            // The terminal a fresh pty describes echoes and line-edits, which is the state the
+            // banner is typed into.
+            assert_ne!(term.c_lflag & libc::ECHO, 0, "a fresh pty echoes");
+            assert_ne!(term.c_lflag & libc::ICANON, 0, "a fresh pty is canonical");
+            term
+        };
+
+        {
+            let guard = super::StartupQuiet::on(slave);
+            assert!(guard.armed(), "the guard quieted a real terminal");
+            // SAFETY: reading the attributes the guard just wrote.
+            let during = unsafe {
+                let mut term: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(slave, &mut term), 0);
+                term
+            };
+            assert_eq!(during.c_lflag & libc::ECHO, 0, "echo was left on");
+            assert_eq!(during.c_lflag & libc::ICANON, 0, "line editing was left on");
+            assert_eq!(
+                during.c_iflag & libc::ICRNL,
+                0,
+                "`ICRNL` was left on, so Enter still arrives as `\\n` and reads as `Ctrl+J`"
+            );
+            // `OPOST` stays: the banner is written with plain `\\n` and would staircase without it.
+            assert_ne!(during.c_oflag & libc::OPOST, 0, "`OPOST` was turned off");
+        }
+
+        // SAFETY: reading back what `Drop` restored.
+        let after = unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut term), 0);
+            term
+        };
+        assert_eq!(
+            (after.c_lflag, after.c_iflag),
+            (before.c_lflag, before.c_iflag),
+            "the guard did not put back what it found"
+        );
+
+        // SAFETY: both ends belong to this test and nothing else holds them.
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+    }
+
+    /// `#2901`: a descriptor that is not a terminal is left alone, and dropping the guard is safe —
+    /// `/dev/null` is the shape `eclipse ... < /dev/null` and a cron run both have.
+    #[test]
+    fn the_startup_guard_is_inert_when_its_descriptor_is_not_a_terminal() {
+        let pipe = std::fs::File::open("/dev/null").expect("/dev/null opens");
+        assert!(!pipe.is_terminal(), "/dev/null is not a terminal");
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&pipe);
+        let guard = super::StartupQuiet::on(fd);
+        assert!(
+            !guard.armed(),
+            "nothing was quieted, so nothing may be restored on the way out"
+        );
+        drop(guard);
+        // And a second guard over the same non-terminal is harmless too.
+        let second = super::StartupQuiet::on(fd);
+        assert!(!second.armed());
     }
 }
