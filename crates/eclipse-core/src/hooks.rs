@@ -1260,6 +1260,15 @@ impl LoopHook for RedactSecrets {
         if found.count == 0 {
             return OutcomeAction::Proceed;
         }
+        // `#2851`: in `once_per_process` there is no count to report after the one notice has gone
+        // out — the tally exists only to be summed into that notice at `on_run_settled`, and a run
+        // that never settles keeps its key forever. `RecallSessions::on_completion_call` skips its
+        // per-session set under the same condition; this does the same.
+        if self.reporting.once_per_process
+            && self.announced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return OutcomeAction::ReplaceOutput(found.text);
+        }
         *self.counts().entry(ev.session.to_string()).or_insert(0) += found.count;
         OutcomeAction::ReplaceOutput(found.text)
     }
@@ -1997,6 +2006,45 @@ mod tests {
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("said once per process"), "{}", lines[0]);
+    }
+
+    /// `#2851`: `once_per_process` has nothing left to count once its one notice has gone out —
+    /// the tally is only ever summed into that notice at `on_run_settled` — so `on_outcome` used to
+    /// insert a session id per run anyway. A run that never settled (dropped, or a panic) then
+    /// kept its key in the map for the life of the process, and every redacted result paid for an
+    /// entry and a lock it would never read. `RecallSessions` skips its per-session set under the
+    /// same condition.
+    #[tokio::test]
+    async fn a_settled_once_per_process_notice_leaves_no_per_session_tally_behind() {
+        let mut reporting = Reporting::to(Arc::new(|_: &str| {}));
+        reporting.once_per_process = true;
+        let hook = RedactSecrets::new(Vec::new(), reporting);
+        let outcome = |session: &'static str| Outcome {
+            session,
+            tool: "read",
+            output: KEY,
+            is_error: false,
+            malformed: false,
+        };
+        // The first run redacts and settles: that is the one notice, and its key goes with it.
+        assert!(matches!(
+            hook.on_outcome(outcome("first")).await,
+            OutcomeAction::ReplaceOutput(_)
+        ));
+        hook.on_run_settled(Settled {
+            session: "first",
+            turns: 1,
+            ending: Ending::Answered,
+        })
+        .await;
+        assert!(hook.counts().is_empty());
+        // A run that never settles must not leave a key behind either — which is the whole bug,
+        // since the notice it would have been summed into already went out with the first run.
+        assert!(matches!(
+            hook.on_outcome(outcome("never-settles")).await,
+            OutcomeAction::ReplaceOutput(_)
+        ));
+        assert!(hook.counts().is_empty());
     }
 
     /// `once_per_process` needs no per-session set: after the first run nothing is announced, so the

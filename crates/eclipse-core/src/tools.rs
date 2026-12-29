@@ -2385,16 +2385,23 @@ whole file stays in the conversation afterwards.",
             .find_map(|d| joined.strip_prefix(d).ok().map(Path::to_path_buf))
     }
 
-    /// Where `requested` is to be written: inside the workspace, else inside the scripts
-    /// directory, else refused with both roots named.
-    pub(crate) fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
+    /// Where `requested` is to be written and the root it landed in: inside the workspace, else
+    /// inside the scripts directory, else refused with both roots named.
+    ///
+    /// `#2766`: the root comes back with the path because the caller has to check the mkdir against
+    /// it. [`confine`] proves the path is inside the root *then*, across the awaits that follow
+    /// (the edit lock, the stat, the language-server snapshot) a parent can be swapped for a symlink
+    /// to somewhere else, and a raw `create_dir_all` would follow it — which is the window
+    /// [`create_dir_all_confined`] exists to close.
+    pub(crate) fn resolve(&self, requested: &str) -> Result<(PathBuf, PathBuf), ToolError> {
         let in_workspace = confine(&self.root, requested);
         let Some(scripts) = &self.scripts else {
             return in_workspace
+                .map(|path| (path, self.root.clone()))
                 .map_err(|e| ToolError::Failed(format!("{e}{}", memory_file_hint(requested))));
         };
         if let Ok(path) = in_workspace {
-            return Ok(path);
+            return Ok((path, self.root.clone()));
         }
         let outside = || {
             ToolError::Failed(format!(
@@ -2412,7 +2419,9 @@ directory ({}){}",
             .map_err(|e| ToolError::Failed(format!("{}: {e}", scripts.display())))?;
         let canon = std::fs::canonicalize(scripts)
             .map_err(|e| ToolError::Failed(format!("{}: {e}", scripts.display())))?;
-        confine(&canon, rest).map_err(|_| outside())
+        confine(&canon, rest)
+            .map(|path| (path, canon))
+            .map_err(|_| outside())
     }
 }
 
@@ -2628,7 +2637,7 @@ directory ({})",
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let content = str_arg(&args, "content")?;
-        let path = self.resolve(str_arg(&args, "path")?)?;
+        let (path, root) = self.resolve(str_arg(&args, "path")?)?;
         // The argument *is* the file, so its size is a ceiling the model cannot talk its way past
         // (#847): the same limit `patch` enforces, because a file this tool may not write whole is
         // one `patch` may not rewrite either.
@@ -2691,7 +2700,10 @@ again with `force: true` if the file really has to be replaced whole.",
             crate::lsp::write::Before::Missing
         };
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+            // `#2766`: `confine` ran before the awaits above, and a parent swapped for a symlink
+            // during them would have been followed by a raw `create_dir_all` — the exact window
+            // `create_dir_all_confined` closes.
+            create_dir_all_confined(parent, &root)
                 .await
                 .map_err(|e| ToolError::Failed(format!("{}: {e}", parent.display())))?;
         }
@@ -7927,6 +7939,53 @@ time.sleep(300)
             out.output.contains("cgroup v2") && out.output.contains("read-only /sys/fs/cgroup"),
             "degraded result must name the missing cgroup mechanism: {}",
             out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_creates_nothing_under_a_directory_swapped_for_a_symlink_mid_call() {
+        // `#2766`: `call` confined the path, then awaited the edit lock, the stat and the
+        // language-server snapshot before `create_dir_all` — and a parent directory swapped for a
+        // symlink out of the workspace in that window was followed, so the new subdirectories
+        // landed on the far side. `create_dir_all_confined` checks the ground the mkdir would be
+        // made on, right before it is made.
+        //
+        // The edit lock is the rendezvous: the call resolves the path and then blocks on the lock,
+        // which this test holds, so the swap happens at a known point and the test is deterministic
+        // rather than a race it hopes to win.
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+
+        // `sub` is a real directory when the call resolves the path, so `sub/a/report.txt` is
+        // inside the workspace by every check `confine` makes.
+        let held = lock_for_edit(&root.join("sub/a/report.txt")).await;
+        let tool = WriteFile::new(root.clone(), None);
+        let call = tokio::spawn(async move {
+            tool.call(json!({"path": "sub/a/report.txt", "content": "escaped"}))
+                .await
+        });
+        // One poll is all the task needs to reach the lock: everything before it is synchronous.
+        tokio::task::yield_now().await;
+        std::fs::remove_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+        drop(held);
+
+        let err = call.await.unwrap().unwrap_err().to_string();
+        assert!(
+            !outside.path().join("a").exists(),
+            "no directory was created outside the workspace: {:?}",
+            outside.path()
+        );
+        assert!(
+            !root.join("sub/a/report.txt").exists(),
+            "and the file was not written through the link either: {err}"
+        );
+        assert!(
+            err.contains("outside workspace"),
+            "the refusal names the escape: {err}"
         );
     }
 

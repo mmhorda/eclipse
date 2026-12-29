@@ -32,9 +32,26 @@ use serde_json::{json, Value};
 /// multi-megabyte file is a sign the caller wanted something else.
 pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Read at most `cap + 1` bytes of `path`.
+///
+/// `#2768`: `tokio::fs::read` buffered the whole file before the `MAX_BYTES` check refused it, so a
+/// file that grew between the `metadata` gate and the read was allocated in full first. One byte
+/// past the cap is enough for the caller to tell a file at the limit from one over it, and it is
+/// the shape `ReadFile` already uses (`tools.rs`, `.take(max_bytes + 1)`).
+async fn read_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, ToolError> {
+    use tokio::io::AsyncReadExt;
+    let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
+    let file = tokio::fs::File::open(path).await.map_err(fail)?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(fail)?;
+    Ok(bytes)
+}
+
 /// Lines of the file to show on either side of an edit.
 const CONTEXT: usize = 2;
-
 /// How many separate edits a `replace_all` reports in full before summarising the rest.
 const MAX_HUNKS: usize = 3;
 
@@ -381,7 +398,7 @@ impl Tool for Patch {
             ));
         }
 
-        let path = self.files.resolve(path_arg)?;
+        let (path, _root) = self.files.resolve(path_arg)?;
         // Held from before the read to after the rename (#779): two concurrent edits of one file
         // would otherwise both start from the same old content.
         let edit = crate::tools::lock_for_edit(&path).await;
@@ -410,10 +427,9 @@ impl Tool for Patch {
             )));
         }
         // The stat above is the gate; this read can still fail, or the file can grow between the
-        // two, so the cap stays here as well.
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| ToolError::Failed(format!("{}: {e}", path.display())))?;
+        // two, so the cap stays here as well — and the read stops one byte past it rather than
+        // buffering whatever the file grew into (`#2768`, the shape `ReadFile` was closed with).
+        let bytes = read_capped(&path, MAX_BYTES).await?;
         if bytes.len() > MAX_BYTES {
             return Err(ToolError::Failed(format!(
                 "{}: {} bytes, over the {MAX_BYTES}-byte limit for `patch`",
@@ -657,6 +673,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("over the"), "{err}");
+    }
+
+    /// `#2768`: the read stopped one byte past the cap, so a file that grew between the `metadata`
+    /// gate and the read is never buffered whole. `tokio::fs::read` returned every byte and only
+    /// then compared the length, so the check and the allocation were in the wrong order.
+    #[tokio::test]
+    async fn a_read_stops_one_byte_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        std::fs::write(&path, vec![b'x'; 64]).unwrap();
+        // Ten bytes past a 50-byte cap: `read_capped` hands back 51, and `tokio::fs::read` — the
+        // old body — would have handed back all 64.
+        let bytes = read_capped(&path, 50).await.unwrap();
+        assert_eq!(bytes.len(), 51, "one byte past the cap, and no more");
+        // A file at the cap is read whole and is not over it.
+        let bytes = read_capped(&path, 64).await.unwrap();
+        assert_eq!(bytes.len(), 64, "a file exactly at the cap is not refused");
     }
 
     #[tokio::test]

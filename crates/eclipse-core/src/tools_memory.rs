@@ -294,9 +294,15 @@ impl MemoryTool {
             self.memory.budget(),
             self.memory.path().display()
         );
+        // `#2770`: `self.max_bytes` was documented as the cap on this answer and never read here, so
+        // a listing longer than `tools.max_output_bytes` was handed back whole and the registry cut
+        // it mid-line with nothing saying the tool had been cut. `cap_lines` is the cap `plan` and
+        // `skill_view` hold themselves to: the marker is counted inside the ceiling and the cut
+        // lands on a line boundary, because half a `patch`-able entry is an entry misquoted.
         for (i, entry) in entries.iter().enumerate() {
             out.push_str(&format!("{}. {entry}\n", i + 1));
         }
+        crate::tools::cap_lines(&mut out, self.max_bytes);
         Ok(out)
     }
 
@@ -776,6 +782,42 @@ mod tests {
         assert!(
             out.trim_end().ends_with("= 100)"),
             "the notice closes its parenthesis: {out:?}"
+        );
+    }
+
+    /// `#2770`: `list_entries` never read `self.max_bytes`, though that field's own doc comment
+    /// calls it the cap on this tool's answer. A listing past `tools.max_output_bytes` was handed
+    /// back whole and the registry cut it mid-line with nothing saying the tool had been cut.
+    #[tokio::test]
+    async fn a_long_listing_is_capped_inside_max_bytes_on_a_line_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(tmp.path(), 100_000).with_max_bytes(400);
+        for i in 0..40 {
+            t.call(json!({"action": "add", "text": format!("fact number {i} about the fleet")}))
+                .await
+                .unwrap();
+        }
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        assert!(
+            out.len() <= 400,
+            "{} bytes for a 400-byte cap: {out}",
+            out.len()
+        );
+        assert!(
+            out.ends_with(crate::tools::TRUNCATION_MARKER),
+            "the cut is the tool's own, and says so: {out:?}"
+        );
+        // Every line that survived is a whole one, so a `patch` naming one of them finds it.
+        let body = out.trim_end_matches(crate::tools::TRUNCATION_MARKER);
+        for line in body.lines().skip(1) {
+            assert!(
+                line.ends_with("the fleet"),
+                "half an entry was kept: {line:?}"
+            );
+        }
+        assert!(
+            out.contains("40 entries"),
+            "the count is still the real one: {out}"
         );
     }
 

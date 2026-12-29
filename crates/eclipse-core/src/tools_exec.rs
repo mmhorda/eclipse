@@ -334,21 +334,40 @@ fn digest(code: &str) -> String {
 
 /// The code as the approval card shows it: whole while it is short, else its head and its tail with
 /// the cut named. Control characters are dropped so a card cannot be driven by what the model wrote.
+///
+/// `#2769`: the filter built a `String` and then a `Vec<char>` over the **whole** argument before
+/// the first character was cut, and `describe_call` runs before `call_scoped`'s `MAX_CODE_BYTES`
+/// check — so a megabyte argument was copied twice for a card that shows fifteen hundred
+/// characters. Now the head and the tail are counted and collected on their own and only the
+/// characters between them are counted, never kept.
 fn shown_code(code: &str) -> String {
-    let clean: String = code
-        .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
-        .collect();
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.len() <= SUMMARY_CHARS + SUMMARY_TAIL {
-        return clean.trim_end().to_string();
+    let clean = |c: &char| matches!(*c, '\n' | '\t') || !c.is_control();
+    let shown = SUMMARY_CHARS + SUMMARY_TAIL;
+    let mut head = String::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    for c in code.chars().filter(clean) {
+        if total < SUMMARY_CHARS {
+            head.push(c);
+        } else {
+            if tail.len() == SUMMARY_TAIL {
+                tail.pop_front();
+            }
+            tail.push_back(c);
+        }
+        total += 1;
     }
-    let head: String = chars[..SUMMARY_CHARS].iter().collect();
-    let tail: String = chars[chars.len() - SUMMARY_TAIL..].iter().collect();
+    if total <= shown {
+        let mut whole = head;
+        whole.extend(tail);
+        return whole.trim_end().to_string();
+    }
+    // The characters the card cut: everything after the head and before the tail it kept.
+    let tail: String = tail.into_iter().collect();
     format!(
         "{}\n… {} chars not shown …\n{}",
         head.trim_end(),
-        chars.len() - SUMMARY_CHARS - SUMMARY_TAIL,
+        total - shown,
         tail.trim_start()
     )
 }
@@ -1333,6 +1352,41 @@ print("answer:" + json.dumps(answer))
         assert!(elapsed.is_err(), "the call was cancelled, not finished");
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{} left behind", left.len());
+    }
+
+    /// `#2769`: `shown_code` filtered the **whole** `code` argument into a `String` and then a
+    /// `Vec<char>` before cutting a single character, and `describe_call` runs before
+    /// `call_scoped`'s `MAX_CODE_BYTES` ceiling — so a megabyte argument was copied twice for a
+    /// card showing fifteen hundred characters.
+    ///
+    /// This pins the card's shape: head kept, tail kept, the count in the middle exact. It does
+    /// **not** prove the allocation — the old code produced the same string from a bigger copy, so
+    /// no black-box test can tell the two apart. The evidence for that half is the code: characters
+    /// past `SUMMARY_CHARS` go through a bounded `VecDeque` of `SUMMARY_TAIL` and the rest are
+    /// counted, never stored.
+    #[test]
+    fn a_long_program_is_shown_as_its_head_and_tail_with_an_exact_count() {
+        let mut code = String::from("HEAD_MARKER\n");
+        code.push_str(&"x".repeat(5_000));
+        code.push_str("\nTAIL_MARKER");
+        let card = shown_code(&code);
+        assert!(card.starts_with("HEAD_MARKER"), "{card}");
+        assert!(card.ends_with("TAIL_MARKER"), "{card}");
+        let clean = code
+            .chars()
+            .filter(|c| matches!(*c, '\n' | '\t') || !c.is_control())
+            .count();
+        assert!(
+            card.contains(&format!(
+                "{} chars not shown",
+                clean - SUMMARY_CHARS - SUMMARY_TAIL
+            )),
+            "the cut is named exactly: {card}"
+        );
+        // A short program is shown whole, with no cut sentence at all.
+        assert_eq!(shown_code("echo hi\n"), "echo hi");
+        // And the control characters are still dropped rather than shown on a card.
+        assert_eq!(shown_code("a\u{7}b"), "ab");
     }
 
     #[test]
