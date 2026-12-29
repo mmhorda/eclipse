@@ -228,7 +228,7 @@ struct RouteDraft {
 /// this question existed must still get its config — the question is last for exactly that reason.
 /// The name is checked against the names the config already uses, the endpoint is probed for its
 /// models, and the block is appended, never written over a line somebody wrote.
-async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Option<RouteDraft>> {
+async fn ask_second_endpoint(existing: &[String]) -> Result<Option<RouteDraft>> {
     let Ok(Some(wanted)) = ask_yes_no("\nAdd another machine as a named provider? [y/N]", false)
     else {
         return Ok(None);
@@ -279,11 +279,11 @@ async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Optio
     let api_key_env = typed_key
         .as_ref()
         .map(|_| format!("{}_API_KEY", name.replace('-', "_").to_ascii_uppercase()));
-    // A key the person did not type may already be in `.env` under the default variable; the probe
-    // uses it rather than pretending the server needs nothing.
-    let probe_key = typed_key
-        .clone()
-        .or_else(|| config::dotenv_var(dotenv, "ECLIPSE_API_KEY"));
+    // `#2829`: the prompt says "empty = none", and the probe used to fall back to the *primary*
+    // provider's `ECLIPSE_API_KEY` from `.env` anyway — so a key for one endpoint was sent to a
+    // different `base_url` the person had just typed. An empty answer is the caller saying this
+    // endpoint has no key, and the probe asks with none.
+    let probe_key = typed_key.clone();
     let (models, answered, why): (Option<Vec<String>>, bool, Option<String>) =
         match eclipse_core::provider::list_models(
             &base_url,
@@ -1110,7 +1110,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // `#1896`: only `comfy` was pushed, so on a first run with an audio step `aux-audio` was free to
     // be chosen as the second endpoint and the whole run rolled back.
     route_names = seeded_route_names(route_names, comfy_setup.is_some(), audio_setup.is_some());
-    let second = ask_second_endpoint(&dotenv, &route_names).await?;
+    let second = ask_second_endpoint(&route_names).await?;
     if let Some(route) = &second {
         probes.push(Probe::route(
             &route.name,

@@ -2972,6 +2972,129 @@ fn serve_models_and_replies(
     (base, handle)
 }
 
+/// Like [`serve_models_and_replies`], but it also hands back the `Authorization` header of every
+/// request it saw — the observable `#2829` needs, because the defect is a key that was *sent* to an
+/// endpoint the person had just typed a blank answer for.
+fn serve_models_recording_auth(
+    models: &[&str],
+    accepts: usize,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let ids: Vec<String> = models.iter().map(|m| (*m).to_string()).collect();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let handle = std::thread::spawn(move || {
+        let mut served = 0;
+        while served < accepts && std::time::Instant::now() < deadline {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            served += 1;
+            s.set_nonblocking(false).unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&req).to_string();
+            for line in text.lines() {
+                if line.to_ascii_lowercase().starts_with("authorization:") {
+                    recorded.lock().unwrap().push(line.trim().to_string());
+                }
+            }
+            let reply = if text.to_ascii_lowercase().starts_with("get") {
+                let rows: Vec<String> = ids
+                    .iter()
+                    .map(|id| format!("{{\"id\":\"{id}\"}}"))
+                    .collect();
+                format!("{{\"data\":[{}]}}", rows.join(","))
+            } else {
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"},
+                                 "finish_reason": "stop"}]
+                })
+                .to_string()
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, seen, handle)
+}
+
+/// `#2832`: `verify --detect-only --json` and `--save --json` printed the bare `Recipe` while every
+/// other `--json` path printed a report carrying `verdict` — so a caller that switches on `verdict`
+/// (as the module's own doc comment promises it can) got a missing field on the one outcome that
+/// had succeeded. The document is the envelope now, with `unverified`, the same word the exit code
+/// `2` carries.
+#[test]
+fn verify_detect_only_json_carries_the_verdict_every_other_path_does() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"probe","scripts":{"test":"true"}}"#,
+    )
+    .unwrap();
+
+    let out = run(
+        home.path(),
+        &[
+            "verify",
+            "--detect-only",
+            "--json",
+            project.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--detect-only proves nothing, so it exits unverified: {out:?}"
+    );
+    let text = stdout(&out);
+    let doc: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("not one JSON document: {e}\n{text}"));
+    assert_eq!(
+        doc["verdict"], "unverified",
+        "the object says what the exit code says: {doc}"
+    );
+    assert!(
+        doc["recipe"].is_object(),
+        "and the recipe it proposes is still in it: {doc}"
+    );
+    assert!(
+        doc["phases"].as_array().is_some_and(|p| p.is_empty()),
+        "an empty list, not a missing key: {doc}"
+    );
+    // The other `--json` paths answer with the same keys — that is what makes one code path work.
+    let bare = run(
+        home.path(),
+        &["verify", "--json", "/nonexistent-eclipse-verify-root"],
+    );
+    let bare_doc: serde_json::Value = serde_json::from_str(&stdout(&bare)).unwrap();
+    for key in ["root", "recipe", "verdict", "phases", "error"] {
+        assert!(
+            doc.get(key).is_some() && bare_doc.get(key).is_some(),
+            "both documents carry `{key}`: {doc} / {bare_doc}"
+        );
+    }
+}
+
 /// `eclipse` with something on stdin (the wizard, and the first-run question).
 fn run_with_stdin(home: &std::path::Path, args: &[&str], input: &str) -> Output {
     run_with_env_stdin(home, &[], args, input)
@@ -3307,6 +3430,53 @@ fn setup_adds_a_second_endpoint_as_a_named_route() {
     aux_server.join().unwrap();
     assert!(run.status.success(), "{run:?}");
     assert!(stdout(&run).contains("from the aux route"), "{run:?}");
+}
+
+/// `#2829`: the second-endpoint prompt says "API key for it (empty = none)", and the probe used to
+/// fall back to the *primary* provider's `ECLIPSE_API_KEY` from `.env` anyway — so the key for one
+/// endpoint was sent as a Bearer header to a different `base_url` the person had just typed. An
+/// empty answer is the caller saying this endpoint has no key.
+#[test]
+fn a_second_endpoint_with_no_key_typed_is_probed_with_no_key() {
+    let home = tempfile::tempdir().unwrap();
+    let (main, main_server) = serve_models_and_replies(&["main-model"], "from the main", 1);
+    let (aux, aux_auth, aux_server) = serve_models_recording_auth(&["aux-model"], 1);
+
+    // The main endpoint's key is in `.env` before the run, which is the whole trap: it belongs to
+    // the primary provider and to no other endpoint.
+    let eclipse = home.path().join(".eclipse");
+    std::fs::create_dir_all(&eclipse).unwrap();
+    std::fs::write(eclipse.join(".env"), "ECLIPSE_API_KEY=sk-primary\n").unwrap();
+
+    // preset 1, main url, keep the key it found, model 1, wire profile 1, tools, search, audio
+    // (none), comfyui (none), dashboard n, second endpoint y, name aux, aux url, key (blank!),
+    // model 1, profile 1.
+    let answers = format!("1\n{main}\n\n1\n1\n\n\n\n\nn\ny\naux\n{aux}\n\n1\n1\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    main_server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    aux_server.join().unwrap();
+
+    let seen = aux_auth.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|h| h.contains("sk-primary")),
+        "the primary provider's key was sent to the new endpoint: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|h| h.to_ascii_lowercase().contains("bearer")),
+        "an endpoint with no key gets no Authorization header: {seen:?}"
+    );
+
+    // And the route is still written, keyless — the block names no key variable to resolve.
+    let text = std::fs::read_to_string(eclipse.join("config.toml")).unwrap();
+    let block = text.split("[[provider.route]]").nth(1).unwrap_or("");
+    assert!(block.contains("name = \"aux\""), "{text}");
+    assert!(
+        !block.contains("api_key_env"),
+        "no key variable is named for a keyless route: {text}"
+    );
 }
 
 /// A SearXNG that answers `accepts` requests with one canned JSON answer. Enough for `setup`'s
