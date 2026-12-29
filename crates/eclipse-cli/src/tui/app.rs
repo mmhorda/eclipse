@@ -586,6 +586,20 @@ pub struct App {
     /// `/yolo`: the shared switch the readout reads. The value is the caller's flag, not a copy,
     /// so `/yolo off` takes the amber word off the bar on the next frame.
     pub yolo: crate::yolo::Yolo,
+    /// `#2904`: the index of the `! stopping…` note a cancel pushed, while the run it stopped is
+    /// still winding down. That line is the one row of the transcript that says *nothing yet has
+    /// finished*; left in place once the run ends, it sits above the `✗ cancelled` that settled it
+    /// and reads as a turn still stopping for as long as the transcript is on screen.
+    pub stopping: Option<usize>,
+    /// `#2915` / `#2916`: the index of the in-progress note a request wrote — `· asking the
+    /// endpoint which models it serves…`, `· reading recent sessions…`. The same problem the
+    /// stopping row has: the line says work is happening, and nothing ever settles it, so it stays
+    /// in the transcript beside the answer it was waiting for.
+    ///
+    /// One slot, because only one of these requests is ever in flight: `/model` and `/resume` both
+    /// answer before the next keystroke can ask again, and a second request's line arrives after
+    /// the first has been settled.
+    pub pending_note: Option<usize>,
     /// The config file this interface was started with. `/settings` lists it, `/set` writes it.
     /// A field rather than an argument because `act` is called from tests all over the tree and
     /// threading a path through every one of them would be churn for one command.
@@ -1168,6 +1182,8 @@ impl App {
             last_error: None,
             place: None,
             yolo: crate::yolo::Yolo::new(false),
+            stopping: None,
+            pending_note: None,
             config_path: None,
             pastes: Vec::new(),
             pending_approvals: std::collections::VecDeque::new(),
@@ -1664,6 +1680,38 @@ impl App {
         });
     }
 
+    /// Write an in-progress line and remember where it went, so the answer can settle it in place
+    /// (`#2915`, `#2916`).
+    ///
+    /// The armed index is spent either way: a request that answers in a line replaces the `…` with
+    /// what it found, and one that answers by *showing a picker* takes the line away — the picker
+    /// is the answer, and a `…` row above it says the answer has not arrived yet.
+    pub fn note_pending(&mut self, kind: NoteKind, text: impl Into<String>) {
+        self.pending_note = Some(self.blocks.len());
+        self.note(kind, text);
+    }
+
+    /// Settle the in-progress line at `pending_note` in place: the `…` becomes what the request
+    /// actually found (`#2915`, `#2916`).
+    ///
+    /// The row is *replaced*, never removed — an index into `blocks` is armed for the stopping row
+    /// as well, and removing a block shifts every one of them.
+    pub fn settle_pending(&mut self, kind: NoteKind, text: impl Into<String>) {
+        let armed = self
+            .pending_note
+            .take()
+            .filter(|i| matches!(self.blocks.get(*i), Some(Block::Note { .. })));
+        match armed {
+            Some(at) => {
+                self.blocks[at] = Block::Note {
+                    kind,
+                    text: text.into(),
+                };
+            }
+            None => self.note(kind, text),
+        }
+    }
+
     /// True while a run is in flight. `#646`: the composer stays live then — Enter steers the run
     /// instead of starting a second one, so the session is written to by one turn at a time.
     pub fn busy(&self) -> bool {
@@ -2030,7 +2078,23 @@ impl App {
                 self.last_error = None;
             }
             Err(e) => {
-                self.note(NoteKind::Error, e.clone());
+                // `#2904`: a cancel pushed `! stopping…` into the transcript when the key was
+                // pressed, and the run's end is what settles it. Resolved *in place*, where the
+                // person is already looking, rather than stacked under it: one row, and it says
+                // what happened instead of what was about to.
+                match self
+                    .stopping
+                    .take()
+                    .filter(|i| matches!(self.blocks.get(*i), Some(Block::Note { .. })))
+                {
+                    Some(at) => {
+                        self.blocks[at] = Block::Note {
+                            kind: NoteKind::Error,
+                            text: e.clone(),
+                        };
+                    }
+                    None => self.note(NoteKind::Error, e.clone()),
+                }
                 self.last_error = Some(e);
             }
         }
@@ -3887,6 +3951,180 @@ mod tests {
             short_path(&marked, 14),
             marked,
             "twelve cells fit fourteen, whatever the char count says"
+        );
+    }
+}
+
+/// `#2904`: the transient `! stopping…` line a cancel writes is settled by the run's own end, in
+/// place, instead of sitting above the `✗ cancelled` that answered it.
+#[cfg(test)]
+mod stopping_row_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        )
+    }
+
+    /// `#2904`: `Ctrl+C` wrote `! stopping…` into the transcript, and the run then ended with
+    /// `✗ cancelled` *below* it — so the settled transcript held a permanent in-progress row. The
+    /// row is now the run's own end: one line, where the person is already looking.
+    #[test]
+    fn a_stopping_line_is_settled_in_place_when_the_run_ends() {
+        let mut app = app();
+        app.blocks.clear();
+        app.running = true;
+        // The cancel path: arm the index, then write the line, exactly as `mod.rs` does.
+        app.stopping = Some(app.blocks.len());
+        app.note(NoteKind::Warn, "stopping…");
+        assert_eq!(app.blocks.len(), 1, "one row: the in-progress one");
+
+        app.on_done(Err("cancelled".into()));
+
+        let notes: Vec<&str> = app
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Note { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !notes.iter().any(|t| t.starts_with("stopping")),
+            "the in-progress row is still in the settled transcript: {notes:?}"
+        );
+        assert!(
+            notes.contains(&"cancelled"),
+            "the outcome is gone from the transcript: {notes:?}"
+        );
+        assert_eq!(
+            app.blocks.len(),
+            1,
+            "the settled line replaced the in-progress one rather than stacking under it: {:?}",
+            app.blocks
+        );
+        assert_eq!(app.stopping, None, "the armed index is spent");
+    }
+
+    /// A run that ends **without** having been stopped still notes its outcome — the armed index
+    /// is not a licence to swallow a failure.
+    #[test]
+    fn a_failed_run_with_no_stopping_line_still_notes_its_error() {
+        let mut app = app();
+        app.blocks.clear();
+        app.running = true;
+        app.on_done(Err("boom".into()));
+        let notes: Vec<&str> = app
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Note { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(notes.contains(&"boom"), "{notes:?}");
+    }
+
+    /// `#2915`: `/model` wrote `· asking the endpoint which models it serves…` and nothing ever
+    /// settled it — `/resume`'s `· reading recent sessions…` is the same shape (`#2916`). The
+    /// answer replaces the line in place, so a settled transcript has no `…` in it.
+    #[test]
+    fn an_in_progress_note_is_settled_in_place_by_the_answer() {
+        let mut app = app();
+        app.blocks.clear();
+        // The request arms the row, exactly as `ask_models_from`/`ask_sessions` do.
+        app.note_pending(
+            NoteKind::Info,
+            "asking the endpoint which models it serves…",
+        );
+        assert_eq!(app.blocks.len(), 1);
+        app.settle_pending(NoteKind::Info, "3 models served");
+        let notes: Vec<&str> = app
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Note { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes, vec!["3 models served"], "the … row was left behind");
+        assert_eq!(
+            app.blocks.len(),
+            1,
+            "the answer is on the same row, not under it: {:?}",
+            app.blocks
+        );
+        assert_eq!(app.pending_note, None, "the armed index is spent");
+
+        // A failure settles it too — as the failure, not as a second line under the `…`.
+        app.note_pending(NoteKind::Info, "reading recent sessions…");
+        app.settle_pending(NoteKind::Warn, "could not list sessions: boom");
+        let notes: Vec<&str> = app
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Note { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().all(|t| !t.ends_with('…')),
+            "an in-progress row survived its own answer: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|t| t.contains("could not list sessions")),
+            "{notes:?}"
+        );
+    }
+
+    /// And a stale index — the block at that row is not a note any more, because something else
+    /// replaced it — does not panic and does not overwrite the wrong row.
+    #[test]
+    fn a_stale_stopping_index_writes_a_new_note_instead_of_overwriting_a_block() {
+        let mut app = app();
+        app.blocks.clear();
+        app.blocks.push(Block::User("a prompt".into()));
+        app.running = true;
+        app.stopping = Some(0);
+        app.on_done(Err("cancelled".into()));
+        assert!(
+            matches!(app.blocks[0], Block::User(_)),
+            "a prompt was overwritten by the outcome: {:?}",
+            app.blocks
+        );
+        assert!(
+            app.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "cancelled")),
+            "and the outcome went nowhere: {:?}",
+            app.blocks
+        );
+    }
+
+    /// The same guard for the request rows: an armed index pointing at a block that is no longer a
+    /// note must not overwrite it — it writes a fresh note instead.
+    #[test]
+    fn a_stale_pending_index_writes_a_new_note_instead_of_overwriting_a_block() {
+        let mut app = app();
+        app.blocks.clear();
+        app.blocks.push(Block::User("a prompt".into()));
+        app.pending_note = Some(0);
+        app.settle_pending(NoteKind::Info, "3 models served");
+        assert!(
+            matches!(app.blocks[0], Block::User(_)),
+            "a prompt was overwritten by an answer: {:?}",
+            app.blocks
+        );
+        assert!(
+            app.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "3 models served")),
+            "the answer went nowhere: {:?}",
+            app.blocks
         );
     }
 }
