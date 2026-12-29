@@ -60,6 +60,47 @@ impl Call {
     pub fn plain(&self) -> String {
         line(self.icon, &self.words)
     }
+
+    /// The same call, worded for a call that is **not running any more** (`#2919`).
+    ///
+    /// [`call`] words a call in the present tense because it was written for a row that appears
+    /// while the call is in flight. A row that stays in the transcript — settled `✓`, `⊘` or `✗` —
+    /// kept that wording for good, so `✓ 💻 Running · rm -f … · exit 0` said a call that had
+    /// finished was still running, in every one of the three surfaces that draw a call. The verb a
+    /// finished call reads with is the past one; every other tool's phrase is a noun (`Reading
+    /// notes.md`, `Searching for …`) and is left exactly as it is.
+    pub fn settled(&self) -> Call {
+        Call {
+            words: past_tense(&self.words),
+            ..self.clone()
+        }
+    }
+}
+
+/// The past-tense spelling of a call phrase (`#2919`).
+///
+/// Only the leading verb is respelt, and only the ones [`call`] words that way: `Running` →
+/// `Ran`, `Reading` → `Read`, `Searching` → `Searched`. A phrase that begins with anything else —
+/// a tool's own name, an unfamiliar tool — is returned as it stands rather than guessed at.
+fn past_tense(words: &str) -> String {
+    for (now, then) in [
+        ("Running", "Ran"),
+        ("Reading", "Read"),
+        ("Searching", "Searched"),
+        ("Writing", "Wrote"),
+        ("Updating", "Updated"),
+        ("Listing", "Listed"),
+        ("Fetching", "Fetched"),
+        ("Calling", "Called"),
+    ] {
+        if let Some(rest) = words.strip_prefix(now) {
+            // Only a whole word: `Runner` is not `Running`.
+            if rest.is_empty() || rest.starts_with(' ') {
+                return format!("{then}{rest}");
+            }
+        }
+    }
+    words.to_string()
 }
 
 /// A face and its words as one line, with no dangling space in front of a name that has none
@@ -1232,5 +1273,42 @@ mod tests {
         assert_eq!(line.words, "Reading src/main.rs from line 40");
         let line = call("read_file", r#"{"path":"src/main.rs"}"#, None);
         assert_eq!(line.words, "Reading src/main.rs");
+    }
+
+    /// `#2919`: a call row kept its present-tense phrase after the call settled — `✓ 💻 Running ·
+    /// rm -f … · exit 0` said a finished call was still running. The settled spelling is the past
+    /// one, and nothing else about the call changes.
+    #[test]
+    fn a_settled_call_is_worded_in_the_past_tense() {
+        let args = r#"{"command":"rm -f /tmp/x"}"#;
+        let running = call("shell", args, None);
+        assert_eq!(running.words, "Running");
+        let settled = running.settled();
+        assert_eq!(settled.words, "Ran");
+        assert_eq!(settled.icon, running.icon, "the face is the same call's");
+        assert_eq!(
+            settled.block, running.block,
+            "the command under it is the same command"
+        );
+        // A tool that words its call as a noun — an unfamiliar name falls through to its own id —
+        // is untouched: there is no verb to put in the past.
+        let named = call("some_mcp_tool", r#"{"path":"plan.md"}"#, None);
+        assert_eq!(
+            named.settled().words,
+            named.words,
+            "a phrase that names no verb was rewritten: {:?}",
+            named.words
+        );
+        // And the present participles this file does use all settle to their past form.
+        let read = call("read_file", r#"{"path":"plan.md"}"#, None);
+        assert_eq!(read.words, "Reading plan.md");
+        assert_eq!(read.settled().words, "Read plan.md");
+        // A phrase that opens with a word that merely starts like a verb is not a verb.
+        assert_eq!(super::past_tense("Runner up"), "Runner up");
+        assert_eq!(super::past_tense("Reading notes.md"), "Read notes.md");
+        assert_eq!(
+            super::past_tense("Running shell code, 3 lines"),
+            "Ran shell code, 3 lines"
+        );
     }
 }

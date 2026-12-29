@@ -925,10 +925,15 @@ fn repeated_calls(app: &App) -> Vec<usize> {
     let mut i = 0;
     while i < app.blocks.len() {
         // `#2212`: the row's whole face is the key, not just `(name, args, state)`. A refusal and a
-        // real failure are both `Failed` and differ only in the word `declined`, so folding on the
-        // state alone drew a broken call as `⊘ … ×2` — a failure hidden behind a user's no. The
-        // verdict and the rows below the call are the rest of what a row says, so a difference in
-        // either makes it a different row too.
+        // real failure are both `Failed` and differ only in whether the result *is* a refusal, so
+        // folding on the state alone drew a broken call as `⊘ … ×2` — a failure hidden behind a
+        // user's no. The verdict and the rows below the call are the rest of what a row says, so a
+        // difference in either makes it a different row too.
+        //
+        // `#2834`: that answer is `approvals::is_declined`, the one predicate the lane and the
+        // dashboard read — not `output.contains("declined")`, which called any failed call whose
+        // output happened to carry the word a refusal: `echo "PR declined" && false` drew the amber
+        // `⊘` instead of the red `✗`, and folded into the refusal above it.
         let (name, args, state, refused, verdict, diff) = match &app.blocks[i] {
             Block::Tool {
                 name,
@@ -941,7 +946,7 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                 name,
                 args,
                 *state,
-                output.contains("declined"),
+                eclipse_core::approvals::is_declined(output),
                 eclipse_core::present::verdict(name, output, *state == ToolState::Failed),
                 diff,
             ),
@@ -971,7 +976,7 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                 }) if next_name == name
                     && next_args == args
                     && *next_state == state
-                    && next_output.contains("declined") == refused
+                    && eclipse_core::approvals::is_declined(next_output) == refused
                     && eclipse_core::present::verdict(
                         next_name,
                         next_output,
@@ -1245,7 +1250,18 @@ fn build_lines_from(
                 // `#1179`: the words are `present`'s, so one call reads one way in a chat, on the
                 // dashboard and here. The view holds no tool registry, so an unfamiliar tool is
                 // named rather than described — `present`'s own fallback for exactly that case.
-                let phrase = eclipse_core::present::call(name, args, None);
+                // `#2919`: a row that stays in the transcript is a call that has *finished*, so it
+                // reads in the past tense — `✓ 💻 Ran · rm -f … · exit 0`, not `Running · … · exit
+                // 0`, which said a settled call was still in flight. A call still going keeps the
+                // present-tense phrase: it really is running.
+                let phrase = {
+                    let call = eclipse_core::present::call(name, args, None);
+                    if *state == ToolState::Running {
+                        call
+                    } else {
+                        call.settled()
+                    }
+                };
                 // `#1626`: `[cli] tool_display = "hidden"` draws no call row at all. Nothing is
                 // lost — every call is in the session store, and `eclipse sessions show` prints
                 // it — and this is the only place a call row is made, so one `continue` covers
@@ -1260,8 +1276,10 @@ fn build_lines_from(
                     continue;
                 }
                 // A refusal is not a failure — nothing broke, someone said no — so it gets its own
-                // mark rather than the cross.
-                let refused = *state == ToolState::Failed && output.contains("declined");
+                // mark rather than the cross. `#2834`: the refusal is `approvals::is_declined`, the
+                // sentence the gate itself writes, not the word `declined` anywhere in the output.
+                let refused =
+                    *state == ToolState::Failed && eclipse_core::approvals::is_declined(output);
                 let (glyph, colour) = match state {
                     ToolState::Running => ("⏺", WARN),
                     ToolState::Ok => ("✓", OK),
@@ -4764,7 +4782,7 @@ mod tests {
     /// A line that is still growing must not be printed: the terminal cannot take it back. So the
     /// last block is held out of the count until it stops changing, and everything before it is
     /// final the moment it is drawn.
-    fn rendered(app: &App) -> Vec<String> {
+    pub(super) fn rendered(app: &App) -> Vec<String> {
         transcript_lines(app, 60, usize::MAX)
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -4876,10 +4894,15 @@ mod tests {
             rendered(&app).join("\n")
         };
 
-        // The phrase row names the file (`Reading /w/notes.txt`) — that is `folded`, and it is
-        // what shipped. What it never carries is the *arguments*: the JSON the model wrote.
+        // The phrase row names the file — `Read /w/notes.txt`, because the call is `Ok` and so
+        // it is over (`#2919`); a call still in flight keeps `Reading`. What it never carries is
+        // the *arguments*: the JSON the model wrote.
         let folded = with(eclipse_core::config::ToolDisplay::Folded);
-        assert!(folded.contains("Reading"), "the phrase row: {folded}");
+        assert!(
+            folded.contains("Read /w/notes.txt"),
+            "the phrase row: {folded}"
+        );
+        assert!(!folded.contains("Reading"), "a settled call: {folded}");
         assert!(
             !folded.contains("\"path\""),
             "folded is a row, not the arguments: {folded}"
@@ -5065,9 +5088,16 @@ mod tests {
                 lines[0]
             );
             // `#1179`: the words are `present`'s, and a command is the one argument drawn whole.
+            // `#2919`: every state in this table is settled, so the phrase is the past one — a row
+            // that stays in the transcript is a call that is over.
             assert!(
-                lines[0].contains("Running"),
+                lines[0].contains("Ran"),
                 "the phrase, not the arguments: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[0].contains("Running"),
+                "a settled call still says it is running: {}",
                 lines[0]
             );
             assert!(
@@ -7467,6 +7497,119 @@ mod readout_bar_tests {
         assert!(
             total.contains("Σ 1.2K/120"),
             "the chip is gone from a bar that has a real total: {total:?}"
+        );
+    }
+}
+
+/// `#2834` and `#2919`: what a tool row's mark and its verb say — the word `declined` somewhere in
+/// a failed call's output is not a refusal, and a call that has settled is not still running.
+#[cfg(test)]
+mod tool_row_tests {
+    use super::*;
+
+    fn app_with(blocks: Vec<Block>) -> App {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks = blocks;
+        app
+    }
+
+    fn shell(output: &str, state: ToolState) -> Block {
+        Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            state,
+            output: output.into(),
+            diff: Vec::new(),
+        }
+    }
+
+    /// `#2834`: a failed call whose *output* happens to carry the word `declined` was drawn with
+    /// the amber refusal mark `⊘` instead of the red `✗` — `echo "PR declined" && false` looked
+    /// exactly like the user saying no.
+    #[test]
+    fn a_failure_whose_output_mentions_declined_is_still_a_failure() {
+        let app = app_with(vec![shell(
+            "exit code: 1\nstdout:\nPR declined\n",
+            ToolState::Failed,
+        )]);
+        let lines = crate::tui::view::tests::rendered(&app);
+        let row = lines.join("\n");
+        assert!(
+            row.contains('✗'),
+            "a failed call that merely mentions the word is drawn as a refusal: {row}"
+        );
+        assert!(
+            !row.contains('⊘'),
+            "the amber refusal mark is on an ordinary failure: {row}"
+        );
+
+        // The other side: the sentence the gate itself writes IS a refusal, and keeps its mark.
+        let app = app_with(vec![shell(
+            "the user declined to run `shell`: declined in the panel",
+            ToolState::Failed,
+        )]);
+        let row = crate::tui::view::tests::rendered(&app).join("\n");
+        assert!(row.contains('⊘'), "a real refusal lost its mark: {row}");
+        assert!(!row.contains('✗'), "and must not read as a failure: {row}");
+    }
+
+    /// `#2834`: and the two are not folded into one row. A refusal followed by an identical call
+    /// that failed for another reason is two outcomes, and the failure must not be hidden behind
+    /// the `×2`.
+    #[test]
+    fn a_refusal_and_a_failure_with_the_same_arguments_are_two_rows() {
+        let mut first = shell(
+            "the user declined to run `shell`: declined in the panel",
+            ToolState::Failed,
+        );
+        let mut second = shell("exit code: 1\nstdout:\nPR declined\n", ToolState::Failed);
+        if let (Block::Tool { call_id: a, .. }, Block::Tool { call_id: b, .. }) =
+            (&mut first, &mut second)
+        {
+            *a = "c1".into();
+            *b = "c2".into();
+        }
+        let app = app_with(vec![first, second]);
+        let lines = crate::tui::view::tests::rendered(&app);
+        let row = lines.join("\n");
+        assert!(!row.contains("×2"), "two outcomes folded into one: {row}");
+        assert!(row.contains('⊘') && row.contains('✗'), "{row}");
+    }
+
+    /// `#2919`: a shell row said `Running` in every state — while waiting on approval, after
+    /// `exit 0`, after a denial and after Ctrl+C. The settled states read `Ran`; a call that is
+    /// genuinely in flight still says `Running`.
+    #[test]
+    fn a_settled_shell_row_says_ran_and_a_running_one_still_says_running() {
+        for (state, want, output) in [
+            (ToolState::Ok, "Ran", "exit code: 0\nstdout:\ndate\n"),
+            (ToolState::Failed, "Ran", "exit code: 1\nstdout:\n"),
+            (
+                ToolState::Failed,
+                "Ran",
+                "the user declined to run `shell`: declined in the panel",
+            ),
+        ] {
+            let app = app_with(vec![shell(output, state)]);
+            let row = crate::tui::view::tests::rendered(&app).join("\n");
+            assert!(row.contains(want), "{state:?} should read {want:?}: {row}");
+            assert!(
+                !row.contains("Running"),
+                "{state:?} still claims the call is running: {row}"
+            );
+        }
+        // In flight: the row that appears while the call is going really is running.
+        let app = app_with(vec![shell("", ToolState::Running)]);
+        let row = crate::tui::view::tests::rendered(&app).join("\n");
+        assert!(
+            row.contains("Running"),
+            "a call in flight must still say so: {row}"
         );
     }
 }

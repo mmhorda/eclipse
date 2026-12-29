@@ -104,10 +104,17 @@ pub fn declined(tool: &str, by: Decider, reason: &str) -> String {
 }
 
 /// Whether a tool result is a refusal, for the surfaces that mark one.
+///
+/// Two sentences the gate itself writes count, and only sentences it writes: the approval's
+/// [`declined`] (`the user declined to run \`shell\`: …`) and the question tool's
+/// [`crate::question::Answer::Declined`] (`declined: …`). Everything else is a tool that failed —
+/// including a tool whose *output* happens to contain the word (`#2834`: `echo "PR declined" &&
+/// false` drew the amber refusal mark on a red failure, and folded into the refusal above it).
 pub fn is_declined(result: &str) -> bool {
-    [Decider::User, Decider::Judge, Decider::Policy]
-        .iter()
-        .any(|by| result.starts_with(&format!("{} declined to run `", by.actor())))
+    result.starts_with("declined: ")
+        || [Decider::User, Decider::Judge, Decider::Policy]
+            .iter()
+            .any(|by| result.starts_with(&format!("{} declined to run `", by.actor())))
 }
 
 /// One call the model made, as the gate sees it: enough to ask, enough to re-run it later.
