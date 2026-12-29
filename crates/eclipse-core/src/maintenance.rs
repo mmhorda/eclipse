@@ -259,8 +259,14 @@ pub fn take_marker(state: &Path, running: &str, at: u64) -> Option<Marker> {
     // `#1683`: the consumer clears the pending marker, so it stays through the restart rather than
     // going early. A unit that exits without restarting is covered by `unit_is_active` and
     // `MAX_AGE_SECS` in `queued_already`.
-    clear_pending(state);
+    //
+    // `#2839`: this ran unconditionally, before `let marker = marker?`, so *any* restart — a
+    // manual `systemctl restart`, a crash, an OOM — deleted `maintenance.pending` while a detached
+    // upgrade unit was still waiting for live turns and had not yet written `maintenance.last`.
+    // `queued_already` then answered `None` and a second detached unit could be queued. The
+    // pending record is only this consumer's to clear once there is a marker to consume.
     let marker = marker?;
+    clear_pending(state);
     if at.saturating_sub(marker.at) > MAX_AGE_SECS {
         return None;
     }
@@ -1271,6 +1277,50 @@ mod tests {
             !pending_path(dir.path()).exists(),
             "the pending marker outlived the marker it belonged to"
         );
+    }
+
+    /// `#2839`: `take_marker` called `clear_pending` before `let marker = marker?`, so **any**
+    /// restart — a manual `systemctl restart`, a crash, an OOM — deleted `maintenance.pending`
+    /// while a detached upgrade unit was still waiting for live turns and had not yet written
+    /// `maintenance.last`. `queued_already` then answered `None` and a second detached unit could
+    /// be queued. The pending record is this consumer's to clear only once there is a marker.
+    #[test]
+    fn a_restart_with_no_marker_leaves_an_in_flight_unit_pending_record_alone() {
+        let dir = state();
+        write_pending(
+            dir.path(),
+            &Pending {
+                unit: "eclipse-upgrade-ab".into(),
+                verb: "upgrade".into(),
+                at: now(),
+            },
+        )
+        .unwrap();
+
+        // A restart that was not a maintenance one: nothing wrote `maintenance.last`.
+        assert_eq!(take_marker(dir.path(), "0.33.0", now()), None);
+        assert!(
+            pending_path(dir.path()).exists(),
+            "a non-maintenance restart dropped the in-flight unit's pending record"
+        );
+        assert!(
+            queued_already(dir.path(), |_| true).is_some(),
+            "so a second detached unit could be queued beside the one still running"
+        );
+
+        // The other side: once a marker *is* there, taking it still clears the pending record.
+        let marker = Marker {
+            verb: "upgrade".into(),
+            version: "0.33.0".into(),
+            at: now(),
+            front: "cli".into(),
+            chat: None,
+            bot: None,
+            ..Default::default()
+        };
+        write_marker(dir.path(), &marker).unwrap();
+        assert!(take_marker(dir.path(), "0.33.0", now()).is_some());
+        assert!(!pending_path(dir.path()).exists());
     }
 
     /// blocking the verb forever on unreachable bus would be worse than a rare double queue.

@@ -269,14 +269,31 @@ impl Docs {
             return None;
         }
         let rest = path.strip_prefix("docs/").unwrap_or(path);
+        // `#2771`: `resolve` skipped both filters the walkers apply — `descend`'s dotfile skip and
+        // the `.md`/`.txt` (prose) and `.rs` (code) suffixes — so `docs check` could read and echo
+        // a hidden or non-documentation file that `search` and `index` refuse. A path with any
+        // component starting with `.` is not reachable through the tree, and the suffix has to be
+        // the one the root is walked for.
+        if Path::new(rest).components().any(|c| match c {
+            Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+            _ => false,
+        }) {
+            return None;
+        }
         for root in self.sources.prose_roots() {
             if let Some(file) = inside(&root, rest) {
+                if !is_prose(&file) {
+                    return None;
+                }
                 return Some((format!("docs/{rest}"), file));
             }
         }
         if path.starts_with("crates/") {
             let root = self.sources.checkout_dir()?;
             if let Some(file) = inside(root, path) {
+                if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    return None;
+                }
                 return Some((path.to_string(), file));
             }
         }
@@ -569,9 +586,14 @@ impl Docs {
             let quote = object.get("quote").and_then(Value::as_str);
 
             let Some((cite, file)) = self.resolve(path) else {
+                // `#2773`: the path appeared twice, unclipped — so a long one could push the row
+                // past the page budget and `cap_lines` then dropped it, leaving a header claiming
+                // one citation over zero rows. The path is clipped to the row budget now, and named
+                // once.
+                let shown = clip(path, ROW_CHARS);
                 let row = format!(
-                    "{position}. {path}:{line} — does not hold: the tree this install can read has \
-                     no {path}"
+                    "{position}. {shown}:{line} — does not hold: the tree this install can read \
+                     has no such file"
                 );
                 if !push_row(&mut rows, &mut used, room, row) {
                     break;
@@ -1074,6 +1096,100 @@ mod tests {
         );
     }
 
+    /// `#2771`: `Docs::resolve` skipped both filters the walkers apply — `descend`'s dotfile skip
+    /// and the prose (`.md`/`.txt`) / code (`.rs`) suffixes — so `docs check` could read and echo a
+    /// hidden or non-documentation file inside a docs root, which `search` and `index` refuse.
+    #[tokio::test]
+    async fn a_hidden_or_non_prose_file_is_not_resolved_and_check_cannot_echo_it() {
+        let dir = tree(&[
+            ("docs/USER.md", MANUAL),
+            ("docs/.secret", "PASSWORD=hunter2\n"),
+            ("docs/notes.bak", "not prose\n"),
+            ("checkout/crates/x/notes.txt", "not rust\n"),
+        ]);
+        let tool = with_checkout(dir.path());
+
+        // The dotfile and the non-prose file are both refused, out loud.
+        let out = tool
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/.secret", "line": 1}
+            ]}))
+            .await
+            .unwrap();
+        assert!(
+            !out.contains("hunter2"),
+            "a hidden file's line was echoed back: {out}"
+        );
+        assert!(out.contains("does not hold"), "{out}");
+
+        let out = tool
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/notes.bak", "line": 1}
+            ]}))
+            .await
+            .unwrap();
+        assert!(!out.contains("not prose"), "{out}");
+        assert!(out.contains("does not hold"), "{out}");
+
+        // The same rule under `crates/`: only `.rs` is code the tree is walked for.
+        let out = tool
+            .call(json!({"action": "check", "citations": [
+                {"path": "crates/x/notes.txt", "line": 1}
+            ]}))
+            .await
+            .unwrap();
+        assert!(!out.contains("not rust"), "{out}");
+        assert!(out.contains("does not hold"), "{out}");
+
+        // The other side: a real prose file and a real `.rs` file still resolve.
+        let out = tool
+            .call(json!({"action": "check", "citations": [
+                {"path": "docs/USER.md", "line": 5,
+                 "quote": "A session is compacted when the window is 85% full."}
+            ]}))
+            .await
+            .unwrap();
+        assert!(out.starts_with("ok: 1 citation(s) hold"), "{out}");
+    }
+
+    /// `#2773`: the missing-path row repeated the path twice and unclipped, so a long one pushed
+    /// the row past the page budget — and `cap_lines` then dropped it, leaving a header claiming
+    /// one citation over zero rows.
+    #[tokio::test]
+    async fn a_missing_path_row_names_the_path_once_and_keeps_its_row() {
+        let dir = tree(&[("docs/USER.md", MANUAL)]);
+        let long = format!("docs/{}.md", "d".repeat(2000));
+        let tool = Docs::new(
+            Sources {
+                install_docs: Some(dir.path().join("docs")),
+                checkout: None,
+            },
+            "0.0.0-test",
+            // A page barely bigger than the row: an unclipped 2000-character path would not fit.
+            900,
+        );
+        let out = tool
+            .call(json!({"action": "check", "citations": [{"path": long, "line": 1}]}))
+            .await
+            .unwrap();
+        assert!(out.contains("does not hold"), "the row was dropped: {out}");
+        assert!(
+            out.contains("1. ") || out.contains("flagged."),
+            "the header claims a citation and the row is there: {out}"
+        );
+        let named = out.matches("docs/dd").count();
+        assert_eq!(named, 1, "the path was repeated in one row: {out}");
+        assert!(
+            out.contains('…'),
+            "and it is clipped, not printed whole: {out}"
+        );
+        assert!(
+            out.len() <= 1200,
+            "the row was clipped to the page budget: {} bytes",
+            out.len()
+        );
+    }
+
     /// `#1729`'s done-when, in one test: an answer the tree contradicts is flagged, not served.
     #[tokio::test]
     async fn a_quoted_line_the_tree_does_not_hold_is_flagged_not_served() {
@@ -1341,7 +1457,13 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("flagged:"), "{out}");
-        assert!(out.contains("no docs/TECHNICAL.md"), "{out}");
+        // `#2773`: the row names the path once — it used to repeat it, unclipped, on both sides
+        // of the sentence.
+        assert!(out.contains("docs/TECHNICAL.md:1"), "{out}");
+        assert!(
+            out.contains("has no such file"),
+            "the row says what is missing without naming the path a second time: {out}"
+        );
     }
 
     #[tokio::test]
