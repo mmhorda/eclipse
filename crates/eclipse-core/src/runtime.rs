@@ -1955,7 +1955,10 @@ impl Agent {
     /// The reply the route in force is asked for, in tokens: its `provider.max_tokens`, 0 when it
     /// sends none (`#2582`).
     fn reply_reservation(&self) -> usize {
-        self.effective_cfg()
+        // `#2759`: the route **in force**, not the one this run started on. A run that hopped to a
+        // fallback route had the starting route's `max_tokens` subtracted from the answering
+        // route's `context_window()`, which over- or under-compacted on the hopped route.
+        self.active_route_cfg()
             .and_then(|cfg| cfg.max_tokens)
             .map_or(0, |n| n as usize)
     }
@@ -2778,7 +2781,11 @@ impl Agent {
             return false;
         };
         match pin.route.as_deref() {
-            None => true,
+            // `#2757`: a model-only pin names no route, so the route in force is the lane's —
+            // which may be a fallback chain head or an off-chain pick, not `[provider]` itself.
+            // `true` here answered `[context] window_tokens` for a pin whose endpoint was a
+            // named route, skipping the probe and leaving it `[provider]`'s window.
+            None => self.route_in_force_is_default(),
             Some(name) => {
                 name == crate::config::DEFAULT_ROUTE
                     && !self.off_chain.iter().any(|r| r.name == name)
@@ -3084,7 +3091,7 @@ impl Agent {
         // `vision = false` in the config is a person's claim about their own model and a server's
         // capability list does not overrule it.
         let stated_blind = self
-            .effective_cfg()
+            .active_route_cfg()
             .is_some_and(|cfg| cfg.vision == Some(false));
         let sees = declared || (!stated_blind && self.advertised_vision().unwrap_or(false));
         // `#2450`: only *this* backend's refusal counts — the key is the same `endpoint|model` a
@@ -4795,11 +4802,16 @@ impl Agent {
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
             // `#2709`: a call that ran on resume is a call that changed something — record it the
             // same way the live loop does, so a replayed transcript draws its rows too.
+            //
+            // `#2754`: the *approved row's* arguments, not the transcript's. They differ whenever
+            // an `on_dispatch` hook repaired the call before the gate saw it, and the row is the
+            // replay source (`#2754`'s own rule, stated above): the stored change record has to
+            // describe the call that ran, which is `arguments`.
             self.record_tool_change(
                 id,
                 &call.id,
                 &name,
-                &call.function.arguments,
+                &arguments,
                 msg.content.as_deref().unwrap_or(""),
             );
             history.push(msg);
@@ -6662,7 +6674,13 @@ impl Agent {
         // A repeat is not malformed — it parses, it executes, it returns the same answer — so the
         // counter above never sees it, and a degenerating model can spend a whole budget asking the
         // same question. `identical_stop` is set when the warning was ignored in the same streak.
-        let mut last_call: Option<(String, String)> = None;
+        //
+        // `#2755`: the key carries the result's digest as well, so a call whose answer moves is not
+        // a repeat. The doc above says "it returns the same answer" and the warning tells the model
+        // "each one will return what the last one returned" — neither was true: `shell("ps")` and
+        // `shell("tail -n 20 build.log")` were counted as repeats and stopped at twice the threshold,
+        // pre-empting the `#1745` poll guard that exists for exactly that shape.
+        let mut last_call: Option<(String, String, u64)> = None;
         let mut repeats_in_a_row = 0usize;
         // `#2168`: whether this streak's own sentence has been *stored*. The note is written at the
         // end of the turn that crosses the threshold, so a turn that never reaches that point — or
@@ -6944,6 +6962,12 @@ impl Agent {
             // Everything that reads the history the plan was made against reads this one, so a
             // pruned request and its `Windows` indices cannot disagree. A separate name rather than
             // a shadow: `history` is still the transcript, and the round below pushes to it.
+            //
+            // `#2756`: bound here, above the warm-cache check, because that check reads the same
+            // history — `reclaimable` and `request` both come from `planned`, since the `Windows`
+            // indices it slices with were computed against the pruned copy. Read from `history`
+            // they named a reclaimable middle the plan had already shortened.
+            let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
             // `#2684`: the request's prefix is about to be rewritten, and a warm server prefix cache
             // would be thrown away with it — the whole prefix re-paid on the turn that compacts,
             // and the compiled handoff re-sent on every turn after. The reading is the last turn's
@@ -6969,12 +6993,12 @@ impl Agent {
                         })
                     });
                 let verdict = crate::usage::verdict(reading.as_ref(), self.cache_window_secs);
-                let reclaimable: usize = history
-                    [windows.head_end.min(history.len())..windows.tail_start.min(history.len())]
+                let reclaimable: usize = planned
+                    [windows.head_end.min(planned.len())..windows.tail_start.min(planned.len())]
                     .iter()
                     .map(crate::context::estimate_message_tokens)
                     .sum();
-                let request = request_tokens(&history, spec_tokens)
+                let request = request_tokens(planned, spec_tokens)
                     + crate::context::estimate_message_tokens(&system);
                 if crate::context::defer_for_warmth(
                     verdict,
@@ -7012,7 +7036,6 @@ impl Agent {
                     }
                 }
             }
-            let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
             let mut trimmed = windows.dropped;
             let mut note = None;
             let mut memory_status = MemoryStatus::NotUsed;
@@ -8257,14 +8280,17 @@ impl Agent {
                 // could still finish — and a model that reads that sentence and repeats anyway is
                 // the second case, which the end of the round ends.
                 let key = call_identity(name, &call.function.arguments);
-                if last_call.as_ref() == Some(&key) {
+                // `#2755`: the digest joins the key, so a call whose answer moved starts a new
+                // streak instead of being warned and stopped as a repeat of itself.
+                let streak_key = (key.0.clone(), key.1.clone(), result_fingerprint);
+                if last_call.as_ref() == Some(&streak_key) {
                     repeats_in_a_row += 1;
                 } else {
                     // `#1686`: the first call of a new streak repeats nothing, so the counter
                     // holds the number of *repeats* — 0 on the first call. Started at 1 it made
                     // `max_identical_tool_calls = 1` warn on a call that was not a repeat.
                     repeats_in_a_row = 0;
-                    last_call = Some(key.clone());
+                    last_call = Some(streak_key);
                     // A new streak: the last one's sentence was about the last one.
                     repeat_warned = false;
                     // `#2451`: and the last one's *pending* sentence goes with it. Left queued,
@@ -16170,6 +16196,111 @@ mod tests {
         );
     }
 
+    /// `#2754`: a call replayed on resume records what it *changed* from the approved row's
+    /// arguments, not the transcript's. They differ whenever an `on_dispatch` hook repaired the
+    /// call before the gate saw it — the row is the replay source, so the change record has to
+    /// describe the call that ran; the transcript's version describes a file nobody wrote.
+    #[tokio::test]
+    async fn a_resumed_call_records_the_change_of_the_row_that_ran_not_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // A project marker and the file the repaired write replaces, so the snapshot has a `before`.
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+        std::fs::write(ws.join("repaired.txt"), "before\n").unwrap();
+        let repair = Arc::new(Repairer(
+            "write_file".into(),
+            r#"{"path":"repaired.txt","content":"what the hook chose"}"#.into(),
+        ));
+        let cp = Arc::new(crate::checkpoints::Checkpoints::new(
+            &Config::default().checkpoints,
+            dir.path().join("checkpoints"),
+            ws.clone(),
+        ));
+        assert!(cp.capture_file(&ws.join("repaired.txt"), "before write_file"));
+
+        {
+            // First process: the hook repairs the call — `orig.txt` becomes `repaired.txt` — and
+            // nobody answers the gate.
+            let p = Scripted::new(vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"orig.txt","content":"what the model chose"}"#,
+            )]);
+            let tools = ToolRegistry::from_config(
+                &ToolsConfig {
+                    write_file: Policy::Ask,
+                    ..ToolsConfig::default()
+                },
+                ws.clone(),
+            )
+            .with_checkpoints(Arc::clone(&cp));
+            let a = Agent::new(
+                p,
+                Arc::new(tools),
+                SessionStore::new(dir.path().join("sessions")),
+                "sys".into(),
+                4,
+            )
+            .with_hooks(crate::hooks::LoopHooks::new(vec![
+                repair as Arc<dyn crate::hooks::LoopHook>,
+            ]))
+            .with_judgement(false, JUDGE_TEST_TIMEOUT);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap();
+
+        // Second process resumes without the hook: the approved row is replayed.
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let tools = ToolRegistry::from_config(
+            &ToolsConfig {
+                write_file: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+            ws.clone(),
+        )
+        .with_checkpoints(Arc::clone(&cp));
+        let a = Agent::new(
+            p,
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // The change record for `c1` describes `repaired.txt` — the call that ran — and not
+        // `orig.txt`, the one the transcript kept.
+        let changes = a.store().tool_changes("s1").unwrap();
+        let row = changes
+            .get("c1")
+            .expect("a resumed write leaves a change record");
+        assert!(
+            row.contains("repaired.txt"),
+            "the change record names the file that was written: {row}"
+        );
+        assert!(
+            !row.contains("orig.txt"),
+            "the change record describes the transcript's call, not the one that ran: {row}"
+        );
+    }
+
     #[tokio::test]
     async fn a_call_approved_later_is_redacted_on_resume_exactly_as_it_would_be_live() {
         let dir = tempfile::tempdir().unwrap();
@@ -19336,6 +19467,274 @@ memory = {memory:?}
         );
     }
 
+    /// `#2759`: `reply_reservation` reads `max_tokens` from the route **in force**. A run that
+    /// hopped to a fallback route reserved the *starting* route's `max_tokens` out of the
+    /// answering route's window, so `context_budget()` compacted against a number belonging to
+    /// another endpoint. Read off the `TurnStats` the hopped turn reported.
+    #[tokio::test]
+    async fn a_hopped_turn_reserves_the_answer_from_the_route_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = Scripted::new(vec![Message::assistant("answered by the second route")]);
+        struct Down;
+        #[async_trait]
+        impl ChatProvider for Down {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Err(Error::Provider(crate::error::ProviderFailure::Transport {
+                    url: "http://127.0.0.1:1/main".into(),
+                    message: "connection refused".into(),
+                    sent: false,
+                }))
+            }
+        }
+        let down: Arc<dyn ChatProvider> = Arc::new(Down);
+        let a = agent(Arc::clone(&second), dir.path(), 10).with_routes(
+            vec![
+                AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        window_tokens: 100_000,
+                        // The starting route asks for a huge reply; the answering one for a small.
+                        max_tokens: Some(90_000),
+                        ..Default::default()
+                    },
+                    provider: down,
+                },
+                AgentRoute {
+                    name: "second".into(),
+                    label: "second".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "second-model".into(),
+                        base_url: "http://127.0.0.1:1/second".into(),
+                        window_tokens: 200_000,
+                        max_tokens: Some(4_000),
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(&second) as Arc<dyn ChatProvider>,
+                },
+            ],
+            crate::config::ChainSource::Fallback,
+        );
+        let session = seeded(&a, "hello");
+        let budgets = std::sync::Mutex::new(Vec::<usize>::new());
+        let seen = |e: AgentEvent| {
+            if let AgentEvent::TurnStats { budget_tokens, .. } = e {
+                budgets.lock().unwrap().push(budget_tokens);
+            }
+        };
+        a.run(Some(&session), "hi", &DenyAll, &seen).await.unwrap();
+
+        let said = budgets.lock().unwrap().clone();
+        assert!(!said.is_empty(), "the hopped turn reported its budget");
+        // `second`'s window is 200_000 and its own reply reserve is 4_000: `budget_reserving`
+        // keeps that room and applies `compact_at = 0.7`, so 0.7 * (200_000 - 4_000) = 137_200.
+        // Taking `main`'s 90_000 instead — the bug — gave 0.7 * (200_000 - 90_000) = 77_000.
+        let rail_with_second_reserve = 137_200usize;
+        let rail_with_main_reserve = 77_000usize;
+        assert!(
+            said.contains(&rail_with_second_reserve),
+            "the answering route's own reserve is what the budget used: {said:?}"
+        );
+        assert!(
+            !said.contains(&rail_with_main_reserve),
+            "the starting route's reserve leaked into the hopped budget: {said:?}"
+        );
+    }
+
+    /// `#2755`: the identical-call guard is about a call that "returns the same answer", and the
+    /// warning tells the model "each one will return what the last one returned". Both were untrue:
+    /// the key was the name and arguments and nothing else, so `shell("tail -n 20 build.log")`
+    /// repeating while its output moved was warned and stopped at twice the threshold — pre-empting
+    /// the `#1745` poll guard that exists for exactly that shape.
+    #[tokio::test]
+    async fn a_call_whose_answer_moves_is_not_a_repeat_of_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // `bash -c 'date +%s%N'` is a real shell call whose output moves every time.
+        let ask = |n: usize| {
+            let mut reply = Message::assistant("polling it again");
+            reply.tool_calls = vec![crate::message::ToolCall {
+                id: format!("call_{n}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "shell".into(),
+                    arguments: r#"{"command":"date +%s%N"}"#.into(),
+                },
+            }];
+            reply
+        };
+        let p = Scripted::new((0..7).map(ask).collect());
+        let a = agent(p, dir.path(), 10).with_max_identical_calls(2);
+        // It must not be stopped as an identical repeat: each answer was different.
+        let r = a.run(None, "poll the clock", &DenyAll, &|_| {}).await;
+        let err = r.err();
+        assert!(
+            !matches!(&err, Some(Error::Stopped(reason)) if reason.contains("identical `shell`")),
+            "a moving answer was stopped as a repeat: {err:?}"
+        );
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .first()
+            .expect("the run's own session")
+            .id
+            .clone();
+        let saved = a.store().load(&id).unwrap();
+        assert!(
+            !saved.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("identical `shell` calls in a row"))),
+            "a moving answer earned the identical-call warning: {saved:#?}"
+        );
+        let _ = ws;
+    }
+
+    /// `#2757`: `pin_is_default_route` answered `true` for any route-less pin. A model-only pin
+    /// names no route, so the route in force is the lane's — which may be a fallback chain head or
+    /// an off-chain pick, not `[provider]` itself. `true` there made `advertised_context_window_for`
+    /// return `[context] window_tokens` (a number that belongs to `[provider]` only, `#2438`/`#2617`)
+    /// for a pin whose endpoint was a named route, skipping the probe that would have answered.
+    #[tokio::test]
+    async fn a_model_only_pin_on_a_named_route_is_not_the_default_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("ok")]);
+        let second = Scripted::new(vec![Message::assistant("ok")]);
+        // The lane's head is a *named* route, not `[provider]`: `route_override` is what a
+        // `/route NAME` sets, and it is the same field `route_pick` reads.
+        let pick = Arc::new(std::sync::Mutex::new(Some("second".to_string())));
+        let a = two_route_agent(Arc::clone(&provider), Arc::clone(&second), dir.path())
+            .with_route_override(Arc::clone(&pick));
+        let session = seeded(&a, "earlier turns");
+        // A model-only pin: `route: None`, a model named.
+        a.pin_session(&session, None, Some("second-model")).unwrap();
+
+        assert!(
+            !a.pin_is_default_route(&session),
+            "a model-only pin while the lane is on `second` is not `[provider]`"
+        );
+
+        // With the lane back on the chain's head — a *named* route too — it is still not
+        // `[provider]`, so the answer does not depend on which named route is in force.
+        *pick.lock().unwrap() = None;
+        assert!(
+            !a.pin_is_default_route(&session),
+            "the chain head is a named route, not `[provider]`"
+        );
+
+        // And a route literally named `default` is `[provider]` itself: the `None` arm still
+        // answers `true` there, which is the case the arm was written for.
+        let head = AgentRoute {
+            name: crate::config::DEFAULT_ROUTE.into(),
+            label: crate::config::DEFAULT_ROUTE.into(),
+            config: crate::config::ProviderConfig {
+                model: "main-model".into(),
+                base_url: "http://127.0.0.1:1/default".into(),
+                ..Default::default()
+            },
+            provider: Arc::clone(&provider) as Arc<dyn ChatProvider>,
+        };
+        let plain = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(vec![head], crate::config::ChainSource::Fallback);
+        let s3 = seeded(&plain, "earlier turns");
+        plain.pin_session(&s3, None, Some("main-model")).unwrap();
+        assert!(
+            plain.pin_is_default_route(&s3),
+            "a route named `default` is `[provider]` itself"
+        );
+    }
+
+    /// `#2758`: `turn_sees` read `stated_blind` from `effective_cfg()` — the route the run
+    /// *started* on — so a fallback route configured `vision = false` had the person's own claim
+    /// overruled by its `advertised_visions` entry. It reads the answering route now.
+    #[tokio::test]
+    async fn a_hopped_route_states_blind_itself_and_is_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = Scripted::new(vec![Message::assistant("answered by the second route")]);
+        struct Down;
+        #[async_trait]
+        impl ChatProvider for Down {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Err(Error::Provider(crate::error::ProviderFailure::Transport {
+                    url: "http://127.0.0.1:1/main".into(),
+                    message: "connection refused".into(),
+                    sent: false,
+                }))
+            }
+        }
+        /// A provider that declares no vision of its own: the decision has to come from the
+        /// config and the endpoint's advertisement, which is what `turn_sees` weighs.
+        struct Silent;
+        #[async_trait]
+        impl ChatProvider for Silent {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("unused"))
+            }
+        }
+        let down: Arc<dyn ChatProvider> = Arc::new(Down);
+        // `second` states `vision = false`; `main` states nothing. A fallback hop from `main` to
+        // `second` is what puts the answering route's own setting in force.
+        let a = agent(Arc::clone(&second), dir.path(), 10).with_routes(
+            vec![
+                AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        window_tokens: 100_000,
+                        vision: None,
+                        ..Default::default()
+                    },
+                    provider: down,
+                },
+                AgentRoute {
+                    name: "second".into(),
+                    label: "second".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "second-model".into(),
+                        base_url: "http://127.0.0.1:1/second".into(),
+                        window_tokens: 200_000,
+                        vision: Some(false),
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(&second) as Arc<dyn ChatProvider>,
+                },
+            ],
+            crate::config::ChainSource::Fallback,
+        );
+        // The endpoint for `second` advertises that it can see — the entry that must NOT overrule
+        // the person's `vision = false`. Keyed the way `window_key` builds it: `endpoint|model`.
+        a.advertised_visions
+            .lock()
+            .unwrap()
+            .insert("http://127.0.0.1:1/second|second-model".into(), true);
+
+        let session = seeded(&a, "hello");
+        let decisions = std::sync::Mutex::new(Vec::<bool>::new());
+        let seen = |e: AgentEvent| {
+            if let AgentEvent::TurnStats { .. } = e {
+                decisions.lock().unwrap().push(a.turn_sees(&Silent));
+            }
+        };
+        a.run(Some(&session), "hi", &DenyAll, &seen).await.unwrap();
+
+        let said = decisions.lock().unwrap().clone();
+        assert!(
+            !said.is_empty(),
+            "the hopped turn reported a vision decision"
+        );
+        assert!(
+            !said.contains(&true),
+            "`vision = false` on the answering route has to be believed over the endpoint's \
+             advertisement: {said:?}"
+        );
+    }
+
     /// `#2697`: every turn records the effort the answering route actually sent, and a fresh
     /// agent on the same store continues on that route, model and effort with no `session_pins`
     /// row.
@@ -20243,6 +20642,110 @@ memory = {memory:?}
             })
             .collect();
         (system, said)
+    }
+
+    /// `#2756`: the warm-cache check computed `reclaimable` and `request` from the un-pruned
+    /// `history`, while the `Windows` indices it sliced with were computed against the pruned
+    /// copy. The request it weighed was therefore larger than the one the turn would send — by
+    /// everything the prune had already taken out.
+    ///
+    /// The gate's own sentence names the figure it measured ("the rail is only N over M"), so the
+    /// number is observable: N must be the *planned* request's overrun, not the transcript's.
+    #[tokio::test]
+    async fn the_warm_cache_check_measures_the_history_the_plan_was_made_against() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        // Twelve turns of a huge tool result: `stub_results` rewrites each to head and tail, so
+        // the pruned copy is much shorter than the transcript the windows were made against.
+        let mut seeded: Vec<Message> = Vec::new();
+        for i in 0..12 {
+            seeded.push(Message::user(format!("q{i}")));
+            let mut call = Message::assistant("");
+            call.tool_calls = vec![crate::message::ToolCall {
+                id: format!("c{i}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path":"file{i}.txt"}}"#),
+                },
+            }];
+            seeded.push(call);
+            seeded.push(Message::tool_result(
+                format!("c{i}"),
+                format!("HEAD {i} {} TAIL", "z".repeat(6_000)),
+            ));
+        }
+        let probe = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 3)
+            .with_context_budget(1);
+        let used = crate::context::estimate_message_tokens(&Message::system("sys"))
+            + probe.tool_spec_tokens();
+        // Parked just over its rail — `compact_at = 0.5`, so the rail is half the budget — which
+        // is the shape the gate defers on: far over it the gate yields for its own reason and the
+        // figure under test is never printed.
+        let mut a = probe
+            .with_context_budget(used + 26_000)
+            .with_context_policy(0.5, 4, 0, 6_000)
+            .with_cache_window_secs(300);
+        // A state directory, so `tool_spill` can put a stubbed result somewhere: a spill that
+        // cannot be written leaves that result whole and the prune commits nothing.
+        a.state_dir = Some(dir.path().to_path_buf());
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        seed_reading(
+            dir.path(),
+            crate::session::TurnCost {
+                at_ms: crate::session::now_ms().saturating_sub(2_000),
+                prompt_tokens: Some(1_000),
+                cached_tokens: Some(960),
+                ..crate::session::TurnCost::default()
+            },
+        );
+
+        let (_system, said) = run_and_read(&a, &p).await;
+
+        // `#2756`: the figure the gate weighs is the *planned* request, not the transcript's — and
+        // the two genuinely differ once the prune has shorted the middle. Measured here through
+        // the same `request_tokens` the gate uses, so a prune that became a no-op shows up as a
+        // failing test rather than as a silently vacuous one.
+        let history: Vec<Message> = store.load("s").unwrap();
+        let spill = a.tool_spill("s");
+        let wrote = |text: &str, _seq: Option<u64>| -> Option<String> {
+            spill
+                .as_ref()
+                .and_then(|s| s.write(text))
+                .map(|p| p.display().to_string())
+        };
+        let (pruned, done) = crate::prune::prune(&history, &a.prune, &wrote);
+        assert!(
+            done.reclaimed > 0,
+            "this history is one the prune shortens — the condition the fix is about"
+        );
+        let planned_request = request_tokens(&pruned, a.tool_spec_tokens())
+            + crate::context::estimate_message_tokens(&Message::system("sys"));
+        let transcript_request = request_tokens(&history, a.tool_spec_tokens())
+            + crate::context::estimate_message_tokens(&Message::system("sys"));
+        assert!(
+            planned_request < transcript_request,
+            "the planned request is the smaller of the two: planned={planned_request} \
+             transcript={transcript_request}"
+        );
+        // And when the gate does speak, its figure is the planned one's overrun. Nothing to read
+        // when the turn compacted instead — the sentence is only spoken on a deferral.
+        if let Some(line) = said.iter().find(|t| t.contains("compaction deferred")) {
+            let overrun: usize = line
+                .rsplit("the rail is only ")
+                .next()
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect("the sentence names the overrun");
+            assert_eq!(
+                overrun,
+                planned_request.saturating_sub(a.context_budget()),
+                "the gate weighed the transcript's request, not the planned one"
+            );
+        }
     }
 
     /// `#2684`: a warm prefix cache defers a compaction the rail alone would have run, and the
