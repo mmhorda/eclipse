@@ -81,7 +81,9 @@ impl Kind {
             Kind::Budget => "the iteration budget ran out — the reply is the summary",
             Kind::Stopped => "a hook stopped this turn",
             Kind::Cancelled => "stopped",
-            Kind::Interrupted => "the turn died mid-tool: its last call never ran",
+            Kind::Interrupted => {
+                "the turn died mid-tool: a call never ran or its result was never read"
+            }
             Kind::Failed => "the run failed",
         }
     }
@@ -109,13 +111,19 @@ impl TurnVerdict {
             Ended::Answered => Kind::Answered,
             Ended::BudgetReached => Kind::Budget,
             Ended::Stopped => Kind::Stopped,
+            // `#2801`: a run that failed while holding a tool call is the same shape a dropped
+            // stream leaves, and the next turn has to repair the transcript either way — so it
+            // is `interrupted`, not `failed`. The failure reason survives in `note` below.
+            Ended::Failed if died_mid_tool(tail) => Kind::Interrupted,
             Ended::Failed => Kind::Failed,
             // A cancel is the one ending whose meaning depends on where it landed.
             Ended::Cancelled if died_mid_tool(tail) => Kind::Interrupted,
             Ended::Cancelled => Kind::Cancelled,
         };
+        // `#2801`: an `Interrupted` keeps its note — for a run that died mid-tool with a failure
+        // sentence, that note is the only place the reason is still recorded.
         let note = match kind {
-            Kind::Answered | Kind::Cancelled | Kind::Interrupted => None,
+            Kind::Answered | Kind::Cancelled => None,
             _ => note,
         };
         Self { kind, at_ms, note }
@@ -191,8 +199,43 @@ mod tests {
         assert!(v.kind.is_news());
         assert_eq!(
             v.kind.sentence(),
-            "the turn died mid-tool: its last call never ran"
+            "the turn died mid-tool: a call never ran or its result was never read"
         );
+    }
+
+    #[test]
+    fn a_failure_holding_a_tool_call_is_an_interruption_too() {
+        // `#2801`: a stream that drops mid-tool ends `Failed`, and recording that as `failed`
+        // hid the shape the next turn has to repair. The failure sentence survives in the note.
+        let v = TurnVerdict::of(
+            Ended::Failed,
+            1_000,
+            Some(&assistant_asking()),
+            Some("the provider reset the connection".into()),
+        );
+        assert_eq!(v.kind, Kind::Interrupted);
+        assert_eq!(
+            v.note.as_deref(),
+            Some("the provider reset the connection"),
+            "the reason the run died is the one thing that must not be lost"
+        );
+    }
+
+    #[test]
+    fn a_failure_with_nothing_dangling_is_still_a_failure() {
+        // The whole point of the guard is that a run which failed on a plain answer row is not
+        // dressed up as an interruption.
+        let v = TurnVerdict::of(Ended::Failed, 1_000, Some(&user_row()), None);
+        assert_eq!(v.kind, Kind::Failed);
+    }
+
+    #[test]
+    fn the_interrupted_sentence_covers_an_unread_result() {
+        // `#2802`: the sentence said the last call "never ran" even when its result was in the
+        // transcript — which is a false statement about side effects that already happened.
+        let said = Kind::Interrupted.sentence();
+        assert!(said.contains("never ran"), "{said}");
+        assert!(said.contains("never read"), "{said}");
     }
 
     #[test]
