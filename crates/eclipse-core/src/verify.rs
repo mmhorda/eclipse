@@ -782,9 +782,16 @@ pub struct Report {
 impl Report {
     /// The overall verdict is the worst phase's: a red test cannot be averaged away by a green
     /// build, and an unverified test cannot be turned into a pass by one either.
+    ///
+    /// `#2837`: `bootstrap` is the one phase that never moves the verdict — `Phase::is_evidence`
+    /// says so in its doc comment, and it is the phase that only installs dependencies. Taking the
+    /// max over every outcome let a bootstrap that failed (or was skipped by `--only`) turn a
+    /// passing `build` and `test` into `fail` or `unverified`. `start` still counts: a declared
+    /// start that died is a fact about the artifact.
     fn conclude(phases: &[PhaseOutcome]) -> Verdict {
         phases
             .iter()
+            .filter(|p| p.phase != Phase::Bootstrap)
             .map(|p| p.verdict)
             .max()
             .unwrap_or(Verdict::Unverified)
@@ -1650,6 +1657,46 @@ mod tests {
                 .any(|p| p.note.as_deref().is_some_and(|n| n.contains("blank"))),
             "and the sentence says why: {:?}",
             report.phases
+        );
+    }
+
+    /// `#2837`: `bootstrap` is setup, not evidence — `Phase::is_evidence` says so. A bootstrap that
+    /// failed, or that `--only` skipped, turned a passing `build` and `test` into `fail` or
+    /// `unverified` because `conclude` took the max over every outcome.
+    #[test]
+    fn a_failed_bootstrap_does_not_turn_a_passing_build_and_test_into_a_fail() {
+        let root = scratch("bootstrap-verdict");
+        let mut r = recipe(&["true"], &["true"]);
+        r.bootstrap = vec!["false".to_string()];
+        let report = run(&root, &r, &Options::default());
+        let bootstrap = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Bootstrap)
+            .expect("the bootstrap phase was reported");
+        assert_eq!(
+            bootstrap.verdict,
+            Verdict::Fail,
+            "the phase itself still reports its own failure"
+        );
+        assert_eq!(
+            report.verdict,
+            Verdict::Pass,
+            "but a red setup phase is not a red artifact"
+        );
+
+        // And a bootstrap skipped by `--only` must not read as unverified either.
+        let narrowed = Options {
+            only: Some(vec![Phase::Build, Phase::Test]),
+            ..Options::default()
+        };
+        let mut with_boot = recipe(&["true"], &["true"]);
+        with_boot.bootstrap = vec!["true".to_string()];
+        let report = run(&root, &with_boot, &narrowed);
+        assert_eq!(
+            report.verdict,
+            Verdict::Pass,
+            "a skipped bootstrap is not a question about the artifact"
         );
     }
 
