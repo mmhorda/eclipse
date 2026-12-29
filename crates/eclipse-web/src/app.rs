@@ -1686,12 +1686,22 @@ fn login_html(mode: &str, error: &str, hint: &str) -> Html<String> {
         }
         _ => "Enter the dashboard token from <code>auth_token</code> in your config file.",
     };
+    // `#2873`: one `autofocus` per document, and it goes on the field this shape actually shows —
+    // `#userrow` is `display:none` in `token` mode, so an `autofocus` there is a hidden element
+    // that comes first in the document. A browser may then focus nothing at all.
+    let (focus_user, focus_pass) = if mode == "password" {
+        (" autofocus", "")
+    } else {
+        ("", "autofocus ")
+    };
     Html(
         LOGIN_HTML
             .replace("{{PALETTE}}", &palette_css())
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{AUTH_MODE}}", mode)
             .replace("{{AUTH_INTRO}}", intro)
+            .replace("{{AUTOFOCUS_USER}}", focus_user)
+            .replace("{{AUTOFOCUS_PASS}}", focus_pass)
             .replace("{{ERROR}}", &escape_html(error))
             .replace("{{HINT}}", &escape_html(hint)),
     )
@@ -4187,9 +4197,22 @@ pub(crate) async fn apply_setting(
                 Some(base_path) if *base_path != path => Some(base_path.clone()),
                 _ => None,
             };
-            let base_text = overlay
-                .as_ref()
-                .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+            // `#2820`: the base read error went into `unwrap_or_default`, so a base file that
+            // exists and cannot be read proved the edit against an empty configuration — no keys,
+            // no conflicts, no validation from what the base actually says — and saved it anyway.
+            // The read above refuses `NotFound` only to give an overlay its first write; here
+            // there is nothing to fall back on. `NotFound` is the one error that means "no base
+            // file yet", and even then the profile overlay is not the only thing that may be
+            // missing — the loader reads the base by path in the `None` arm, not from this text.
+            let base_text = match &overlay {
+                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{}: {e}", p.display()),
+                    )
+                })?),
+                None => None,
+            };
             let (edited, cfg) =
                 eclipse_core::config::set_and_prove(&text, &edited_key, typed.as_ref(), |edited| {
                     match &overlay {
@@ -6102,9 +6125,17 @@ async fn mcp_edit(
             Some(base_path) if *base_path != path => Some(base_path.clone()),
             _ => None,
         };
-        let base_text = overlay
-            .as_ref()
-            .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+        // `#2820`: the same swallow as `apply_setting` — a base that could not be read became an
+        // empty one, and the edit was proved against it.
+        let base_text = match &overlay {
+            Some(p) => Some(std::fs::read_to_string(p).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", p.display()),
+                )
+            })?),
+            None => None,
+        };
         let cfg = match &overlay {
             None => eclipse_core::config::Config::load_with_text(
                 base.as_deref(),
@@ -7142,7 +7173,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "aux",
             "label": "housekeeping",
             "about": eclipse_core::config::about("provider.aux"),
-            "value": cfg.provider.aux,
+            "value": slot(&cfg.provider.aux),
             "effective": eff_aux,
             "kind": "one",
         },
@@ -7150,7 +7181,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "approver",
             "label": "approval verdicts",
             "about": eclipse_core::config::about("provider.approver"),
-            "value": cfg.provider.approver,
+            "value": slot(&cfg.provider.approver),
             "effective": eff_approver,
             "kind": "one",
         },
@@ -7158,7 +7189,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "title",
             "label": "session titles",
             "about": eclipse_core::config::about("provider.title"),
-            "value": cfg.provider.title,
+            "value": slot(&cfg.provider.title),
             "effective": eff_title,
             "kind": "one",
         },
@@ -7166,7 +7197,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "judge",
             "label": "judgements",
             "about": eclipse_core::config::about("provider.judge"),
-            "value": cfg.provider.judge,
+            "value": slot(&cfg.provider.judge),
             "effective": eff_judge,
             "kind": "one",
         },
@@ -7174,7 +7205,7 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "key": "delegate",
             "label": "delegated children",
             "about": eclipse_core::config::about("provider.delegate"),
-            "value": cfg.provider.delegate,
+            "value": slot(&cfg.provider.delegate),
             "effective": eff_delegate,
             "kind": "one",
         },
@@ -7212,16 +7243,16 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
         },
     ]);
     json!({
-        "fallback": cfg.provider.fallback,
-        "aux": cfg.provider.aux,
-        "approver": cfg.provider.approver,
-        "title": cfg.provider.title,
-        "judge": cfg.provider.judge,
-        "delegate": cfg.provider.delegate,
+        "fallback": listed(&cfg.provider.fallback),
+        "aux": slot(&cfg.provider.aux),
+        "approver": slot(&cfg.provider.approver),
+        "title": slot(&cfg.provider.title),
+        "judge": slot(&cfg.provider.judge),
+        "delegate": slot(&cfg.provider.delegate),
         "vision.route": vision_route,
         "audio.transcribe": audio_transcribe,
         "audio.speak": audio_speak,
-        "flares.routes": cfg.flares.routes,
+        "flares.routes": listed(&cfg.flares.routes),
         "effective": {
             "fallback": eff_fallback,
             "aux": eff_aux,
@@ -7402,11 +7433,19 @@ where
             }
         };
         let is_overlay = base.as_ref().is_some_and(|base_path| *base_path != path);
-        let base_text = is_overlay.then(|| {
-            base.as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .unwrap_or_default()
-        });
+        // `#2820`: the base read error went into `unwrap_or_default`, so an unreadable base proved
+        // the edit against an empty configuration and then saved it. The read above refuses only
+        // `NotFound`, which is what "no overlay file yet" means; here the base is the file the
+        // edit is proved against, so every failure is the caller's to hear about.
+        let base_text = match (is_overlay, base.as_ref()) {
+            (true, Some(p)) => Some(std::fs::read_to_string(p).map_err(|e| {
+                RouteError::Plain(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", p.display()),
+                )
+            })?),
+            _ => None,
+        };
         let load_from = |edited: &str| {
             if is_overlay {
                 eclipse_core::config::Config::load_with_text(
@@ -11787,6 +11826,66 @@ mod tests {
         assert_eq!(parsed["config_path"], overlay.display().to_string());
     }
 
+    /// `#2820`: a base config that exists and cannot be read is *not* an empty one. The proof read
+    /// went through `unwrap_or_default`, so an unreadable base proved the edit against a
+    /// configuration with no keys, no conflicts and no validation from what the base actually
+    /// says — and the overlay was saved anyway. The write has to fail and the file has to stay
+    /// untouched.
+    #[tokio::test]
+    async fn an_unreadable_base_config_fails_the_proof_instead_of_proving_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/.eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        let before = "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n";
+        std::fs::write(&base, before).unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        std::fs::write(&overlay, "[provider]\nmodel = \"work-seed\"\n").unwrap();
+
+        let st = match Arc::try_unwrap(state(dir.path(), true)) {
+            Ok(st) => st,
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+        .with_config_path(Some(base.clone()), Some("work".into()))
+        .with_config_targets(false, Some(root.clone()));
+        let st = Arc::new(st);
+
+        // The base exists and cannot be read. `0o000` is enough whenever the test is not root;
+        // when it is, there is no permission to deny and the premise cannot be built at all, so
+        // say so rather than pass on a run that proved nothing.
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&base).unwrap().permissions(),
+        );
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&base).is_ok() {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            panic!("this test needs a base file it cannot read, and root can read anything");
+        }
+
+        let result = apply_setting(&st, "provider.model", Some("work-model")).await;
+        // Put the permissions back before asserting, so a failure leaves nothing unreadable.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        let err = result.expect_err("an unreadable base must not prove an empty one");
+        assert_eq!(
+            err.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the error names the read that failed: {err:?}"
+        );
+        assert!(
+            err.1.contains("config.toml"),
+            "and which file it was: {err:?}"
+        );
+        // Nothing was written: the proof failed before the save.
+        assert_eq!(
+            std::fs::read_to_string(&overlay).unwrap(),
+            "[provider]\nmodel = \"work-seed\"\n",
+            "the overlay was saved over an unproved edit"
+        );
+    }
+
     /// The other half, so "writes go to the overlay" does not become "writes never go to the base":
     /// with no profile served, the same write lands in the file the process was started with.
     #[tokio::test]
@@ -15811,6 +15910,53 @@ mod tests {
             !page.contains("{{"),
             "a placeholder was left unfilled, and would render literally"
         );
+    }
+
+    /// `#2873`: HTML allows one `autofocus` per document, and it has to be on a field the page
+    /// actually shows. Both inputs carried it, so in `token` mode the first of the two sat inside
+    /// `#userrow`, which the page's own CSS hides — a hidden element first in focus order, which
+    /// a browser may answer by focusing nothing.
+    #[test]
+    fn the_sign_in_page_autofocuses_only_the_field_its_shape_shows() {
+        // Every shape the page is served in, counted the same way a browser reads it: the
+        // `autofocus` attributes outside the comments, and which input each one is on.
+        fn focused(page: &str) -> Vec<&'static str> {
+            let body = page.split("<form").nth(1).unwrap_or("");
+            let mut out = Vec::new();
+            for chunk in body.split("<input").skip(1) {
+                let tag = chunk.split('>').next().unwrap_or("");
+                if tag.contains("autofocus") {
+                    out.push(if tag.contains("id=\"username\"") {
+                        "username"
+                    } else {
+                        "password"
+                    });
+                }
+            }
+            out
+        }
+
+        let password = login_html("password", "", "").0;
+        assert_eq!(
+            focused(&password),
+            vec!["username"],
+            "the password shape asks for a user first, so that is the field"
+        );
+        let token = login_html("token", "", "").0;
+        assert_eq!(
+            focused(&token),
+            vec!["password"],
+            "the token shape hides #userrow, so the token box is the one focused"
+        );
+        // The placeholder is gone from both shapes, and the page is still valid for the shape it
+        // is in: a token page with `autofocus` on a hidden input would be the bug again.
+        for page in [&password, &token] {
+            assert!(!page.contains("{{"), "a placeholder survived: {page}");
+            assert!(
+                !page.contains(" autofocus autofocus") && !page.contains("autofocus\n"),
+                "an unfilled autofocus placeholder double-spaced: {page}"
+            );
+        }
     }
 
     // ---- `#813`: the terminal socket ----------------------------------------------------------
@@ -29415,6 +29561,81 @@ model = \"small\"
             row("fallback")["value"],
             serde_json::Value::Null,
             "the same for the fallback chain: {roles}"
+        );
+    }
+
+    /// `#2819`: a cleared value reaches *every* slot of the reply the same way. `#2391` normalised
+    /// the cleared list to `null` for the two list roles only, so `GET /api/routes` disagreed with
+    /// itself: `items` said `null` for `fallback` and `flares.routes`, `""` for the five string
+    /// roles, and the top level still carried the raw `[]` and `""`. The page reads `items` — so
+    /// the disagreement is what its draft is built from, and a write sends it straight back.
+    #[test]
+    fn a_cleared_role_reaches_every_slot_of_the_reply_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"m\"\n",
+        )
+        .unwrap();
+        let no_env = |_: &str| -> Option<String> { None };
+        let mut cfg = eclipse_core::config::Config::load_with_profile(Some(&path), None, &no_env)
+            .expect("config loads");
+        // What `write_role_list` and `update_route_roles` leave when a role is cleared under an
+        // overlay: an empty list, and an empty string.
+        cfg.provider.fallback = Some(Vec::new());
+        cfg.flares.routes = Some(Vec::new());
+        cfg.provider.aux = Some(String::new());
+        cfg.provider.approver = Some("  ".to_string());
+        cfg.provider.title = Some(String::new());
+        cfg.provider.judge = Some(String::new());
+        cfg.provider.delegate = Some(String::new());
+
+        let roles = roles_json(&cfg);
+        // Every string role reports unset — in `items` and at the top level alike.
+        for key in ["aux", "approver", "title", "judge", "delegate"] {
+            assert_eq!(
+                roles["items"]
+                    .as_array()
+                    .expect("an items array")
+                    .iter()
+                    .find(|i| i["key"].as_str() == Some(key))
+                    .unwrap_or_else(|| panic!("no `{key}` row: {roles}"))["value"],
+                serde_json::Value::Null,
+                "`{key}` in items: {roles}"
+            );
+            assert_eq!(
+                roles[key],
+                serde_json::Value::Null,
+                "`{key}` at the top level: {roles}"
+            );
+        }
+        // And both list roles report unset at the top level too, not `[]`.
+        for key in ["fallback", "flares.routes"] {
+            assert_eq!(
+                roles[key],
+                serde_json::Value::Null,
+                "`{key}` at the top level: {roles}"
+            );
+        }
+        // A role that IS set still reports its own value, so the normalisation is not a blanket
+        // `null`: this is the case that must not change.
+        cfg.provider.aux = Some("cheap".to_string());
+        cfg.provider.fallback = Some(vec!["local".to_string()]);
+        let roles = roles_json(&cfg);
+        assert_eq!(roles["aux"], json!("cheap"), "{roles}");
+        assert_eq!(roles["fallback"], json!(["local"]), "{roles}");
+        assert_eq!(
+            roles["items"]
+                .as_array()
+                .expect("an items array")
+                .iter()
+                .find(|i| i["key"].as_str() == Some("aux"))
+                .unwrap()["value"],
+            json!("cheap"),
+            "{roles}"
         );
     }
 
