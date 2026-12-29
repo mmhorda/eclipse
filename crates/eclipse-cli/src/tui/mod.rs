@@ -362,6 +362,96 @@ impl Terminal {
     }
 }
 
+/// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
+///
+/// The same viewport [`Terminal::enter`] makes, without the raw mode, the panic hook and bracketed
+/// paste it also turns on: those are the guard's and stay on across a resize. This exists because
+/// the live region's origin is computed once, from the cursor, and a `SIGWINCH` does not re-run
+/// that — ratatui's inline resize keeps the cursor at the same *relative* row inside the viewport,
+/// so a terminal that reflowed its rows on the way down left the composer and the read-out floating
+/// wherever the scroll happened to land, with dead rows underneath.
+fn inline_terminal() -> anyhow::Result<ratatui::DefaultTerminal> {
+    let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+    let terminal = ratatui::Terminal::with_options(
+        backend,
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Inline(LIVE_HEIGHT),
+        },
+    )?;
+    Ok(terminal)
+}
+
+/// Re-anchor the live region to the bottom of the terminal and put the visible transcript back
+/// (`#2907`, `#2929`).
+///
+/// The visible screen is the interface's, so it is cleared and redrawn at the new width; the
+/// scrollback is the reader's and is not touched (`start_clear` records why). The header and the
+/// tail of the finished transcript go back into the rows above the live region, and the live region
+/// itself is recreated at the cursor — which, after those rows are inserted, is the bottom row
+/// the chrome needs. Both directions are the same repair: a shrink used to wipe the visible
+/// transcript and strand the composer mid-screen, and growing back left the old 80-column rules in
+/// place above the active one.
+/// The rows [`redock`] prints above the live region: the header at the top, the tail of the
+/// finished transcript bottom-aligned under it, blank rows filling the gap (`#2907`, `#2924`).
+///
+/// Exactly `above` lines, always — the caller inserts that many before the viewport, and a count
+/// that disagreed would either leave the viewport short of the bottom or push it past it. The tail
+/// is one row shorter than the space so the header always has a row of its own; a tail taller than
+/// the space keeps its newest end, which is the part the reader was looking at.
+fn above_lines(
+    app: &App,
+    width: usize,
+    rows: usize,
+    above: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    if above == 0 {
+        // A terminal no taller than the live region has no rows above it to fill.
+        return Vec::new();
+    }
+    let room = above.saturating_sub(1);
+    let tail = view::transcript_tail(app, width, rows, room);
+    // A tail longer than the room keeps its last rows: `transcript_tail` is asked for at most
+    // `room`, so this is belt-and-braces against a caller that passes something else.
+    let skip = tail.len().saturating_sub(room);
+    let tail: Vec<_> = tail.into_iter().skip(skip).collect();
+    let padding = room - tail.len();
+    let mut lines = vec![view::header_line(app, width)];
+    lines.extend(std::iter::repeat_n(ratatui::text::Line::from(""), padding));
+    lines.extend(tail);
+    lines
+}
+
+fn redock(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let size = terminal.size()?;
+    let width = size.width as usize;
+    let rows = size.height as usize;
+    // The rows above the live region: the whole screen less the live region itself.
+    let above = rows.saturating_sub(rows.min(LIVE_HEIGHT as usize));
+
+    // The visible screen goes, and the scrollback stays (`start_clear` records why). Written
+    // directly rather than through `terminal.clear()`, which an inline viewport applies from its
+    // own origin downwards — above that is the transcript it would leave in place.
+    let mut out = std::io::stdout();
+    let _ = write!(out, "{}", start_clear());
+    let _ = out.flush();
+
+    // A fresh terminal, anchored at the cursor the clear just homed: row 0, so its viewport starts
+    // at the top. `insert_before` is then what moves it — the rows it inserts above push the
+    // viewport down towards the bottom of the screen, which is where it belongs.
+    *terminal = inline_terminal()?;
+    if above == 0 {
+        return Ok(());
+    }
+
+    let lines = above_lines(app, width, rows, above);
+    debug_assert_eq!(lines.len(), above, "the rows inserted are the rows above");
+    terminal.insert_before(above as u16, move |buf| {
+        ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines)).render(buf.area, buf);
+    })?;
+    Ok(())
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         let mut out = std::io::stdout();
@@ -643,9 +733,18 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // channel connected forever, so `Disconnected` never arrives and the old loop spun at
             // 90 ms a tick with no input and no way out; the thread says so instead.
             Ok(UiEvent::Quit) => break,
-            // `#870`: a resize is a repaint, not a keystroke. `paint` recomputes the viewport and
-            // the live window from the terminal it is handed.
-            Ok(UiEvent::Resized) => redraw = true,
+            // `#870`: a resize is a repaint, not a keystroke.
+            //
+            // `#2907`, `#2929`: a repaint is not enough. The inline live region's origin is computed
+            // once, from the cursor, and `autoresize` keeps the cursor at the same *relative* row
+            // inside it — so a shrink left the composer and the read-out floating with dead rows
+            // under them, and the visible transcript was gone with the rows the terminal reflowed.
+            // `redock` clears the visible screen, prints the tail of the finished transcript back
+            // at the new width and re-anchors the live region at the bottom.
+            Ok(UiEvent::Resized) => {
+                redock(&mut terminal, &mut app)?;
+                redraw = true;
+            }
             Ok(UiEvent::LoopNote(said)) => {
                 let kind = if said.starts_with("loop ended") || said.contains("skipped") {
                     NoteKind::Warn
@@ -1523,6 +1622,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             paint(&mut terminal, &mut app)?;
             dirty = false;
             last_paint = std::time::Instant::now();
+        }
+    }
+    // `#2931`: leaving with a run in flight used to drop the answer it was streaming. Ctrl+D on an
+    // empty line quits at once, and the spawned run was killed with the process — the store never
+    // heard of the prose the person had already read. The same flush Ctrl+C gets comes from
+    // cancelling the run and waiting for its `Done`: the runtime stores the partial reply on a
+    // cancel (see the `streamed_text` flush in `runtime.rs`), and this wait is what gives it the
+    // turn. Bounded, because a tool that ignores a cancel must not hold the exit; whatever it
+    // managed to store by then is what the session keeps.
+    if let Some(flight) = &running {
+        flight.cancel.cancel();
+    }
+    if running.is_some() {
+        let wait_until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < wait_until {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(UiEvent::Done(_)) | Err(RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
         }
     }
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
@@ -2840,9 +2958,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
     // `#870`: `/clear` and `^L` ask for the screen to go, not just for the blocks behind it. The
     // wipe happens here, once, because this is the only place that owns the terminal.
+    //
+    // `#2924`: `terminal.clear()` on an inline viewport clears from the *viewport origin* down —
+    // which is the live region and everything under it, i.e. nothing the reader had been reading.
+    // The transcript is printed above the viewport, into the ordinary screen, so `/clear` left
+    // every line of it in place and looked like a command that did nothing at all. The clear this
+    // needs is the one the boot path uses: the visible screen and then home, scrollback untouched.
     if app.wipe {
         app.wipe = false;
-        terminal.clear()?;
+        redock(terminal, app)?;
     }
     // Every repaint re-reads the dial (`#264`): `/reasoning high` has to reach the read-out on the
     // same frame it reaches the dial, and there is no other place every path goes through.
@@ -5322,6 +5446,153 @@ mod tests {
                 "at {width}: the pane must not start before the watermark: {tail}"
             );
         }
+    }
+
+    /// `#2907`: a resize wipes the visible screen — a horizontal shrink clears it — and the tail of
+    /// the finished transcript has to go back into it, at the new width, bottom-aligned so the
+    /// newest line sits just above the live region.
+    #[test]
+    fn a_resized_screen_gets_the_tail_of_the_transcript_back() {
+        let mut a = app();
+        for i in 0..6 {
+            a.blocks.push(Block::User(format!("question {i}")));
+            a.blocks.push(Block::Reply {
+                text: format!("answer {i}"),
+                done: true,
+            });
+        }
+        a.freeze_printed(view::finished_blocks(&a));
+
+        let text_of = |lines: Vec<ratatui::text::Line<'static>>| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // At 80x24 the live region takes 13 rows, so 10 rows sit above it.
+        let tail = view::transcript_tail(&a, 80, 24, 9);
+        assert!(
+            tail.len() <= 9,
+            "the tail may not outgrow the rows above: {}",
+            tail.len()
+        );
+        let shown = text_of(tail);
+        assert!(
+            shown.contains("answer 5"),
+            "the newest line has to be at the bottom of what comes back: {shown}"
+        );
+        assert!(
+            !shown.contains("question 0"),
+            "the tail is the tail, not the whole conversation: {shown}"
+        );
+
+        // A reply still streaming is the live window's, and must not be printed here as well: the
+        // reader would see it twice.
+        a.blocks.push(Block::Reply {
+            text: "half an answer".into(),
+            done: false,
+        });
+        let shown = text_of(view::transcript_tail(&a, 80, 24, 9));
+        assert!(
+            !shown.contains("half an answer"),
+            "an unfinished reply was printed into the scrollback: {shown}"
+        );
+    }
+
+    /// `#2924`: `/clear` has to empty the screen the reader was reading. The blocks go with it, so
+    /// what comes back is the header and nothing else — not the tail of the conversation that was
+    /// just cleared.
+    #[test]
+    fn a_cleared_screen_gets_the_header_back_and_nothing_else() {
+        let mut a = app();
+        for i in 0..4 {
+            a.blocks.push(Block::User(format!("question {i}")));
+            a.blocks.push(Block::Reply {
+                text: format!("answer {i}"),
+                done: true,
+            });
+        }
+        a.freeze_printed(view::finished_blocks(&a));
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
+        assert!(a.wipe, "the next frame wipes the terminal");
+
+        // 80x24: the live region is 13 rows, so 10 rows sit above it.
+        let lines = above_lines(&a, 80, 24, 10);
+        assert_eq!(lines.len(), 10, "exactly the rows above the live region");
+        let text: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("eclipse"),
+            "the header is what a cleared screen keeps: {text:?}"
+        );
+        assert!(
+            !text.contains("answer 3"),
+            "/clear left the conversation on the screen: {text:?}"
+        );
+    }
+
+    /// `#2907`: the rows a resize puts back are the header and the tail, bottom-aligned, and there
+    /// are always exactly as many as the rows above the live region — a count that disagreed would
+    /// leave the live region short of the bottom, which is the bug this exists to close.
+    #[test]
+    fn a_resize_puts_back_exactly_the_rows_above_the_live_region() {
+        let mut a = app();
+        a.blocks.push(Block::User("the question".into()));
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+
+        // Every terminal size the layout is specified at, and a couple it is not.
+        for (cols, rows) in [(80usize, 24usize), (110, 40), (200, 50), (40, 13), (80, 12)] {
+            let above = rows.saturating_sub(rows.min(LIVE_HEIGHT as usize));
+            let lines = above_lines(&a, cols, rows, above);
+            assert_eq!(
+                lines.len(),
+                above,
+                "at {cols}x{rows}: the rows above have to be the rows inserted"
+            );
+        }
+        // And the answer is under the header, not above it: the tail is bottom-aligned, so the
+        // newest line sits just above the live region, where the reader was looking.
+        let lines = above_lines(&a, 80, 24, 10);
+        let at = |needle: &str| -> Option<usize> {
+            lines.iter().position(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        };
+        let header = at("eclipse").expect("the header is in the rows above");
+        let answer = at("the answer").expect("the tail of the conversation came back");
+        assert!(
+            answer > header,
+            "the tail belongs under the header, not above it (header {header}, answer {answer})"
+        );
+        // Bottom-aligned: the answer is in the lowest rows the tail is allowed to take, so a
+        // terminal with spare room puts the blank rows *between* the header and the tail.
+        assert!(
+            answer >= lines.len() - 3,
+            "the tail sits at the bottom of the rows above: {answer} of {}",
+            lines.len()
+        );
     }
 
     /// `/resume` replaces the transcript too: the loaded conversation has to start on screen, not
