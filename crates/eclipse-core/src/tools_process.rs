@@ -419,17 +419,44 @@ impl JobSnapshot {
     fn render(&self, max: usize) -> String {
         let state = self.exit.as_deref().unwrap_or("running");
         let note = |cut: bool| if cut { "\n[truncated]" } else { "" };
-        let mut text = format!(
-            "process {} ({state}, {}s)\ncommand: {}\nstdout:\n{}{}\nstderr:\n{}{}",
-            self.id,
-            self.elapsed.as_secs(),
-            self.command,
-            self.out,
-            note(self.out_cut),
-            self.err,
-            note(self.err_cut)
-        );
-        cap_lines(&mut text, max);
+        // `#2767`: the three parts used to be formatted into one `String` and only then capped,
+        // so a huge command line plus two `max_bytes` streams was all on the heap before
+        // `cap_lines` looked at it. Each part is cut to the room that is left as it is appended,
+        // and the marker is held back from the budget so a cut answer still ends with it.
+        let marker = crate::tools::TRUNCATION_MARKER.len();
+        // `#2767`: a ceiling smaller than the marker cannot hold both the marker and any text, so
+        // the marker is emitted only when it fits — an answer past `max` is worse than an answer
+        // with no notice, because the caller's own cut would land mid-sentence.
+        let room = max.saturating_sub(marker);
+        let mut text = String::new();
+        let mut cut = false;
+        for part in [
+            format!(
+                "process {} ({state}, {}s)\n",
+                self.id,
+                self.elapsed.as_secs()
+            ),
+            format!("command: {}\n", self.command),
+            format!("stdout:\n{}{}\n", self.out, note(self.out_cut)),
+            format!("stderr:\n{}{}", self.err, note(self.err_cut)),
+        ] {
+            let left = room.saturating_sub(text.len());
+            if part.len() <= left {
+                text.push_str(&part);
+                continue;
+            }
+            // Append what fits on a character boundary and stop: the rest would be cut anyway.
+            let mut at = left.min(part.len());
+            while at > 0 && !part.is_char_boundary(at) {
+                at -= 1;
+            }
+            text.push_str(&part[..at]);
+            cut = true;
+            break;
+        }
+        if cut && marker <= max {
+            text.push_str(crate::tools::TRUNCATION_MARKER);
+        }
         text
     }
 }
@@ -735,6 +762,51 @@ mod tests {
 
     /// `#2385`: `list` and a job's rendered output are bounded by the tool's own ceiling, not by
     /// wherever the caller's cut happens to fall.
+    /// `#2767`: `render` formatted the whole snapshot into one `String` and only then capped it,
+    /// so the answer was allocated in full first. Under a ceiling the parts are appended to the
+    /// room that is left, and the answer ends with the marker.
+    ///
+    /// What this pins is the answer's **shape and ceiling** — including `max = 0`, where the old
+    /// `cap_lines` emitted the 19-byte marker under a zero-byte ceiling. It cannot prove the
+    /// intermediate `String` is gone: both versions return the same text for a normal `max`, so
+    /// no black-box test can tell the allocation order apart. That half rests on the code.
+    #[test]
+    fn a_snapshot_render_is_bounded_by_its_ceiling_and_says_when_it_cut() {
+        let snap = JobSnapshot {
+            id: "1".into(),
+            command: "x".repeat(500),
+            elapsed: Duration::from_secs(1),
+            exit: None,
+            out: "o".repeat(500),
+            out_cut: false,
+            err: "e".repeat(500),
+            err_cut: false,
+        };
+        let whole = snap.render(usize::MAX / 2);
+        assert!(whole.contains("command:"), "{whole}");
+        assert!(whole.contains("stderr:"), "the whole answer is intact");
+
+        let cut = snap.render(80);
+        assert!(
+            cut.len() <= 80,
+            "an 80-byte ceiling gave {} bytes: {cut:?}",
+            cut.len()
+        );
+        assert!(
+            cut.ends_with(crate::tools::TRUNCATION_MARKER),
+            "a cut answer ends with the marker: {cut:?}"
+        );
+        // Every `max` in a range keeps the contract, including a nonsensical one.
+        for max in [0, 1, 5, 20, 40, 79, 80, 81] {
+            let out = snap.render(max);
+            assert!(
+                out.len() <= max,
+                "max {max} gave {} bytes: {out:?}",
+                out.len()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn list_and_a_jobs_output_are_bounded_by_the_tools_ceiling() {
         let table = Arc::new(ProcessTable::new());
