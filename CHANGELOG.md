@@ -6,6 +6,53 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.14] — 2026-12-29
+
+The first runtime batch of the 0.41.8 whole-tree audit's minor pile, taken by file: six findings in
+`crates/eclipse-core/src/runtime.rs`.
+
+No config key moves, so the config shape does not move and this build ships **39**.
+
+### The route in force decides the reply reserve (`#2759`)
+
+`reply_reservation` read `max_tokens` from `effective_cfg()` — the route the run *started* on — so
+a run that hopped to a fallback route subtracted the starting route's `max_tokens` from the
+answering route's `context_window()`. `context_budget()` then compacted against a number belonging
+to another endpoint, over- or under-compacting on the hopped route. It reads `active_route_cfg()`.
+
+### The route in force decides the vision claim (`#2758`)
+
+`turn_sees` read `stated_blind` from `effective_cfg()` too, so a fallback route configured
+`vision = false` had the person's own claim overruled by the endpoint's `advertised_visions` entry
+— and a route stating nothing could be told blind by the route it hopped away from.
+
+### A model-only pin is not always the default route (`#2757`)
+
+`pin_is_default_route` answered `true` for any route-less pin, ignoring the lane's own route. So
+`advertised_context_window_for` handed it `[context] window_tokens` — a number that belongs to
+`[provider]` itself (`#2438`, `#2617`) — and skipped the probe that would have answered for the
+endpoint the pin really talks to. The `None` arm delegates to `route_in_force_is_default()`.
+
+### The warm-cache gate weighs the planned request (`#2756`)
+
+`reclaimable` and `request` were computed from `history` while the `Windows` indices they were
+sliced with were computed against the pruned copy, so the gate weighed a request larger than the
+one the turn would send. `planned` is bound above the check and both figures read it.
+
+### A call whose answer moves is not a repeat (`#2755`)
+
+The identical-call streak keyed on the name and the arguments and nothing else, so
+`shell("date +%s%N")` repeating while its output changed was warned that "each one will return
+what the last one returned" and then stopped at twice the threshold — pre-empting the `#1745` poll
+guard that exists for exactly that shape. The result digest joins the key.
+
+### A resumed call records the change of the row that ran (`#2754`)
+
+`resume_tool_calls` passed `call.function.arguments` to `record_tool_change` instead of the
+approved row's `arguments`. They differ whenever an `on_dispatch` hook repaired the call before the
+gate saw it — and the row is the replay source, so the stored change record described a file
+nobody wrote.
+
 ## [0.41.13] — 2026-12-29
 
 The second batch of the 0.41.8 whole-tree audit's minor pile, taken by file: three findings in the
