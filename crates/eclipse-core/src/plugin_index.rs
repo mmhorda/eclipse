@@ -113,6 +113,16 @@ impl Index {
             if entry.name.trim().is_empty() {
                 return Err("an index entry has no `name`, so nothing could enabled it".into());
             }
+            // `#2809`: `find` answers the first entry of that name, so a second one is an entry no
+            // command can ever select — silent, and the wrong one wins whenever the newer entry is
+            // the later one. An index that names a plugin twice is refused by the name it repeats.
+            if let Some(duplicate) = index.plugins.iter().filter(|e| e.name == entry.name).nth(1) {
+                return Err(format!(
+                    "the index lists `{}` twice, so which one `plugins install {}` meant is \
+                     ambiguous; an index names each plugin once",
+                    duplicate.name, duplicate.name
+                ));
+            }
             if entry.versions.is_empty() {
                 return Err(format!(
                     "index entry `{}` names no version, so it cannot be installed",
@@ -272,16 +282,29 @@ pub fn build_version() -> &'static str {
 ///
 /// A claim this build cannot check is not silently satisfied: an unparsable range answers `None`,
 /// which the caller reports as a note rather than a refusal.
+///
+/// `#2808`: that was the doc and not the body — the text after `>=` or `<` went straight to
+/// [`version_gt`], which reads a non-numeric component as `0`. So `>=abc` and `>=0.40 <0.41`
+/// answered `Some(true)` and a plugin declaring either installed happily, while `>=1.0 || >=2.0`
+/// answered `Some(false)` and refused an install it could not read. Every segment has to be a
+/// number (with an optional `-prerelease` suffix) before the comparison means anything.
 pub fn satisfies(claim: &str, version: &str) -> Option<bool> {
+    // One dotted numeric version, an optional `-suffix`, nothing else.
+    let parsable = |text: &str| -> bool {
+        let head = text.split_once('-').map_or(text, |(h, _)| h);
+        !head.is_empty() && head.split('.').all(|c| c.parse::<u64>().is_ok())
+    };
     let claim = claim.trim();
     if claim.is_empty() {
         return Some(true);
     }
     if let Some(min) = claim.strip_prefix(">=") {
-        return Some(!version_gt(min.trim(), version));
+        let min = min.trim();
+        return parsable(min).then(|| !version_gt(min, version));
     }
     if let Some(max) = claim.strip_prefix('<') {
-        return Some(version_gt(max.trim(), version));
+        let max = max.trim();
+        return parsable(max).then(|| version_gt(max, version));
     }
     if let Some(prefix) = claim
         .strip_suffix(".x")
@@ -304,15 +327,25 @@ pub fn satisfies(claim: &str, version: &str) -> Option<bool> {
     None
 }
 
+/// The largest index document this build will read: an index is a pointer list, and one bigger
+/// than this is a server answering with something that is not one.
+pub const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Fetch one index document, through [`http::get`](crate::http::get) so the redirect refusal and
 /// the timeout are the ones every other request in this build obeys.
 ///
 /// `Reach::Anywhere`: the URL is one the *operator* wrote into their own index list, the same rule
 /// `[update] releases` follows — pointing an index at a mirror on the LAN is their call, not a
 /// model's. A target a *model* chooses stays `Reach::Public`.
+///
+/// `#2807`: the body is read in chunks against [`MAX_INDEX_BYTES`], not with `response.text()`,
+/// which grows a `String` for as long as the server keeps sending. `http::get` sets a timeout but
+/// returns the response unbounded, so an index URL answering an endless stream — or one several
+/// gigabytes long — was memory the gateway held until the request failed. `mcp::send_post` reads
+/// its answer the same way, against its own `MAX_LINE`.
 pub async fn fetch(url: &str, timeout: std::time::Duration) -> Result<Index, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("{url} is not a URL: {e}"))?;
-    let response = crate::http::get(
+    let mut response = crate::http::get(
         &parsed,
         timeout,
         crate::http::Reach::Anywhere,
@@ -323,10 +356,22 @@ pub async fn fetch(url: &str, timeout: std::time::Duration) -> Result<Index, Str
     if !response.status().is_success() {
         return Err(format!("{url} answered {}", response.status()));
     }
-    let body = response
-        .text()
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("could not read the body of {url}: {e}"))?;
+        .map_err(|e| format!("could not read the body of {url}: {e}"))?
+    {
+        if buf.len() + chunk.len() > MAX_INDEX_BYTES {
+            return Err(format!(
+                "{url} answered with more than {} MiB, which is no index document: it was not \
+                 read past that",
+                MAX_INDEX_BYTES / (1024 * 1024)
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&buf).into_owned();
     Index::parse(&body).map_err(|why| format!("{url}: {why}"))
 }
 
@@ -478,6 +523,106 @@ mod tests {
             satisfies("^0.40 || ~1", "0.41.4"),
             None,
             "unreadable, not false"
+        );
+        // `#2808`: an unreadable range after `>=` or `<` is unreadable, not a verdict — the text
+        // went straight to `version_gt`, whose `unwrap_or(0)` answered for it.
+        for unreadable in [
+            ">=abc",
+            ">=0.40 <0.41",
+            ">=1.0 || >=2.0",
+            "<abc",
+            "<0.40 <0.41",
+        ] {
+            assert_eq!(
+                satisfies(unreadable, "0.41.4"),
+                None,
+                "{unreadable:?} is not a range this build can check"
+            );
+        }
+        // And the ranges that do have a number still compare.
+        assert_eq!(satisfies(">=0.41.0", "0.41.4"), Some(true));
+        assert_eq!(satisfies(">=0.42.0-rc1", "0.41.4"), Some(false));
+        assert_eq!(satisfies("<0.41.5", "0.41.4"), Some(true));
+    }
+
+    /// `#2809`: `find` answers the first entry of a name, so an index that lists one twice has an
+    /// entry no command can ever select. It is refused by the name it repeats rather than left
+    /// ambiguous.
+    #[test]
+    fn an_index_that_names_a_plugin_twice_is_refused_by_the_name_it_repeats() {
+        let twice = r#"{
+          "name": "acme",
+          "plugins": [
+            {"name": "pdf-tools", "versions": [
+              {"version": "1.0.0", "source": "git:https://example.org/pdf-tools@v1.0.0"}]},
+            {"name": "other", "versions": [
+              {"version": "1.0.0", "source": "git:https://example.org/other@v1.0.0"}]},
+            {"name": "pdf-tools", "versions": [
+              {"version": "1.1.0", "source": "git:https://example.org/pdf-tools@v1.1.0"}]}
+          ]
+        }"#;
+        let err = Index::parse(twice).unwrap_err();
+        assert!(
+            err.contains("pdf-tools") && err.contains("twice"),
+            "the refusal names the duplicated plugin: {err}"
+        );
+
+        // One entry of each name still parses.
+        let once = r#"{
+          "name": "acme",
+          "plugins": [
+            {"name": "pdf-tools", "versions": [
+              {"version": "1.0.0", "source": "git:https://example.org/pdf-tools@v1.0.0"}]},
+            {"name": "other", "versions": [
+              {"version": "1.0.0", "source": "git:https://example.org/other@v1.0.0"}]}
+          ]
+        }"#;
+        assert_eq!(Index::parse(once).unwrap().plugins.len(), 2);
+    }
+
+    /// `#2807`: an index answer is read against a ceiling. A server that keeps sending is not
+    /// memory the process holds until the timeout — `response.text()` grew a `String` for as long
+    /// as the body kept arriving.
+    #[tokio::test]
+    async fn an_index_body_past_the_ceiling_is_refused_rather_than_read() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/index.json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                // A chunked answer with no declared length: the ceiling is what stops it.
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: \
+                     application/json\r\n\r\n"
+                );
+                let line = format!("{:x}\r\n", 64 * 1024);
+                let payload = format!("{}\r\n", "x".repeat(64 * 1024));
+                // One chunk past the ceiling is enough: the read refuses at the boundary.
+                let rounds = MAX_INDEX_BYTES / (64 * 1024) + 4;
+                for _ in 0..rounds {
+                    if s.write_all(line.as_bytes()).is_err()
+                        || s.write_all(payload.as_bytes()).is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = s.write_all(b"0\r\n\r\n");
+                let _ = s.flush();
+            }
+        });
+        let err = fetch(&url, std::time::Duration::from_secs(5))
+            .await
+            .expect_err("an answer past the ceiling is refused");
+        assert!(
+            err.contains("MiB"),
+            "the refusal names the ceiling it applied: {err}"
+        );
+        assert!(
+            err.contains(&format!("{}", MAX_INDEX_BYTES / (1024 * 1024))),
+            "and how many MiB that is: {err}"
         );
     }
 }
