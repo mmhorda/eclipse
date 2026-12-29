@@ -782,6 +782,13 @@ impl NamedRoute {
         config.fallback = None;
         config.aux = None;
         config.delegate = None;
+        // `#2785`: and the three route-naming keys `#799` added, which this constructor was never
+        // told about. Left on, a named route carried `approver`, `title` and `judge` — so
+        // `declared_routes` and `chain` read a route table that belongs to no route, and the doc
+        // comment's "what is left is exactly one provider's settings" was not true.
+        config.approver = None;
+        config.title = None;
+        config.judge = None;
         Self {
             name: name.to_string(),
             label,
@@ -2501,9 +2508,13 @@ impl ContextPolicyConfig {
         }
         if self.handoff_chars < 200 {
             return Err(Error::Config(format!(
+                // `#2789`: the default is read off `Default` rather than quoted a second time — it
+                // was raised to 12_000 by `#2594` and this message kept saying 6000, so a refusal
+                // named half the number the shipped config uses.
                 "context.handoff_chars: {} is too small to compile a handoff; 200 is the floor \
-                 and 6000 is the default",
-                self.handoff_chars
+                 and {} is the default",
+                self.handoff_chars,
+                Self::default().handoff_chars
             )));
         }
         Ok(())
@@ -4726,7 +4737,13 @@ impl Config {
         self.context_dir(env).map(|d| d.join("memory"))
     }
 
-    /// Where the global `AGENT.md` lives (the config directory, whatever `--config` says).
+    /// Where the global `AGENT.md` lives.
+    ///
+    /// `#2790`: the config directory of the config **in force** — the file this was loaded from
+    /// first, then the environment's answer — which is [`Self::config_file_dir`] and not "the
+    /// config directory, whatever `--config` says" as this used to claim. `--config /other/x.toml`
+    /// moves it, which is the whole point of `#867`: the two spellings of one install name one
+    /// directory.
     pub fn global_context_dir(&self, env: EnvFn) -> Option<PathBuf> {
         self.config_file_dir(env)
     }
@@ -7965,6 +7982,105 @@ api_key_env = "OLLAMA_API_KEY"
         assert!(
             vision.routes_outside_chain().is_empty(),
             "`[vision] route` reaches it"
+        );
+    }
+
+    /// `#2785`: a named route is one provider's settings. `NamedRoute::new` stripped `route`,
+    /// `fallback`, `aux` and `delegate` but not the three role keys `#799` added, so a route
+    /// carried the `[provider]` table's `approver`, `title` and `judge` — a route table that
+    /// belongs to no route.
+    #[test]
+    fn a_named_route_carries_no_role_keys_of_its_own() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+approver = "ovms"
+title = "ovms"
+judge = "ovms"
+
+[[provider.route]]
+name = "ovms"
+base_url = "http://192.168.1.120:18000/v3"
+model = "qwen-3.6-35b-a3b"
+"#,
+        )
+        .unwrap();
+        // No route carries a provider-level key, the default included: the constructor clears
+        // what it was told about, and this is the three `#799` added. Role resolution reads
+        // `self.provider.approver` directly, so none of them was ever needed on a route.
+        for route in cfg.declared_routes() {
+            assert_eq!(
+                route.config.approver, None,
+                "approver leaked onto `{}`",
+                route.name
+            );
+            assert_eq!(
+                route.config.title, None,
+                "title leaked onto `{}`",
+                route.name
+            );
+            assert_eq!(
+                route.config.judge, None,
+                "judge leaked onto `{}`",
+                route.name
+            );
+            // And the four the constructor already knew about stay stripped too.
+            assert!(route.config.fallback.is_none(), "{}", route.name);
+            assert!(route.config.aux.is_none(), "{}", route.name);
+            assert!(route.config.delegate.is_none(), "{}", route.name);
+            assert!(route.config.route.is_empty(), "{}", route.name);
+        }
+        // The role keys are still read where they belong, off `[provider]` (`#799`).
+        assert_eq!(cfg.provider.approver.as_deref(), Some("ovms"));
+        assert_eq!(cfg.provider.title.as_deref(), Some("ovms"));
+        assert_eq!(cfg.provider.judge.as_deref(), Some("ovms"));
+        // And the config still resolves them to the route they name.
+        assert!(
+            cfg.routes_outside_chain().is_empty(),
+            "the roles still reach `ovms`: {:?}",
+            cfg.routes_outside_chain()
+        );
+    }
+
+    /// `#2789`: the refusal names the default the build actually ships. It was raised to 12_000 by
+    /// `#2594` and the message kept quoting 6000 — half the number, in the one sentence a person
+    /// reads while fixing their config.
+    #[test]
+    fn the_handoff_floor_refusal_names_the_shipped_default() {
+        let policy = ContextPolicyConfig {
+            handoff_chars: 100,
+            ..ContextPolicyConfig::default()
+        };
+        let err = policy.validate().expect_err("100 is under the floor");
+        let said = err.to_string();
+        assert!(
+            said.contains(&ContextPolicyConfig::default().handoff_chars.to_string()),
+            "the refusal has to name the real default: {said}"
+        );
+        assert!(
+            !said.contains("6000"),
+            "the old default is still quoted: {said}"
+        );
+    }
+
+    /// `#2790`: `global_context_dir` is the directory of the config **in force**, and the doc
+    /// comment said it was "the config directory, whatever `--config` says" — the opposite, and
+    /// contradicting the body `#867` had already fixed. The behaviour itself is pinned by
+    /// `the_directories_follow_the_config_file_the_loader_was_given`; what this holds is the
+    /// sentence a reader sees, because it is what the audit found.
+    #[test]
+    fn the_global_context_dir_doc_matches_what_the_body_does() {
+        let full = include_str!("config.rs");
+        let src = &full[..full.find("mod tests {").expect("the test module")];
+        assert!(
+            !src.contains("(the config directory, whatever `--config` says)"),
+            "the doc still claims `--config` does not move it, which `#867` made false"
+        );
+        assert!(
+            src.contains("Where the global `AGENT.md` lives"),
+            "the method still documents where the file lives"
         );
     }
 
