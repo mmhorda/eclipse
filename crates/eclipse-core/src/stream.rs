@@ -210,11 +210,181 @@ fn over_the_ceiling(assembled: &str) -> Error {
     })
 }
 
+/// The `<think>` scrubber: it splits one content delta into the visible answer and the thinking
+/// that was inlined in it (`#2971`).
+///
+/// A model that has no separate reasoning field writes its thinking into the answer wrapped in
+/// `<think>…</think>`. Three rules, and the first is what makes it a state machine rather than a
+/// `replace`: a tag can be split across two deltas ("<thi" then "nk>"), so a tail that could
+/// still turn out to be the start of a tag is held back rather than handed out as visible text.
+/// A tag opens only at the start of the stream or right after a newline — in the middle of a line
+/// it is prose about the tag, which is what a model explaining a tag writes. And a block that
+/// never closes swallows the rest of the stream: every byte after the opening tag is reasoning.
+struct ThinkScrub {
+    /// Inside a block: everything up to the closing tag is reasoning.
+    inside: bool,
+    /// Nothing has been written yet, or the last visible character was a newline, so an opening
+    /// tag would begin here. Defaults to true — the start of the reply is a line start.
+    at_line_start: bool,
+    /// A tail held back because it could be the beginning of a tag whose remainder has not
+    /// arrived yet.
+    pending: String,
+}
+
+/// The opening and closing tags of an inline thinking block.
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+impl Default for ThinkScrub {
+    fn default() -> Self {
+        Self {
+            inside: false,
+            at_line_start: true,
+            pending: String::new(),
+        }
+    }
+}
+
+impl ThinkScrub {
+    /// Feed one content delta; answer the visible text and the thinking it settles.
+    ///
+    /// Text a tag may still claim is held in `pending` rather than returned, because the next
+    /// delta can turn it into a tag — and a caller that had already painted it as the answer
+    /// cannot take it back.
+    fn push(&mut self, text: &str) -> (String, String) {
+        let mut visible = String::new();
+        let mut reasoning = String::new();
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(text);
+        let mut at = 0usize;
+        while at < buf.len() {
+            let rest = &buf[at..];
+            if self.inside {
+                match rest.find(THINK_CLOSE) {
+                    Some(pos) => {
+                        reasoning.push_str(&rest[..pos]);
+                        at += pos + THINK_CLOSE.len();
+                        self.inside = false;
+                        // The answer resumes inside a line: whatever follows the closing tag is
+                        // the model carrying on with its sentence.
+                        self.at_line_start = false;
+                    }
+                    None => {
+                        let keep = partial_suffix(rest, THINK_CLOSE);
+                        let settled = rest.len() - keep;
+                        reasoning.push_str(&rest[..settled]);
+                        self.pending = rest[settled..].to_string();
+                        return (visible, reasoning);
+                    }
+                }
+                continue;
+            }
+            match next_open(rest, self.at_line_start) {
+                Some(pos) => {
+                    let before = &rest[..pos];
+                    visible.push_str(before);
+                    self.at_line_start =
+                        before.ends_with('\n') || (before.is_empty() && self.at_line_start);
+                    at += pos + THINK_OPEN.len();
+                    self.inside = true;
+                }
+                None => {
+                    let keep = partial_suffix(rest, THINK_OPEN);
+                    let settled = rest.len() - keep;
+                    let before = &rest[..settled];
+                    visible.push_str(before);
+                    if !before.is_empty() {
+                        self.at_line_start = before.ends_with('\n');
+                    }
+                    if keep > 0 {
+                        self.pending = rest[settled..].to_string();
+                    }
+                    return (visible, reasoning);
+                }
+            }
+        }
+        (visible, reasoning)
+    }
+
+    /// Whatever the stream ended in the middle of (`#2971`). A held-back tail is text, not a tag
+    /// — the stream is over, so nothing can complete it — and it is reasoning when a block is
+    /// still open, visible otherwise.
+    fn flush(&mut self) -> (String, String) {
+        let tail = std::mem::take(&mut self.pending);
+        if self.inside {
+            (String::new(), tail)
+        } else {
+            (tail, String::new())
+        }
+    }
+}
+
+/// The first offset in `rest` where a `<think>` opens: at offset 0 when the position is already a
+/// line start, otherwise only just after a newline. In the middle of a line the tag is prose.
+fn next_open(rest: &str, at_line_start: bool) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(found) = rest[from..].find(THINK_OPEN) {
+        let pos = from + found;
+        if (pos == 0 && at_line_start) || rest[..pos].ends_with('\n') {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+/// How many trailing bytes of `rest` could still be the beginning of `tag` — the longest proper
+/// prefix of the tag that `rest` ends with. Zero when there is none.
+///
+/// This is what makes a tag split across two deltas work: `"<thi"` is not a tag yet, and handing
+/// it out as visible text would leave the answer with half a tag in it.
+fn partial_suffix(rest: &str, tag: &str) -> usize {
+    let max = tag.len().saturating_sub(1).min(rest.len());
+    for k in (1..=max).rev() {
+        if rest.is_char_boundary(rest.len() - k) && rest[rest.len() - k..] == tag[..k] {
+            return k;
+        }
+    }
+    0
+}
+
+/// `reasoning_details` flattened to one string (`#2971`).
+///
+/// The third carrier is an array of objects rather than a string: an entry with a `text`, one
+/// with a `summary`, or a bare string. `encrypted` entries are a signature to replay to the
+/// backend, not words to read — a base64 blob in the transcript would be noise the model and the
+/// person both read as thinking.
+fn flatten_reasoning_details(details: &[Value]) -> String {
+    let mut out = String::new();
+    for entry in details {
+        let part = match entry {
+            Value::String(text) => Some(text.as_str()),
+            Value::Object(map) => {
+                if map.contains_key("encrypted") {
+                    None
+                } else {
+                    map.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| map.get("summary").and_then(Value::as_str))
+                }
+            }
+            _ => None,
+        };
+        if let Some(part) = part.filter(|p| !p.is_empty()) {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 /// Folds `chat.completion.chunk` payloads into one assistant message.
 #[derive(Default)]
 pub struct StreamAccumulator {
     content: String,
     reasoning: String,
+    /// `#2971`: the inline `<think>` state, which outlives a delta — a tag may be split across
+    /// two of them.
+    think: ThinkScrub,
     finish_reason: Option<String>,
     calls: BTreeMap<u64, PartialCall>,
     /// Where the server's own tool-call `index` last landed.
@@ -269,22 +439,50 @@ impl StreamAccumulator {
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
         {
-            if self.content.len() + text.len() > MAX_STREAM_BYTES {
-                return Err(over_the_ceiling(&self.content));
+            // `#2971`: a model with no separate reasoning field inlines its thinking in the
+            // answer as ` thinking…</think>`, so one content delta can be both. The scrubber
+            // splits them and carries the tag state across deltas — a tag may be split across two.
+            let (visible, thinking) = self.think.push(text);
+            if !visible.is_empty() {
+                if self.content.len() + visible.len() > MAX_STREAM_BYTES {
+                    return Err(over_the_ceiling(&self.content));
+                }
+                self.content.push_str(&visible);
+                on_delta(Delta::Text(visible));
             }
-            self.content.push_str(text);
-            on_delta(Delta::Text(text.to_string()));
+            if !thinking.is_empty() {
+                self.push_reasoning(&thinking, on_delta)?;
+            }
         }
-        if let Some(reasoning) = choice
-            .pointer("/delta/reasoning_content")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
+        // `#2971`: which field carries the reasoning is the backend's own spelling —
+        // `reasoning_content` (llama.cpp, OpenAI), `reasoning` (Ollama Cloud), `reasoning_text`.
+        // They are one value under three names and never three values, so the first non-empty
+        // one on the delta is the answer.
+        let scalar = [
+            "/delta/reasoning_content",
+            "/delta/reasoning",
+            "/delta/reasoning_text",
+        ]
+        .into_iter()
+        .find_map(|field| {
+            choice
+                .pointer(field)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+        });
+        if let Some(reasoning) = scalar {
+            self.push_reasoning(reasoning, on_delta)?;
+        } else if let Some(details) = choice
+            .pointer("/delta/reasoning_details")
+            .and_then(Value::as_array)
         {
-            if self.reasoning.len() + reasoning.len() > MAX_STREAM_BYTES {
-                return Err(over_the_ceiling(&self.reasoning));
+            // `#2971`: the third carrier is an array of objects rather than a string. It is read
+            // only when the same delta carried no scalar field — a backend that sends both is
+            // sending the same thinking twice, and concatenating them would double it.
+            let flat = flatten_reasoning_details(details);
+            if !flat.is_empty() {
+                self.push_reasoning(&flat, on_delta)?;
             }
-            self.reasoning.push_str(reasoning);
-            on_delta(Delta::Reasoning(reasoning.to_string()));
         }
         if let Some(calls) = choice
             .pointer("/delta/tool_calls")
@@ -302,6 +500,21 @@ impl StreamAccumulator {
             self.finish_reason = Some(f.to_string());
             self.finished = true;
         }
+        Ok(())
+    }
+
+    /// Add reasoning text, refusing a reply that has gone over the ceiling (`#1423`), and tell
+    /// the sink so a surface can draw it as it arrives.
+    ///
+    /// One door for every carrier (`#2971`): the scalar fields, the flattened `reasoning_details`
+    /// and the inline ` think` block the scrubber pulled out of the content all land here, so
+    /// there is one place the cap is checked and one place the delta is emitted.
+    fn push_reasoning(&mut self, text: &str, on_delta: DeltaFn<'_>) -> Result<()> {
+        if self.reasoning.len() + text.len() > MAX_STREAM_BYTES {
+            return Err(over_the_ceiling(&self.reasoning));
+        }
+        self.reasoning.push_str(text);
+        on_delta(Delta::Reasoning(text.to_string()));
         Ok(())
     }
 
@@ -385,13 +598,19 @@ impl StreamAccumulator {
         self.usage.clone()
     }
 
-    pub fn finish(self) -> Result<Message> {
+    pub fn finish(mut self) -> Result<Message> {
         if !self.finished {
             return Err(Error::Provider(ProviderFailure::Truncated {
                 message: "the stream ended before the model finished its reply".into(),
                 streamed_chars: self.content.chars().count(),
             }));
         }
+        // `#2971`: a tail the scrubber held back is text, not a tag — the stream is over, so
+        // nothing can complete it. It is reasoning when a block is still open, the answer
+        // otherwise; either way it is no longer a maybe.
+        let (visible, thinking) = self.think.flush();
+        self.content.push_str(&visible);
+        self.reasoning.push_str(&thinking);
         let content = (!self.content.is_empty()).then_some(self.content);
         let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
         if self.calls.is_empty() {
@@ -824,5 +1043,207 @@ mod reasoning_tests {
         );
         let msg = acc.finish().unwrap();
         assert_eq!(msg.tool_calls[0].function.arguments, "{\"a\":1}");
+    }
+
+    /// `#2971`: a model with no separate reasoning field writes its thinking into the answer as
+    /// ` thinking…</think>`. The answer must not leak it, and the thinking must be in `reasoning`
+    /// where every surface already looks.
+    #[test]
+    fn an_inline_think_block_moves_out_of_the_answer_into_reasoning() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"<think>weighing it"}}]}"#,
+            r#"{"choices":[{"delta":{"content":" up</think>The answer."},"finish_reason":"stop"}]}"#,
+        ] {
+            acc.push_event(chunk, &sink).unwrap();
+        }
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.content.as_deref(),
+            Some("The answer."),
+            "the thinking is not in the answer"
+        );
+        assert_eq!(
+            msg.reasoning.as_deref(),
+            Some("weighing it up"),
+            "and it is in reasoning, where every surface reads it"
+        );
+        assert!(
+            !msg.content.unwrap_or_default().contains("think"),
+            "no trace of the tag in the answer"
+        );
+    }
+
+    /// `#2971`, the part that makes it a state machine: a tag split across two deltas. `"<thi"`
+    /// is not a tag yet, and handing it out as visible text would leave half a tag in the
+    /// answer — a surface that has already painted it cannot take it back.
+    #[test]
+    fn a_tag_split_across_two_deltas_is_still_a_tag() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"<thi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"nk>reasoned</thi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"nk>answer"},"finish_reason":"stop"}]}"#,
+        ] {
+            acc.push_event(chunk, &sink).unwrap();
+        }
+        let msg = acc.finish().unwrap();
+        assert_eq!(msg.content.as_deref(), Some("answer"), "{msg:?}");
+        assert_eq!(msg.reasoning.as_deref(), Some("reasoned"), "{msg:?}");
+        let got = deltas.into_inner().unwrap();
+        assert!(
+            !got.iter()
+                .any(|d| matches!(d, Delta::Text(t) if t.contains('<'))),
+            "no fragment of the tag reached the reader as text: {got:?}"
+        );
+    }
+
+    /// `#2971`: a tag opens only at the start of the stream or right after a newline. In the
+    /// middle of a line it is prose — the model explaining what a tag is.
+    #[test]
+    fn a_think_tag_inside_a_line_is_prose_and_not_a_block() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"content":"write <think>like this and close it</think> please"},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.content.as_deref(),
+            Some("write <think>like this and close it</think> please"),
+            "mid-line tags are the model's own words"
+        );
+        assert_eq!(
+            msg.reasoning, None,
+            "and nothing was pulled out as reasoning"
+        );
+
+        // After a newline the same tag does open a block.
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"content":"Here is my thinking:\n<think>hm</think>done"},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(msg.content.as_deref(), Some("Here is my thinking:\ndone"));
+        assert_eq!(msg.reasoning.as_deref(), Some("hm"));
+    }
+
+    /// `#2971`: an unclosed block swallows the rest of the stream. What follows the opening tag
+    /// is reasoning and never the answer — a reply cut off mid-thought must not read as an
+    /// answer that happens to contain the thinking.
+    #[test]
+    fn an_unclosed_think_block_swallows_the_rest_of_the_stream() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"<think>and it just kept going"}}]}"#,
+            r#"{"choices":[{"delta":{"content":" and going"},"finish_reason":"stop"}]}"#,
+        ] {
+            acc.push_event(chunk, &sink).unwrap();
+        }
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.reasoning.as_deref(),
+            Some("and it just kept going and going")
+        );
+        assert!(
+            msg.content.as_deref().unwrap_or_default().is_empty(),
+            "an unclosed block leaves no answer behind: {msg:?}"
+        );
+    }
+
+    /// `#2971`: which scalar field carries the reasoning is the backend's spelling —
+    /// `reasoning_content`, `reasoning`, `reasoning_text`. One value under three names, so the
+    /// first non-empty one on the delta is it.
+    #[test]
+    fn the_first_non_empty_scalar_reasoning_field_is_the_answer() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+            let mut acc = StreamAccumulator::default();
+            acc.push_event(
+                &format!(
+                    r#"{{"choices":[{{"delta":{{"{field}":"thinking"}},"finish_reason":"stop"}}]}}"#
+                ),
+                &sink,
+            )
+            .unwrap();
+            let msg = acc.finish().unwrap();
+            assert_eq!(
+                msg.reasoning.as_deref(),
+                Some("thinking"),
+                "`{field}` is a carrier"
+            );
+        }
+
+        // All three on one delta are one value said three times, not three values.
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_content":"first","reasoning":"second","reasoning_text":"third"},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(msg.reasoning.as_deref(), Some("first"));
+
+        // An empty string is not an answer, so the next carrier gets its turn.
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"second"},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(msg.reasoning.as_deref(), Some("second"));
+    }
+
+    /// `#2971`: `reasoning_details` is an array of objects rather than a string. It is flattened
+    /// in array order — `text`, then `summary`, then a bare string — and an `encrypted` entry is
+    /// a signature to replay rather than words to read.
+    #[test]
+    fn reasoning_details_is_flattened_only_when_no_scalar_field_is_present() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_details":[
+                {"type":"reasoning.text","text":"one "},
+                {"type":"reasoning.summary","summary":"two "},
+                "three",
+                {"type":"reasoning.encrypted","encrypted":"c2VjcmV0"}
+            ]},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.reasoning.as_deref(),
+            Some("one two three"),
+            "in array order, encrypted skipped"
+        );
+
+        // With a scalar field on the same delta the details are the same thinking said twice.
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_content":"the one","reasoning_details":[{"text":"the other"}]},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.reasoning.as_deref(),
+            Some("the one"),
+            "the scalar field wins and the details are not concatenated onto it"
+        );
     }
 }
