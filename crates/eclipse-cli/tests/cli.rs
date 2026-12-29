@@ -10243,6 +10243,229 @@ fn pty() -> (std::os::unix::io::RawFd, std::os::unix::io::RawFd) {
     (master, slave)
 }
 
+/// `#2901`: what is typed at the startup banner is a keystroke, not an echo.
+///
+/// The banner is printed before the MCP servers start, so for a moment the process is an ordinary
+/// program on an echoing tty. Typing in that window used to echo the text onto the banner and hold
+/// the line in canonical mode; the interface then read the whole line, `\n` and all, as a raw-mode
+/// keystroke — a `Ctrl+J` instead of the `Enter` it was, so the prompt stayed typed and unsent.
+/// This drives the real binary through a pty with a server that never answers, types at the banner
+/// and presses Enter, and asks the provider's log whether the turn was submitted.
+#[cfg(unix)]
+#[test]
+fn typing_at_the_startup_banner_submits_rather_than_echoing() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join(".eclipse/plugins/slow/server.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, SLOW_MCP).unwrap();
+    write_plugin(
+        home.path(),
+        "slow",
+        &format!(
+            "name = \"slow\"\n\n[[mcp]]\nname = \"slow\"\ncommand = \"python3\"\nargs = [\"{}\"]\ntimeout_secs = 30\n",
+            script.display()
+        ),
+    );
+    // A provider that records what it was asked. Bound to port 0 so the test never collides with
+    // anything else on the box; the port is written to `port.txt` for the child to be told.
+    let port_file = home.path().join("port.txt");
+    let seen = home.path().join("asked.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(&port_file, port.to_string()).unwrap();
+    let seen_for_thread = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = seen_for_thread.clone();
+            std::thread::spawn(move || answer_with_sse(stream, &seen));
+        }
+    });
+
+    write_config(
+        home.path(),
+        &format!(
+            "[plugins]\nenabled = [\"slow\"]\n\n[provider]\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodel = \"fake-model\"\n"
+        ),
+    );
+
+    let (master, slave) = pty();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut answered = 0usize;
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side owned by
+                // the thread.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let mut full = screen.lock().unwrap();
+                full.push_str(&chunk);
+                // ratatui asks where the cursor is at init (`ESC[6n`) and refuses to start
+                // without an answer. A pty is not a terminal, so this test has to be one.
+                let queries = full.matches("\u{1b}[6n").count();
+                let asking = queries > answered;
+                if asking {
+                    answered = queries;
+                }
+                drop(full);
+                if asking {
+                    let reply = "\u{1b}[1;1R".as_bytes();
+                    // SAFETY: one write of a fixed buffer to a descriptor this thread owns.
+                    unsafe { libc::write(master, reply.as_ptr() as *const _, reply.len()) };
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) };
+        });
+    }
+
+    // Wait for the banner — the window this is about — then type and press Enter into it.
+    let began = std::time::Instant::now();
+    let mut text = String::new();
+    while began.elapsed() < Duration::from_secs(10) {
+        text = screen.lock().unwrap().clone();
+        if text.contains("starting mcp servers") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        text.contains("starting mcp servers"),
+        "the banner never arrived: {text:?}"
+    );
+    // SAFETY: writing to the master side of a pty this test owns.
+    unsafe {
+        let typed = b"early boot prompt\r";
+        libc::write(master, typed.as_ptr() as *const _, typed.len());
+    }
+
+    // The turn is submitted: the provider is asked. The MCP server never settles, so this is the
+    // only evidence available — and it is the one the bug was about.
+    let mut sent = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        sent = std::fs::read_to_string(&seen).unwrap_or_default();
+        if sent.contains("early boot prompt") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        sent.contains("early boot prompt"),
+        "what was typed at the banner was never submitted: {sent:?}\nscreen: {:?}",
+        screen
+            .lock()
+            .unwrap()
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+    );
+}
+
+/// Answers one request with a complete, if empty, SSE reply and records the body (`#2901`).
+#[cfg(unix)]
+fn answer_with_sse(mut stream: std::net::TcpStream, seen: &std::path::Path) {
+    use std::io::{Read as _, Write as _};
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    // Read the headers, then the body the content-length names.
+    let header_end = loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let want: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + want {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(seen)
+    {
+        let _ = writeln!(file, "{body}");
+    }
+    let reply = "{\"id\":\"f\",\"object\":\"chat.completion.chunk\",\"model\":\"fake-model\",\
+                 \"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}";
+    let sse = format!("data: {reply}\n\ndata: [DONE]\n\n");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\
+         content-length: {}\r\n\r\n{sse}",
+        sse.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// An MCP server that answers, but only after a second — long enough for the banner to be the
+/// only thing on screen while keys are typed at it (`#2901`).
+const SLOW_MCP: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        time.sleep(1.5)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+
 /// `#1251`: opening the terminal must not be a blank wait while the MCP servers start.
 ///
 /// The one server here never answers, so the registry cannot settle for thirty seconds. The screen

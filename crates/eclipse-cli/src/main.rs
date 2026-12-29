@@ -6949,6 +6949,15 @@ async fn real_main() -> Result<()> {
             // `#1251`: the pane is printed before the registry is built, and every MCP server names
             // itself as it starts. The servers still start concurrently — this is what makes the
             // wait visible instead of a blank terminal.
+            //
+            // `#2901`: and the terminal goes quiet first. The banner is drawn while this process is
+            // still an ordinary program, so the tty echoes whatever is typed in that window onto
+            // the banner and holds the line in canonical mode; the interface then reads the whole
+            // line, `\n` included, as a raw-mode keystroke — a `Ctrl+J` rather than the `Enter` it
+            // was. The prompt stayed typed, unsent and stranded above the banner. The guard is held
+            // until the interface takes the terminal over, so nothing typed at the banner is lost
+            // either: raw mode reads the same bytes back, and `Enter` is still `Enter`.
+            let quiet = tui_ok.then(crate::term::StartupQuiet::new);
             if tui_ok {
                 tui::boot_banner(&cfg, &process_env);
             }
@@ -7139,6 +7148,10 @@ async fn real_main() -> Result<()> {
                         )
                     },
                 };
+                // `#2901`: the guard goes just here, so the tty is back to its own attributes
+                // before `ratatui` saves what it finds and takes raw mode — a guard that outlived
+                // that would write pre-raw attributes over the terminal the interface is drawing on.
+                drop(quiet);
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
             } else {
                 repl(
