@@ -1859,7 +1859,8 @@ impl SessionStore {
         })
     }
 
-    /// Every recorded change for a session, by call id — the unified diff text each call drew.
+    /// Every recorded change for a session, by call id — the JSON-encoded [`diff::Row`] entries
+    /// each call drew, as [`Change::encode`](crate::changes::Change::encode) wrote them.
     ///
     /// One query for the whole transcript, like [`tool_outcomes`](Self::tool_outcomes), because a
     /// page reads it for every row it draws.
@@ -2961,6 +2962,30 @@ impl SessionStore {
         let body = serde_json::to_string(verdict)
             .map_err(|e| Error::Session(format!("a turn's verdict did not encode: {e}")))?;
         self.with_db(|db| {
+            // `#2803`: a verdict is a settled fact with a time on it, so a later write cannot
+            // walk it backwards — a resumed or out-of-order writer replaying an older ending
+            // leaves the newer one in place. And a write that matches no row is a session that
+            // is not there, which `set_pinned` and `set_archived` refuse the same way rather
+            // than answering `Ok(())` over nothing.
+            let stored: Option<Option<String>> = db
+                .conn
+                .query_row(
+                    "SELECT last_verdict FROM sessions WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(stored) = stored else {
+                return Err(Error::Session(format!("no such session {id:?}")));
+            };
+            let newest = stored
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<crate::verdict::TurnVerdict>(raw).ok())
+                .map(|v| v.at_ms)
+                .unwrap_or(0);
+            if newest > verdict.at_ms {
+                return Ok(());
+            }
             db.conn.execute(
                 "UPDATE sessions SET last_verdict = ?2 WHERE id = ?1",
                 params![id, body],
@@ -4973,7 +4998,8 @@ CREATE TABLE IF NOT EXISTS tool_outcomes (
 -- the file as it is *now*, which is a different question once a later call rewrote the same path,
 -- and one `git diff` over the whole snapshot for every row (seconds per row on a large project).
 -- The answer is a fact about the call, so it is written when the call happens. `rows` is the
--- unified diff text; a session recorded before this table answers with no rows and falls back.
+-- JSON-encoded `Vec<diff::Row>` the call drew (`Change::encode`), not unified diff text; a session
+-- recorded before this table answers with no rows and falls back.
 CREATE TABLE IF NOT EXISTS tool_changes (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   call_id    TEXT NOT NULL,
@@ -6078,6 +6104,44 @@ mod tests {
         let read = store.last_verdict(&id).unwrap().unwrap();
         assert_eq!(read.kind, Kind::Interrupted);
         assert_eq!(read.kind.as_str(), "interrupted");
+    }
+
+    /// `#2803`: a settled verdict is a fact with a time on it. An older one replayed over a newer
+    /// one leaves the newer one standing, and a write naming a session that is not there is an
+    /// error rather than a silent `Ok(())`.
+    #[test]
+    fn an_older_verdict_does_not_overwrite_a_newer_one_and_a_missing_session_is_refused() {
+        use crate::verdict::{Ended, Kind, TurnVerdict};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+
+        let newer = TurnVerdict::of(Ended::Failed, 2_000, None, Some("it died".into()));
+        store.set_last_verdict(&id, &newer).unwrap();
+        let older = TurnVerdict::of(Ended::Answered, 1_000, None, None);
+        store.set_last_verdict(&id, &older).unwrap();
+        let read = store.last_verdict(&id).unwrap().unwrap();
+        assert_eq!(read.at_ms, 2_000, "the newer verdict stands");
+        assert_eq!(read.kind, Kind::Failed);
+
+        // A later one still lands — the guard is on going backwards, not on writing at all.
+        store
+            .set_last_verdict(&id, &TurnVerdict::of(Ended::Answered, 3_000, None, None))
+            .unwrap();
+        assert_eq!(
+            store.last_verdict(&id).unwrap().unwrap().kind,
+            Kind::Answered
+        );
+
+        // And a session that is not there: `set_pinned` and `set_archived` refuse it the same way.
+        let err = store
+            .set_last_verdict("no-such-session", &older)
+            .expect_err("a verdict for a session that is not there is not a success");
+        assert!(
+            err.to_string().contains("no such session"),
+            "the refusal names the missing session: {err}"
+        );
     }
 
     /// `#2701` follow-on: notices live in the store, deduplicated by id, and the feed reads them
