@@ -1207,6 +1207,32 @@ mod reasoning_tests {
         assert_eq!(msg.reasoning.as_deref(), Some("second"));
     }
 
+    /// `#2971`: the scrubber re-enters. A second block later in the same reply is a second block —
+    /// the state has to go back to "outside" cleanly after the first closing tag.
+    #[test]
+    fn a_second_think_block_later_in_the_reply_is_its_own_block() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"<think>first</think>answer one\n"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"<think>second</think>answer two"},"finish_reason":"stop"}]}"#,
+        ] {
+            acc.push_event(chunk, &sink).unwrap();
+        }
+        let msg = acc.finish().unwrap();
+        assert_eq!(
+            msg.content.as_deref(),
+            Some("answer one\nanswer two"),
+            "both answers survive, neither tag does"
+        );
+        assert_eq!(
+            msg.reasoning.as_deref(),
+            Some("firstsecond"),
+            "both blocks are reasoning, in order"
+        );
+    }
+
     /// `#2971`: `reasoning_details` is an array of objects rather than a string. It is flattened
     /// in array order — `text`, then `summary`, then a bare string — and an `encrypted` entry is
     /// a signature to replay rather than words to read.
