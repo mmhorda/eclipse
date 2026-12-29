@@ -85,26 +85,55 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     composer(f, app, rows[4]);
     readout(f, app, rows[5]);
 
-    if let Some(s) = &app.secret {
+    let card = if let Some(s) = &app.secret {
         // `#2407`: the masked secret prompt is drawn first, above the question and the approval.
-        secret_prompt(f, area, s);
+        Some(secret_prompt(f, area, s))
     } else if let Some(a) = &app.asking {
         // `#714`: the question takes the frame before the picker and the approval, because it is
         // the only one of the three a run can be stopped on with no other key meaning anything.
-        asking(f, area, a);
+        Some(asking(f, area, a))
     } else if let Some(a) = &app.approval {
         // `#857`: the approval is drawn before the picker because keys go to the approval first
         // (`act()`). Drawing a picker on top of a card that is receiving `y`/`s`/`N` hid the call
         // while the keystroke granted it.
-        approval(f, area, &a.tool, &a.summary, a.choice);
+        Some(approval(f, area, &a.tool, &a.summary, a.choice))
     } else if let Some(c) = &app.confirm_new {
         // `#1462`: the same precedence the keyboard gives it, one rung below the two the loop can
         // raise on its own.
-        new_session(f, area, c);
+        Some(new_session(f, area, c))
     } else if let Some(p) = &app.picker {
-        picker(f, area, p);
-    } else if let Some(m) = &app.menu {
-        menu(f, area, rows[3], m);
+        Some(picker(f, area, p))
+    } else {
+        if let Some(m) = &app.menu {
+            menu(f, area, rows[3], m);
+        }
+        None
+    };
+    // `#2912`: a card is centred in the whole frame, so at thirteen rows its bottom edge lands on
+    // the row the separator rule is drawn on — and the card draws its rounded `╰───╯` over a rule
+    // that keeps running on both sides of it, `────╰─────╯────`, which reads as a line leaking
+    // through the card's own border. The rule is the frame's, so the frame is what gives way: the
+    // card keeps the row it landed on, and the rule is dropped either side of it. Where the card
+    // does not reach the rule row this does nothing at all.
+    if let Some(rect) = card {
+        let bottom = rect.y + rect.height;
+        if rows[3].y >= rect.y && rows[3].y < bottom {
+            let left = rect.x.saturating_sub(rows[3].x);
+            let right = (rows[3].x + rows[3].width).saturating_sub(rect.x + rect.width);
+            for (x, span) in [(rows[3].x, left), (rect.x + rect.width, right)] {
+                if span > 0 {
+                    f.render_widget(
+                        Clear,
+                        Rect {
+                            x,
+                            y: rows[3].y,
+                            width: span,
+                            height: 1,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -896,10 +925,15 @@ fn repeated_calls(app: &App) -> Vec<usize> {
     let mut i = 0;
     while i < app.blocks.len() {
         // `#2212`: the row's whole face is the key, not just `(name, args, state)`. A refusal and a
-        // real failure are both `Failed` and differ only in the word `declined`, so folding on the
-        // state alone drew a broken call as `⊘ … ×2` — a failure hidden behind a user's no. The
-        // verdict and the rows below the call are the rest of what a row says, so a difference in
-        // either makes it a different row too.
+        // real failure are both `Failed` and differ only in whether the result *is* a refusal, so
+        // folding on the state alone drew a broken call as `⊘ … ×2` — a failure hidden behind a
+        // user's no. The verdict and the rows below the call are the rest of what a row says, so a
+        // difference in either makes it a different row too.
+        //
+        // `#2834`: that answer is `approvals::is_declined`, the one predicate the lane and the
+        // dashboard read — not `output.contains("declined")`, which called any failed call whose
+        // output happened to carry the word a refusal: `echo "PR declined" && false` drew the amber
+        // `⊘` instead of the red `✗`, and folded into the refusal above it.
         let (name, args, state, refused, verdict, diff) = match &app.blocks[i] {
             Block::Tool {
                 name,
@@ -912,7 +946,7 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                 name,
                 args,
                 *state,
-                output.contains("declined"),
+                eclipse_core::approvals::is_declined(output),
                 eclipse_core::present::verdict(name, output, *state == ToolState::Failed),
                 diff,
             ),
@@ -942,7 +976,7 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                 }) if next_name == name
                     && next_args == args
                     && *next_state == state
-                    && next_output.contains("declined") == refused
+                    && eclipse_core::approvals::is_declined(next_output) == refused
                     && eclipse_core::present::verdict(
                         next_name,
                         next_output,
@@ -1216,7 +1250,18 @@ fn build_lines_from(
                 // `#1179`: the words are `present`'s, so one call reads one way in a chat, on the
                 // dashboard and here. The view holds no tool registry, so an unfamiliar tool is
                 // named rather than described — `present`'s own fallback for exactly that case.
-                let phrase = eclipse_core::present::call(name, args, None);
+                // `#2919`: a row that stays in the transcript is a call that has *finished*, so it
+                // reads in the past tense — `✓ 💻 Ran · rm -f … · exit 0`, not `Running · … · exit
+                // 0`, which said a settled call was still in flight. A call still going keeps the
+                // present-tense phrase: it really is running.
+                let phrase = {
+                    let call = eclipse_core::present::call(name, args, None);
+                    if *state == ToolState::Running {
+                        call
+                    } else {
+                        call.settled()
+                    }
+                };
                 // `#1626`: `[cli] tool_display = "hidden"` draws no call row at all. Nothing is
                 // lost — every call is in the session store, and `eclipse sessions show` prints
                 // it — and this is the only place a call row is made, so one `continue` covers
@@ -1231,8 +1276,10 @@ fn build_lines_from(
                     continue;
                 }
                 // A refusal is not a failure — nothing broke, someone said no — so it gets its own
-                // mark rather than the cross.
-                let refused = *state == ToolState::Failed && output.contains("declined");
+                // mark rather than the cross. `#2834`: the refusal is `approvals::is_declined`, the
+                // sentence the gate itself writes, not the word `declined` anywhere in the output.
+                let refused =
+                    *state == ToolState::Failed && eclipse_core::approvals::is_declined(output);
                 let (glyph, colour) = match state {
                     ToolState::Running => ("⏺", WARN),
                     ToolState::Ok => ("✓", OK),
@@ -1268,11 +1315,30 @@ fn build_lines_from(
                 // printed at, which is what `fold_for`'s frozen slot is for.
                 let open = app.tool_display == eclipse_core::config::ToolDisplay::Full
                     || app.fold_for(out_block_index);
+                // `#2922`: at eighty columns denying a long shell call dropped the command from the
+                // row completely — `⊘ 💻 Ran · the user declined to run \`shell\`: declined in the
+                // panel` — so the one thing the row exists to say (which command was refused) went
+                // missing exactly where the refusal message was longest. The command keeps a floor
+                // of its own cells, and it is the *verdict* that is clipped to pay for them: a
+                // clipped reason still reads as a reason, and a row with no command on it says
+                // nothing at all about what was declined.
+                const COMMAND_FLOOR: usize = 12;
+                let mut verdict = verdict;
                 if !open {
                     if let Some(block) = &phrase.block {
                         let one: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let spare =
+                        let full_room =
                             room.saturating_sub(head.chars().count() + verdict.chars().count() + 5);
+                        let spare = if full_room >= 8 {
+                            full_room
+                        } else {
+                            // The verdict gives way, down to whatever the row can still spend.
+                            let left =
+                                room.saturating_sub(head.chars().count() + COMMAND_FLOOR + 5);
+                            let take = left.min(verdict.chars().count().saturating_sub(2));
+                            verdict = truncate(&verdict, verdict.chars().count() - take);
+                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5)
+                        };
                         if spare >= 8 {
                             head.push_str(" · ");
                             head.push_str(&truncate(&crate::ui::sanitize(&one, false), spare));
@@ -1796,7 +1862,7 @@ fn has_detail(kind: app::PickerKind, item: &app::Picked) -> bool {
 /// the rows that have one, from whatever the frame has left after the names. It used to charge
 /// every row two lines before drawing anything, so five models wanted seventeen rows and came out
 /// as three (`#726`).
-fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
+fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     // A frame shorter than the chrome still gets a box it fits in: the rows give way, the border
     // does not spill past the region.
@@ -1856,6 +1922,16 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             )));
         }
     }
+    // `#2913`: a filter that matches nothing drew a body with no rows at all — the box was its own
+    // title, an empty middle and a footer. The command list already says `no command matches` in
+    // that case, and this is the same sentence for the same reason: a list that vanishes reads as
+    // a list that broke.
+    if picker.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate("  no match — esc clears the filter", inner),
+            Style::default().fg(FAINT),
+        )));
+    }
     // The line under the rows: the filter, which is always drawn because a list you can type
     // into must say so, and the keys. It was a line above the title, a blank and a keys line —
     // four rows of chrome for the same two facts.
@@ -1865,10 +1941,21 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     } else {
         footer.push((picker.query.clone(), Style::default().fg(DIM)));
     }
-    footer.push((
-        " · ↑↓ choose · enter open · esc clear/close".to_string(),
-        Style::default().fg(FAINT),
-    ));
+    // `#2913`: a filter that matches nothing drew a body with no rows and a footer still offering
+    // `↑↓ choose · enter open` — the two halves of the box disagreeing with each other, and `enter`
+    // on the empty box a no-op. The body says what happened and the keys say only what is left to
+    // do, which is the shape the command list had already chosen (`menu_lines`).
+    if picker.items.is_empty() {
+        footer.push((
+            " · esc clears/closes".to_string(),
+            Style::default().fg(FAINT),
+        ));
+    } else {
+        footer.push((
+            " · ↑↓ choose · enter open · esc clear/close".to_string(),
+            Style::default().fg(FAINT),
+        ));
+    }
     // The keys are the last thing on the box's last line, so they are what a narrow terminal would
     // have pushed out; `fitting` cuts them instead of letting them wrap (`#1973`).
     lines.push(fitting(footer, inner));
@@ -1901,6 +1988,7 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             .alignment(Alignment::Left),
         rect,
     );
+    rect
 }
 
 /// The second line of a row, when it has one.
@@ -1976,12 +2064,21 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
 
 /// The line under the menu's rows: how many did not fit, and the keys. It is the same line the
 /// picker gives its filter and keys, which is what makes both boxes `LIST_CHROME + rows` tall.
-fn menu_footer(hidden: usize, width: usize) -> Line<'static> {
+///
+/// `#2914`: `nothing` is a query that matched no command, and the row above already says so
+/// (`menu_lines`). Offering `↑↓ choose · enter open` under that sentence is one box telling a
+/// person two things at once, and the arrow keys have no row to move on: the only key left with a
+/// meaning is the one that closes it.
+fn menu_footer(hidden: usize, nothing: bool, width: usize) -> Line<'static> {
     let mut text = String::new();
     if hidden > 0 {
         text.push_str(&format!("  … {hidden} more · "));
     }
-    text.push_str("↑↓ choose · enter open · esc close");
+    if nothing {
+        text.push_str("esc close");
+    } else {
+        text.push_str("↑↓ choose · enter open · esc close");
+    }
     Line::from(Span::styled(
         truncate(&text, width),
         Style::default().fg(FAINT),
@@ -1994,10 +2091,10 @@ fn menu_footer(hidden: usize, width: usize) -> Line<'static> {
 /// from the transcript but not the rule, the composer or the readout: `room` is measured to the
 /// rule, and the box is placed against it. It used to be placed against the composer and to
 /// juggle `room - 2`, which cost it a row per list and let the frame decide how many it showed.
-fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) {
+fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) -> Rect {
     let room = rule.y.saturating_sub(area.y) as usize;
     if area.width < 6 || room <= LIST_CHROME as usize {
-        return;
+        return Rect::new(area.x, area.y, 0, 0);
     }
     let width = area.width as usize - 2;
     let rows = menu
@@ -2008,7 +2105,7 @@ fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) {
         .max(1);
     let mut lines = menu_lines(menu, rows, width);
     let hidden = menu.items.len().saturating_sub(lines.len());
-    lines.push(menu_footer(hidden, width));
+    lines.push(menu_footer(hidden, menu.items.is_empty(), width));
     let h = LIST_CHROME + (lines.len() - 1) as u16;
     let rect = Rect {
         x: area.x,
@@ -2025,6 +2122,7 @@ fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) {
             Style::default().fg(ACCENT),
         ));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+    rect
 }
 
 /// The glyph the composer opens with. Its two cells are the gutter every wrapped row keeps, so a
@@ -2081,6 +2179,24 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    // `#2921`: the same override for the question card. Its own footer says `esc decline`, and the
+    // composer row underneath said `esc stops the run` — two answers on one screen, and the one a
+    // person reads at the line they are typing on was the wrong one: `esc` declines the question
+    // (`act()`, the Question overlay) and the run goes on. Where a card owns the keyboard, the row
+    // that says what the keys do is the card's to set.
+    if app.asking.is_some() {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                prompt,
+                Span::styled(
+                    "answering a question (esc declines)",
+                    Style::default().fg(WARN),
+                ),
+            ])),
+            area,
+        );
+        return;
+    }
     let hint = if app.busy() {
         Some(Span::styled(
             "  esc stops the run",
@@ -2094,6 +2210,19 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     } else {
         None
     };
+    // `#2930`: a draft typed while the run works was drawn straight against the hint —
+    // `❯ second message test  esc stops the run` — with nothing saying where the words stop and
+    // the hint starts. The hint loses its two leading cells and gains a `·`, which is the mark
+    // every other hint on this bar uses, so a line that was typed reads as one line of text and a
+    // hint that was printed reads as one. A placeholder (`ask anything…`) is only drawn on an
+    // empty line, so the separator is only needed while there is a draft to separate it from.
+    let hint = hint.map(|h| {
+        if app.input.is_empty() {
+            h
+        } else {
+            Span::styled(format!("·{}", h.content.trim_start_matches(' ')), h.style)
+        }
+    });
 
     // `#1302`: the line soft-wraps onto the rows this area has, and the window scrolls inside the
     // composer so the cursor's row stays on screen. Everything is counted in terminal *cells*, not
@@ -2170,41 +2299,58 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Activity::Retaining => " retaining".to_string(),
     };
 
-    let mut left = vec![
-        Span::styled(format!(" {glyph} "), Style::default().fg(ACCENT)),
-        Span::styled(s.model.clone(), Style::default().fg(DIM)),
-        Span::styled(state, Style::default().fg(WARN)),
+    // `#2911`: each field of the left end says whether the bar cannot do without it. The model and
+    // the effort are what the bar is *for*; the run clock, the queue, the notice count and the
+    // approval chip are news, and news is what goes when the pane is narrow. The activity glyph
+    // and the state word ride with the model — `muse-glimmer-1.5-30b write_file · 20.7s` is one
+    // sentence about one run.
+    let mut left: Vec<(Span, bool)> = vec![
+        (
+            Span::styled(format!(" {glyph} "), Style::default().fg(ACCENT)),
+            true,
+        ),
+        (
+            Span::styled(s.model.clone(), Style::default().fg(DIM)),
+            true,
+        ),
+        (Span::styled(state, Style::default().fg(WARN)), true),
     ];
     if let Some(seconds) = run_seconds(app) {
-        left.push(Span::styled(
-            format!(" · {seconds:.1}s"),
-            Style::default().fg(FAINT),
+        left.push((
+            Span::styled(format!(" · {seconds:.1}s"), Style::default().fg(FAINT)),
+            false,
         ));
     }
     // `#646`: words typed while the run works that it has not read yet. On the bar for as long as
     // they wait, because a message the model has not seen must never look like one it has.
     if !app.queued.is_empty() {
-        left.push(Span::styled(
-            if app.queued.len() == 1 {
-                " · 1 message queued for this run".to_string()
-            } else {
-                format!(" · {} messages queued for this run", app.queued.len())
-            },
-            Style::default().fg(WARN),
+        left.push((
+            Span::styled(
+                if app.queued.len() == 1 {
+                    " · 1 message queued for this run".to_string()
+                } else {
+                    format!(" · {} messages queued for this run", app.queued.len())
+                },
+                Style::default().fg(WARN),
+            ),
+            false,
         ));
     }
     if app.listing_models {
-        left.push(Span::styled(
-            " · listing models",
-            Style::default().fg(FAINT),
+        left.push((
+            Span::styled(" · listing models", Style::default().fg(FAINT)),
+            false,
         ));
     }
     // `#264`: the effort the next request carries, every frame. Amber only while the session is
     // the reason — the file's own level is the ordinary case and does not need shouting.
     if let Some(effort) = &s.effort {
-        left.push(Span::styled(
-            format!(" · effort {}", effort.label),
-            Style::default().fg(if effort.session { ACCENT } else { FAINT }),
+        left.push((
+            Span::styled(
+                format!(" · effort {}", effort.label),
+                Style::default().fg(if effort.session { ACCENT } else { FAINT }),
+            ),
+            true,
         ));
     }
     // `#2701` follow-on: how many notices want attention. The terminal cannot be told by a
@@ -2212,28 +2358,43 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     // above zero, because a row of a live readout is the scarcest thing in the pane. `/notices`
     // prints the feed; the acknowledge is `eclipse notices --ack`.
     if app.notices_unread > 0 {
-        left.push(Span::styled(
-            if app.notices_unread == 1 {
-                " · ⚠ 1 notice".to_string()
-            } else {
-                format!(" · ⚠ {} notices", app.notices_unread)
-            },
-            Style::default().fg(WARN),
+        left.push((
+            Span::styled(
+                if app.notices_unread == 1 {
+                    " · ⚠ 1 notice".to_string()
+                } else {
+                    format!(" · ⚠ {} notices", app.notices_unread)
+                },
+                Style::default().fg(WARN),
+            ),
+            false,
         ));
     }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
+    //
+    // `#2926`: at eighty columns the chip was the first thing the left end gave up, and it did
+    // not go away — it was cut to `· approvals:…`, so the one state the accent colour exists to
+    // shout about read as a truncated word. The label has a short spelling for a narrow bar
+    // (`auto`, which is the word the long one ends on) and the chip says that instead.
+    //
+    // The chip is the one field that is *always* kept: it is the state the accent colour exists to
+    // shout about, so it is never the field a narrow bar gives up — which is why it is the one
+    // field with a second spelling. Below the width the long label needs it says `· auto`, the
+    // word the long one ends on, rather than being cut to `· approvals:…` (`#2926`).
+    let chip = if area.width >= READOUT_CHIP_WIDTH {
+        " · approvals: auto"
+    } else {
+        " · auto"
+    };
     if app.yolo.on() {
-        left.push(Span::styled(
-            " · approvals: auto",
-            Style::default().fg(ACCENT),
-        ));
+        left.push((Span::styled(chip, Style::default().fg(ACCENT)), true));
     } else if s.judged {
         // `#340`: `smart` is on, so some calls run without a card. Silent for `ask`, which is the
         // default and the ordinary case — the word here means "something is deciding for you".
-        left.push(Span::styled(
-            " · approvals: judged",
-            Style::default().fg(ACCENT),
+        left.push((
+            Span::styled(" · approvals: judged", Style::default().fg(ACCENT)),
+            true,
         ));
     }
 
@@ -2277,38 +2438,84 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             ));
         }
     }
-    if s.totals.turns > 1 {
-        right.push(Span::styled(" · ", Style::default().fg(FAINT)));
-        right.push(Span::styled(
-            format!(
-                "Σ {}/{}",
-                status::short_tokens(s.totals.prompt_tokens),
-                status::short_tokens(s.totals.completion_tokens)
+    // `#2903`: `Σ 0/0` right after a reply that was plainly streamed says the backend counted
+    // nothing, and it said it as a fact — a server that sends no `usage` object, or sends one
+    // with two zeroes in it, is not a server that served nothing. The chip is the running total
+    // of what the provider reported, so with nothing reported there is nothing to total and the
+    // chip is left off rather than printing a zero it cannot vouch for.
+    let mut optional: Vec<Vec<Span>> = Vec::new();
+    if s.totals.turns > 1 && (s.totals.prompt_tokens > 0 || s.totals.completion_tokens > 0) {
+        optional.push(vec![
+            Span::styled(" · ", Style::default().fg(FAINT)),
+            Span::styled(
+                format!(
+                    "Σ {}/{}",
+                    status::short_tokens(s.totals.prompt_tokens),
+                    status::short_tokens(s.totals.completion_tokens)
+                ),
+                Style::default().fg(FAINT),
             ),
-            Style::default().fg(FAINT),
-        ));
+        ]);
     }
-    right.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    right.push(Span::styled(
-        if app.busy() {
-            "esc stop "
-        } else {
-            "/help · ⌃D quit "
-        },
-        Style::default().fg(FAINT),
-    ));
+    optional.push(vec![
+        Span::styled(" · ", Style::default().fg(FAINT)),
+        Span::styled(
+            if app.busy() {
+                "esc stop "
+            } else {
+                "/help · ⌃D quit "
+            },
+            Style::default().fg(FAINT),
+        ),
+    ]);
 
     // Right-align by measuring: a Paragraph has no "two ends" mode. `#1974`: what the left end may
     // spend is what the right end does not need, so a bar with no room left is cut on the left
     // instead of being pushed past `width` — on a narrow terminal that wrapped the status line
     // onto a second row and clipped its tail.
-    let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
-    let room = (area.width as usize).saturating_sub(UnicodeWidthStr::width(right_text.as_str()));
+    //
+    // `#2911`: three things the old bar got wrong all come out of this one subtraction. It left no
+    // gap between the ends, so a cut left segment touched `ctx` — `effort lowctx 9.1K/524K`, the
+    // two fields reading as one word. It cut the *left* to fit the right, so the low-value badges
+    // (`Σ`, `/help · ⌃D quit`) were kept while the model name and the effort level — the two facts
+    // the bar exists for — were erased to nothing at eighty columns. So: the gap is reserved
+    // first, and the optional right-hand badges are shed, lowest value first, before the left is
+    // cut at all.
+    // The right end as it would be drawn with everything on it: the badges are shed from that,
+    // not from a bar that has not put them on yet.
+    let mut right_text: String = right
+        .iter()
+        .chain(optional.iter().flatten())
+        .map(|s| s.content.as_ref())
+        .collect();
+    let mut room = readout_room(area.width, &right_text);
+    // What the left end must still be able to say: the model it is talking to and at what effort.
+    // Everything after those two — the run clock, the queue, the notice count — is news that can
+    // wait for a wider terminal.
+    let must_say = essential_width(&left);
+    while !optional.is_empty() && room < must_say {
+        // `optional` is built in value order, so the last group is the one to give up first:
+        // the keys hint, then the totals. Each takes its own ` · ` with it.
+        optional.pop();
+        let mut kept: Vec<Span> = right.clone();
+        for group in &optional {
+            kept.extend(group.iter().cloned());
+        }
+        right_text = kept.iter().map(|s| s.content.as_ref()).collect();
+        room = readout_room(area.width, &right_text);
+    }
+    for group in &optional {
+        right.extend(group.iter().cloned());
+    }
+    // What the right end really costs *now*: the badges that were shed are not on the bar, and the
+    // ones that stayed are — the gap is measured against what is drawn, never against what was
+    // built before the shedding.
+    right_text = right.iter().map(|s| s.content.as_ref()).collect();
     // The activity word is empty at rest, and `fitting` stops at a zero-width span: dropping those
     // here keeps the queued/effort/approval fields that come after it.
     let fits: Vec<(String, Style)> = left
         .into_iter()
-        .map(|s| (s.content.to_string(), s.style))
+        .map(|(s, _)| (s.content.to_string(), s.style))
         .filter(|(text, _)| !text.is_empty())
         .collect();
     let mut spans: Vec<Span> = fitting(fits, room).spans;
@@ -2325,6 +2532,13 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
 /// padding has to be measured in the unit the terminal draws in: a `char` count short-changes every
 /// wide glyph — a CJK or emoji glyph is one `char` and two cells — and the line then overflows
 /// `width` and wraps, pushing the status bar onto a second row.
+/// The cells the bar keeps empty between its two ends, so a cut left end never runs into the
+/// right one (`#2911`).
+const READOUT_GAP: usize = 2;
+
+/// The narrowest pane that has room for the approvals chip's long label (`#2926`).
+const READOUT_CHIP_WIDTH: u16 = 96;
+
 fn readout_pad(left: &str, right: &str, width: u16) -> usize {
     let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
     // `#1974`: a bar already filled to `width` has no gap to spend. The `.max(1)` that used to be
@@ -2333,13 +2547,39 @@ fn readout_pad(left: &str, right: &str, width: u16) -> usize {
     (width as usize).saturating_sub(used)
 }
 
+/// The cells of the bar the left end may spend, once the right end and the gap are paid for
+/// (`#2911`).
+///
+/// The gap is reserved here rather than left to chance: the two ends sat against each other, so a
+/// bar with no room left drew `effort lowctx 9.1K/524K` — the last word of the left end and the
+/// first of the right end reading as one field. A cell of gap is worth one cell of the left end,
+/// and none at all when the pane has nothing to spare.
+fn readout_room(width: u16, right: &str) -> usize {
+    let width = width as usize;
+    let right = UnicodeWidthStr::width(right);
+    let gap = u16::from(width > right + READOUT_GAP) as usize * READOUT_GAP;
+    width.saturating_sub(right + gap)
+}
+
+/// How much of the left end the bar must be able to say before any optional badge on the right is
+/// kept: the model in use, its state, and the effort it is running at (`#2911`).
+///
+/// The point of measuring it is that `/help · ⌃D quit` and the running totals are never worth
+/// more cells than the model name and the effort level are.
+fn essential_width(left: &[(Span, bool)]) -> usize {
+    left.iter()
+        .filter(|(_, essential)| *essential)
+        .map(|(s, _)| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
+}
+
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
 ///
 /// Numbered rows, `e` for a line of your own, escape to decline with the cursor already resting
 /// there. The frame is ten rows tall, so a nine-option question is shown as a window around the
 /// cursor rather than a box that pushes the decline row off the bottom — the same lesson `#609`
 /// taught the approval.
-fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
+fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
     let rows = a.rows();
@@ -2465,10 +2705,11 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(" question ", Style::default().fg(ACCENT)));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+    rect
 }
 
 /// `#2407`: the masked secret prompt — the typed line is dots, never the characters.
-fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) {
+fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
     let h = 6u16.min(area.height);
@@ -2504,6 +2745,7 @@ fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) {
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(" secret ", Style::default().fg(ACCENT)));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+    rect
 }
 
 /// The rows an approval card gives its summary (`#2917`): the command wrapped to the card's inner
@@ -2528,7 +2770,7 @@ fn approval_summary(summary: &str, inner: usize, cap: usize) -> Vec<String> {
     shown
 }
 
-fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) {
+fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
     // The rows the card spends on everything but the summary: two borders, the title, the blank
@@ -2583,8 +2825,23 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
         });
     }
     lines.push(Line::from(""));
+    // `#2918`: `1`, `2` and `3` are bound to the three answers and `y`/`n` to the two ends of them
+    // (`act()`, the Approval overlay) — the footer named neither, and the composer row below named
+    // only `y / n`. The short form is the one the card has always drawn; the full one is the same
+    // line with the digits and the letters that do the same job. A key the card never printed is a
+    // key nobody knows about, and this card answers a call that can delete files.
+    // The short form keeps `enter confirm` and `esc deny` — they are the two words a card this
+    // narrow has always printed, and a test pins both — and gives up the `y/n` spelling the
+    // composer row right under it prints anyway.
+    let full = "↑↓ move · enter confirm · 1-3 y/n · esc deny";
+    let short = "↑↓ · enter confirm · 1-3 · esc deny";
+    let hint = if UnicodeWidthStr::width(full) <= inner {
+        full
+    } else {
+        short
+    };
     lines.push(Line::from(Span::styled(
-        truncate("↑↓ move · enter confirm · esc deny", inner),
+        truncate(hint, inner),
         Style::default().fg(FAINT),
     )));
     let text = Text::from(lines);
@@ -2599,6 +2856,7 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
             .alignment(Alignment::Left),
         rect,
     );
+    rect
 }
 
 /// `#1462`: `/new` asking before it files the conversation.
@@ -2606,7 +2864,7 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
 /// The approval panel's shape, and for the same reason: a keystroke is about to do something that
 /// cannot be taken back, so it is put to the person once, with the cursor resting on the answer
 /// that changes nothing. `esc` is that same answer.
-fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) {
+fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     // Two borders, header, the sentence, blank, one row per answer, blank, keys.
     let h = 8.min(area.height);
@@ -2667,6 +2925,7 @@ fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) {
             .alignment(Alignment::Left),
         rect,
     );
+    rect
 }
 
 // ---- text helpers ---------------------------------------------------------------
@@ -4527,7 +4786,7 @@ mod tests {
         long.items.extend(extra);
         let lines = menu_lines(&long, 99, 100);
         assert_eq!(lines.len(), 7, "seven rows, never eight");
-        let footer = text_of(&[menu_footer(long.items.len() - lines.len(), 100)]);
+        let footer = text_of(&[menu_footer(long.items.len() - lines.len(), false, 100)]);
         assert!(footer.contains("… 12 more"), "{footer}");
         assert!(
             footer.contains("↑↓ choose"),
@@ -4542,7 +4801,7 @@ mod tests {
     /// A line that is still growing must not be printed: the terminal cannot take it back. So the
     /// last block is held out of the count until it stops changing, and everything before it is
     /// final the moment it is drawn.
-    fn rendered(app: &App) -> Vec<String> {
+    pub(super) fn rendered(app: &App) -> Vec<String> {
         transcript_lines(app, 60, usize::MAX)
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -4654,10 +4913,15 @@ mod tests {
             rendered(&app).join("\n")
         };
 
-        // The phrase row names the file (`Reading /w/notes.txt`) — that is `folded`, and it is
-        // what shipped. What it never carries is the *arguments*: the JSON the model wrote.
+        // The phrase row names the file — `Read /w/notes.txt`, because the call is `Ok` and so
+        // it is over (`#2919`); a call still in flight keeps `Reading`. What it never carries is
+        // the *arguments*: the JSON the model wrote.
         let folded = with(eclipse_core::config::ToolDisplay::Folded);
-        assert!(folded.contains("Reading"), "the phrase row: {folded}");
+        assert!(
+            folded.contains("Read /w/notes.txt"),
+            "the phrase row: {folded}"
+        );
+        assert!(!folded.contains("Reading"), "a settled call: {folded}");
         assert!(
             !folded.contains("\"path\""),
             "folded is a row, not the arguments: {folded}"
@@ -4843,9 +5107,16 @@ mod tests {
                 lines[0]
             );
             // `#1179`: the words are `present`'s, and a command is the one argument drawn whole.
+            // `#2919`: every state in this table is settled, so the phrase is the past one — a row
+            // that stays in the transcript is a call that is over.
             assert!(
-                lines[0].contains("Running"),
+                lines[0].contains("Ran"),
                 "the phrase, not the arguments: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[0].contains("Running"),
+                "a settled call still says it is running: {}",
                 lines[0]
             );
             assert!(
@@ -5897,7 +6168,7 @@ mod tests {
     }
 
     /// The screen, row by row, as a reader would see it.
-    fn rows_of(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+    pub(super) fn rows_of(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
         let buffer = term.backend().buffer();
         let area = buffer.area;
         (area.y..area.y + area.height)
@@ -6859,5 +7130,594 @@ mod layout_tests {
             code_rows.iter().all(|row| row.contains('│')),
             "every wrapped row keeps the bar: {code_rows:?}"
         );
+    }
+}
+
+/// `#2912`, `#2918`, `#2921`, `#2930`: what the two rows under a card say, and the row the card
+/// lands on. A frame, not a string, because every one of these is a claim about what is drawn on
+/// screen — a card spliced into the rule, a hint that names keys the card does not take, a
+/// composer row that contradicts the box above it.
+#[cfg(test)]
+mod under_a_card_tests {
+    use super::*;
+
+    fn app_with_model() -> App {
+        App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        )
+    }
+
+    fn approval_app() -> App {
+        let mut app = app_with_model();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.approval = Some(app::Approval::new(
+            "shell".into(),
+            "rm -f /tmp/some_thing".into(),
+            tx,
+        ));
+        app
+    }
+
+    fn asking_app() -> App {
+        let mut app = app_with_model();
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [{ "label": "eclipse-core" }, { "label": "eclipse-web" }],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.asking = Some(app::Asking::new(asked, tx));
+        // A question card is a run stopped on a call, so the run is in flight: that is the state
+        // in which the composer row has a hint of its own to be wrong about.
+        app.running = true;
+        app
+    }
+
+    fn frame(app: &App, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+        term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+        crate::tui::view::tests::rows_of(&term)
+    }
+
+    /// `#2912`: at the thirteen rows the live region is, an approval card's bottom border lands on
+    /// the row the separator rule is drawn on, and the rounded `╰───╯` came out in the middle of a
+    /// `─────` rule running past both ends of it. The card's own border is the only thing on that
+    /// stretch of the row now.
+    #[test]
+    fn a_card_that_lands_on_the_rule_row_does_not_draw_the_rule_through_itself() {
+        let app = approval_app();
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        // The rule row this card lands on: nothing but the card's own border is drawn on it, so
+        // the row opens with the card's corner and ends with the other one. The old frame read
+        // `─────╰─────╯─────` here — a rule running out past both corners of the card.
+        let bottom = rows
+            .iter()
+            .find(|r| r.contains('╰'))
+            .unwrap_or_else(|| panic!("the card's bottom edge is gone: {rows:?}"));
+        assert!(
+            bottom.trim_start().starts_with('╰') && bottom.trim_end().ends_with('╯'),
+            "something else is drawn on the card's own bottom row: {bottom:?}"
+        );
+        // The card is still whole, with the safe answer and its keys on it.
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("Deny"),
+            "the safe answer is gone:\n{screen}"
+        );
+        assert!(
+            screen.contains("1-3 y/n"),
+            "the keys row is gone with it:\n{screen}"
+        );
+
+        // No card, no giving way: the rule is still full width when the frame has room for it to
+        // sit below the box instead of through it.
+        let rows = frame(&app, 110, 30);
+        let rules: Vec<&String> = rows
+            .iter()
+            .filter(|r| r.trim().chars().all(|c| c == '─') && r.trim().len() > 10)
+            .collect();
+        assert_eq!(rules.len(), 1, "the full-width rule is gone: {rows:?}");
+    }
+
+    /// `#2918`: `1`, `2` and `3` answer the card and `y`/`n` do the two ends of that — the footer
+    /// named neither. `act()` is where the binding lives, so the card is what has to print it.
+    #[test]
+    fn the_approval_card_names_the_number_keys_and_the_letters_that_answer_it() {
+        let app = approval_app();
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let screen = rows.join("\n");
+        for want in ["1-3", "y/n", "esc deny"] {
+            assert!(
+                screen.contains(want),
+                "the card never says {want:?}, so nobody knows the key exists:\n{screen}"
+            );
+        }
+        // The composer row under it says the same thing in the same words.
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains("waiting for a decision"))
+            .unwrap_or_else(|| panic!("the composer row is gone:\n{screen}"));
+        assert!(
+            composer_row.contains("y / n"),
+            "the composer row still answers to the old key set: {composer_row:?}"
+        );
+    }
+
+    /// `#2921`: under a `question` card the composer row read `esc stops the run` while the card
+    /// itself said `esc decline` — and `esc` declines the question, the run goes on. Two answers
+    /// on one screen, and the wrong one was at the line the person is typing on.
+    #[test]
+    fn the_composer_row_under_a_question_card_says_what_esc_does_there() {
+        let app = asking_app();
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let screen = rows.join("\n");
+        assert!(
+            !screen.contains("esc stops the run"),
+            "the composer row still claims esc stops the run:\n{screen}"
+        );
+        // The composer's own row, not the card's footer: the card has said `esc decline` all
+        // along, and the bug was that the row a person types on said something else.
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains('❯'))
+            .unwrap_or_else(|| panic!("the composer row is gone:\n{screen}"));
+        assert!(
+            composer_row.contains("esc declines"),
+            "the composer row says nothing about what esc does here: {composer_row:?}"
+        );
+    }
+
+    /// `#2930`: a draft typed while the run works was drawn straight against the hint —
+    /// `❯ second message test  esc stops the run` — so the words a person typed and the hint the
+    /// interface printed read as one run of text. The hint is marked off with the `·` every other
+    /// hint on this bar uses.
+    #[test]
+    fn a_draft_typed_during_a_run_is_separated_from_the_hint_after_it() {
+        let mut app = app_with_model();
+        app.running = true;
+        app.input = "second message test".into();
+        app.cursor = app.input.chars().count();
+        let rows = frame(&app, 100, crate::tui::LIVE_HEIGHT);
+        let row = rows
+            .iter()
+            .find(|r| r.contains("second message test"))
+            .unwrap_or_else(|| panic!("the draft is not on screen: {rows:?}"));
+        assert!(
+            row.contains("·esc stops the run"),
+            "the hint still runs straight on from the draft: {row:?}"
+        );
+        // An empty line keeps the placeholder exactly as it was — it is not a draft, so there is
+        // nothing to separate it from.
+        app.input.clear();
+        app.cursor = 0;
+        let rows = frame(&app, 100, crate::tui::LIVE_HEIGHT);
+        let row = rows
+            .iter()
+            .find(|r| r.contains("esc stops the run"))
+            .expect("the hint is on the empty line");
+        assert!(
+            row.contains("  esc stops the run"),
+            "the placeholder lost its indent: {row:?}"
+        );
+    }
+}
+
+/// `#2913`, `#2914`: the two popup footers — what they offer a person when there is nothing in the
+/// box to choose.
+#[cfg(test)]
+mod empty_list_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        )
+    }
+
+    fn frame(app: &App, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+        term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+        crate::tui::view::tests::rows_of(&term)
+    }
+
+    /// `#2913`: `/model` filtered to nothing drew a box with a title, an empty middle and a footer
+    /// still offering `↑↓ choose · enter open` — and `enter` on it did nothing at all. The body
+    /// says what happened and the footer offers only the key that works.
+    #[test]
+    fn a_picker_with_no_match_says_so_and_stops_offering_choose_and_open() {
+        let mut app = app();
+        app.open_models_from(None, vec!["muse-glimmer".to_string()]);
+        for c in "zzzznomatch".chars() {
+            app.picker.as_mut().expect("picker").type_char(c);
+        }
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("no match"),
+            "the empty body says nothing about why it is empty:\n{screen}"
+        );
+        assert!(
+            !screen.contains("enter open"),
+            "the footer still offers a key that does nothing:\n{screen}"
+        );
+        assert!(
+            screen.contains("esc"),
+            "the way out is not on the box:\n{screen}"
+        );
+        // With a row in it the footer is the one it always was.
+        app.picker.as_mut().expect("picker").clear_query();
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("enter open"),
+            "a list with rows in it lost its keys:\n{screen}"
+        );
+    }
+
+    /// `#2914`: the command list at `commands · 0` printed `no command matches — esc closes this`
+    /// and then, on the very next row, `↑↓ choose · enter open · esc close`.
+    #[test]
+    fn an_unmatched_slash_query_offers_only_the_key_that_closes_it() {
+        let mut app = app();
+        app.input = "/effortx".into();
+        app.cursor = app.input.chars().count();
+        app.refilter_menu();
+        assert!(
+            app.menu.as_ref().is_some_and(|m| m.items.is_empty()),
+            "the fixture needs a query that matches no command"
+        );
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(screen.contains("no command matches"), "{screen}");
+        assert!(
+            !screen.contains("↑↓ choose"),
+            "the footer contradicts the row above it:\n{screen}"
+        );
+        assert!(screen.contains("esc close"), "{screen}");
+    }
+}
+
+/// `#2911`, `#2926`, `#2903`: the bottom bar — the gap between its two ends, which of the two
+/// gives way, and the running-total chip when the provider reported nothing to total.
+#[cfg(test)]
+mod readout_bar_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(
+            crate::status::Status::new("muse-glimmer-1.5-30b", "h:1", 1000, "/w".into()),
+            "muse-glimmer-1.5-30b",
+            "/w",
+            None,
+        )
+    }
+
+    /// The readout's own row, which is the last one the frame draws.
+    fn bar(app: &App, w: u16) -> String {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, crate::tui::LIVE_HEIGHT))
+            .expect("test terminal");
+        term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+        crate::tui::view::tests::rows_of(&term)
+            .pop()
+            .expect("the bar is the last row")
+    }
+
+    /// `#2911`: the two ends of the bar were right-aligned against each other with no gap, so a
+    /// left end that had been cut ran straight into `ctx` — `effort lowctx 9.1K/524K`, two fields
+    /// reading as one word — and at eighty columns the model name and the effort level were gone
+    /// entirely while `/help · ⌃D quit` stayed.
+    #[test]
+    fn the_bar_keeps_a_gap_and_gives_up_the_keys_before_the_model_name() {
+        let mut app = app();
+        app.status.effort = Some(eclipse_core::reasoning::InForce {
+            label: "medium".into(),
+            in_force: "medium".into(),
+            session: false,
+            by_default: false,
+            resolved: String::new(),
+        });
+        for w in [80u16, 100, 110] {
+            let row = bar(&app, w);
+            assert!(
+                row.contains("muse-glimmer-1.5-30b"),
+                "at {w} cols the model name is gone from the bar: {row:?}"
+            );
+            assert!(
+                row.contains("effort medium"),
+                "at {w} cols the effort level is gone from the bar: {row:?}"
+            );
+            // Never `…ctx`: whatever the left end was cut to, a cell of space stands between the
+            // two ends.
+            assert!(
+                !row.contains("ctx") || row.contains(" ctx") || row.contains("  ctx"),
+                "at {w} cols the left end runs into ctx with no gap: {row:?}"
+            );
+        }
+        // And no row is wider than the pane — a saturated bar used to wrap onto a second row.
+        for w in [40u16, 56, 66, 80, 96, 110] {
+            let row = bar(&app, w);
+            let cells: usize = row.chars().count();
+            assert!(
+                cells <= w as usize,
+                "at {w} cols the bar is {cells} cells: {row:?}"
+            );
+        }
+    }
+
+    /// `#2926`: at eighty columns `/yolo` truncated its own chip to `· approvals:…`, so the one
+    /// state the accent colour exists to shout about read as a cut-off word. The chip says `auto`.
+    #[test]
+    fn the_yolo_chip_stays_readable_on_a_narrow_bar() {
+        let app = app();
+        app.yolo.set(true);
+        // The audit's own width: eighty columns, the chip was cut to `· approvals:…` and so was
+        // the state it exists to announce.
+        let narrow = bar(&app, 80);
+        assert!(
+            !narrow.contains('…'),
+            "the bar is cut, so the chip is a truncated word again: {narrow:?}"
+        );
+        assert!(
+            narrow.contains(" · auto"),
+            "the auto-approval state is not readable on the narrow bar: {narrow:?}"
+        );
+        // A wide bar keeps the full label, because there is room to say what it is.
+        let wide = bar(&app, 110);
+        assert!(
+            wide.contains("approvals: auto"),
+            "the wide bar lost its long label: {wide:?}"
+        );
+    }
+
+    /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply
+    /// it had plainly streamed — a zero the interface cannot vouch for, next to `ctx 1.2K tokens`
+    /// saying the prompt was measured. Nothing reported is nothing to total, so no chip.
+    #[test]
+    fn the_running_total_chip_is_absent_when_the_provider_reported_no_usage() {
+        let mut app = app();
+        // The stand-in provider reports a `usage` object with nothing counted in it — the shape
+        // the audit saw. `UsageTotals::add` counts that as a turn (`#2792` only skips a turn that
+        // reported *nothing at all*), so `turns == 2` with both totals zero, which is exactly the
+        // state the old bar printed `Σ 0/0` for.
+        for _ in 0..2 {
+            app.status.record(eclipse_core::usage::TurnUsage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(0),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            app.status.totals.turns, 2,
+            "the fixture needs the chip's own gate open"
+        );
+        let silent = bar(&app, 110);
+        assert!(
+            !silent.contains('Σ'),
+            "the bar claims a total for turns that reported nothing: {silent:?}"
+        );
+        // Turns that DID report usage still total up.
+        app.status.record(eclipse_core::usage::TurnUsage {
+            prompt_tokens: Some(500),
+            completion_tokens: Some(50),
+            ..Default::default()
+        });
+        app.status.record(eclipse_core::usage::TurnUsage {
+            prompt_tokens: Some(700),
+            completion_tokens: Some(70),
+            ..Default::default()
+        });
+        let total = bar(&app, 110);
+        assert!(
+            total.contains("Σ 1.2K/120"),
+            "the chip is gone from a bar that has a real total: {total:?}"
+        );
+    }
+}
+
+/// `#2834` and `#2919`: what a tool row's mark and its verb say — the word `declined` somewhere in
+/// a failed call's output is not a refusal, and a call that has settled is not still running.
+#[cfg(test)]
+mod tool_row_tests {
+    use super::*;
+
+    fn app_with(blocks: Vec<Block>) -> App {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks = blocks;
+        app
+    }
+
+    fn shell(output: &str, state: ToolState) -> Block {
+        Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            state,
+            output: output.into(),
+            diff: Vec::new(),
+        }
+    }
+
+    /// `#2834`: a failed call whose *output* happens to carry the word `declined` was drawn with
+    /// the amber refusal mark `⊘` instead of the red `✗` — `echo "PR declined" && false` looked
+    /// exactly like the user saying no.
+    #[test]
+    fn a_failure_whose_output_mentions_declined_is_still_a_failure() {
+        let app = app_with(vec![shell(
+            "exit code: 1\nstdout:\nPR declined\n",
+            ToolState::Failed,
+        )]);
+        let lines = crate::tui::view::tests::rendered(&app);
+        let row = lines.join("\n");
+        assert!(
+            row.contains('✗'),
+            "a failed call that merely mentions the word is drawn as a refusal: {row}"
+        );
+        assert!(
+            !row.contains('⊘'),
+            "the amber refusal mark is on an ordinary failure: {row}"
+        );
+
+        // The other side: the sentence the gate itself writes IS a refusal, and keeps its mark.
+        let app = app_with(vec![shell(
+            "the user declined to run `shell`: declined in the panel",
+            ToolState::Failed,
+        )]);
+        let row = crate::tui::view::tests::rendered(&app).join("\n");
+        assert!(row.contains('⊘'), "a real refusal lost its mark: {row}");
+        assert!(!row.contains('✗'), "and must not read as a failure: {row}");
+    }
+
+    /// `#2834`: and the two are not folded into one row. A refusal followed by an identical call
+    /// that failed for another reason is two outcomes, and the failure must not be hidden behind
+    /// the `×2`.
+    #[test]
+    fn a_refusal_and_a_failure_with_the_same_arguments_are_two_rows() {
+        let mut first = shell(
+            "the user declined to run `shell`: declined in the panel",
+            ToolState::Failed,
+        );
+        let mut second = shell("exit code: 1\nstdout:\nPR declined\n", ToolState::Failed);
+        if let (Block::Tool { call_id: a, .. }, Block::Tool { call_id: b, .. }) =
+            (&mut first, &mut second)
+        {
+            *a = "c1".into();
+            *b = "c2".into();
+        }
+        let app = app_with(vec![first, second]);
+        let lines = crate::tui::view::tests::rendered(&app);
+        let row = lines.join("\n");
+        assert!(!row.contains("×2"), "two outcomes folded into one: {row}");
+        assert!(row.contains('⊘') && row.contains('✗'), "{row}");
+    }
+
+    /// `#2919`: a shell row said `Running` in every state — while waiting on approval, after
+    /// `exit 0`, after a denial and after Ctrl+C. The settled states read `Ran`; a call that is
+    /// genuinely in flight still says `Running`.
+    #[test]
+    fn a_settled_shell_row_says_ran_and_a_running_one_still_says_running() {
+        for (state, want, output) in [
+            (ToolState::Ok, "Ran", "exit code: 0\nstdout:\ndate\n"),
+            (ToolState::Failed, "Ran", "exit code: 1\nstdout:\n"),
+            (
+                ToolState::Failed,
+                "Ran",
+                "the user declined to run `shell`: declined in the panel",
+            ),
+        ] {
+            let app = app_with(vec![shell(output, state)]);
+            let row = crate::tui::view::tests::rendered(&app).join("\n");
+            assert!(row.contains(want), "{state:?} should read {want:?}: {row}");
+            assert!(
+                !row.contains("Running"),
+                "{state:?} still claims the call is running: {row}"
+            );
+        }
+        // In flight: the row that appears while the call is going really is running.
+        let app = app_with(vec![shell("", ToolState::Running)]);
+        let row = crate::tui::view::tests::rendered(&app).join("\n");
+        assert!(
+            row.contains("Running"),
+            "a call in flight must still say so: {row}"
+        );
+    }
+}
+
+/// `#2922`: what a folded tool row keeps when the pane is narrow — the command it ran, and only
+/// then the reason it was refused.
+#[cfg(test)]
+mod narrow_tool_row_tests {
+    use super::*;
+
+    fn declined_shell(command: &str) -> App {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks = vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: serde_json::json!({ "command": command }).to_string(),
+            state: ToolState::Failed,
+            output: "the user declined to run `shell`: declined in the panel".into(),
+            diff: Vec::new(),
+        }];
+        app
+    }
+
+    fn row_at(app: &App, width: usize) -> String {
+        lines_for_test(app, width, 40)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `#2922`: a denied long shell call lost its command on a narrow row — the row read
+    /// `⊘ 💻 Running · the user declined to run \`shell\`: declined in the panel` and named nothing it
+    /// had refused, because the command was only added when at least eight cells were left after
+    /// the verdict, and a refusal message is long. Swept rather than pinned to one width: whether
+    /// eight cells happen to be left is a property of the pane, the verb and the sentence, and the
+    /// defect is that the *command* was the field that went.
+    #[test]
+    fn a_denied_long_shell_call_keeps_its_command_at_every_narrow_width() {
+        let command = "rm -f /tmp/t04_nonexistent_FIRSTSEG_SECONDSEG_THIRDSEG_END_MARKER";
+        let app = declined_shell(command);
+        let wide = row_at(&app, 110);
+        assert!(
+            wide.contains("rm -f /tmp/t04"),
+            "the wide row names the command: {wide}"
+        );
+        for w in 70usize..=110 {
+            let row = row_at(&app, w);
+            assert!(
+                row.contains("rm -f"),
+                "at {w} cols the row dropped the command it refused: {row}"
+            );
+            // The reason is clipped to pay for the command, never dropped: on a narrow row it is
+            // cut to its first few words (`the use…`), which is still a reason somebody refused
+            // something. So the invariant is that a verdict segment *follows* the command — not
+            // that any particular word of it survives the clip.
+            let after_command = row
+                .split('·')
+                .nth(2)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            assert!(
+                !after_command.is_empty(),
+                "at {w} cols the refusal reason was dropped instead of clipped: {row}"
+            );
+            assert!(
+                row.contains('⊘'),
+                "at {w} cols the refusal lost its mark: {row}"
+            );
+        }
+        // Nothing runs past the pane, at any of those widths.
+        for w in [60usize, 70, 80, 100, 110] {
+            for line in row_at(&app, w).lines() {
+                assert!(
+                    line.chars().count() <= w,
+                    "at {w} cols the row is {} cells: {line:?}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 }
