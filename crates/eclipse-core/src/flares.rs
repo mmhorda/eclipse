@@ -1162,7 +1162,18 @@ impl FlareTool {
                     // The reservation is what stops one flare eating the run's turns; what it did
                     // not use goes back, or the fifth one-iteration job is dropped for a budget
                     // nobody spent (#755).
-                    let used = outcome.iterations.min(take);
+                    //
+                    // `#2780`: a `[[worker]]` job never reports iterations — `run_worker` sets
+                    // `calls` and `answer` and leaves `iterations` at 0 — so `used` was always 0
+                    // and the whole reservation came back. The job was then unmetered by the run's
+                    // budget, bounded only by `MAX_FLARES_PER_RUN`, however many iterations it
+                    // really took. What an outside program used is not knowable from here, so the
+                    // reservation it was granted is charged and nothing is refunded.
+                    let used = if outcome.worker.is_some() {
+                        take
+                    } else {
+                        outcome.iterations.min(take)
+                    };
                     if take > used {
                         *budget.lock().unwrap_or_else(|e| e.into_inner()) += take - used;
                     }
@@ -1735,6 +1746,126 @@ mod tests {
         async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
             crate::approvals::Decision::Deny("no".into())
         }
+    }
+
+    /// `#2780`: a flare job dispatched to a `[[worker]]` always refunded its **whole** iteration
+    /// reservation, because `run_worker` never sets `outcome.iterations` — it fills `calls` and
+    /// `answer` and leaves `iterations` at 0, so `take - used` gave the entire grant back. A worker
+    /// job was therefore unmetered by the run's `[flares] total_iterations` budget, bounded only by
+    /// `MAX_FLARES_PER_RUN`. The reservation granted is now what a worker job costs.
+    #[tokio::test]
+    async fn a_worker_flare_job_spends_its_reservation_and_does_not_get_it_refunded() {
+        const DONE: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": "worker answered"}) + "\n")
+    sys.stdout.flush()
+"#;
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("a.txt", "one\n")]);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("done.py");
+        std::fs::write(&script, DONE).unwrap();
+        let workers = Arc::new(crate::worker::Set::from_config(&[crate::worker::Spec {
+            name: "fake".to_string(),
+            command: vec!["python3".to_string(), script.display().to_string()],
+            protocol: crate::worker::Protocol::Jsonl,
+            env: vec!["PATH".to_string()],
+            timeout_secs: Some(20),
+            policy: crate::config::Policy::Allow,
+            disabled: false,
+        }]));
+
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let provider: Arc<dyn ChatProvider> = Scripted::new(&["unused"]);
+        let routes = Routes {
+            routes: vec![("local".to_string(), provider)],
+            default: "local".to_string(),
+        };
+        let tools_cfg = crate::config::ToolsConfig::default();
+        let registry = ToolRegistry::from_config(&tools_cfg, repo.path().to_path_buf());
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(registry),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                max_identical_calls: 0,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+            workers,
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
+        ));
+        // One iteration in the whole run: the first worker job is granted it and the second can
+        // only start if the first one's reservation came back.
+        let cfg = FlaresConfig {
+            total_iterations: 1,
+            ..Default::default()
+        };
+        let slots = vec![RouteSlot {
+            name: "local".to_string(),
+            parallel: 1,
+            group: None,
+        }];
+        let tool = FlareTool::new(delegate, store.clone(), cfg, slots)
+            .with_workspace(repo.path().to_path_buf(), tools_cfg.rewrite_guard_bytes);
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+            authority: Default::default(),
+        };
+        let text = tool
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [
+                        {"prompt": "one", "worker": "fake", "max_iterations": 1},
+                        {"prompt": "two", "worker": "fake"}
+                    ]
+                }),
+                &call,
+            )
+            .await
+            .unwrap();
+        assert!(
+            text.contains("1 of 2 finished"),
+            "the worker's reservation was refunded and the second job ran: {text}"
+        );
+        assert!(text.contains("1 dropped"), "{text}");
+        assert!(text.contains("budget"), "{text}");
+
+        let run = &store.flare_runs(10).unwrap()[0];
+        let (_, jobs) = store.flare_run(&run.id).unwrap().unwrap();
+        assert_eq!(jobs[1].state, "dropped");
+        assert!(
+            jobs[1]
+                .why
+                .as_deref()
+                .unwrap_or_default()
+                .contains("budget"),
+            "{:?}",
+            jobs[1]
+        );
     }
 
     /// `#555`: `[flares] max_concurrent` is a cap on children at once, not a number that is

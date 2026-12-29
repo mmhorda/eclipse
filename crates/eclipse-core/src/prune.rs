@@ -259,11 +259,21 @@ fn dedup_tool_results(out: &mut [Message], protected: usize, done: &mut Pruned) 
             None => {
                 newest.insert(key, i);
             }
-            Some(&at) if i < protected => {
+            // `#2848`: the guard was only `i < protected`, so two byte-identical results **both**
+            // inside the prunable head left `out[i]` pointing at `out[at]` — which Pass 3
+            // (`stub_results`) then cuts to its head and tail, a pointer to a stub rather than to
+            // the full original. The comment below always claimed the kept copy was in the
+            // protected tail; now the guard says so, and the reference names the session row
+            // (`seq`) rather than a slice index.
+            Some(&at) if i < protected && at >= protected => {
                 // The kept copy is in the protected tail, the duplicate in the prunable head.
                 let stub = format!(
-                    "[this tool result is byte-identical to message #{at} later in this session — \
-                     read it there]"
+                    "[this tool result is byte-identical to message {} later in this session — \
+                     read it there]",
+                    match out[at].seq {
+                        Some(seq) => format!("#{seq}"),
+                        None => format!("#{at}"),
+                    }
                 );
                 let before = estimate_text_tokens(&text);
                 out[i].content = Some(stub.clone());
@@ -622,6 +632,67 @@ mod tests {
             "the older copy back-references it: {older}"
         );
         assert!(older.len() < same.len());
+    }
+
+    /// `#2848`: two byte-identical large results **both** in the prunable head used to leave the
+    /// older one pointing at the newer one — which Pass 3 (`stub_results`) then cut to its head and
+    /// tail, so the pointer named a stub rather than the full original, while the comment claimed
+    /// the kept copy was in the protected tail. A back-reference must only ever name a copy the
+    /// protected tail keeps whole.
+    #[test]
+    fn a_back_reference_never_points_at_a_copy_the_tail_would_stub() {
+        let same = format!("the same build output {}", "x".repeat(400));
+
+        // The head holds three copies of one result and the protected tail holds a *different*
+        // one — so the newest copy of `same` is itself prunable, and Pass 3 would stub it.
+        let mut h = Vec::new();
+        for i in 0..6 {
+            h.push(Message::user(format!("turn {i}")));
+            h.push(call(&format!("c{i}")));
+            let body = if i < 4 {
+                &same
+            } else {
+                "tail result, unlike the head"
+            };
+            h.push(tool(&format!("c{i}"), body));
+        }
+        let cfg = PruneConfig {
+            protect_last_n: 2,
+            min_reclaim_tokens: 1,
+            ..PruneConfig::default()
+        };
+        let (pruned, done) = prune(&h, &cfg, &always("/tmp/s.txt"));
+        assert_eq!(
+            done.duplicates, 0,
+            "nothing in the prunable head may point at a copy the tail would stub: {done:?}"
+        );
+        assert!(
+            !pruned.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|t| t.contains("byte-identical"))),
+            "no back-reference was made into a stubbed original"
+        );
+
+        // The other side: with a copy in the protected tail, the head copies still point at it —
+        // the guard narrows the pointer, it does not remove the pass.
+        let mut h = Vec::new();
+        for i in 0..6 {
+            h.push(Message::user(format!("turn {i}")));
+            h.push(call(&format!("c{i}")));
+            h.push(tool(&format!("c{i}"), &same));
+        }
+        let (pruned, done) = prune(&h, &cfg, &always("/tmp/s.txt"));
+        assert!(done.duplicates >= 1, "{done:?}");
+        let newest = pruned
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .unwrap()
+            .content
+            .clone()
+            .unwrap();
+        assert_eq!(newest, same, "the newest copy — in the tail — stays whole");
     }
 
     /// `#2683`: the newest `protect_last_n` turns are never touched, at any setting — and a
