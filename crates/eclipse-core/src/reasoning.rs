@@ -12,12 +12,20 @@
 //! per-model mapping shape from Pi's `thinkingLevelMap` — both are the same idea: a requested level
 //! resolves to a level *this* wire has, never upward, and a level that maps to nothing is omitted
 //! rather than guessed.
+//!
+//! The floor is the one exception, and it is not upward — `#2800`: a request *weaker* than every
+//! rung a wire supports resolves to that wire's weakest non-`none` rung, because there is nothing
+//! below it to clamp to and sending nothing at all would silently drop the request. `low` on a
+//! wire that offers only `medium` and `high` answers `medium`; the rule that a backend never
+//! *costs* more than the ladder is about which rung is chosen, not about the floor.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The ladder, weakest first. A request is clamped *down* it and never up: a level a backend does
-/// not have must not quietly cost more than the one that was asked for.
+/// not have must not quietly cost more than the one that was asked for. The one floor is named in
+/// the module doc (`#2800`): a request weaker than every rung a wire supports takes that wire's
+/// weakest rung, because there is nothing weaker to clamp to.
 pub const LADDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// The level an install reasons at when nobody said otherwise: the `default` both shipped profiles
@@ -1391,7 +1399,8 @@ mod tests {
     }
 
     /// Clamping goes down, never up: asking for a level a backend does not have must not cost more
-    /// than asking for one it does.
+    /// than asking for one it does. `#2800` — the floor is the one exception, and it is named in
+    /// the module doc now: with nothing weaker to clamp to, the weakest rung is the answer.
     #[test]
     fn a_level_it_does_not_have_clamps_to_the_nearest_weaker_one() {
         let three = level_policy(&["low", "medium", "high"]);

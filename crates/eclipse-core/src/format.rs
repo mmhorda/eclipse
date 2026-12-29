@@ -335,14 +335,18 @@ fn edition_of(root: &Path, path: &Path) -> Option<String> {
         let declared = manifest
             .get("package")
             .and_then(|package| package.get("edition"))
+            // `#2843`: `edition.workspace = true` is a *table*, not a string — as_str on the
+            // combined result turned it into `None` and skipped the workspace fallback below in
+            // the same manifest. The string test belongs on each branch.
+            .and_then(toml::Value::as_str)
             // A virtual manifest inherits it: `[workspace.package] edition = "2024"`.
             .or_else(|| {
                 manifest
                     .get("workspace")
                     .and_then(|workspace| workspace.get("package"))
                     .and_then(|package| package.get("edition"))
-            })
-            .and_then(toml::Value::as_str);
+                    .and_then(toml::Value::as_str)
+            });
         if let Some(edition) = declared {
             return Some(edition.to_string());
         }
@@ -1783,6 +1787,40 @@ mod tests {
                 file.to_string_lossy().into_owned(),
             ],
             "the workspace's edition, reached through the member that inherits it"
+        );
+    }
+
+    /// `#2843`: one manifest that is both a `[package]` with `edition.workspace = true` and the
+    /// `[workspace]` that defines the edition. `or_else` fell through to the workspace branch only
+    /// after `as_str` had already turned the package's `{ workspace = true }` table into `None`,
+    /// and that `None` was the combined answer — so the fallback in the *same file* was skipped.
+    #[test]
+    fn a_root_crate_with_edition_workspace_is_told_the_editions_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n\
+             [workspace]\nmembers = [\"root\"]\n\n[workspace.package]\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let file = src.join("lib.rs");
+        fs::write(&file, "fn main(){}\n").unwrap();
+
+        let candidate = resolve(dir.path(), &recipe(None), &file).expect("a Cargo.toml above it");
+        let argv: Vec<String> = candidate
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--edition".to_string(),
+                "2021".to_string(),
+                file.to_string_lossy().into_owned(),
+            ],
+            "the edition in the same manifest, not an omitted flag"
         );
     }
 
