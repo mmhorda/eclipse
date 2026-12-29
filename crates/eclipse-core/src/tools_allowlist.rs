@@ -288,7 +288,10 @@ pub fn normalise(name: &str) -> String {
     // `#2638`: a padded entry (`" python3"`, `"\tbash"`) escaped the load-time refusal, because
     // the refusal table is matched on this word and no row carries a space.
     let name = name.trim();
-    let base = name.rsplit('/').next().unwrap_or(name);
+    // `#2799`: `'\\'` too. The `.exe` suffix below is stripped on the assumption this is a
+    // Windows program — but a path split only on `'/'` kept `c:\python311\python` whole, so the
+    // refusal table (which carries bare program names) could never match it.
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let lower = base.to_ascii_lowercase();
     // `python3.11` → `python3`, `mkfs.ext4` → `mkfs`, `python3` → `python`.
     let stem = match lower.split_once('.') {
@@ -411,6 +414,29 @@ mod tests {
         assert_eq!(check_entry("python3.11").unwrap().program, "python");
         assert_eq!(check_entry("/usr/bin/env").unwrap().program, "env");
         assert_eq!(check_entry("mkfs.ext4").unwrap().program, "mkfs");
+    }
+
+    /// `#2799`: the normaliser strips a `.exe` suffix, so it was already treating a Windows path
+    /// as a candidate — but it split only on `'/'`, which left `c:\python311\python` whole and
+    /// the refusal table (bare program names) could never match it.
+    #[test]
+    fn a_windows_path_is_the_same_program_as_its_bare_name() {
+        assert_eq!(normalise(r"C:\Python311\python.exe"), "python");
+        assert_eq!(
+            normalise(r"C:\Windows\System32\powershell.exe"),
+            "powershell"
+        );
+        assert_eq!(normalise(r"python.exe"), "python");
+        // And it is refused under its normalised name, not only verbatim.
+        for entry in [
+            r"C:\Python311\python.exe",
+            r"C:\Windows\System32\powershell.exe",
+        ] {
+            assert!(
+                check_entry(entry).is_some(),
+                "`{entry}` must be caught by the normaliser"
+            );
+        }
     }
 
     /// The list is about programs whose *flags* are a command, not "this program is dangerous" —

@@ -73,7 +73,7 @@ impl Camofox {
         if !is_camoufox(&answer) {
             return Err(format!(
                 "`/health` at {} answered without `engine: camoufox`",
-                super::shown(&endpoint.base)
+                crate::http::shown(&endpoint.base)
             ));
         }
         if answer.get("browserRunning").and_then(Value::as_bool) != Some(true) {
@@ -92,7 +92,7 @@ impl Camofox {
                     return Err(format!(
                         "camoufox at {} accepted `/start` but its browser was still not running \
                          after {} s",
-                        super::shown(&endpoint.base),
+                        crate::http::shown(&endpoint.base),
                         START_BUDGET.as_secs()
                     ));
                 }

@@ -224,14 +224,15 @@ pub async fn download(
             .header("User-Agent", &user_agent)
             .send()
             .await
-            .map_err(|e| format!("{url}: {e}"))?;
+            .map_err(|e| format!("{}: {}", shown(url.as_str()), quiet(&e.to_string())))?;
         if !resp.status().is_redirection() {
             answer = Some(resp);
             break;
         }
         if hop == MAX_HOPS {
             return Err(format!(
-                "{url} answered {} and the {MAX_HOPS}-hop limit is reached",
+                "{} answered {} and the {MAX_HOPS}-hop limit is reached",
+                shown(url.as_str()),
                 resp.status()
             ));
         }
@@ -239,13 +240,23 @@ pub async fn download(
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| format!("{url} answered {} with no Location", resp.status()))?;
+            .ok_or_else(|| {
+                format!(
+                    "{} answered {} with no Location",
+                    shown(url.as_str()),
+                    resp.status()
+                )
+            })?;
         let next = next_hop(&url, location)?;
         url = next;
     }
     let mut resp = answer.ok_or_else(|| format!("{raw} gave no answer"))?;
     if !resp.status().is_success() {
-        return Err(format!("{url} answered {}", resp.status()));
+        return Err(format!(
+            "{} answered {}",
+            shown(url.as_str()),
+            resp.status()
+        ));
     }
     let mut file = tokio::fs::File::create(path)
         .await
@@ -255,7 +266,8 @@ pub async fn download(
         written += chunk.len() as u64;
         if written > cap {
             return Err(format!(
-                "{url} sent more than the {cap} bytes a release can weigh"
+                "{} sent more than the {cap} bytes a release can weigh",
+                shown(url.as_str())
             ));
         }
         file.write_all(&chunk)
@@ -266,6 +278,57 @@ pub async fn download(
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(written)
+}
+
+/// A URL as a sentence may show it — `#2777`: `download()` reported the address it was handed,
+/// userinfo and signed query token included, which is the leak `tools_browser` (`#2049`) and
+/// `tools_web_search` (`#2177`) each already scrubbed for their own calls.
+pub(crate) fn shown(url: &str) -> String {
+    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+}
+
+/// A `reqwest` detail with every URL inside it redacted (`#2177`).
+///
+/// `reqwest::Error`'s `Display` ends in `for url (…)` with the address the client was handed, so a
+/// sentence that quoted one repeated the raw URL — its userinfo and query token included — beside
+/// a redacted copy of the same address. The detail is scanned rather than trusted, because
+/// `reqwest` writes the URL's own spelling and this module cannot assume it is byte-for-byte the
+/// string it passed in. The same rule as `tools_browser` (`#2049`).
+///
+/// `#2777`: this was a copy in each of `tools_browser` and `tools_web_search`; it lives here now
+/// so `download()` can scrub its own errors without a third copy of the scanner.
+pub(crate) fn quiet(text: &str) -> String {
+    /// Where a URL ends in prose: whitespace, and the quotes or brackets a sentence wraps it in.
+    ///
+    /// `#2323`: `)` `(` `,` and `;` are *not* terminators — `Url` leaves them literal in a
+    /// password or a query and `reqwest` prints the address that way, so cutting there handed back
+    /// half an address, which no longer parsed and so went out unredacted, with the rest of the
+    /// credential appended verbatim.
+    fn ends(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        // The scheme is the run of URL characters before `://`; everything from there to the first
+        // character that cannot be part of a URL is one address. `#2323`: the step over the
+        // terminator is a whole character — a multi-byte space before the scheme used to be stepped
+        // over by one byte, and the slice that followed began inside it.
+        let start = match rest[..at].char_indices().rev().find(|(_, c)| ends(*c)) {
+            Some((i, c)) => i + c.len_utf8(),
+            None => 0,
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(ends).unwrap_or(tail.len());
+        // The sentence's own punctuation — `reqwest`'s `for url (…)`, a trailing comma — belongs to
+        // the prose, so it is trimmed off the address and handed back to the remainder (`#2323`).
+        let url = tail[..end].trim_end_matches(['(', ')', ',', ';', '.']);
+        out.push_str(&shown(url));
+        rest = &tail[url.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -356,6 +419,27 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// `#2777`: `download()` reported the address it was handed, so a failure on a URL carrying a
+    /// userinfo or a signed query token printed the credential — the leak `tools_browser` and
+    /// `tools_web_search` already scrubbed for their own calls.
+    #[tokio::test]
+    async fn a_download_error_does_not_print_the_credential() {
+        let addr = serve("403 Forbidden", &[]);
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("t.tgz");
+        let err = download(
+            &format!("http://user:hunter2@{addr}/t.tgz?token=s3cr3t"),
+            Duration::from_secs(5),
+            1024,
+            &path,
+        )
+        .await
+        .expect_err("a 403 is a refusal");
+        assert!(err.contains("403"), "{err}");
+        assert!(!err.contains("hunter2"), "the password leaked: {err}");
+        assert!(!err.contains("s3cr3t"), "the query token leaked: {err}");
     }
 
     #[tokio::test]

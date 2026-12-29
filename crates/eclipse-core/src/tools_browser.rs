@@ -76,7 +76,7 @@ const DESCRIBE_ATTEMPTS: usize = 3;
 /// Whether `[browser] url` names an address this build can drive, and what it is — the static half
 /// of [`probe`], for `doctor`, which reports without touching the network.
 pub fn endpoint(cfg: &BrowserConfig) -> Result<String, String> {
-    Endpoint::from_config(cfg).map(|endpoint| shown(&endpoint.base))
+    Endpoint::from_config(cfg).map(|endpoint| crate::http::shown(&endpoint.base))
 }
 
 /// One endpoint, resolved from the config once so every verb reads the same three facts.
@@ -99,12 +99,12 @@ impl Endpoint {
         // from either — so the address they quote is the redacted one, the same rule every other
         // sentence in this module follows.
         let url = reqwest::Url::parse(&base)
-            .map_err(|e| format!("`[browser] url` is not a URL ({:?}): {e}", shown(&base)))?;
+            .map_err(|e| format!("`[browser] url` is not a URL ({:?}): {e}", crate::http::shown(&base)))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!(
                 "`[browser] url` is {:?}: a browser endpoint is reached over http(s) (its \
                  debugging socket is derived from it), not `{}`",
-                shown(&base),
+                crate::http::shown(&base),
                 url.scheme()
             ));
         }
@@ -232,7 +232,7 @@ impl Endpoint {
         if e.timed_out() {
             format!(
                 "{}: no answer within {} s — is the container running and its port published?",
-                shown(&self.base),
+                crate::http::shown(&self.base),
                 self.timeout.as_secs()
             )
         } else {
@@ -241,8 +241,8 @@ impl Endpoint {
             // query token included. `shown` above is not enough while the cause repeats it.
             format!(
                 "{}: could not be reached ({}) — is the container running and its port published?",
-                shown(&self.base),
-                quiet(&e.to_string())
+                crate::http::shown(&self.base),
+                crate::http::quiet(&e.to_string())
             )
         }
     }
@@ -261,7 +261,7 @@ impl Endpoint {
         // still goes to the raw one, because a userinfo there may be how the container
         // authenticates.
         let raw = self.http(path);
-        let address = shown(&raw);
+        let address = crate::http::shown(&raw);
         let url = reqwest::Url::parse(&raw).map_err(|e| format!("{address}: {e}"))?;
         let mut headers: Vec<(&str, String)> = self.auth();
         if let Some(kind) = content_type {
@@ -292,7 +292,7 @@ impl Endpoint {
         let body = response
             .text()
             .await
-            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?;
+            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?;
         if !status.is_success() {
             return Err(format!(
                 "{raw} answered {status} — {}. A container that is up but not debugging answers \
@@ -308,7 +308,7 @@ impl Endpoint {
     /// One `POST` with a JSON body — camoufox's shape for every verb but a screenshot.
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
         let payload =
-            serde_json::to_vec(body).map_err(|e| format!("{}: {e}", shown(&self.http(path))))?;
+            serde_json::to_vec(body).map_err(|e| format!("{}: {e}", crate::http::shown(&self.http(path))))?;
         let (raw, response) = self
             .send(
                 reqwest::Method::POST,
@@ -321,7 +321,7 @@ impl Endpoint {
         let text = response
             .text()
             .await
-            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?;
+            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
             // A container states its refusals as JSON with the sentence in `error` (camoufox
@@ -362,7 +362,7 @@ impl Endpoint {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| format!("{raw}: {}", quiet(&e.to_string())))?
+            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?
         {
             if bytes.len() + chunk.len() > limit {
                 over = true;
@@ -411,17 +411,17 @@ pub async fn probe(cfg: &BrowserConfig) -> Result<String, String> {
             return Err(format!(
                 "{} answered as {browser} but named no debugging socket, so nothing here can be \
                  driven",
-                shown(&endpoint.base)
+                crate::http::shown(&endpoint.base)
             ));
         }
-        return Ok(format!("{browser} at {} over CDP", shown(&endpoint.base)));
+        return Ok(format!("{browser} at {} over CDP", crate::http::shown(&endpoint.base)));
     }
     match camofox::health(&endpoint).await {
         Ok(health) if camofox::is_camoufox(&health) => {
             let running = health.get("browserRunning").and_then(Value::as_bool) == Some(true);
             Ok(format!(
                 "camoufox at {} (browser {}; {})",
-                shown(&endpoint.base),
+                crate::http::shown(&endpoint.base),
                 if running { "running" } else { "stopped" },
                 if running {
                     "its HTTP API drives the five browser tools"
@@ -432,10 +432,10 @@ pub async fn probe(cfg: &BrowserConfig) -> Result<String, String> {
         }
         Ok(_) => Err(format!(
             "{} answered `/health` but not as camoufox: there is no `engine: camoufox` in the answer",
-            shown(&endpoint.base)
+            crate::http::shown(&endpoint.base)
         )),
         Err(camoufox) => Err(not_a_browser(
-            &shown(&endpoint.base),
+            &crate::http::shown(&endpoint.base),
             cdp.err().unwrap_or_default(),
             &camoufox,
         )),
@@ -488,13 +488,13 @@ impl Session {
                 format!(
                     "{} answered but named no `webSocketDebuggerUrl`, so there is no socket to \
                      drive (is this the DevTools port?)",
-                    shown(&endpoint.base)
+                    crate::http::shown(&endpoint.base)
                 )
             })?;
         let url = endpoint.socket(printed);
         // What a failure sentence prints is the redacted socket (`#1762`): the
         // `webSocketDebuggerUrl` a container prints can carry a `?token=` in its query.
-        let address = shown(&url);
+        let address = crate::http::shown(&url);
         let mut request = url
             .as_str()
             .into_client_request()
@@ -867,7 +867,7 @@ impl Driver {
         match camofox::Camofox::open(endpoint).await {
             Ok(page) => Ok(Driver::Camofox(page)),
             Err(camoufox) => Err(not_a_browser(
-                &shown(&endpoint.base),
+                &crate::http::shown(&endpoint.base),
                 match cdp {
                     Ok(_) => "answered, but named no `webSocketDebuggerUrl`".to_string(),
                     Err(why) => why,
@@ -1549,56 +1549,6 @@ fn path_and_query(url: &reqwest::Url) -> String {
         tail.push_str(query);
     }
     tail
-}
-
-/// An endpoint address as a failure sentence may print it (`#1762`).
-///
-/// `[browser] url` can carry a userinfo (`http://user:pw@browser.internal:9222`) or a token in its
-/// query, and these sentences are read in a terminal, on the dashboard, or in a bug report pasted
-/// from either. The redactor keeps the shape and drops the credential.
-fn shown(url: &str) -> String {
-    crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
-}
-
-/// A `reqwest` detail with every URL inside it redacted (`#2049`).
-///
-/// `reqwest::Error`'s `Display` ends in `for url (…)` with the address the client was handed, so a
-/// sentence that quoted one repeated the raw `[browser] url` — its userinfo and query token
-/// included — beside a redacted copy of the same address. The detail is scanned rather than
-/// trusted, because `reqwest` writes the URL's own spelling and this module cannot assume it is
-/// byte-for-byte the string it passed in.
-fn quiet(text: &str) -> String {
-    /// Where a URL ends in prose: whitespace, and the quotes or brackets a sentence wraps it in.
-    ///
-    /// `#2323`: `)` `(` `,` and `;` are *not* terminators — `Url` leaves them literal in a
-    /// password or a query and `reqwest` prints the address that way, so cutting there handed back
-    /// half an address, which no longer parsed and so went out unredacted, with the rest of the
-    /// credential appended verbatim.
-    fn ends(c: char) -> bool {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        // The scheme is the run of URL characters before `://`; everything from there to the first
-        // character that cannot be part of a URL is one address. `#2323`: the step over the
-        // terminator is a whole character — a multi-byte space before the scheme used to be stepped
-        // over by one byte, and the slice that followed began inside it.
-        let start = match rest[..at].char_indices().rev().find(|(_, c)| ends(*c)) {
-            Some((i, c)) => i + c.len_utf8(),
-            None => 0,
-        };
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let end = tail.find(ends).unwrap_or(tail.len());
-        // The sentence's own punctuation — `reqwest`'s `for url (…)`, a trailing comma — belongs to
-        // the prose, so it is trimmed off the address and handed back to the remainder (`#2323`).
-        let url = tail[..end].trim_end_matches(['(', ')', ',', ';', '.']);
-        out.push_str(&shown(url));
-        rest = &tail[url.len()..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -2340,7 +2290,7 @@ mod tests {
     fn a_url_wrapped_in_punctuation_is_redacted_whole_and_widespace_does_not_panic() {
         let text =
             "error sending request for url (http://user:p,a;ss(wd)@search.internal:8080/x?t=1)";
-        let out = quiet(text);
+        let out = crate::http::quiet(text);
         assert!(
             !out.contains("p,a;ss(wd)"),
             "the credential was printed: {out}"
@@ -2356,9 +2306,9 @@ mod tests {
         // U+00A0 is whitespace in two bytes: stepping over it by one used to split the character.
         let wide = "failed\u{a0}http://user:pw@host/x";
         assert!(
-            quiet(wide).contains("http://<redacted>@host/x"),
+            crate::http::quiet(wide).contains("http://<redacted>@host/x"),
             "the address after a wide space is still redacted: {:?}",
-            quiet(wide)
+            crate::http::quiet(wide)
         );
     }
 
