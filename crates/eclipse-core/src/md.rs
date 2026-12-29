@@ -61,6 +61,29 @@ impl Lang {
             _ => Lang::Other,
         }
     }
+
+    /// The language a *file path* names, for a tool body that carries no fence info (`#2981`).
+    ///
+    /// `tools` hand back a `path` argument far more often than they hand back a fence, so
+    /// `read_file`'s content and `write_file`'s preview need the same answer `Lang::of` gives a
+    /// model's ` ```rust ` — one table, so the two surfaces colour one file the same way.
+    /// Extensions with no entry are [`Lang::Other`], which draws plain rather than guessing wrong.
+    pub fn from_path(path: &str) -> Lang {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "rs" => Lang::Rust,
+            "py" | "pyi" | "pyw" => Lang::Python,
+            "sh" | "bash" | "zsh" | "ksh" | "fish" => Lang::Bash,
+            "json" | "jsonc" | "json5" => Lang::Json,
+            "toml" => Lang::Toml,
+            "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "node" => Lang::Js,
+            _ => Lang::Other,
+        }
+    }
 }
 
 /// What a span of a line is: a kind of prose, or a kind of code token.
@@ -1104,6 +1127,9 @@ struct Spec {
     func_after: &'static [&'static str],
     capitals: bool,
     values: bool,
+    /// `#2981`: this is shell text, so `--flag` / `-x` is a flag and `|`, `&&`, `>` are
+    /// operators. Both draw with the kinds the palette already has — no token invented for them.
+    shell: bool,
 }
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -1182,6 +1208,7 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &["fn"],
             capitals: true,
             values: false,
+            shell: false,
         },
         Lang::Python => Spec {
             keywords: PYTHON_KEYWORDS,
@@ -1190,6 +1217,7 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &["def", "class"],
             capitals: true,
             values: false,
+            shell: false,
         },
         Lang::Bash => Spec {
             keywords: BASH_KEYWORDS,
@@ -1198,6 +1226,7 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &["function"],
             capitals: false,
             values: true,
+            shell: true,
         },
         Lang::Json => Spec {
             keywords: JSON_KEYWORDS,
@@ -1206,6 +1235,7 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &[],
             capitals: false,
             values: false,
+            shell: false,
         },
         Lang::Toml => Spec {
             keywords: TOML_KEYWORDS,
@@ -1214,6 +1244,7 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &[],
             capitals: false,
             values: false,
+            shell: false,
         },
         Lang::Js => Spec {
             keywords: JS_KEYWORDS,
@@ -1222,14 +1253,47 @@ fn spec(lang: Lang) -> Option<Spec> {
             func_after: &["function"],
             capitals: true,
             values: false,
+            shell: false,
         },
         Lang::Other => return None,
     };
     Some(s)
 }
 
+/// Every line of a tool body, tokenized (`#2981`).
+///
+/// The one call the dashboard and the TUI make for a `shell` command, a `read_file` body, an
+/// `execute_code` preview or a `write_file` diff: `code_spans` per line, in order, one entry per
+/// line so a surface can put its own line numbers beside them. An empty body is one empty line,
+/// not zero, so a caller never indexes an empty `Vec`.
+pub fn highlight_lines(lang: Lang, text: &str) -> Vec<Vec<Span>> {
+    let mut lines: Vec<Vec<Span>> = text
+        .split('\n')
+        .map(|line| {
+            let spans = code_spans(lang, line);
+            // `code_spans` on an empty line is an empty `Vec` — no token to draw. A line of a
+            // body is still a line, so it carries one empty span rather than none: a surface
+            // that indexes `line[0]` must not have to check.
+            if spans.is_empty() {
+                vec![Span::new("", Kind::Plain)]
+            } else {
+                spans
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(vec![Span::new("", Kind::Plain)]);
+    }
+    lines
+}
+
 /// The spans of one line inside a fence.
-fn code_spans(lang: Lang, line: &str) -> Vec<Span> {
+///
+/// `#2981`: public, because a tool body that is not a fenced block — `shell`'s command,
+/// `read_file`'s content, `execute_code`'s preview — has to be coloured by the same token table
+/// the model's markdown is. A second highlighter on either surface is how two surfaces come to
+/// disagree about what a keyword looks like.
+pub fn code_spans(lang: Lang, line: &str) -> Vec<Span> {
     let Some(spec) = spec(lang) else {
         return vec![Span::new(line, Kind::Plain)];
     };
@@ -1291,6 +1355,40 @@ fn code_spans(lang: Lang, line: &str) -> Vec<Span> {
             }
             let text: String = chars[i..j].iter().collect();
             push(text, Kind::Str, &mut out);
+            after = None;
+            i = j;
+            continue;
+        }
+        // `#2981`: in shell text a `--flag` / `-x` is a flag and `|`, `&&`, `>` are operators.
+        // Both use kinds the palette already has: a flag is not a number and not a word, so it
+        // takes `Number` (the closest "literal parameter" kind), and an operator takes `Func`
+        // (the accent-coloured kind) rather than inventing a new token for either surface.
+        if spec.shell && c == '-' && {
+            // `--colour` starts with two dashes: the second one is not a word, so the check has
+            // to look past it or the flag is split in two.
+            match chars.get(i + 1) {
+                Some(d) if d.is_ascii_alphabetic() => true,
+                Some('-') => matches!(chars.get(i + 2), Some(d) if d.is_ascii_alphabetic()),
+                _ => false,
+            }
+        } {
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_alphanumeric() || matches!(chars[j], '-' | '_')) {
+                j += 1;
+            }
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Number, &mut out);
+            after = None;
+            i = j;
+            continue;
+        }
+        if spec.shell && matches!(c, '|' | '&' | ';' | '<' | '>') {
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j], '|' | '&' | ';' | '<' | '>') {
+                j += 1;
+            }
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Func, &mut out);
             after = None;
             i = j;
             continue;
@@ -1732,6 +1830,85 @@ mod tests {
         assert!(lines[5].spans.iter().any(|s| s.style.strong));
     }
 
+    /// `#2981`: the three helpers a tool body needs — a path names a language, a whole body is
+    /// tokenized line by line, and one line is tokenized on its own.
+    #[test]
+    fn a_path_names_a_language_and_a_body_is_tokenized_line_by_line() {
+        assert_eq!(Lang::from_path("src/main.rs"), Lang::Rust);
+        assert_eq!(Lang::from_path("/tmp/memo.PY"), Lang::Python);
+        assert_eq!(Lang::from_path("deploy.sh"), Lang::Bash);
+        assert_eq!(Lang::from_path("Cargo.toml"), Lang::Toml);
+        assert_eq!(Lang::from_path("index.html"), Lang::Other);
+        assert_eq!(Lang::from_path("no_extension"), Lang::Other);
+
+        let lines = highlight_lines(Lang::Rust, "fn a() {\n}\n");
+        assert_eq!(
+            lines.len(),
+            3,
+            "one entry per line, the trailing one included"
+        );
+        assert!(lines[0]
+            .iter()
+            .any(|s| s.kind == Kind::Keyword && s.text == "fn"));
+        // An empty body is one empty line, never zero, so a caller may index it.
+        let empty = highlight_lines(Lang::Rust, "");
+        assert_eq!(empty.len(), 1);
+        assert_eq!(
+            empty[0].iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![Kind::Plain]
+        );
+
+        // `code_spans` is the per-line call, and an unknown language draws plain rather than
+        // guessing.
+        let plain = code_spans(Lang::Other, "fn not_coloured() {}");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].kind, Kind::Plain);
+    }
+
+    /// `#2981`: a shell line's flags and operators are tokens of their own, so a command block
+    /// reads as a command instead of a run of flat words.
+    #[test]
+    fn a_shell_line_colours_flags_and_operators() {
+        let spans = code_spans(Lang::Bash, "ls -la | grep --colour x && echo done");
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == Kind::Number && s.text == "-la"),
+            "{spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == Kind::Number && s.text == "--colour"),
+            "{spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| s.kind == Kind::Func && s.text == "|"),
+            "{spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| s.kind == Kind::Func && s.text == "&&"),
+            "{spans:?}"
+        );
+        // The text is never lost or reordered by tokenizing it.
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "ls -la | grep --colour x && echo done");
+    }
+
+    /// `#2981`: the flag/operator tokens are shell-only — a Rust `-` and `|` must not become
+    /// them.
+    #[test]
+    fn a_flag_is_only_a_flag_in_shell_text() {
+        let rust = code_spans(Lang::Rust, "let x = a - b;");
+        assert!(
+            !rust
+                .iter()
+                .any(|s| s.kind == Kind::Number && s.text.starts_with('-')),
+            "{rust:?}"
+        );
+    }
+
+    /// The existing token test, unchanged.
     #[test]
     fn tokens_are_classified_in_a_known_language() {
         let lines = parse("```rust\nfn main() {\n    let name = \"x\"; // say hi\n}\n```");
