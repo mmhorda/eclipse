@@ -2803,7 +2803,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     None => false,
                 };
                 if !still_open {
-                    app.picker = None;
+                    // `#3028`: an emptied filter on the second `/model` step steps back to the
+                    // provider list rather than closing the whole picker.
+                    app.close_or_back_picker();
                 }
                 return Action::None;
             }
@@ -2835,7 +2837,11 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     // Step one: the route names the next list, so the menu closes and a request
                     // goes out for what that endpoint serves.
                     Some((app::PickerKind::Provider, item)) => {
-                        app.picker = None;
+                        // `#3028`: the provider list is kept whole while the models are fetched,
+                        // so esc from the model list returns to it — same rows, same cursor,
+                        // same filter — instead of closing `/model` and making the reader
+                        // type it again.
+                        app.pending_provider_picker = app.picker.take();
                         Action::PickProvider(item.id)
                     }
                     Some((app::PickerKind::Model, item)) => {
@@ -2849,15 +2855,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 };
             }
             KeyCode::Esc => {
-                // First press clears the query, second closes: undoing a typo should not throw
-                // away the list you were reading.
+                // First press clears the query, second steps back or closes: undoing a typo
+                // should not throw away the list you were reading (`#3028`: and on the model
+                // list it steps back to the providers instead of closing `/model`).
                 let cleared = app
                     .picker
                     .as_mut()
                     .map(|p| p.clear_query())
                     .unwrap_or(false);
                 if !cleared {
-                    app.picker = None;
+                    app.close_or_back_picker();
                 }
                 return Action::None;
             }
@@ -5654,6 +5661,58 @@ mod tests {
             Some(""),
             "and opens an empty answer"
         );
+    }
+
+    /// `#3028`: `/model`'s two steps had no way back — esc on the models list closed the whole
+    /// picker, so inspecting a second provider's models meant typing `/model` again.
+    #[test]
+    fn esc_on_the_model_list_steps_back_to_the_providers() {
+        let infos = vec![
+            info("local", "http://127.0.0.1:11434/v1"),
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        let mut a = app();
+        assert!(a.open_provider_step(&providers, Some("local")));
+        // Pick the second provider: the models step comes next.
+        act(&mut a, plain(KeyCode::Down));
+        let picked = act(&mut a, plain(KeyCode::Enter));
+        assert!(
+            matches!(picked, app::Action::PickProvider(ref r) if r == "cloud"),
+            "the second row is cloud: {picked:?}"
+        );
+        assert!(
+            a.pending_provider_picker.is_some(),
+            "the provider list is kept for the way back"
+        );
+        // The model list arrives with the way back attached.
+        a.set_models_from(Some("cloud".into()), vec!["m1".into(), "m2".into()]);
+        let picker = a.picker.as_ref().expect("the model list");
+        assert_eq!(picker.kind, app::PickerKind::Model);
+        assert!(
+            picker.has_back(),
+            "the model list remembers where it came from"
+        );
+
+        // First esc clears a typed filter, second steps back, third closes for good.
+        act(&mut a, plain(KeyCode::Char('z')));
+        assert!(!a.picker.as_ref().expect("a list").query.is_empty());
+        act(&mut a, plain(KeyCode::Esc));
+        assert_eq!(
+            a.picker.as_ref().expect("a list").kind,
+            app::PickerKind::Model,
+            "the first esc only cleared the filter"
+        );
+        act(&mut a, plain(KeyCode::Esc));
+        let back = a.picker.as_ref().expect("the provider list is back");
+        assert_eq!(back.kind, app::PickerKind::Provider);
+        assert_eq!(
+            back.current().map(|p| p.id.clone()),
+            Some("cloud".to_string()),
+            "the cursor is still where the reader left it"
+        );
+        act(&mut a, plain(KeyCode::Esc));
+        assert!(a.picker.is_none(), "the last esc closes the picker");
     }
 
     /// `#3036`: `enter` on a session/task/child row asked for the resume and left the list open

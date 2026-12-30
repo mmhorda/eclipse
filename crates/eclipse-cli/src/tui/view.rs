@@ -2049,14 +2049,25 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     // `↑↓ choose · enter open` — the two halves of the box disagreeing with each other, and `enter`
     // on the empty box a no-op. The body says what happened and the keys say only what is left to
     // do, which is the shape the command list had already chosen (`menu_lines`).
+    // `#3028`: on the second `/model` step esc steps back to the provider list, so the footer
+    // has to say so — a hint promising `close` on a key that goes back is a hint that lies.
+    let esc = if picker.has_back() {
+        "esc clear/back"
+    } else {
+        "esc clear/close"
+    };
     if picker.items.is_empty() {
         footer.push((
-            " · esc clears/closes".to_string(),
+            if picker.has_back() {
+                " · esc clear/back".to_string()
+            } else {
+                " · esc clears/closes".to_string()
+            },
             Style::default().fg(FAINT),
         ));
     } else {
         footer.push((
-            " · ↑↓ choose · enter open · esc clear/close".to_string(),
+            format!(" · ↑↓ choose · enter open · {esc}"),
             Style::default().fg(FAINT),
         ));
     }
@@ -7874,6 +7885,41 @@ mod empty_list_tests {
         assert!(
             screen.contains("e type"),
             "the key that opened the answer is not named on the box:\n{screen}"
+        );
+    }
+
+    /// `#3028`: a footer promising `esc clear/close` on a key that steps back to the provider
+    /// list is a hint that lies. The second `/model` step says `back`.
+    #[test]
+    fn the_model_list_footer_says_esc_goes_back() {
+        let mut app = app();
+        let infos = vec![
+            eclipse_core::router::RouteInfo {
+                name: "local".into(),
+                label: "local".into(),
+                model: "m".into(),
+                endpoint: "http://127.0.0.1:1/v1".into(),
+            },
+            eclipse_core::router::RouteInfo {
+                name: "cloud".into(),
+                label: "cloud".into(),
+                model: "m".into(),
+                endpoint: "https://ollama.example/v1".into(),
+            },
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        assert!(app.open_provider_step(&providers, Some("local")));
+        // The provider step has nowhere to go back to, so it still closes.
+        let first = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(first.contains("esc clear/close"), "{first}");
+        // Take a provider, then let the model list arrive.
+        app.pending_provider_picker = app.picker.take();
+        app.pending_provider_picker.as_mut().expect("held").back = None;
+        app.set_models_from(Some("cloud".into()), vec!["m1".into()]);
+        let second = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            second.contains("esc clear/back"),
+            "the model list does not say esc goes back:\n{second}"
         );
     }
 

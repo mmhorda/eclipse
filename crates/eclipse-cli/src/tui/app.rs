@@ -585,6 +585,10 @@ pub struct App {
     pub model: String,
     /// The `/resume` list, when it is up.
     pub picker: Option<Picker>,
+    /// `#3028`: the provider list `/model` opened from, held while the models are being fetched.
+    /// The picker is `None` between the two steps, so the previous one has to wait somewhere —
+    /// and it waits whole, so going back returns to the same cursor and filter.
+    pub pending_provider_picker: Option<Picker>,
     /// `#2925`: the `/help` page, when it is up. It owns the keyboard the way a list does.
     pub help: Option<Help>,
     /// `#2925`: the width the painter drew the frame at, so `/help` wraps its text to the same
@@ -976,6 +980,10 @@ pub struct Picker {
     /// `/model`'s first step, carried into the second: which route the list of models came from.
     /// `None` when there was only one route to ask, so the two steps collapse into the old one.
     pub route: Option<String>,
+    /// `#3028`: the step this list was opened from, kept whole — rows, cursor, filter — so going
+    /// back is a return rather than a re-ask. `None` when there is nowhere to go back to, which
+    /// is every list that was not reached from another one.
+    pub back: Option<Box<Picker>>,
 }
 
 /// Where `needle` appears in `hay` as a subsequence, case-insensitively: the position of the last
@@ -1017,7 +1025,13 @@ impl Picker {
             query: String::new(),
             cursor,
             route,
+            back: None,
         }
+    }
+
+    /// `#3028`: whether esc has a previous step to return to rather than closing the list.
+    pub fn has_back(&self) -> bool {
+        self.back.is_some()
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -1300,6 +1314,7 @@ impl App {
             models: Vec::new(),
             listing_models: false,
             picker: None,
+            pending_provider_picker: None,
             help: None,
             help_width: 0,
             help_rows: 0,
@@ -1484,7 +1499,19 @@ impl App {
             .collect();
         // The cursor starts where the reader is looking: the model already in use.
         let cursor = items.iter().position(|p| p.id == current).unwrap_or(0);
-        self.picker = Some(Picker::of(PickerKind::Model, "model", items, cursor, route));
+        let mut picker = Picker::of(PickerKind::Model, "model", items, cursor, route);
+        // `#3028`: the provider step this list came from travels with it, so esc steps back
+        // rather than throwing the reader out of `/model` altogether.
+        picker.back = self.pending_provider_picker.take().map(Box::new);
+        self.picker = Some(picker);
+    }
+
+    /// `#3028`: step back to the list this one was opened from, or close it (`#3028`).
+    ///
+    /// Esc used to close `/model` outright from the models list, so inspecting a second
+    /// provider's models meant typing `/model` again.
+    pub fn close_or_back_picker(&mut self) {
+        self.picker = self.picker.take().and_then(|p| p.back).map(|b| *b);
     }
 
     /// Whether `/model` opens with the provider step, and opens it when it does.
@@ -4004,6 +4031,7 @@ mod tests {
             query: String::new(),
             cursor: 0,
             route: None,
+            back: None,
         };
         assert_eq!(one(PickerKind::Tasks, "task", "t").count_label(), "1 task");
         assert_eq!(
