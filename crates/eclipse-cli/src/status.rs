@@ -37,6 +37,11 @@ pub struct Status {
     /// the server reports no usage; the server's own count always wins.
     pub context_tokens: Option<usize>,
     pub totals: UsageTotals,
+    /// `#2932`: turns that were submitted and then interrupted before the server reported any
+    /// usage — a Ctrl+D mid-stream, or a Ctrl+C on a run that had not answered yet. The shutdown
+    /// summary read only `totals.turns`, which a cancelled run never increments: the goodbye said
+    /// `no turns` on a session a question had plainly been asked in and streamed into.
+    pub interrupted: u32,
     pub started: Instant,
     /// Whether the next turn answers every tool call itself — `--yes`, `[cli] approval =
     /// "auto"`, or `/yolo on`. Read per turn, because the composer can flip it mid-session.
@@ -107,6 +112,7 @@ impl Status {
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
+            interrupted: 0,
             started: Instant::now(),
             approvals: false,
             max_iterations: 0,

@@ -351,9 +351,16 @@ impl Terminal {
         // Hermes makes, and the one a reader already knows how to use. The transcript lives in the
         // ordinary buffer, so a wheel notch scrolls real history instead of a viewport this program
         // would have to invent.
-        let terminal = ratatui::init_with_options(ratatui::TerminalOptions {
+        //
+        // `#2933`: `init_with_options` is `try_init_with_options(..).expect(..)`, so a terminal
+        // that never answers the cursor-position query — a bare PTY, a harness, a wedged emulator
+        // — took the process out with a raw Rust panic and exit code 101, backtrace hint and all.
+        // The fallible call is the same initialisation with the error handed back, so the caller
+        // says what went wrong in a sentence and exits 1.
+        let terminal = ratatui::try_init_with_options(ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Inline(LIVE_HEIGHT),
-        });
+        })
+        .map_err(|e| TerminalInitError(e.to_string()))?;
         // Bracketed paste, because without it every newline inside a paste arrives as `Enter`,
         // and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts to
         // start a run, each one refused with "a run is in flight".
@@ -361,6 +368,27 @@ impl Terminal {
         Ok((Self, terminal))
     }
 }
+
+/// `#2933`: the terminal could not be initialised — a PTY that never answered the
+/// cursor-position query, a `TERM` with no terminfo, a tty that went away. Carried as its own
+/// error so `main` can print one actionable sentence and exit 1 rather than letting ratatui's
+/// `expect` turn it into a panic with a backtrace hint nobody can use.
+#[derive(Debug)]
+pub struct TerminalInitError(pub String);
+
+impl std::fmt::Display for TerminalInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not start the full-screen interface: {}. \
+             This usually means the terminal did not answer the cursor-position query; \
+             `eclipse --plain` runs the same session without it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TerminalInitError {}
 
 /// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
 ///
@@ -1647,15 +1675,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     if let Some(flight) = &running {
         flight.cancel.cancel();
     }
+    // `#2932`: the turn that was in flight when the reader quit is counted as *interrupted* —
+    // a cancelled run never reaches `TurnStats`, so `totals.turns` stayed 0 and this line said
+    // `no turns` about a session a question had been asked in and streamed into. Unless the flush
+    // wait below sees the run finish on its own, the turn is one that did not complete.
+    let mut finished_during_flush = false;
     if running.is_some() {
         let wait_until = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < wait_until {
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(UiEvent::Done(_)) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(UiEvent::Done(Ok(_))) => {
+                    finished_during_flush = true;
+                    break;
+                }
+                Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => break,
                 _ => {}
             }
         }
     }
+    note_interrupted_turn(&mut app.status, running.is_some(), finished_during_flush);
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
     // half-drawn screen reads exactly like a crash. So: give the terminal back (the guard's Drop
     // restores the cursor and paste mode), clear what this program drew — the scrollback stays
@@ -1665,6 +1703,48 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
     Ok(())
+}
+
+/// The rows a paint owes the scrollback, and the state they are printed in (`#758`, `#2910`).
+///
+/// Three steps that have to happen in this order, extracted so a test drives the same sequence the
+/// paint does rather than a copy of it:
+///
+/// 1. **Freeze the fold** of every block being printed. The fold decides both the height a block is
+///    printed at and the promise its summary row carries — `view` reads `fold[i] == Some(false)`
+///    for `^T prints it below`, else `^T shows it all`. Frozen *after* the layout (which is where
+///    this used to sit), the row went into the scrollback promising an in-place toggle for a block
+///    the freeze was about to make un-openable: the second `^T` did nothing while the label said it
+///    would open it (`#2910`).
+/// 2. **Lay the rows out** — at the watermark the *last* frame printed, not the new one.
+///    `repeated_calls` reads `app.printed` during the layout and has to see the same value it saw
+///    on the previous frame, which is why the freeze here is [`App::freeze_fold`] and not
+///    [`App::freeze_printed`]: the latter moves the watermark as its last act.
+/// 3. **Move the watermark**, which is `freeze_printed` and its frozen display mode.
+fn print_chunk(
+    app: &mut App,
+    finished: usize,
+    width: usize,
+    room: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    app.freeze_fold(finished);
+    let rows = view::transcript_lines_between(app, app.printed, finished, width, room);
+    app.freeze_printed(finished);
+    rows
+}
+
+/// `#2932`: count the turn that was in flight when the interface quit, so the goodbye line says
+/// what happened rather than `no turns`.
+///
+/// A cancelled run never reaches `TurnStats` — `UsageTotals::add` skips an empty usage by design
+/// (`#2792`) — so `totals.turns` stays 0 for a session a question was asked in and streamed into.
+/// `in_flight` is the reader quitting mid-turn; `finished` is the flush wait having seen that run
+/// land its own `TurnStats`, in which case the tally is already right and nothing is added here.
+/// A free function over `&mut Status` so the rule is testable without a terminal.
+fn note_interrupted_turn(status: &mut crate::status::Status, in_flight: bool, finished: bool) {
+    if in_flight && !finished {
+        status.interrupted = status.interrupted.saturating_add(1);
+    }
 }
 
 /// The handles a turn needs: the runtime, the event channel, the agent and the answers
@@ -3032,15 +3112,7 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
         // `#758`: only the blocks being printed are laid out. The prefix is in the scrollback and
         // its height is never needed — `app.printed` and `finished` are block counts, which is why
         // they survive a `^T` or a resize without being recomputed into lines.
-        chunk.extend(view::transcript_lines_between(
-            app,
-            app.printed,
-            finished,
-            width,
-            room,
-        ));
-        // Frozen at the fold state it is printed with, so the next frame cannot change its height.
-        app.freeze_printed(finished);
+        chunk.extend(print_chunk(app, finished, width, room));
         if !chunk.is_empty() {
             let height = chunk.len() as u16;
             terminal.insert_before(height, move |buf| {
@@ -3075,6 +3147,13 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
         }
     }
     terminal.draw(|f| view::draw(f, app, app.printed, room))?;
+    // `#2923`: this frame put the approval card on the screen, so the keyboard is its own from
+    // here — the person can see what they are answering. Without this the card sat on screen
+    // for the rest of its 300 ms grace window taking none of the keys, and a `2` typed at the
+    // first frame that showed `Allow shell?` went into the composer instead.
+    if let Some(card) = app.approval.as_mut() {
+        card.mark_painted();
+    }
     Ok(())
 }
 
@@ -3394,7 +3473,7 @@ const KEY_HINTS: &str =
 /// with nothing saying what the glyph meant, and a reader took it for a second speed. The
 /// dashboard names each field in its own tooltip; this is the same sentence, where the terminal
 /// has a `/help` to read.
-const FIELD_HINTS: &str = "the row above the prompt: ctx = prompt tokens of the model's window \
+const FIELD_HINTS: &str = "the row below the prompt: ctx = prompt tokens of the model's window \
      (│ is where compaction begins) · first/wall = time to the first character and the whole \
      request · ↑ t/s = decode speed · ↺ = prompt tokens served from the server's KV/prefix \
      cache, and what share of the prompt that was (100% only when nothing was prefilled)";
@@ -3764,11 +3843,20 @@ fn command(app: &mut App, cmd: &str) -> Command {
             return Command::Keep;
         }
         // `#854`: compaction rewrites the session a run is writing to.
+        // `#2927`: and a session with nothing in it has nothing to compact — it reported
+        // `compacted: …` on a brand-new screen, beside `/archive` saying `no session is open yet`.
         "/compress" => {
             if app.busy() {
                 app.note(
                     NoteKind::Warn,
                     "a run is in flight — /stop it (or esc) before compacting",
+                );
+                return Command::Keep;
+            }
+            if !app.has_turns() {
+                app.note(
+                    NoteKind::Warn,
+                    "nothing to compact yet: no turn has been sent in this session",
                 );
                 return Command::Keep;
             }
@@ -4284,6 +4372,54 @@ mod tests {
             ],
             multi: false,
         }
+    }
+
+    /// `#2923`: a card that has been drawn takes the answer key at once. The grace window was
+    /// wall-clock alone (300 ms from `Approval::new`) while the card is on screen within one
+    /// frame, so for a quarter of a second the person answered a card they could see and the key
+    /// went into the composer — the audit's `2` came out as `2SHORT_SHELL secod`. Drawing the
+    /// card settles it; a card that has *not* been drawn keeps the `#855` window, so a key typed
+    /// into the composer a moment before the card appeared is still the composer's.
+    #[test]
+    fn a_painted_approval_card_takes_the_answer_key_at_once() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "rm -rf".into(), tx);
+        assert!(
+            !card.settled(),
+            "a card nobody has drawn is not settled yet"
+        );
+        assert!(
+            !card.settled(),
+            "and the clock alone has not moved it: {:?} ms since it went up",
+            card.opened.elapsed().as_millis()
+        );
+
+        // An unpainted card: the answer digit is type-ahead, the `#855` window.
+        let mut a = app();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx2));
+        act(&mut a, plain(KeyCode::Char('2')));
+        assert_eq!(
+            a.input, "2",
+            "an undrawn card leaks the digit into the composer (#855)"
+        );
+        assert!(a.approval.is_some(), "and the card is still up");
+
+        // Painted — one frame put it on the screen — the same digit answers it.
+        card.mark_painted();
+        assert!(card.settled(), "a drawn card is settled");
+        let mut a = app();
+        a.approval = Some(card);
+        act(&mut a, plain(KeyCode::Char('2')));
+        assert!(
+            a.input.is_empty(),
+            "the digit answered the card and never reached the line: {:?}",
+            a.input
+        );
+        assert!(
+            a.approval.is_none(),
+            "and the card is answered, not left waiting"
+        );
     }
 
     /// An app with `overlay` in front of the composer, built the way the loop builds it.
@@ -5133,6 +5269,144 @@ mod tests {
         );
     }
 
+    /// `#2928`: the legend named `the row above the prompt` for the ctx/timing read-out, which is
+    /// drawn *below* the composer — the composer owns its row and the readout the last one
+    /// (`view::draw`'s vertical layout: badge, transcript, panel, rule, prompt, readout). A reader
+    /// sent to the wrong row is looking at the panel. Both places that print the sentence are
+    /// checked, and both sides: it has to name the row it is on *and* not the one above.
+    /// `#2932`: the counting half of the goodbye line. A turn that was in flight when the reader
+    /// quit is one interrupted turn; a run the flush wait saw land its own `TurnStats` is already
+    /// counted, and adding it again would report two turns for one question. Both sides, because
+    /// a counter that always increments is as wrong as one that never does.
+    #[test]
+    fn an_in_flight_turn_is_counted_once_and_only_when_it_did_not_finish() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+
+        // Ctrl+D while a run streamed, and the flush wait never saw it finish.
+        note_interrupted_turn(&mut s, true, false);
+        assert_eq!(s.interrupted, 1, "the cut-off turn is counted");
+
+        // An idle quit (no run in flight) counts nothing.
+        note_interrupted_turn(&mut s, false, false);
+        assert_eq!(s.interrupted, 1, "no run in flight, no turn to count");
+
+        // The run finished on its own during the flush wait: `totals.turns` already has it.
+        s.totals.turns = 1;
+        note_interrupted_turn(&mut s, true, true);
+        assert_eq!(s.interrupted, 1, "a run that finished is not interrupted");
+        assert_eq!(s.totals.turns, 1, "and it is the one the tally already has");
+
+        // And the render says what the count says.
+        assert!(
+            crate::farewell::line(&s).contains("1 turn · 1 interrupted"),
+            "{}",
+            crate::farewell::line(&s)
+        );
+    }
+
+    /// `#2933`: a PTY that never answers the cursor-position query took the process out with a raw
+    /// ratatui panic and exit code 101 — `try_init_with_options(..).expect(..)` inside
+    /// `init_with_options`. The interface now asks the fallible call, so the failure is a sentence
+    /// naming `--plain` and exit 1.
+    ///
+    /// **What this does NOT prove:** that the panic is gone. Reproducing it needs a real PTY that
+    /// never answers `\x1b[6n`, which a unit test cannot make, so this asserts the sentence and
+    /// nothing else. The red-proof is a live probe (`t03_2933_silent_pty.py` in the audit dir)
+    /// against the built binary, run both ways: before the change `rc 101` with
+    /// `panicked at ratatui-0.30.2/src/init.rs:450` in the buffer, after it `rc 1` with
+    /// `error: could not start the full-screen interface: …` and no panic.
+    #[test]
+    fn a_terminal_that_cannot_be_initialised_says_so_instead_of_panicking() {
+        let e = TerminalInitError("The cursor position could not be read".to_string());
+        let said = e.to_string();
+        assert!(
+            said.starts_with("could not start the full-screen interface:"),
+            "it names what failed: {said}"
+        );
+        assert!(
+            said.contains("cursor-position query"),
+            "and the usual cause: {said}"
+        );
+        assert!(said.contains("--plain"), "and the way out of it: {said}");
+        // Both the raw cause and the sentence are there: the cause is what a bug report needs.
+        assert!(
+            said.contains("The cursor position could not be read"),
+            "the underlying error is kept: {said}"
+        );
+        // And it is an `Error`, so `?` into anyhow keeps the sentence in the chain.
+        let as_err: &dyn std::error::Error = &e;
+        assert_eq!(as_err.to_string(), said);
+    }
+
+    #[test]
+    fn the_legend_names_the_row_below_the_prompt_it_is_drawn_on() {
+        for cmd in ["/help", "/status"] {
+            let mut a = app();
+            command(&mut a, cmd);
+            let text = match a.blocks.last() {
+                Some(Block::Note { text, .. }) => text.clone(),
+                other => panic!("expected a note from {cmd}, got {other:?}"),
+            };
+            assert!(
+                text.contains("the row below the prompt: ctx = prompt tokens"),
+                "{cmd} names the row the read-out is drawn on: {text}"
+            );
+            assert!(
+                !text.contains("above the prompt: ctx"),
+                "{cmd} no longer sends the reader to the row above the prompt: {text}"
+            );
+        }
+    }
+
+    /// `#2927`: `/compress` on a session with no turns answered `compacted: …` — a transcript it
+    /// names does not exist yet. It says there is nothing to compact instead, and it does not fall
+    /// through to the loop, which would have armed compaction and printed the success text. Both
+    /// sides: a session with one turn still arms it, so the guard is not a command that never runs.
+    #[test]
+    fn compress_on_an_empty_session_says_there_is_nothing_to_compact() {
+        // A fresh screen: the welcome pane is what is there, and it is not a turn.
+        let mut a = app();
+        a.blocks.push(Block::Welcome(app::Welcome {
+            version: "0".into(),
+            model: "m".into(),
+            endpoint: "h:1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            groups: Vec::new(),
+            skills: Vec::new(),
+            approvals: false,
+        }));
+        assert_eq!(command(&mut a, "/compress"), Command::Keep);
+        let said = match a.blocks.last() {
+            Some(Block::Note { text, kind }) => (*kind, text.clone()),
+            other => panic!("expected a note, got {other:?}"),
+        };
+        assert_eq!(said.0, NoteKind::Warn, "it is a refusal, not a success");
+        assert!(
+            said.1.contains("nothing to compact"),
+            "it says there is nothing to compact: {}",
+            said.1
+        );
+        assert!(
+            !said.1.contains("compacted"),
+            "and never the success text: {}",
+            said.1
+        );
+
+        // A note the interface itself wrote is not a turn either: the guard counts turns, not rows.
+        a.note(NoteKind::Info, "something the interface said");
+        assert_eq!(
+            command(&mut a, "/compress"),
+            Command::Keep,
+            "a note is not a turn: {}",
+            a.blocks.len()
+        );
+
+        // A question that was sent is a turn, and now the command arms compaction as before.
+        a.blocks.push(Block::User("hello".into()));
+        assert_eq!(command(&mut a, "/compress"), Command::Compress);
+    }
+
     #[test]
     fn new_session_starts_empty_and_forgets_the_id() {
         let mut a = app();
@@ -5390,6 +5664,55 @@ mod tests {
         }
     }
 
+    /// `#2910`: the summary row a block is printed with has to promise what `^T` will actually do
+    /// with it. The fold state is decided at layout time, and the watermark moves afterwards, so a
+    /// block laid out before its fold was frozen went into the scrollback saying `^T shows it all` —
+    /// a toggle it cannot have. `view` reads the frozen fold for that label (`Some(false)` means
+    /// `^T prints it below`) and `last_folded_printed_reasoning` for what a `^T` will echo. The two
+    /// are asserted together, because the bug was that they disagreed.
+    #[test]
+    fn a_printed_summary_row_promises_the_echo_it_will_actually_get() {
+        let mut a = app();
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("thought {i}\n")).collect(),
+            done: true,
+        });
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+
+        // Drive the paint's own sequence — `print_chunk` is what `paint()` calls — so the test
+        // cannot pass by reproducing the ordering itself.
+        let finished = view::finished_blocks(&a);
+        let rows: String = print_chunk(&mut a, finished, 80, 24)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rows.contains("^T prints it below"),
+            "the row says what ^T will do with a block it cannot open: {rows}"
+        );
+        assert!(
+            !rows.contains("^T shows it all"),
+            "and never promises a toggle: {rows}"
+        );
+
+        // And that is what `^T` does: it asks for the echo, not an in-place open.
+        assert_eq!(
+            view::last_folded_printed_reasoning(&a),
+            Some(0),
+            "the block the label points at is the one ^T echoes"
+        );
+    }
+
     /// `^T` after a finished run has nothing on screen to open, so it asks for the echo — and
     /// still does not move the watermark (#217).
     #[test]
@@ -5640,6 +5963,68 @@ mod tests {
             answer >= lines.len() - 3,
             "the tail sits at the bottom of the rows above: {answer} of {}",
             lines.len()
+        );
+    }
+
+    /// `#2908`: a re-docked screen draws its rules at the width it is being drawn at, never at the
+    /// width they were first printed at. A rule is `"─".repeat(width)` baked into a `Line`
+    /// (`view::rule_line`), so a rule built for the old pane and re-shown under a resize comes back
+    /// short in a wider one and, printed wider than the pane, wraps into an `80 + 30` pair. The
+    /// rows above the live region are rebuilt by `above_lines` at the size the terminal reports
+    /// *now* (`#2907`/`#2929`), which is what makes the rule follow the pane in both directions.
+    ///
+    /// **What this does not show:** the fix is `redock` and it shipped in 0.41.19 (`189e523d`),
+    /// before this lane opened — so there is no edit of mine to revert as a red-proof. It is
+    /// red-proofed instead by asking for the rows at one width while drawing them at another,
+    /// which is exactly the old baked-width behaviour.
+    #[test]
+    fn a_re_docked_screen_draws_its_rules_at_the_width_it_is_drawn_at() {
+        let mut a = app();
+        a.blocks.push(Block::User("the question".into()));
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+
+        let rule_widths = |lines: &[ratatui::text::Line<'static>]| -> Vec<usize> {
+            lines
+                .iter()
+                .filter_map(|l| {
+                    let s: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                    let t = s.trim_end();
+                    let n = t.chars().count();
+                    (n > 1 && t.chars().all(|c| c == '─')).then_some(n)
+                })
+                .collect()
+        };
+
+        // Every terminal size the layout is specified at: the same blocks, drawn at three widths,
+        // each rule as wide as the pane it lands in and never as wide as the one before it.
+        for (cols, rows) in [(110usize, 40usize), (80, 24), (70, 20)] {
+            let above = rows.saturating_sub(rows.min(LIVE_HEIGHT as usize));
+            let lines = above_lines(&a, cols, rows, above);
+            let rules = rule_widths(&lines);
+            assert!(
+                !rules.is_empty(),
+                "at {cols}x{rows}: the rows above carry a rule to measure: {lines:?}"
+            );
+            for w in &rules {
+                assert_eq!(
+                    *w, cols,
+                    "at {cols}x{rows}: a rule is as wide as the pane it is drawn in: {rules:?}"
+                );
+            }
+        }
+
+        // And the width really is the argument, not a constant that happens to match: the same
+        // blocks at 110 and at 70 give rules of exactly those two widths, neither bleeding into
+        // the other.
+        let at_110 = rule_widths(&above_lines(&a, 110, 40, 27));
+        let at_70 = rule_widths(&above_lines(&a, 70, 20, 7));
+        assert!(
+            at_110.iter().all(|w| *w == 110) && at_70.iter().all(|w| *w == 70),
+            "the rules follow the width they are asked for: 110 -> {at_110:?}, 70 -> {at_70:?}"
         );
     }
 

@@ -35,11 +35,33 @@ pub fn line(status: &Status) -> String {
     if let Some(session) = &status.session {
         parts.push(format!("session {}", short_session(session)));
     }
-    parts.push(match status.totals.turns {
-        0 => "no turns".to_string(),
-        1 => "1 turn".to_string(),
-        n => format!("{n} turns"),
-    });
+    // `#2932`: a turn that was submitted and then cut off before the server reported usage never
+    // reached `totals.turns` — `UsageTotals::add` skips an empty usage on purpose (`#2792`) — so
+    // Ctrl+D mid-stream printed `no turns` for a session a question had been asked in. The
+    // interrupted turns are counted separately and named apart from the finished ones: `1 turn
+    // (interrupted)` and `2 turns · 1 interrupted` both read as what happened, and neither
+    // pretends a cancelled request cost tokens the server never reported.
+    let turns = match (status.totals.turns, status.interrupted) {
+        (0, 0) => "no turns".to_string(),
+        (0, 1) => "1 turn (interrupted)".to_string(),
+        (0, i) => format!("{i} turns (interrupted)"),
+        (1, 0) => "1 turn".to_string(),
+        (n, 0) => format!("{n} turns"),
+        (n, i) => {
+            let done = if n == 1 {
+                "1 turn".to_string()
+            } else {
+                format!("{n} turns")
+            };
+            let cut = if i == 1 {
+                "1 interrupted".to_string()
+            } else {
+                format!("{i} interrupted")
+            };
+            format!("{done} · {cut}")
+        }
+    };
+    parts.push(turns);
     let tokens = status.totals.prompt_tokens + status.totals.completion_tokens;
     if tokens > 0 {
         parts.push(format!("{} tokens", short_tokens(tokens)));
@@ -111,5 +133,52 @@ mod tests {
         let mut s = status();
         s.totals.turns = 1;
         assert!(line(&s).contains("1 turn ·") || line(&s).ends_with("1 turn"));
+    }
+
+    /// `#2932`: Ctrl+D mid-stream printed `no turns` — a cancelled run never reaches `TurnStats`,
+    /// so `totals.turns` stayed 0 for a session a question had been asked in and streamed into.
+    /// The interrupted turn is counted apart from the finished ones and named as interrupted,
+    /// never quietly folded into the number of turns that completed. Both sides: a session with
+    /// no turn at all still says `no turns`, so the fix is not a line that lies the other way.
+    #[test]
+    fn an_interrupted_turn_is_not_no_turns() {
+        // The reported case: nothing finished, one turn cut off mid-stream.
+        let mut s = status();
+        s.interrupted = 1;
+        let text = line(&s);
+        assert!(
+            text.contains("1 turn (interrupted)"),
+            "a cut-off turn is reported as one: {text}"
+        );
+        assert!(!text.contains("no turns"), "and never as no turns: {text}");
+        assert!(
+            !text.contains("tokens"),
+            "a cancelled request reported no usage: {text}"
+        );
+
+        // Two of them, still nothing finished.
+        s.interrupted = 2;
+        assert!(
+            line(&s).contains("2 turns (interrupted)"),
+            "counted, not merged: {}",
+            line(&s)
+        );
+
+        // A session that finished turns and was interrupted once names both: the finished count
+        // is not inflated by the cancelled one.
+        let mut s = status();
+        s.totals.turns = 2;
+        s.totals.prompt_tokens = 1000;
+        s.interrupted = 1;
+        let text = line(&s);
+        assert!(text.contains("2 turns · 1 interrupted"), "{text}");
+        assert!(
+            !text.contains("3 turns"),
+            "the interrupted turn is not a finished turn: {text}"
+        );
+
+        // And the control: no turn ever submitted still says `no turns`.
+        let s = status();
+        assert!(line(&s).contains("no turns"), "{}", line(&s));
     }
 }

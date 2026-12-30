@@ -110,6 +110,8 @@ pub struct Approval {
     /// When the card went up. `#855`: a `y` typed into the composer a moment before the card
     /// appeared was read as an answer to a question the person had not seen yet.
     pub opened: std::time::Instant,
+    /// `#2923`: whether one frame has put this card on the screen. See [`Approval::settled`].
+    pub painted: bool,
     pub reply: tokio::sync::oneshot::Sender<Choice>,
 }
 
@@ -121,6 +123,7 @@ impl Approval {
             // The cursor rests on Deny: an accidental Enter must not run a command.
             choice: Choice::Deny,
             opened: std::time::Instant::now(),
+            painted: false,
             reply,
         }
     }
@@ -135,8 +138,22 @@ impl Approval {
     ///
     /// `#855`: keys typed before the card appeared belong to whatever the person was writing, not
     /// to a question they had not seen. Enter (on the Deny row) and Esc are always live.
+    ///
+    /// `#2923`: the window was wall-clock alone — 300 ms from `Approval::new` — while the card is
+    /// *painted* within one frame of arriving (`FRAME`, 33 ms). So for the best part of a quarter
+    /// of a second the card was on screen taking none of the keys, and the audit's `2` pressed at
+    /// the first frame that showed `Allow shell?` went into the composer and came out in front of
+    /// the next prompt (`2SHORT_SHELL secod`). A card that has been drawn is a card the person can
+    /// answer, so being drawn settles it; the clock stays as the backstop for a card that has not
+    /// reached a frame yet, and as what the tests' `backdate()` moves.
     pub fn settled(&self) -> bool {
-        self.opened.elapsed() >= std::time::Duration::from_millis(300)
+        self.painted || self.opened.elapsed() >= std::time::Duration::from_millis(300)
+    }
+
+    /// `#2923`: the card is on screen — one `draw` has put it there. The keyboard is its own from
+    /// this moment, whatever the clock says.
+    pub fn mark_painted(&mut self) {
+        self.painted = true;
     }
 
     /// Move the cursor, wrapping at both ends.
@@ -1718,6 +1735,16 @@ impl App {
         self.running
     }
 
+    /// Whether this session has had a turn at all — a question the reader sent, or an answer that
+    /// came back. `#2927`: `/compress` on a brand-new screen reported `compacted: …`, and the
+    /// transcript it names does not exist yet. The welcome pane is not a turn, and neither is a
+    /// note the interface itself wrote, so the blocks are asked what they are rather than counted.
+    pub fn has_turns(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, Block::User(_) | Block::Reply { .. }))
+    }
+
     /// The last thing the model said, for a `--until` check after a loop tick (`#173`). `None`
     /// before the model has said anything, and never the empty placeholder a fold leaves.
     pub fn last_reply(&self) -> Option<String> {
@@ -2683,14 +2710,7 @@ impl App {
 
     /// Freeze everything before `upto` at the fold state it is about to be printed with.
     pub fn freeze_printed(&mut self, upto: usize) {
-        if self.fold.len() < self.blocks.len() {
-            self.fold.resize(self.blocks.len(), None);
-        }
-        for slot in self.fold.iter_mut().take(upto) {
-            if slot.is_none() {
-                *slot = Some(self.show_thinking);
-            }
-        }
+        self.freeze_fold(upto);
         // The display mode is frozen with it, and only for the blocks being printed now: `/reasoning
         // hide` after a turn must not retract lines the terminal already holds, and `/reasoning
         // full` must not claim to open them.
@@ -2710,6 +2730,25 @@ impl App {
         }
         self.printed = upto;
         self.forget_tail();
+    }
+
+    /// The fold half of [`App::freeze_printed`] and nothing else — every block before `upto` takes
+    /// the state it is about to be printed at, and the watermark does not move (`#2910`).
+    ///
+    /// Split out because the promise a folded summary row prints (`^T shows it all` while the block
+    /// is still on screen, `^T prints it below` once it is in the scrollback, which `view` reads as
+    /// `fold[i] == Some(false)`) is decided at *layout* time, and the layout happens before the
+    /// watermark moves. Freezing only afterwards printed the row promising a toggle the freeze was
+    /// about to take away.
+    pub fn freeze_fold(&mut self, upto: usize) {
+        if self.fold.len() < self.blocks.len() {
+            self.fold.resize(self.blocks.len(), None);
+        }
+        for slot in self.fold.iter_mut().take(upto) {
+            if slot.is_none() {
+                *slot = Some(self.show_thinking);
+            }
+        }
     }
 }
 

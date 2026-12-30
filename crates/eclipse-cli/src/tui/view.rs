@@ -753,6 +753,58 @@ fn draw_styled(
     out
 }
 
+/// The table a character offset lands strictly inside, as the offsets of its first row and of the
+/// line just past its last one (`#2905`).
+///
+/// A table is a run of pipe rows whose column count is the delimiter row's, under a row the
+/// delimiter settled — the same reading `md::Parser` makes. It is walked here rather than asked of
+/// the parse because the printer needs the *offsets* and `parse_range` answers lines. A pipe row
+/// inside a fence is code, so the fence is followed with the parser's own rule, not restated.
+fn table_around(text: &str, at: usize) -> Option<(usize, usize)> {
+    let mut fence = md::Parser::default();
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut off = 0usize;
+    for line in text.split('\n') {
+        lines.push((off, line));
+        off += line.chars().count() + 1;
+    }
+    let total = text.chars().count();
+    let mut i = 0usize;
+    while i < lines.len() {
+        fence.line(lines[i].1);
+        if fence.in_fence() {
+            i += 1;
+            continue;
+        }
+        let Some(cells) = md::table_cells(lines[i].1) else {
+            i += 1;
+            continue;
+        };
+        let cols = cells.len();
+        // A pipe row is a table's head only when the delimiter row under it says so.
+        if lines
+            .get(i + 1)
+            .and_then(|(_, d)| md::table_aligns(d, cols))
+            .is_none()
+        {
+            i += 1;
+            continue;
+        }
+        // The block: the head, its delimiter, and every pipe row of the same column count.
+        let mut end = i + 2;
+        while end < lines.len() && md::table_cells(lines[end].1).is_some_and(|c| c.len() == cols) {
+            end += 1;
+        }
+        let start = lines[i].0;
+        let stop = lines.get(end).map_or(total, |(o, _)| *o).min(total);
+        if at > start && at < stop {
+            return Some((start, stop));
+        }
+        i = end;
+    }
+    None
+}
+
 /// The next slice of a still-growing answer for the scrollback, and the character count it brings
 /// the hand-over to (`#837`).
 ///
@@ -773,7 +825,19 @@ pub fn tail_chunk(
     // The name is a row of the window until it scrolls away, so it is spent from the budget: a
     // chunk that ignored it left the answer one line too tall on the frame it was printed.
     let head = !app.tail_header;
-    let room = keep.saturating_sub(usize::from(head)).max(1);
+    // `#2909`: a streaming reply is not only its text rows. While the block is unfinished
+    // `build_lines_from` draws two more under the text — the `▌` cursor line and the blank line
+    // that closes the block — and both come out of the same window. A `room` that counted only
+    // text left the block one or two rows taller than the pane, and `transcript()` keeps its
+    // window by dropping the *top* rows, so a line fell out of the middle of what was on screen:
+    // `LINE02` between `LINE01` and `LINE04`, until the next hand-over moved the seam past it.
+    // The cursor is there for exactly as long as the block is unfinished, which is the only case
+    // `tail_chunk` is called in.
+    const STREAM_CHROME: usize = 2;
+    let room = keep
+        .saturating_sub(usize::from(head))
+        .saturating_sub(STREAM_CHROME)
+        .max(1);
     if starts.len() <= room {
         return None;
     }
@@ -786,6 +850,20 @@ pub fn tail_chunk(
         .copied()
         .unwrap_or(chars.len())
         .min(chars.len());
+    if cut == 0 {
+        return None;
+    }
+    // `#2905`: a table's column widths belong to the whole table (`#2746`), so a cut inside one
+    // pads the head row against itself and the body rows against themselves — the ` │ ` lands at
+    // one x above the seam and another below it, which is the ragged table the report measured
+    // (`7/14` over `13/20`). The cut steps past the table it would have split, handing the whole
+    // of it over at once. A table still open at the end of the reply has nothing to step to: the
+    // cut stays where it is for this frame and moves past the table as soon as a row after it
+    // arrives.
+    let cut = match table_around(text, from + cut) {
+        Some((_, end)) if end - from < chars.len() => end - from,
+        _ => cut,
+    };
     if cut == 0 {
         return None;
     }
@@ -3519,6 +3597,200 @@ mod tests {
             &cut[next.saturating_sub(8)..next]
         );
         assert!(next > 0);
+    }
+
+    /// `#2909`: a streaming reply keeps its whole window of lines. `tail_chunk` counts the rows the
+    /// reply's *text* wraps to, but an unfinished block also draws a `▌` cursor line and the blank
+    /// line that closes it, and all of them come out of the same pane. Counting only text left the
+    /// block one row taller than the pane, and `transcript()` keeps its window by dropping the
+    /// *top* rows — so a line vanished from the middle of what was on screen (`LINE02` between
+    /// `LINE01` and `LINE04`) until the next hand-over moved the seam past it. Every line the
+    /// reply has produced is in the scrollback or on screen, and none is doubled.
+    #[test]
+    fn a_streaming_reply_never_drops_a_line_out_of_its_own_window() {
+        let words = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+            "lambda", "mu",
+        ];
+        let mut text = String::new();
+        for i in 1..=30 {
+            let body: Vec<&str> = (0..12).map(|j| words[(i + j) % words.len()]).collect();
+            text.push_str(&format!("LINE{i:02} : {}\n", body.join(" ")));
+        }
+        let total = text.chars().count();
+
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::User("write lines".into()));
+        a.blocks.push(Block::Reply {
+            text: String::new(),
+            done: false,
+        });
+        a.printed = 1;
+
+        // The terminal `transcript()` is given, worked out the way `draw` does it.
+        let width = 110usize;
+        let live_rows = crate::tui::LIVE_HEIGHT as usize;
+        let keep = live_keep(&a, width, live_rows);
+        let area_h = live_rows
+            .saturating_sub(usize::from(a.update.is_some()))
+            .saturating_sub(panel_lines(&a, width, panel_budget(live_rows as u16)).len())
+            .saturating_sub(1) // rule
+            .saturating_sub(prompt_height(&a.input, width as u16, live_rows as u16) as usize)
+            .saturating_sub(1); // readout
+
+        let rows_of = |lines: &[Line<'static>]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let numbers = |rows: &[String]| -> Vec<usize> {
+            rows.iter()
+                .filter_map(|r| {
+                    r.find("LINE")
+                        .and_then(|i| r.get(i + 4..i + 6))
+                        .and_then(|d| d.parse::<usize>().ok())
+                })
+                .collect()
+        };
+
+        let mut printed: Vec<String> = Vec::new();
+        for cut in 1..=total {
+            let head: String = text.chars().take(cut).collect();
+            if let Some(Block::Reply { text: t, .. }) = a.blocks.get_mut(1) {
+                *t = head.clone();
+            }
+            if let Some((next, chunk)) = tail_chunk(&a, &head, a.tail_chars, width, keep) {
+                a.tail_chars = next;
+                a.tail_header = true;
+                printed.extend(rows_of(&chunk));
+            }
+            // What `transcript()` does with the same `area_h`: keep the last `area_h` rows.
+            let rest = build_lines_from(&a.blocks, a.printed, &a, width, area_h);
+            let total_rows = rest.len();
+            let shown = if total_rows > area_h {
+                rows_of(&rest[total_rows - area_h..])
+            } else {
+                rows_of(&rest)
+            };
+            let mut all = printed.clone();
+            all.extend(shown);
+            let seen = numbers(&all);
+            if seen.len() >= 3 {
+                let low = *seen.iter().min().unwrap();
+                let high = *seen.iter().max().unwrap();
+                let missing: Vec<usize> = (low..=high).filter(|n| !seen.contains(n)).collect();
+                assert!(
+                    missing.is_empty(),
+                    "at cut {cut}: line(s) {missing:?} are in neither the scrollback nor the \
+                     window (area_h {area_h}, keep {keep}, block {total_rows} rows): {:?}",
+                    all.iter()
+                        .filter(|r| r.contains("LINE"))
+                        .map(|r| r.chars().take(60).collect::<String>())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        // And the whole reply did reach the page: nothing was lost, only moved.
+        let tail: Vec<usize> = numbers(&printed).into_iter().collect();
+        assert!(
+            tail.windows(2).all(|w| w[0] < w[1]),
+            "the scrollback got the lines in order, once each: {tail:?}"
+        );
+    }
+
+    /// `#2905`: a streaming hand-over never cuts a table in two. A table's column widths belong to
+    /// the whole table (`#2746`), so a cut inside one pads the head row against itself and the body
+    /// rows against themselves: the ` │ ` lands at one x above the seam and another below it, which
+    /// is the ragged table the audit measured (`7/14` over `13/20`). The cut steps past the table
+    /// it would have split, and the two halves are one table again.
+    #[test]
+    fn a_streaming_hand_over_does_not_cut_a_table_in_two() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::Reply {
+            text: String::new(),
+            done: false,
+        });
+        // A table with a paragraph under it long enough that the natural cut — the row the window
+        // starts at, chosen by `wrap_spans` — lands in the middle of the table.
+        let filler = (0..6)
+            .map(|i| format!("filler line {i} of a reply long enough to be handed over"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let table = "| ColA | ColB | ColC |\n| --- | ---: | --- |\n| x | 1 | ok |\n| longername | 9999 | yes |";
+        // One short line under it: the window is five rows and the head takes one, so the cut lands
+        // `keep - 1` rows from the end, which is inside this table.
+        let text = format!("{filler}\n{table}\none short tail line");
+
+        // The natural cut, before the fix takes it past the table.
+        let naive = {
+            let chars: Vec<char> = text.chars().collect();
+            let rest: String = chars.iter().collect();
+            let (_, starts) = wrap_spans(&rest, 100usize.saturating_sub(2));
+            let keep: usize = 5;
+            let room = keep.saturating_sub(1).max(1);
+            starts.get(starts.len() - room).copied().unwrap_or(0)
+        };
+        assert!(
+            table_around(&text, naive).is_some(),
+            "the fixture's naive cut does land inside the table (cut {naive}): {}",
+            text.chars().skip(naive).take(40).collect::<String>()
+        );
+
+        // Now the real hand-over at that width: no chunk may end inside the table.
+        let keep: usize = 5;
+        let mut from = 0usize;
+        let mut seen: Vec<String> = Vec::new();
+        let mut frames = 0;
+        while let Some((next, chunk)) = tail_chunk(&a, &text, from, 100, keep) {
+            assert!(
+                table_around(&text, next).is_none() || next == text.chars().count(),
+                "a chunk ends inside the table at {next}: {}",
+                text.chars().skip(next).take(40).collect::<String>()
+            );
+            seen.extend(text_of(&chunk).lines().map(str::to_string));
+            assert!(next > from, "the offset moves forward");
+            from = next;
+            frames += 1;
+            assert!(frames < 200, "it converges");
+        }
+        assert!(from > 0, "a long answer is handed over at all");
+
+        // Every row of the table the scrollback got carries its pipes at one x: the head row and
+        // the body rows are one table, not two tables that happen to be adjacent.
+        let table_rows: Vec<&String> = seen
+            .iter()
+            .filter(|r| r.contains('│') && !r.contains("---"))
+            .collect();
+        assert!(
+            table_rows.len() >= 3,
+            "the whole table reached the scrollback: {seen:?}"
+        );
+        let pipes: Vec<Vec<usize>> = table_rows
+            .iter()
+            .map(|r| r.match_indices('│').map(|(i, _)| i).collect())
+            .collect();
+        assert!(
+            pipes.windows(2).all(|w| w[0] == w[1]),
+            "the table was cut and padded in two halves: {table_rows:?}"
+        );
+        assert!(
+            table_rows[0].contains("ColA       │"),
+            "the head is padded against the whole table: {:?}",
+            table_rows[0]
+        );
     }
 
     /// `#777`: a token longer than the pane was wrapped by measuring and re-copying the whole
