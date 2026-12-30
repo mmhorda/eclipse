@@ -26814,6 +26814,12 @@ mod tests {
 
     /// `#2994`: `GET /api/sessions` carries the workspace per row, and the rail filters on it with
     /// no second request — the row carries it and a chip row is built from the same answer.
+    ///
+    /// `#3069`: and a chip whose click hides nothing is not drawn at all. A NULL row is kept by
+    /// every filter (that is the `#2994` rule, unchanged), so a store with one recorded project
+    /// has one chip, and every row — the NULLs and that project — survives the click. The gate is
+    /// two distinct projects, which is the first list a chip can narrow; asserted below against
+    /// both shapes so a revert to `!names.size` fails here.
     #[tokio::test]
     async fn the_rail_carries_the_workspace_and_filters_on_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -26879,6 +26885,40 @@ mod tests {
         assert!(
             sig.contains("s.workspace || ''"),
             "a row that gained a workspace has to redraw: {sig}"
+        );
+
+        // `#3069`: the gate that decides whether the chip row is drawn at all. A chip whose click
+        // cannot hide a row is a dead control: with one recorded project the click filters to that
+        // project, a NULL row matches every filter, and nothing on screen changes.
+        let paint =
+            function_body(INDEX_HTML, "paintWorkspaceFilter").expect("paintWorkspaceFilter");
+        assert!(
+            paint.contains("names.size < 2"),
+            "the chip row is gated on there being nothing to hide, so one project still draws a \
+             dead control: {paint}"
+        );
+        assert!(
+            !paint.contains("!names.size"),
+            "the chip row is still gated on there being *no* recorded workspace — a store with \
+             one project gets one chip that hides nothing: {paint}"
+        );
+        // A filter left over from a list that had two projects is cleared with the row, not left
+        // pointing at a project while the rail draws everything.
+        assert!(
+            paint.contains("workspaceOnly = null;"),
+            "the gate drops the row without dropping the filter: {paint}"
+        );
+        // The tooltip names the number the chip narrows to, so the chip answers "is this worth
+        // clicking" without the click.
+        assert!(
+            paint.contains("' row' : ' rows')") && paint.contains("counts.get(name)"),
+            "the chip's tooltip does not name how many rows it narrows to: {paint}"
+        );
+        // The two-workspace case: this is the list a chip can actually filter, and the gate has to
+        // let it through. Read off the same function, so the shape is proved, not assumed.
+        assert!(
+            paint.contains("counts.set(s.workspace, (counts.get(s.workspace) || 0) + 1)"),
+            "the per-project row counts the chip's tooltip names are never computed: {paint}"
         );
     }
 

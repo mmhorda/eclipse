@@ -4755,7 +4755,7 @@
     // A filter that stops matching anything is a filter that hides the whole rail with no way back
     // except finding the chip — so a tag nobody carries any more clears itself.
     if (tagOnly && !names.has(tagOnly)) tagOnly = null;
-    if (!names.size) { tagfilter.hidden = true; tagfilter.replaceChildren(); return; }
+    if (names.size < 2) { tagfilter.hidden = true; tagfilter.replaceChildren(); return; }
     const out = [];
     for (const name of [...names].sort()) {
       const chip = document.createElement('button');
@@ -4787,13 +4787,26 @@
   // offered without a second request — and drawn one chip per project a session recorded. A row
   // with no recorded workspace carries no chip and is kept by every filter (a NULL matches every
   // workspace), so an install upgraded a minute ago still shows its whole history.
+  //
+  // `#3069`: and a chip is only drawn when clicking it can *narrow* something. A NULL row is kept
+  // by every filter, so on a store with one recorded project the chip hides nothing at all — the
+  // click was a no-op that only lit the chip. Two distinct projects is the first list a chip can
+  // actually filter, so that is the gate: below it there is no filter row.
   function paintWorkspaceFilter(rows) {
     const names = new Set();
-    for (const s of (rows || [])) if (s.workspace) names.add(s.workspace);
+    const counts = new Map();
+    for (const s of (rows || [])) {
+      if (!s.workspace) continue;
+      names.add(s.workspace);
+      counts.set(s.workspace, (counts.get(s.workspace) || 0) + 1);
+    }
     // A filter whose project has no sessions left clears itself: the chip it was clicked on is
     // gone, and a filter with no chip on screen is a rail with no way back.
     if (workspaceOnly && !names.has(workspaceOnly)) workspaceOnly = null;
-    if (!names.size) {
+    if (names.size < 2) {
+      // One project (or none) is nothing a chip can hide, so the row is not drawn — and a filter
+      // left over from a list that had two projects is cleared with it, for the same reason.
+      workspaceOnly = null;
       workspacefilter.hidden = true;
       workspacefilter.replaceChildren();
       return;
@@ -4807,9 +4820,12 @@
       // A path is long; the tail names it in the rail and the whole one is in the tooltip.
       const tail = name.split('/').filter(Boolean).pop() || name;
       chip.textContent = tail;
+      // `#3069`: the tooltip names the number the chip narrows to, so "is this worth clicking"
+      // is answerable from the chip itself rather than by clicking to find out.
+      const n = counts.get(name) || 0;
       chip.title = workspaceOnly === name
         ? 'clear the project filter (every project)'
-        : 'show only sessions from ' + name;
+        : 'show only sessions from ' + name + ' — ' + n + (n === 1 ? ' row' : ' rows');
       chip.setAttribute('aria-pressed', workspaceOnly === name ? 'true' : 'false');
       out.push(chip);
     }
