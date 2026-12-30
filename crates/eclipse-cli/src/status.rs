@@ -594,9 +594,16 @@ fn endpoint_host(url: &str) -> String {
         .to_string()
 }
 
-/// Break `text` on commas into lines of at most `width` characters, so a long tool list
-/// stays readable instead of running off the edge of the terminal.
+/// The width the panel's rule is drawn at, and the cells its label column spends (`#3052`).
+///
+/// One number for both, so a value cannot be wrapped to more cells than the row it is printed on.
+const PANEL_WIDTH: usize = 72;
+const PANEL_LABEL: usize = 13;
+
 /// One row of the panel: a label column plus a value.
+///
+/// The prefix `emit` prints is `  ` + the ten-cell label + one space, which is [`PANEL_LABEL`] — the
+/// same number the tools wrap gives up, so the two cannot drift apart (`#3052`).
 fn emit(out: &mut String, style: &Style, label: &str, value: &str) {
     out.push_str(&format!(
         "  {} {value}\n",
@@ -604,6 +611,12 @@ fn emit(out: &mut String, style: &Style, label: &str, value: &str) {
     ));
 }
 
+/// Break `text` on commas into lines of at most `width` characters, so a long tool list
+/// stays readable instead of running off the edge of the terminal.
+///
+/// `#3052`: a single piece longer than `width` was pushed whole, so one over-long name put its
+/// line past the edge anyway — the wrap only ever broke *between* pieces. A piece that will not
+/// fit on a line of its own is cut here rather than left to run.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -613,6 +626,24 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         if !line.is_empty() {
             line.push_str(", ");
+        }
+        if piece.chars().count() > width {
+            // Too long for a row of its own: the head fills this one and the rest continues on the
+            // next, so nothing is dropped and nothing runs past the edge.
+            let mut rest: Vec<char> = piece.chars().collect();
+            while rest.len() > width {
+                let head: String = rest.drain(..width).collect();
+                if line.is_empty() {
+                    lines.push(head);
+                } else {
+                    line.push_str(&head);
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            if !rest.is_empty() {
+                line = rest.iter().collect();
+            }
+            continue;
         }
         line.push_str(piece);
     }
@@ -715,11 +746,15 @@ impl Panel {
         }
         if !self.tools.is_empty() {
             let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
-            let mut lines = wrap(&body, 76);
+            // `#3052`: the list was wrapped to 76 cells and drawn behind a 13-cell prefix (`  `, the
+            // ten-cell label column and its space), so a long tool list ran 17 cells past the
+            // seventy-two-cell rule above it. The wrap is what is left of the rule, not a number
+            // picked beside it.
+            let mut lines = wrap(&body, PANEL_WIDTH - PANEL_LABEL);
             let head = lines.remove(0);
             emit(&mut out, style, "tools", &head);
             for extra in lines {
-                out.push_str(&format!("  {}{extra}\n", " ".repeat(11)));
+                out.push_str(&format!("  {}{extra}\n", " ".repeat(PANEL_LABEL - 2)));
             }
         }
         if !self.plugins.is_empty() {
@@ -1342,6 +1377,63 @@ mod tests {
         );
         assert!(flat(&text).contains("budget 328K"), "{text}");
         assert!(flat(&text).contains("session new"), "{text}");
+    }
+
+    /// `#3052`: the tools list was wrapped to 76 cells and then drawn behind a 13-cell prefix, so a
+    /// long list ran past the seventy-two-cell rule above it — and a single name longer than the
+    /// wrap was pushed whole, so one over-long tool put its row past the edge on its own.
+    #[test]
+    fn no_line_of_the_panel_runs_past_its_rule() {
+        let panel = Panel {
+            version: "0.41.21".into(),
+            model: "m".into(),
+            endpoint: "h".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 131_072,
+            window: 0,
+            keep: 0,
+            rail_pinned: false,
+            max_iterations: 0,
+            concurrency: 1,
+            stream: true,
+            approvals: false,
+            judged: false,
+            routes: vec![],
+            roles: vec![],
+            pinned: false,
+            // Twenty-five long names, one of them longer than a whole row on its own.
+            tools: (0..25)
+                .map(|i| format!("a_tool_with_a_rather_long_name_{i:02}"))
+                .chain(std::iter::once(
+                    "an_unreasonably_long_tool_name_that_cannot_fit_any_row_at_all_no_matter_what"
+                        .to_string(),
+                ))
+                .collect(),
+            plugins: vec![],
+            plugin_problems: vec![],
+        };
+        let text = panel.render(&plain());
+        // The rule itself is the measure: every other row has to fit inside it.
+        let rule = text
+            .lines()
+            .find(|l| l.trim().chars().all(|c| c == '─') && !l.trim().is_empty())
+            .expect("the panel draws its rule");
+        let width = rule.trim().chars().count();
+        assert_eq!(width, PANEL_WIDTH, "the rule's own width");
+        for line in text.lines() {
+            let cells = line.trim_end().chars().count();
+            assert!(
+                cells <= width,
+                "{cells} cells past a {width}-cell rule: {line:?}"
+            );
+        }
+        // Nothing is dropped either: the long name is still there, just cut across two rows.
+        assert!(
+            flat(&text).contains("an_unreasonably_long_tool_name"),
+            "{text}"
+        );
     }
 
     /// `#2280`/`#1304`: one run, one sentence. A budget pinned in `provider.context_budget_tokens`

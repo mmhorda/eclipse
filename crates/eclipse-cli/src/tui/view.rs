@@ -252,22 +252,34 @@ fn cells_line(cells: &[String], widths: &[usize], room: usize) -> String {
 /// top of the live region. Amber, because it is a thing to do rather than a thing that went
 /// wrong, and the command is dimmed so the version is what the eye lands on.
 fn badge(f: &mut Frame, app: &App, area: Rect) {
-    let Some(behind) = &app.update else {
-        return;
-    };
-    let text = behind.line();
-    // Cells, not chars (`#1466`): the badge is right-aligned on the row, so one wide glyph in the
-    // version line — the endpoint reports what it likes — used to push the tail past the pane.
-    let pad = (area.width as usize).saturating_sub(UnicodeWidthStr::width(text.as_str()));
-    let spans = vec![
-        Span::raw(" ".repeat(pad)),
-        Span::styled(
+    if let Some(line) = badge_line(app, area.width as usize) {
+        f.render_widget(Paragraph::new(line), area);
+    }
+}
+
+/// The badge's own row at `width` cells, or `None` when the install is current (`#3052`).
+///
+/// A separate function so the row can be measured: a `TestBackend` clips a draw at the rect the
+/// widget was given, so a badge that ran past the pane came back truncated in the buffer and an
+/// assertion on the frame passed against the bug. This is the row, before any clipping.
+fn badge_line(app: &App, width: usize) -> Option<Line<'static>> {
+    let behind = app.update.as_ref()?;
+    let pairs = vec![
+        (
             format!("↑ {} available", behind.shown_latest()),
             Style::default().fg(WARN),
         ),
-        Span::styled(" · eclipse upgrade", Style::default().fg(FAINT)),
+        (" · eclipse upgrade".to_string(), Style::default().fg(FAINT)),
     ];
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let shown: usize = pairs
+        .iter()
+        .map(|(t, _)| UnicodeWidthStr::width(t.as_str()))
+        .sum::<usize>()
+        .min(width);
+    let pad = width.saturating_sub(shown);
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    spans.extend(fitting(pairs, width.saturating_sub(pad)).spans);
+    Some(Line::from(spans))
 }
 
 /// What a ` · ` separator costs on the header, and the floors the two bounded fields keep when the
@@ -289,7 +301,10 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" {} ", env!("CARGO_PKG_VERSION")),
+            // `#3052`: this span used to carry a trailing space *and* the separator below leads
+            // with one, so the header read `eclipse 0.41.21  ·  …` — a double space between the
+            // version and the first field that no other pair of fields on the row has.
+            format!(" {}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(FAINT),
         ),
     ];
@@ -1220,7 +1235,10 @@ fn build_lines_from(
                 if display.hidden() {
                     continue;
                 }
-                let wrapped = wrap(text, width.saturating_sub(4));
+                // `#3052`: the text starts at column 5 — two cells of margin and the three-cell
+                // glyph — so a row of `width - 4` cells ran one past the pane on its first row and
+                // the continuation rows were one cell short of the column above them.
+                let wrapped = wrap(text, width.saturating_sub(5));
                 // The fold state this block renders at: its own, once it has been printed, so a
                 // line already in the scrollback cannot change height under it. `^T` still opens
                 // the tail — everything not yet printed — which is the only part it can.
@@ -1279,7 +1297,12 @@ fn build_lines_from(
                     continue;
                 }
                 for (i, l) in shown.iter().enumerate() {
-                    let head = if i == 0 { "💭 " } else { "  " };
+                    // `#3052`: the first row opens with the three-cell `💭 ` prefix and every row
+                    // under it was indented two cells, so a wrapped thought stepped one cell left of
+                    // the one above it — and with the prefix counted, the row was one cell past the
+                    // pane as well. The echo (`reasoning_echo`) has always used three; this is the
+                    // same `if` the echo uses, and the wrap gives up that fifth cell.
+                    let head = if i == 0 { "💭 " } else { "   " };
                     // One ellipsis where a character clamp cut the preview, so the truncation is
                     // visible in the text rather than only in the count below it.
                     let body = match &cut {
@@ -2824,6 +2847,120 @@ fn essential_width(left: &[(Span, bool)]) -> usize {
         .sum()
 }
 
+/// The rows the question card draws inside its border, and nothing else (`#3052`).
+///
+/// Extracted so the *rows* can be measured rather than the frame: a `TestBackend` clips a draw at
+/// the rect its widget was given, so a row that runs past the card's border shows up truncated in
+/// the buffer and an assertion on the frame passes against the bug. The overflow was real — it
+/// pushed the border and the cursor out of the card — and this is what a test has to read.
+fn asking_rows(
+    a: &crate::tui::app::Asking,
+    inner: usize,
+    first: usize,
+    shown: usize,
+) -> Vec<Line<'static>> {
+    let rows = a.rows();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate(&a.asked.question, inner),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for n in first..(first + shown).min(rows) {
+        let is_option = n < a.asked.options.len();
+        let at = n == a.at;
+        let lead = if at {
+            Span::styled("  › ", Style::default().fg(ACCENT))
+        } else {
+            Span::raw("    ")
+        };
+        let style = if at {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        if is_option {
+            let o = &a.asked.options[n];
+            // The tick is what a `multi` question toggles; a single answer has none, because a box
+            // that can never be filled is a lie about how the question works.
+            let tick = if a.asked.multi {
+                if a.chosen[n] {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                ""
+            };
+            // `#3052`: the option's label was pushed whole and the description was cut to
+            // `inner - 12` regardless of how much the label had already spent, so a long label ran
+            // past the box's border and a long description did too. `fitting` is the one helper
+            // that bills what it draws, and it is what the picker and the readout already use.
+            let mut pairs = vec![
+                (lead.content.to_string(), lead.style),
+                (format!("{}. ", n + 1), Style::default().fg(ACCENT)),
+                (format!("{tick}{}", o.label), style),
+            ];
+            if let Some(description) = &o.description {
+                pairs.push((format!("  {description}"), Style::default().fg(FAINT)));
+            }
+            lines.push(fitting(pairs, inner));
+        } else if Some(n) == a.done_row() {
+            lines.push(fitting(
+                vec![
+                    (lead.content.to_string(), lead.style),
+                    ("done — send what is ticked".into(), style),
+                ],
+                inner,
+            ));
+        } else {
+            // The decline row, and the typed line when it is open: they are the same row, because a
+            // person who wants to say something else and a person who wants to say nothing are one
+            // keypress apart.
+            let prompt = "type your answer: ";
+            match &a.text {
+                // `#3052`: the typed text was drawn whole and pushed the accent cursor past the
+                // border as soon as the answer was longer than the box — `inner` less the lead,
+                // the label and the cursor's own one cell is what is left for the words.
+                Some(text) if at => {
+                    let room = inner
+                        .saturating_sub(UnicodeWidthStr::width(lead.content.as_ref()))
+                        .saturating_sub(UnicodeWidthStr::width(prompt))
+                        .saturating_sub(1);
+                    let chars: Vec<char> = text.chars().collect();
+                    let (start, _) = prompt_window(&chars, chars.len(), room);
+                    let tail: String = chars[start..].iter().collect();
+                    lines.push(Line::from(vec![
+                        lead,
+                        Span::styled(prompt, Style::default().fg(WARN)),
+                        Span::styled(tail, Style::default()),
+                        Span::styled("▏", Style::default().fg(ACCENT)),
+                    ]));
+                }
+                _ => lines.push(fitting(
+                    vec![
+                        (lead.content.to_string(), lead.style),
+                        ("decline".into(), style),
+                    ],
+                    inner,
+                )),
+            }
+        }
+    }
+    if a.text.is_some() && a.at != a.decline_row() {
+        // The line is open and the cursor is elsewhere: say what is being typed.
+        lines.push(Line::from(Span::styled(
+            truncate(
+                &format!("type your answer: {}", a.text.clone().unwrap_or_default()),
+                inner,
+            ),
+            Style::default().fg(WARN),
+        )));
+    }
+    lines
+}
+
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
 ///
 /// Numbered rows, `e` for a line of your own, escape to decline with the cursor already resting
@@ -2861,81 +2998,7 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
     } else {
         0
     };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            truncate(&a.asked.question, inner),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    for n in first..(first + shown).min(rows) {
-        let is_option = n < a.asked.options.len();
-        let at = n == a.at;
-        let lead = if at {
-            Span::styled("  › ", Style::default().fg(ACCENT))
-        } else {
-            Span::raw("    ")
-        };
-        let style = if at {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(DIM)
-        };
-        if is_option {
-            let o = &a.asked.options[n];
-            // The tick is what a `multi` question toggles; a single answer has none, because a box
-            // that can never be filled is a lie about how the question works.
-            let tick = if a.asked.multi {
-                if a.chosen[n] {
-                    "[x] "
-                } else {
-                    "[ ] "
-                }
-            } else {
-                ""
-            };
-            let mut row = vec![
-                lead,
-                Span::styled(format!("{}. ", n + 1), Style::default().fg(ACCENT)),
-                Span::styled(format!("{tick}{}", o.label), style),
-            ];
-            if let Some(description) = &o.description {
-                row.push(Span::styled(
-                    format!("  {}", truncate(description, inner.saturating_sub(12))),
-                    Style::default().fg(FAINT),
-                ));
-            }
-            lines.push(Line::from(row));
-        } else if Some(n) == a.done_row() {
-            lines.push(Line::from(vec![
-                lead,
-                Span::styled("done — send what is ticked", style),
-            ]));
-        } else {
-            // The decline row, and the typed line when it is open: they are the same row, because a
-            // person who wants to say something else and a person who wants to say nothing are one
-            // keypress apart.
-            match &a.text {
-                Some(text) if at => lines.push(Line::from(vec![
-                    lead,
-                    Span::styled("type your answer: ", Style::default().fg(WARN)),
-                    Span::styled(text.clone(), Style::default()),
-                    Span::styled("▏", Style::default().fg(ACCENT)),
-                ])),
-                _ => lines.push(Line::from(vec![lead, Span::styled("decline", style)])),
-            }
-        }
-    }
-    if a.text.is_some() && a.at != a.decline_row() {
-        // The line is open and the cursor is elsewhere: say what is being typed.
-        lines.push(Line::from(Span::styled(
-            truncate(
-                &format!("type your answer: {}", a.text.clone().unwrap_or_default()),
-                inner,
-            ),
-            Style::default().fg(WARN),
-        )));
-    }
+    let mut lines = asking_rows(a, inner, first, shown);
     lines.push(Line::from(""));
     // The keys line is the one row of the frame that may be cut, and a cut key line is a key
     // nobody knows about: the short form says the same thing without the row that is printed on
@@ -4243,6 +4306,110 @@ mod tests {
             buffer[(59, 0)].symbol(),
             " ",
             "and it ends on the pane's last cell, not past it: {row:?}"
+        );
+    }
+
+    /// `#3052`: the wrapped rows of a reasoning block stepped one cell left of the row above them
+    /// — the head is the three-cell `💭 ` and the continuation indent was two cells — and the wrap
+    /// gave the text four cells of the pane when the margin and the glyph had already spent five.
+    /// The echo (`reasoning_echo`) has always indented three; the block now matches it, and a row
+    /// cannot be wider than the pane it is drawn in.
+    #[test]
+    fn a_wrapped_reasoning_block_keeps_its_column_and_stays_inside_the_pane() {
+        use crate::reasoning_cli::{Live, Mode};
+        let dial: eclipse_core::reasoning::Shared =
+            std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text:
+                "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+                    .into(),
+            done: true,
+        });
+        app.reasoning = Some(Live::new(dial, None, None, Mode::Full));
+
+        let width = 40usize;
+        let rows: Vec<String> = transcript_lines(&app, width, 24)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .filter(|r| !r.trim().is_empty())
+            .collect();
+        // The rows carrying the thought itself: the head has the glyph, the rest are indented.
+        let body: Vec<&String> = rows
+            .iter()
+            .filter(|r| {
+                r.starts_with("  ") && r.chars().any(|c| c.is_alphabetic()) && !r.contains('─')
+            })
+            .filter(|r| {
+                [
+                    "one", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                    "eleven", "twelve", "thirteen", "fourteen",
+                ]
+                .iter()
+                .any(|w| r.contains(w))
+            })
+            .collect();
+        assert!(
+            body.len() > 1,
+            "the thought did not wrap at {width} cells: {rows:?}"
+        );
+        // Every one of them starts its text in the same cell: `  ` margin, then `💭 ` on the head
+        // and three spaces under it. Two under the head is the bug this pins.
+        let starts: Vec<usize> = body
+            .iter()
+            .map(|r| {
+                UnicodeWidthStr::width(
+                    r.chars()
+                        .take_while(|c| !c.is_alphanumeric())
+                        .collect::<String>()
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            starts.windows(2).all(|w| w[0] == w[1]),
+            "the wrapped rows are not under one column: {starts:?} in {body:?}"
+        );
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= width,
+                "{} cells in a {width}-cell pane: {row:?}",
+                UnicodeWidthStr::width(row.as_str())
+            );
+        }
+    }
+
+    /// `#3052`: the header printed `eclipse 0.41.21  ·  …` — a double space between the version and
+    /// the first field, because the version span carried a trailing space *and* the separator leads
+    /// with one. No other pair of fields on the row has two.
+    #[test]
+    fn the_header_separates_the_version_from_the_first_field_with_one_space() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.session = Some("s".into());
+        let line = header_line(&app, 80);
+        let text = text_of(std::slice::from_ref(&line));
+        assert!(
+            !text.contains("  ·"),
+            "the version and the first field are separated twice: {text:?}"
+        );
+        assert!(
+            text.contains(&format!("eclipse {} · ", env!("CARGO_PKG_VERSION"))),
+            "the header lost its shape: {text:?}"
         );
     }
 
@@ -8597,5 +8764,106 @@ mod narrow_tool_row_tests {
                 > eclipse_core::palette::luminance(eclipse_core::palette::FAINT),
             "secondary text must stand above the faintest rules"
         );
+    }
+
+    /// `#3052`: an `asking` option's label was pushed whole and its description was cut to
+    /// `inner - 12` whatever the label had already spent, so a long label or a long description
+    /// ran past the card's own border — and the typed answer was drawn whole, pushing the accent
+    /// cursor off the row.
+    ///
+    /// The *rows* are measured, not the frame: `TestBackend` clips a draw at the rect the widget
+    /// was given, so an overflowing row comes back cut in the buffer and an assertion on the frame
+    /// passes against the bug. `asking_rows` is the row list before any clipping.
+    #[test]
+    fn a_long_question_row_stays_inside_the_card_that_draws_it() {
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which of these very long option labels should this turn use?",
+            "options": [
+                {
+                    "label": "an option label that is far too long for a forty-column pane",
+                    "description": "and a description that is even longer than the label above it, running on and on"
+                },
+                { "label": "short" }
+            ],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut asking = app::Asking::new(asked, tx);
+        // The typed-answer row open and on screen: the cursor row is the widest this modal has.
+        asking.text = Some(
+            "a typed answer that is much too long to fit the box it is drawn inside of".into(),
+        );
+        asking.at = asking.decline_row();
+
+        // The inner width of the card at a forty-cell pane: 70% of it, less two borders.
+        let inner = ((40f32 * 0.7) as u16).saturating_sub(2) as usize;
+        let rows = asking_rows(&asking, inner, 0, asking.rows());
+        let screen = rows
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for line in &rows {
+            let cells: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(
+                cells <= inner,
+                "{cells} cells in a {inner}-cell card: {screen}"
+            );
+        }
+        // And the words the answer was cut down to are still there, not dropped.
+        assert!(
+            screen.contains("type your answer:"),
+            "the typed row left the card:\n{screen}"
+        );
+    }
+
+    /// `#3052`: the update badge is right-aligned on the row, so on a pane narrower than the
+    /// sentence it ran past the edge — the padding saturated at zero and the text kept going.
+    /// Measured on the row itself: a `TestBackend` clips the draw and would have hidden it.
+    #[test]
+    fn a_narrow_pane_cuts_the_update_badge_to_its_own_width() {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.update = Some(eclipse_core::update::Behind {
+            installed: "0.41.21".into(),
+            latest: "v9.99.999".into(),
+        });
+        for width in [24usize, 30, 80] {
+            let line = badge_line(&app, width).expect("the badge is drawn");
+            let cells: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(
+                cells <= width,
+                "{cells} cells in a {width}-cell pane: {:?}",
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            );
+        }
+        // No badge without an update behind: the row is not drawn at all.
+        let fresh = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        assert!(badge_line(&fresh, 80).is_none());
     }
 }
