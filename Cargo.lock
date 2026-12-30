@@ -587,6 +587,7 @@ dependencies = [
  "clap",
  "eclipse-core",
  "eclipse-web",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",

@@ -250,6 +250,10 @@ pub enum RunEnd {
     /// The iteration budget ran out; `RunResult.reply` is the summary of what was done, where it
     /// stopped, and what is left (`#2431`).
     BudgetReached,
+    /// `#2999`: the model called a tool the *caller* owns. Nothing of Eclipse's ran for it, the
+    /// call is held in [`RunResult::caller_calls`], and the caller answers it (by sending the
+    /// result back) — the OpenAI `finish_reason: "tool_calls"` shape.
+    CallerTools,
 }
 
 impl RunEnd {
@@ -283,6 +287,10 @@ pub struct RunResult {
     /// `#2431`: how the run ended — on a final answer, or on the iteration cap with a summary of
     /// the work done rather than a dead turn.
     pub ended: RunEnd,
+    /// `#2999`: the calls the model made to the *caller's* own tools, in the order it made them.
+    /// Non-empty only when `ended` is `RunEnd::CallerTools`: Eclipse ran none of them, and the
+    /// caller answers them.
+    pub caller_calls: Vec<crate::message::ToolCall>,
 }
 
 /// One route as the agent holds it: the name it answers to, the settings it was built from and
@@ -399,6 +407,14 @@ pub struct RunOptions {
     /// after the run returned — the backgrounded retain's finish. `None` means the run reports
     /// through `on_event` alone, which is what every front that waits for its retain wants.
     pub retain_events: Option<RetainSink>,
+    /// `#2999`: the caller's own tool definitions, offered in this run's request alongside
+    /// Eclipse's — the OpenAI `/v1` door passes them through. A call naming one of these is not
+    /// Eclipse's to run: the loop ends the turn holding it (`RunEnd::CallerTools`) so the caller
+    /// can answer it. Empty for every front that is not that door.
+    pub caller_tools: Vec<crate::tools::ToolSpec>,
+    /// `#2999`: the caller's `tool_choice`, as the request spelled it. Applied as this turn's
+    /// patch — and `none` also withholds Eclipse's own tools, or the constraint would be a lie.
+    pub tool_choice: Option<crate::hooks::ToolChoice>,
 }
 
 impl RunOptions {
@@ -419,6 +435,8 @@ impl Default for RunOptions {
             steer: crate::steer::Steer::new(),
             retain_in_background: false,
             retain_events: None,
+            caller_tools: Vec::new(),
+            tool_choice: None,
         }
     }
 }
@@ -6775,6 +6793,18 @@ impl Agent {
         }
 
         let specs = self.tools.specs();
+        // `#2999`: the caller's own tool definitions ride this run's request beside Eclipse's.
+        // They are not in the registry and never will be — a call naming one is handed back to
+        // the caller un-executed, not run here.
+        let caller_names: std::collections::HashSet<String> = opts
+            .caller_tools
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        let specs: Vec<crate::tools::ToolSpec> = specs
+            .into_iter()
+            .chain(opts.caller_tools.iter().cloned())
+            .collect();
         let mut spec_tokens = if self.context_budget() == 0 {
             0
         } else {
@@ -7234,6 +7264,15 @@ impl Agent {
                         "json_schema": { "name": "reply", "schema": schema, "strict": true },
                     }),
                 );
+            }
+            // `#2999`: the caller's `tool_choice`, applied last because it is the one instruction
+            // the caller gave about *this* request. `none` also withholds Eclipse's own tools —
+            // a `none` that left them on offer would be a constraint that is not one.
+            if let Some(choice) = &opts.tool_choice {
+                if matches!(choice, crate::hooks::ToolChoice::None) {
+                    patch.active_tools = Some(Vec::new());
+                }
+                patch.tool_choice = Some(choice.clone());
             }
             apply_patch(&mut messages, &patch);
             // `#346`: the last thing done to the request before it goes out. Everything above
@@ -7998,6 +8037,7 @@ impl Agent {
                     hops: Vec::new(),
                     children: Vec::new(),
                     ended: RunEnd::Completed,
+                    caller_calls: Vec::new(),
                 });
             }
 
@@ -8027,6 +8067,12 @@ impl Agent {
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
+            // `#2999`: a call naming one of the *caller's* own tools is not Eclipse's to run. It
+            // is collected here and ends the turn with the calls intact, so the OpenAI door can
+            // answer `finish_reason: "tool_calls"` and let the caller run its own function. No
+            // approvals row is written for it: this is somebody else's tool, not a decision the
+            // person who runs `eclipse approve` should ever be offered.
+            let mut caller_called: Vec<crate::message::ToolCall> = Vec::new();
             // `#2108`: the names this turn's `active_tools` allow-list withheld. Their schemas are
             // already absent from the request, so a call naming one — the model guessing, or a
             // repair moving it there — must not run either.
@@ -8071,10 +8117,31 @@ impl Agent {
                 if withheld_by_turn {
                     withheld.insert(call.id.clone());
                 }
+                // `#2999`: a name the caller owns is theirs to run, not Eclipse's. Collected and
+                // then handed back: the turn ends with the calls intact, and nothing in the batch
+                // is dispatched.
+                if caller_names.contains(&call.function.name) {
+                    caller_called.push(call.clone());
+                }
                 on_event(AgentEvent::ToolCall {
                     call_id: call.id.clone(),
                     name: call.function.name.clone(),
                     arguments: call.function.arguments.clone(),
+                });
+            }
+            // `#2999`: the caller's own tools come back un-executed. The reply is the model's own
+            // prose (if any) plus the calls it made, and the caller answers them — the OpenAI
+            // `finish_reason: "tool_calls"` shape. No approvals row is written and no tool result
+            // is invented: Eclipse did not run these and has no answer for them.
+            if !caller_called.is_empty() {
+                *turns = turn + 1;
+                return Ok(RunResult {
+                    session_id: session_id.to_string(),
+                    reply: reply.content.clone().unwrap_or_default(),
+                    hops: Vec::new(),
+                    children: Vec::new(),
+                    ended: RunEnd::CallerTools,
+                    caller_calls: caller_called,
                 });
             }
             // Approvals are asked one at a time whatever the gate is: two prompts on screen
@@ -8961,6 +9028,7 @@ fn budget_run_result(session_id: &str, reply: String) -> RunResult {
         hops: Vec::new(),
         children: Vec::new(),
         ended: RunEnd::BudgetReached,
+        caller_calls: Vec::new(),
     }
 }
 

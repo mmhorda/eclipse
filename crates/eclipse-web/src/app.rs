@@ -9796,6 +9796,10 @@ async fn chat(
                 let _ = events.send(Out::Event(event));
             }
         })),
+        // `#2999`: the dashboard calls nothing of a client's — the OpenAI door is the only front
+        // that passes a caller's own tools through.
+        caller_tools: Vec::new(),
+        tool_choice: None,
     };
     // One renderer per run, not one per reader: the markdown parse (`#901`) and the file a call
     // produced (`#812`) are computed once, by the run, and every attachment is handed the same

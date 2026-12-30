@@ -45,6 +45,9 @@ struct Args {
 fn gateway_router(state: Shared) -> Router {
     let api = Router::new()
         .route("/v1/chat/completions", post(api::chat_completions))
+        // `#2999`: a client that lists models before chatting. Same bearer guard, same
+        // loopback origin guard — it is `/v1/*` like the rest.
+        .route("/v1/models", axum::routing::get(api::models))
         // The token is checked before the body is buffered (#574): the handler's own check is
         // correct, but its `Bytes` extractor has already read the request by the time it runs,
         // so an unauthenticated caller over the limit was answered by the limit.
@@ -447,7 +450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_v1_call_asking_for_a_stream_is_refused_honestly() {
+    async fn a_v1_call_asking_for_a_stream_is_answered_with_sse_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let resp = gateway_router(state(dir.path()))
             .oneshot(req(
@@ -456,7 +459,203 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // `#2999`: this used to be a 400. Every streaming SDK sends `stream: true` by default.
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("data:"),
+            "no SSE frames in the answer: {body}"
+        );
+        assert!(
+            body.contains("[DONE]"),
+            "the stream did not terminate with [DONE]: {body}"
+        );
+    }
+
+    /// `#2999`: a client that lists models before chatting. Without the bearer it is a 401 like
+    /// every other `/v1` route, and with it the model in force is at least named.
+    #[tokio::test]
+    async fn v1_models_lists_what_the_endpoint_serves_behind_the_bearer() {
+        use axum::body::Body as _B;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let ask = |bearer: Option<&str>| {
+            let mut b = Request::get("/v1/models").header("host", "127.0.0.1:8787");
+            if let Some(t) = bearer {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            b.body(_B::empty()).unwrap()
+        };
+        let resp = gateway_router(st.clone()).oneshot(ask(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = gateway_router(st).oneshot(ask(Some(TOKEN))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["object"], "list");
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"test-<model>"), "models: {ids:?}");
+    }
+
+    /// A provider that asks for the caller's own function: the shape an OpenAI client sends when it
+    /// has defined a tool of its own and expects the model to call it.
+    struct CallsTheCallersTool;
+
+    #[async_trait]
+    impl ChatProvider for CallsTheCallersTool {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Ok(Message::assistant_tool_calls(
+                Some("let me look".into()),
+                vec![eclipse_core::message::ToolCall {
+                    id: "call-1".into(),
+                    kind: "function".into(),
+                    function: eclipse_core::message::FunctionCall {
+                        name: "the_callers_tool".into(),
+                        arguments: r#"{"q":"x"}"#.into(),
+                    },
+                }],
+            ))
+        }
+    }
+
+    /// `#2999`: a call naming the *caller's* tool is never executed by Eclipse's registry — it
+    /// comes back as `tool_calls` with `finish_reason: "tool_calls"`.
+    #[tokio::test]
+    async fn a_call_to_the_callers_own_tool_comes_back_un_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with(dir.path(), Arc::new(CallsTheCallersTool));
+        let resp = gateway_router(st)
+            .oneshot(req(
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": "use my tool"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "the_callers_tool",
+                            "description": "the caller's own",
+                            "parameters": {"type": "object"}
+                        }
+                    }]
+                }),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        let calls = v["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{v}");
+        assert_eq!(calls[0]["function"]["name"], "the_callers_tool");
+        assert_eq!(calls[0]["id"], "call-1");
+    }
+
+    /// `#2999`: without the tool in the request, the same call is an unknown tool to Eclipse and
+    /// the registry answers it as one — the pass-through is what makes it the caller's.
+    #[tokio::test]
+    async fn the_callers_tool_is_only_theirs_when_they_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with(dir.path(), Arc::new(CallsTheCallersTool));
+        let resp = gateway_router(st)
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "use my tool"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["choices"][0]["finish_reason"], "stop",
+            "with no tool declared it is an ordinary answer: {v}"
+        );
+    }
+
+    /// Records the tool names the request offered, so a test can assert what a `tool_choice`
+    /// withheld — the caller's constraint has to reach the registry, not just the JSON body.
+    struct RecordsOffered(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+
+    #[async_trait]
+    impl ChatProvider for RecordsOffered {
+        async fn chat(&self, _: &[Message], tools: &[ToolSpec]) -> CoreResult<Message> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|t| t.function.name.clone()).collect());
+            Ok(Message::assistant("recorded"))
+        }
+
+        /// `#2999`: the caller's `tool_choice` rides a `RequestPatch`, and a provider that cannot
+        /// apply a patch refuses the turn — so this recorder has to take one, the way the real
+        /// OpenAI provider does.
+        async fn chat_stream_patched(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSpec],
+            on_delta: eclipse_core::stream::DeltaFn<'_>,
+            _patch: &eclipse_core::hooks::RequestPatch,
+        ) -> CoreResult<(Message, Option<eclipse_core::usage::TurnUsage>)> {
+            let reply = self.chat(messages, tools).await?;
+            let _ = on_delta;
+            Ok((reply, None))
+        }
+    }
+
+    /// `#2999`: `tool_choice: "none"` suppresses Eclipse's own tools too — and the caller's tool
+    /// rides the request when it is declared.
+    #[tokio::test]
+    async fn tool_choice_none_withholds_every_tool_and_a_declared_one_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let st = state_with(dir.path(), Arc::new(RecordsOffered(seen.clone())));
+
+        // `none`: nothing at all is offered, Eclipse's included.
+        let resp = gateway_router(st.clone())
+            .oneshot(req(
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": "none",
+                    "tools": [{"type": "function", "function": {
+                        "name": "the_callers_tool", "description": "d", "parameters": {}}}]
+                }),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let rows = seen.lock().unwrap();
+            assert!(
+                rows[0].is_empty(),
+                "tool_choice none still offered: {:?}",
+                rows[0]
+            );
+        }
+
+        // `auto` (no choice): the caller's tool is in the request beside Eclipse's.
+        let resp = gateway_router(st)
+            .oneshot(req(
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {
+                        "name": "the_callers_tool", "description": "d", "parameters": {}}}]
+                }),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rows = seen.lock().unwrap();
+        assert!(
+            rows[1].iter().any(|n| n == "the_callers_tool"),
+            "the caller's tool was not offered: {:?}",
+            rows[1]
+        );
     }
 
     /// `#756`: `max_tokens` and `max_completion_tokens` were parsed and never read, so a client

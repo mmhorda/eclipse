@@ -1,10 +1,10 @@
 //! The OpenAI-compatible API (`/v1/*`), served from the same process as the dashboard.
 //!
-//! One endpoint for now: `POST /v1/chat/completions`. It is a **headless** door into the same
-//! agent the dashboard runs — each call is one run, not a session the caller resumes. The
-//! conversation is flattened into a single prompt (roles are told to the model, not trusted
-//! as real roles), and tools that need approval are **declined** (a non-interactive run never
-//! answers).
+//! Three routes: `POST /v1/chat/completions`, `GET /v1/models`, and the same chat route with
+//! `stream: true` answered as server-sent events. It is a **headless** door into the same agent
+//! the dashboard runs: the caller's conversation is flattened into one prompt (roles are told to
+//! the model, not trusted as real roles), and tools that need approval are **declined** (a
+//! non-interactive run has nobody to ask).
 //!
 //! **Each call does leave a session behind.** The loop stores every turn, so there is no
 //! stateless path through it; what the API does instead is tag the row with origin `api` before
@@ -12,9 +12,13 @@
 //! `[gateway] api_session_ttl_hours`. Nothing is written *under the caller's name* — there is no
 //! name to write it under.
 //!
+//! `#2999`: `stream: true` answers `data: <chunk>` events ending `data: [DONE]`, built from the
+//! loop's own `AgentEvent`s; `tools` is passed through as the caller's own function definitions —
+//! Eclipse never runs one, a call naming one comes back as `finish_reason: "tool_calls"`; and
+//! `GET /v1/models` lists what the endpoint serves, in the OpenAI model-list shape.
+//!
 //! Auth is a bearer token — the same `web.auth_token` the dashboard login uses. The loopback
-//! origin guard applies to `/v1/*` exactly as to everything else. `stream: true` is refused
-//! with an honest 400: a partial stream wearing an OpenAI shape is worse than a flat one.
+//! origin guard applies to `/v1/*` exactly as to everything else.
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -37,6 +41,39 @@ pub struct ChatCompletionsRequest {
     /// way to know (`#425`).
     pub n: Option<u32>,
     pub stream: Option<bool>,
+    /// `#2999`: the caller's own function definitions. Passed through to the run, never executed
+    /// by Eclipse's registry — a call naming one comes back as `tool_calls`.
+    #[serde(default)]
+    pub tools: Vec<ApiTool>,
+    /// `#2999`: `auto` · `none` · `required`, or `{"type":"function","function":{"name":…}}`.
+    /// `none` withholds Eclipse's own tools too, or the caller's constraint is a lie.
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    /// `#2999`: `{"include_usage": true}` asks for `usage` on the final chunk. `TurnStats` is the
+    /// only honest number this endpoint has, so it is sent there and nowhere else.
+    #[serde(default)]
+    pub stream_options: Option<Value>,
+}
+
+/// One of the caller's function definitions, in the shape OpenAI sends.
+#[derive(Deserialize, Clone)]
+pub struct ApiTool {
+    #[serde(rename = "type", default = "function_kind")]
+    pub kind: String,
+    pub function: ApiFunction,
+}
+
+fn function_kind() -> String {
+    "function".into()
+}
+
+#[derive(Deserialize, Clone)]
+pub struct ApiFunction {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub parameters: Value,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +193,136 @@ pub fn flatten_carrying(messages: &[ApiMessage], carried: Option<usize>) -> Stri
         }
     }
     out.trim().to_string()
+}
+
+/// `#2999`: the caller's own tool definitions, as the loop's specs. A name that collides with a
+/// tool Eclipse already has is dropped rather than shadowing it — an Eclipse tool under a
+/// client's description would be a call that runs something the caller did not describe.
+fn caller_specs(tools: &[ApiTool], eclipse_names: &[String]) -> Vec<eclipse_core::tools::ToolSpec> {
+    tools
+        .iter()
+        .filter(|t| t.kind == "function")
+        .filter(|t| !t.function.name.trim().is_empty())
+        .filter(|t| !eclipse_names.iter().any(|n| n == &t.function.name))
+        .map(|t| eclipse_core::tools::ToolSpec {
+            kind: "function",
+            function: eclipse_core::tools::ToolSpecFunction {
+                name: t.function.name.clone(),
+                description: t.function.description.clone(),
+                parameters: t.function.parameters.clone(),
+            },
+        })
+        .collect()
+}
+
+/// `#2999`: the caller's `tool_choice`, as the core's. `auto` · `none` · `required`, or the
+/// function object; anything else is refused with the sentence naming what was understood rather
+/// than guessed at.
+fn caller_tool_choice(
+    choice: Option<&Value>,
+) -> Result<Option<eclipse_core::hooks::ToolChoice>, String> {
+    use eclipse_core::hooks::ToolChoice;
+    let Some(choice) = choice else {
+        return Ok(None);
+    };
+    if let Some(word) = choice.as_str() {
+        return match word.trim() {
+            "auto" => Ok(Some(ToolChoice::Auto)),
+            "none" => Ok(Some(ToolChoice::None)),
+            "required" => Ok(Some(ToolChoice::Required)),
+            other => Err(format!(
+                "tool_choice = `{other}` is not one of auto, none, required, or a named function"
+            )),
+        };
+    }
+    if let Some(name) = choice
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+    {
+        return Ok(Some(ToolChoice::Function(name.to_string())));
+    }
+    Err(format!(
+        "tool_choice {choice} is not one of auto, none, required, or a named function"
+    ))
+}
+
+/// `#2999`: one OpenAI chunk frame. `delta` is the content fragment (or empty), and the caller
+/// decides the finish reason on the last one.
+fn chunk_frame(id: &str, created: u64, model: &str, delta: Value, finish: Option<&str>) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish,
+        }],
+    })
+}
+
+/// `#2999`: the OpenAI `tool_calls` array for the calls a caller's own function was asked for.
+fn tool_calls_json(calls: &[eclipse_core::message::ToolCall]) -> Value {
+    Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                json!({
+                    "index": index,
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `#2999`: `GET /v1/models` — what this endpoint serves, in the OpenAI model-list shape.
+pub async fn models(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if !bearer_ok(&headers, st.token()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"message": "missing or invalid bearer token", "type": "auth_error"}})),
+        )
+            .into_response();
+    }
+    let Some(agent) = st.agent() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": st.config_error().unwrap_or_else(|| "provider not configured".to_string()), "type": "server_error"}})),
+        )
+            .into_response();
+    };
+    let in_force = st.current_model().unwrap_or_else(|| st.model());
+    // The endpoint's own answer, because a client that lists before chatting is asking what it
+    // may send. An unreachable endpoint is not an empty list: the model in force is still a true
+    // answer to "what does this gateway serve", so it is named either way.
+    let mut ids: Vec<String> = agent.list_models().await.unwrap_or_default();
+    if !ids.iter().any(|m| m == &in_force) && !in_force.is_empty() {
+        ids.insert(0, in_force.clone());
+    }
+    let data: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "eclipse",
+            })
+        })
+        .collect();
+    (
+        axum::http::StatusCode::OK,
+        Json(json!({"object": "list", "data": data})),
+    )
+        .into_response()
 }
 
 /// Authorization: Bearer <web.auth_token>, constant-time. The dashboard login cookie is not
@@ -281,13 +448,6 @@ pub async fn chat_completions(
                 .into_response();
         }
     };
-    if body.stream == Some(true) {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "streaming is not supported yet; omit stream or set it to false", "type": "invalid_request_error"}})),
-        )
-            .into_response();
-    }
     if let Some(n) = body.n.filter(|n| *n != 1) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -365,6 +525,28 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    // `#2999`: the caller's own function definitions, and what it said about using them. A name
+    // Eclipse already has is dropped (see `caller_specs`) — the caller cannot replace one of
+    // Eclipse's tools by describing it. A `tool_choice` this endpoint cannot read is refused
+    // rather than quietly treated as `auto`.
+    let eclipse_names: Vec<String> = {
+        let mut names = Vec::new();
+        for tool in eclipse_core::tools::ToolRegistry::default().specs() {
+            names.push(tool.function.name);
+        }
+        names
+    };
+    let caller_tools = caller_specs(&body.tools, &eclipse_names);
+    let tool_choice = match caller_tool_choice(body.tool_choice.as_ref()) {
+        Ok(choice) => choice,
+        Err(sentence) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": sentence, "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
+    };
     // The same cap the dashboard route takes, from the same semaphore: this call drives a full
     // agent run, and a bearer-token holder firing N of them must queue like any other client
     // rather than starve the one local model. The permit lives until the response is ready.
@@ -416,7 +598,17 @@ pub async fn chat_completions(
         // `#1485`: nothing to draw here. An API caller reads one JSON body, and there is no surface
         // for the write's line — the run still reports it to the borrowed sink, which is a no-op.
         retain_events: None,
+        // `#2999`: the caller's own tools ride the request and come back un-executed; and its
+        // `tool_choice`, which `none` means over Eclipse's own tools as well.
+        caller_tools,
+        tool_choice,
     };
+    // `#2999`: `stream: true` answers server-sent events built from the loop's own events. The
+    // status line is 200 by the time the first chunk is written, so a failure from here on is a
+    // final `data:` frame naming the cause — the same rule `failure(&e)` follows.
+    if body.stream == Some(true) {
+        return stream_completions(st, agent, &session_id, &prompt, &opts, answering, &body).await;
+    }
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)
         .await;
@@ -426,6 +618,31 @@ pub async fn chat_completions(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            // `#2999`: a call to one of the caller's own tools comes back as `tool_calls` with
+            // `finish_reason: "tool_calls"` — Eclipse ran none of them and has no answer to give.
+            let (finish, message) = if run.ended == eclipse_core::runtime::RunEnd::CallerTools {
+                (
+                    "tool_calls",
+                    json!({
+                        "role": "assistant",
+                        "content": run.reply,
+                        "tool_calls": tool_calls_json(&run.caller_calls),
+                    }),
+                )
+            } else {
+                (
+                    // `#425`: always `stop`, because nothing here can tell a truncated reply from a
+                    // finished one — the agent's reply is whatever the model said last, and the
+                    // provider's own `finish_reason` is not carried out of the loop. Documented
+                    // rather than guessed: a client that branches on `length` gets no `length`,
+                    // never a wrong `stop` from a reply this endpoint cut.
+                    "stop",
+                    json!({
+                        "role": "assistant",
+                        "content": run.reply,
+                    }),
+                )
+            };
             let body = json!({
                 "id": format!("chatcmpl-{}", session_id),
                 "object": "chat.completion",
@@ -433,16 +650,8 @@ pub async fn chat_completions(
                 "model": answering,
                 "choices": [{
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": run.reply,
-                    },
-                    // `#425`: always `stop`, because nothing here can tell a truncated reply from a
-                    // finished one — the agent's reply is whatever the model said last, and the
-                    // provider's own `finish_reason` is not carried out of the loop. Documented
-                    // rather than guessed: a client that branches on `length` gets no `length`,
-                    // never a wrong `stop` from a reply this endpoint cut.
-                    "finish_reason": "stop",
+                    "message": message,
+                    "finish_reason": finish,
                 }],
                 // No `usage`: this endpoint drives a whole agent run, so the tokens spent are the
                 // run's (several requests, tool calls, a compaction) and not one completion's. An
@@ -463,6 +672,133 @@ pub async fn chat_completions(
                 .into_response()
         }
     }
+}
+
+/// `#2999`: `stream: true`, as OpenAI sends it — `data: <chunk>` lines, then `data: [DONE]`.
+///
+/// The run is the same `run_with` the flat answer uses, with an `on_event` that turns the loop's
+/// own events into chunk frames: `Delta` becomes a content delta, `ReasoningDelta` is dropped
+/// (OpenAI has no field a client expects — it never becomes content), and the end is a final
+/// chunk carrying the finish reason (and, with `stream_options.include_usage`, the run's own
+/// `TurnStats` as `usage`). A failure mid-stream cannot become a 400 — the status line is already
+/// 200 — so it arrives as a last `data:` frame in the same `{"error":{…}}` shape `failure` uses.
+async fn stream_completions(
+    st: Shared,
+    agent: std::sync::Arc<eclipse_core::runtime::Agent>,
+    session_id: &str,
+    prompt: &str,
+    opts: &eclipse_core::runtime::RunOptions,
+    answering: String,
+    body: &ChatCompletionsRequest,
+) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::StreamExt;
+    let _ = &st;
+    let id = format!("chatcmpl-{session_id}");
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let want_usage = body
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let session = session_id.to_string();
+    let model = answering.clone();
+    let prompt = prompt.to_string();
+    let opts = opts.clone();
+    tokio::spawn(async move {
+        let events = tx.clone();
+        // The sink is handed to the run, so it keeps its own copies of the id and the model —
+        // the tail of the run still needs them for the final chunk.
+        let sink_id = id.clone();
+        let sink_model = model.clone();
+        let sink = move |event: eclipse_core::runtime::AgentEvent| {
+            let frame = match event {
+                eclipse_core::runtime::AgentEvent::Delta(text) if !text.is_empty() => {
+                    Some(chunk_frame(
+                        &sink_id,
+                        created,
+                        &sink_model,
+                        json!({"content": text}),
+                        None,
+                    ))
+                }
+                // `#2999`: the run's own `TurnStats` is the only honest `usage` this endpoint
+                // has — one turn is several provider requests — so it is sent only when the
+                // caller asked for it (`stream_options.include_usage`), on a chunk of its own.
+                eclipse_core::runtime::AgentEvent::TurnStats { usage, .. } if want_usage => {
+                    Some(json!({
+                        "id": sink_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": sink_model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": usage.prompt_tokens,
+                            "completion_tokens": usage.completion_tokens,
+                            "total_tokens": usage.total_tokens,
+                        },
+                    }))
+                }
+                // `#2999`: reasoning is Eclipse's own and has no field an OpenAI client expects,
+                // so it streams as nothing — never as content.
+                _ => None,
+            };
+            if let Some(frame) = frame {
+                let _ = events.try_send(frame.to_string());
+            }
+        };
+        let result = agent
+            .run_with(
+                Some(&session),
+                &prompt,
+                &eclipse_core::tools::DenyAll,
+                &sink,
+                &opts,
+            )
+            .await;
+        match result {
+            Ok(run) => {
+                let finish = if run.ended == eclipse_core::runtime::RunEnd::CallerTools {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let delta = if run.ended == eclipse_core::runtime::RunEnd::CallerTools {
+                    json!({"tool_calls": tool_calls_json(&run.caller_calls)})
+                } else {
+                    json!({})
+                };
+                let _ = tx
+                    .send(chunk_frame(&id, created, &model, delta, Some(finish)).to_string())
+                    .await;
+                let _ = tx.send("[DONE]".to_string()).await;
+            }
+            Err(e) => {
+                let (_, kind, message) = failure(&e);
+                eprintln!("[api] the streamed run failed: {e}");
+                let _ = tx
+                    .send(json!({"error": {"message": message, "type": kind}}).to_string())
+                    .await;
+                let _ = tx.send("[DONE]".to_string()).await;
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|line| {
+            (
+                Ok::<_, std::convert::Infallible>(Event::default().data(line)),
+                rx,
+            )
+        })
+    });
+    Sse::new(stream.boxed())
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[cfg(test)]
