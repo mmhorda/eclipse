@@ -2102,11 +2102,25 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
 /// reach it, while the rows above the composer sat blank. The page shows a window over the rows,
 /// with a title carrying the position so a reader knows how far down they are, and a footer naming
 /// the keys that move it.
+/// The width a modal box takes out of the frame: 70% of it, the same share the picker, the
+/// approval card and the question card use.
+///
+/// `#3035`: the help page wrapped to the *frame* and was then drawn at 70% of it, so every line
+/// lost a third of itself to the `…` cut. One helper, so the wrap and the box cannot disagree.
+pub(crate) fn help_box_width(frame_width: u16) -> u16 {
+    (frame_width as f32 * 0.7) as u16
+}
+
+/// The cells inside that box, which is what a line of the page is wrapped to (`#3035`).
+pub(crate) fn help_inner_width(frame_width: usize) -> usize {
+    help_box_width(frame_width as u16).saturating_sub(2) as usize
+}
+
 fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
     // The same box the picker and the approval card draw: two thirds of the frame, centred, with
     // the rows that fit inside it.
-    let w = (area.width as f32 * 0.7) as u16;
-    let inner = w.saturating_sub(2) as usize;
+    let w = help_box_width(area.width);
+    let inner = help_inner_width(area.width as usize);
     // Two borders and the footer line; the footer is what says how far down the page the reader is.
     let chrome = 3u16.min(area.height);
     let rows = area.height.saturating_sub(chrome).max(1) as usize;

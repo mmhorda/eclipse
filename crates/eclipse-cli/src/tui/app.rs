@@ -1131,32 +1131,57 @@ impl Picker {
 /// page is a window over the same text, moved by the keys a reader already expects.
 #[derive(Debug, Clone, Default)]
 pub struct Help {
-    /// The rows, already wrapped to the width the page was opened at.
+    /// The rows, wrapped to the width the page is currently drawn at (`#3035`).
     pub lines: Vec<String>,
     /// The row drawn first. Clamped to the last pageful by `move_by`.
     pub top: usize,
     /// How many rows the frame had, so `End` and the clamp know what a pageful is.
     pub rows: usize,
+    /// `#3035`: the page's own text, unwrapped. It used to be thrown away after the first wrap,
+    /// so a resize left the lines at the old width and paging a row count that no longer matched.
+    raw: String,
+    /// The width `lines` was wrapped at, so `rewrap` can tell a real resize from a redraw.
+    width: usize,
 }
 
 impl Help {
     pub fn new(text: &str, width: usize, rows: usize) -> Self {
-        // The same wrap the transcript uses for a note, so a long command line reads identically
-        // on the page and in the scrollback.
-        let mut lines = Vec::new();
-        for line in text.lines() {
-            let wrapped = crate::tui::view::wrap(line, width.max(1));
-            if wrapped.is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.extend(wrapped);
-            }
-        }
-        Self {
-            lines,
+        let mut help = Self {
+            lines: Vec::new(),
             top: 0,
             rows: rows.max(1),
+            raw: text.to_string(),
+            width: 0,
+        };
+        help.rewrap(width.max(1), rows.max(1));
+        help
+    }
+
+    /// Re-wrap the page for a new frame (`#3035`).
+    ///
+    /// The painter calls this every frame with the width the page is *drawn* at, so a terminal
+    /// that grew or shrank re-wraps rather than keeping the lines of the size it was opened at.
+    /// The row count is refreshed either way — `End` and the pageful depend on it.
+    pub fn rewrap(&mut self, width: usize, rows: usize) {
+        self.rows = rows.max(1);
+        let width = width.max(1);
+        if self.width == width {
+            self.top = self.top.min(self.max_top());
+            return;
         }
+        self.width = width;
+        // The same wrap the transcript uses for a note, so a long command line reads identically
+        // on the page and in the scrollback.
+        self.lines.clear();
+        for line in self.raw.lines() {
+            let wrapped = crate::tui::view::wrap(line, width);
+            if wrapped.is_empty() {
+                self.lines.push(String::new());
+            } else {
+                self.lines.extend(wrapped);
+            }
+        }
+        self.top = self.top.min(self.max_top());
     }
 
     /// The last row that may be drawn first: a pageful less than the count, and never negative.

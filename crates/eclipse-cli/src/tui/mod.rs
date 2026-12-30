@@ -3113,6 +3113,20 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 /// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
 /// printed while it is still changing. `stable_line_count` says where the finished lines end, and
 /// the watermark in `App` says where printing left off.
+
+/// Give an open help page the width it is actually drawn at (`#3035`).
+///
+/// The page used to wrap to the whole frame and be drawn in a box 70% of it wide, so every line
+/// lost a third to the `…` cut; and a resize never re-wrapped it, so the lines and the pageful
+/// stayed at the size the page was opened at. Both happen here, on every frame.
+fn sync_help_width(app: &mut App, frame_width: usize, rows: usize) {
+    app.help_width = view::help_inner_width(frame_width);
+    app.help_rows = rows;
+    if let Some(help) = app.help.as_mut() {
+        help.rewrap(app.help_width, app.help_rows);
+    }
+}
+
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
     // `#870`: `/clear` and `^L` ask for the screen to go, not just for the blocks behind it. The
     // wipe happens here, once, because this is the only place that owns the terminal.
@@ -3138,11 +3152,18 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // The rows are the **live region's**, not the terminal's: `view::draw` renders the inline
     // viewport, so the page is drawn inside `LIVE_HEIGHT` rows however tall the terminal is — a
     // page that sized itself from the terminal paged by 37 rows in a 13-row frame and never moved.
-    app.help_width = width;
-    app.help_rows = (terminal.size()?.height as usize)
-        .min(LIVE_HEIGHT as usize)
-        .saturating_sub(3)
-        .max(1);
+    // `#3035`: the *inner* width of the box the page is drawn in, not the frame's — the page
+    // used to wrap to the whole pane and lose a third of every line to the `…` cut. And the page
+    // is re-wrapped here, every frame, so a resize re-flows it instead of keeping the lines of
+    // the size it was opened at.
+    sync_help_width(
+        app,
+        width,
+        (terminal.size()?.height as usize)
+            .min(LIVE_HEIGHT as usize)
+            .saturating_sub(3)
+            .max(1),
+    );
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.
     // `#870`: a terminal shorter than the live window clips it, so the rows that are really there
@@ -5620,6 +5641,42 @@ mod tests {
             Some(""),
             "and opens an empty answer"
         );
+    }
+
+    /// `#3035`: the page wrapped to the full terminal width and was then drawn in a box 70% of
+    /// that wide, so every line lost a third of itself to the `…` cut — and a resize left the
+    /// lines at the width they were opened at. Both halves are checked through the one function
+    /// the painter calls every frame.
+    #[test]
+    fn the_help_page_wraps_to_the_box_it_is_drawn_in_and_reflows_on_a_resize() {
+        // 100 columns: the box is 70 wide, 68 inside the borders. Wrapping to 100 loses 32 cells
+        // on every long line.
+        let long = "a".repeat(200);
+        let mut a = app();
+        a.help = Some(app::Help::new(&long, 20, 10));
+        sync_help_width(&mut a, 100, 10);
+        assert_eq!(a.help_width, 68, "70% of 100, less two borders");
+        let help = a.help.as_ref().expect("a page");
+        assert!(
+            help.lines.iter().all(|l| l.chars().count() <= 68),
+            "a line is wider than the box it is drawn in: {:?}",
+            help.lines
+                .iter()
+                .map(|l| l.chars().count())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(help.lines.len(), 3, "200 cells over 68 is three rows");
+
+        // A resize re-wraps: the same text at half the width needs more rows, and none of them
+        // runs past the new box.
+        sync_help_width(&mut a, 50, 10);
+        assert_eq!(a.help_width, 33);
+        let help = a.help.as_ref().expect("a page");
+        assert!(
+            help.lines.iter().all(|l| l.chars().count() <= 33),
+            "after a resize a line is still at the old width"
+        );
+        assert!(help.lines.len() > 3, "the narrower box needs more rows");
     }
 
     /// `#2927`: `/compress` on a session with no turns answered `compacted: …` — a transcript it
