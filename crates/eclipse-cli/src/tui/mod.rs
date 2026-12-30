@@ -77,7 +77,12 @@ pub enum UiEvent {
     Resized,
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
-    Done(Result<String, String>),
+    ///
+    /// `#2995`: it also carries how the run *ended*, because a `budget` ending is the one the
+    /// verdict line offers a way forward from and nothing else in this process can tell — the
+    /// reply is a summary either way, and the ending is what separates "finished" from "stopped
+    /// with work left".
+    Done(Result<(String, eclipse_core::runtime::RunEnd), String>),
     /// Where a successful run's answer came from: the hops it took, empty when it did not hop.
     /// Sent just before `Done`.
     Routed(Vec<eclipse_core::router::Hop>),
@@ -3258,6 +3263,17 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 bang: !chip_first,
             }
         }
+        // `#2995`: the press the verdict line offers. `c` is the key the dashboard draws on its
+        // own Continue control, and it is free here exactly when the offer is up: the newest turn
+        // ended at its cap and nothing is running. It sends the constant Telegram's button sends,
+        // into this session, as a fresh turn — not a `/retry`, which asks the same question again
+        // without saying why.
+        KeyCode::Char('c') if !ctrl && app.budget_ended && !app.busy() && app.input.is_empty() => {
+            Action::Submit {
+                text: eclipse_core::BUDGET_CONTINUE_PROMPT.to_string(),
+                bang: false,
+            }
+        }
         // `#870`: an Alt sequence is not typing. `Esc` followed quickly by a letter is how a
         // terminal sends Alt+<letter>, and it used to insert the letter.
         KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => Action::None,
@@ -3713,6 +3729,9 @@ fn submit_as(
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
+    // `#2995`: the offer belongs to the turn that made it, so starting any run takes it away —
+    // the verdict line must never say "there is more to do" about a turn that is running now.
+    app.budget_ended = false;
     app.run_started = Some(std::time::Instant::now());
     app.queued.clear();
     app.activity = Activity::Requesting;
@@ -3779,7 +3798,7 @@ fn submit_as(
             Ok(run) => {
                 let _ = tx.send(UiEvent::Routed(run.hops));
                 let _ = tx.send(UiEvent::Delegated(run.children));
-                Ok(run.session_id)
+                Ok((run.session_id, run.ended))
             }
             Err(Error::Cancelled) => Err(CANCELLED_RUN.to_string()),
             Err(e) => Err(format!("{e:#}")),
@@ -5891,7 +5910,8 @@ mod tests {
         // A plain key is not a stop: the flush keeps waiting for the run it cancelled.
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(UiEvent::Key(key(KeyCode::Char('x')))).unwrap();
-        tx.send(UiEvent::Done(Ok("s1".into()))).unwrap();
+        tx.send(UiEvent::Done(Ok(("s1".into(), Default::default()))))
+            .unwrap();
         assert!(
             wait_for_flush(&rx, Duration::from_secs(3)),
             "an ordinary key is not a stop"

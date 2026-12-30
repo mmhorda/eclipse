@@ -2717,6 +2717,17 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             false,
         ));
     }
+    // `#2995`: the newest turn ran out of its iteration budget, so there is work left and this bar
+    // is the one place the terminal can offer a way to it. The word is the same one Telegram's card
+    // and the dashboard's verdict word use, and the key is the same `c` the dashboard draws — a
+    // second spelling for one action is how a person learns the wrong key. It goes away on the next
+    // run (`submit_as` clears it), so it never offers to continue work that is already done.
+    if app.budget_ended && !app.busy() {
+        left.push((
+            Span::styled(" · ▶ continue (c)".to_string(), Style::default().fg(ACCENT)),
+            false,
+        ));
+    }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
     //
@@ -6949,6 +6960,97 @@ mod tests {
             model_line.contains("current"),
             "the current mark is on the model's own row: {model_line:?}"
         );
+    }
+
+    /// `#2995`: a turn that spent its iteration budget says what got done and offers nothing to
+    /// press. The readout is where the terminal can offer one, and it draws `▶ continue (c)` for
+    /// exactly that ending — an answer, a cancel or a finished job draws no such word.
+    #[test]
+    fn the_readout_offers_continue_only_after_a_budget_ended_turn() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let readout_only = |app: &App| {
+            let mut term = ratatui::Terminal::new(TestBackend::new(110, 1)).expect("test terminal");
+            term.draw(|f| readout(f, app, f.area())).expect("draw");
+            rows_of(&term).join("\n")
+        };
+
+        // An ordinary frame carries no offer, which is the ordinary case.
+        assert!(
+            !readout_only(&app).contains("continue"),
+            "nothing to continue: {}",
+            readout_only(&app)
+        );
+
+        app.budget_ended = true;
+        let offered = readout_only(&app);
+        assert!(
+            offered.contains("▶ continue (c)"),
+            "the offer and its key are on the bar: {offered:?}"
+        );
+
+        // The offer belongs to a settled turn: while a run is working there is nothing to press.
+        app.running = true;
+        assert!(
+            !readout_only(&app).contains("continue"),
+            "a run in flight draws no offer: {}",
+            readout_only(&app)
+        );
+    }
+
+    /// `#2995`: the press is `c`, it sends the same constant Telegram's button sends, and it is
+    /// only a press while the offer is up — with a draft in the composer, `c` is a letter.
+    #[test]
+    fn c_sends_the_continue_prompt_and_is_a_letter_when_the_offer_is_not_up() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let press = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+
+        // No offer: `c` is the first letter of a word.
+        app.budget_ended = false;
+        assert!(
+            matches!(crate::tui::act(&mut app, press()), crate::tui::Action::None),
+            "a plain `c` is not a press"
+        );
+        assert_eq!(app.input, "c", "it went into the line, where a letter goes");
+
+        // The offer is up and the line is empty: the press sends the constant.
+        app.input.clear();
+        app.budget_ended = true;
+        match crate::tui::act(&mut app, press()) {
+            crate::tui::Action::Submit { text, bang } => {
+                assert_eq!(
+                    text,
+                    eclipse_core::BUDGET_CONTINUE_PROMPT,
+                    "the same prompt Telegram's ▶ Continue sends"
+                );
+                assert!(!bang, "a continuation is prose, not a shell line");
+            }
+            other => panic!("the press did not send: {other:?}"),
+        }
+
+        // A draft in the composer outranks the offer: `c` is a letter there too, and it lands at
+        // the cursor like every other keystroke.
+        app.budget_ended = true;
+        app.input = "write ".to_string();
+        app.cursor = app.input.chars().count();
+        assert!(matches!(
+            crate::tui::act(&mut app, press()),
+            crate::tui::Action::None
+        ));
+        assert_eq!(app.input, "write c", "the letter went into the draft");
     }
 
     /// The screen, row by row, as a reader would see it.

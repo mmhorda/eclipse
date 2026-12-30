@@ -19386,9 +19386,34 @@ mod tests {
         }
         // The button is painted from the same rows the rail reads, so the two cannot disagree.
         assert!(
-            INDEX_HTML
-                .contains("paintWaiting((rows.find(s => s.id === sessionId) || {}).waiting || 0);"),
+            INDEX_HTML.contains("const open = rows.find(s => s.id === sessionId) || {};")
+                && INDEX_HTML.contains("paintWaiting(open.waiting || 0);"),
             "the press and the rail read one count"
+        );
+    }
+
+    /// `#2995`: the dashboard's own Continue control — drawn from the verdict the server recorded,
+    /// sending the same prompt Telegram's card and the TUI's `c` send, and drawing nothing for a
+    /// turn that ended any other way.
+    #[test]
+    fn the_page_draws_continue_only_for_a_budget_verdict() {
+        for needle in [
+            "<button class=\"waiting\" id=\"continue\" type=\"button\" hidden>▶ Continue</button>",
+            "function paintContinue(kind) {",
+            "const offer = kind === 'budget' && !busy;",
+            "paintContinue(open.verdict && open.verdict.kind);",
+            // The prompt is the engine's own sentence, so the page cannot ask a different question
+            // than the gateway's card and the terminal's `c` do.
+            "const CONTINUE_PROMPT = 'Continue from where you stopped, and finish what is left.';",
+            // A press is a turn: it goes through the composer's own submit, not a second run kind.
+            "input.value = CONTINUE_PROMPT;\n    submit();",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        // The offer follows the verdict, not the run: an answer is the ordinary case.
+        assert!(
+            !INDEX_HTML.contains("paintContinue('answered')"),
+            "an answered turn draws no control"
         );
     }
 

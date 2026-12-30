@@ -1913,6 +1913,10 @@
            always there is a control nobody reads. It answers them and carries the turn on through
            `POST /api/sessions/:id/resume` — the same two steps `eclipse approve --all` takes. -->
       <button class="waiting" id="waiting" type="button" hidden></button>
+      <!-- `#2995`: the budget case. Drawn from `s.verdict.kind === 'budget'` — the server's own
+           record of how the turn ended — and pressing it sends the continuation prompt. An
+           `answered` turn draws nothing, because the verdict is not news there. -->
+      <button class="waiting" id="continue" type="button" hidden>▶ Continue</button>
       <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M3.8 7.5a4.2 4.2 0 0 0 8.4 0M8 11.7V14M5.8 14h4.4"/></svg></button>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send"
               title="send — while a run is working this joins it"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
@@ -1990,9 +1994,13 @@
   const cmdmenu = document.getElementById('cmdmenu');
   const go = document.getElementById('go');
   const stop = document.getElementById('stop');
-  // `#3008`: the press that answers a paused turn and carries it on. Hidden unless the open session
-  // is holding calls, which the session list's `waiting` count says.
+  // `#3008` + `#2995`: the composer row's two verbs for a turn that stopped early. `waiting` answers
+  // the calls a stopped turn is holding and carries it on (`POST …/resume`); `continue` is the
+  // budget case, where nothing is waiting and the work simply did not finish — it sends the same
+  // `BUDGET_CONTINUE_PROMPT` the Telegram card and the TUI's `c` send, into this session, as a fresh
+  // turn with a fresh budget.
   const waitingBtn = document.getElementById('waiting');
+  const continueBtn = document.getElementById('continue');
   let waitingHere = 0;
   function paintWaiting(n) {
     waitingHere = n || 0;
@@ -2003,6 +2011,27 @@
       ? 'one call is waiting for an answer — press to approve it and carry the turn on'
       : waitingHere + ' calls are waiting for an answer — press to approve them and carry the turn on';
   }
+  // `#2995`: one rule, drawn from the verdict the server recorded — `budget` means the turn ran out
+  // of its iteration budget with work left. An `answered` turn, a cancel, a failure: no control,
+  // because the verdict is not news there. Only while nothing is running: a press has nothing to
+  // carry on from mid-turn.
+  function paintContinue(kind) {
+    const offer = kind === 'budget' && !busy;
+    continueBtn.hidden = !offer;
+    if (offer) {
+      continueBtn.title = 'the iteration budget ran out — send the continuation prompt and carry the turn on';
+    }
+  }
+  continueBtn.addEventListener('click', () => {
+    if (continueBtn.hidden || busy) return;
+    // The same path a typed line takes: the composer is the one place a turn is started from, so
+    // the continuation is a message like any other and nothing here needs its own run kind.
+    input.value = CONTINUE_PROMPT;
+    submit();
+  });
+  // The engine's constant, mirrored here once. It is the identical sentence the gateway's card and
+  // the TUI's `c` send, and a page that worded it differently would be asking a different question.
+  const CONTINUE_PROMPT = 'Continue from where you stopped, and finish what is left.';
   waitingBtn.addEventListener('click', async () => {
     if (!sessionId || waitingHere === 0) return;
     waitingBtn.disabled = true;
@@ -2101,6 +2130,8 @@
       state === 'idle' ? 'Send (while a run is working this joins it)'
         : 'Starting — nothing to steer or stop yet');
     go.disabled = state === 'starting';
+    // `#2995`: a run in flight has nothing to continue from, so the offer goes with the start.
+    if (state !== 'idle') paintContinue(null);
   }
   // Stop is reachable exactly when there is something to stop. `starting` means the server has not
   // said the run's id yet, so there is nothing either verb could address.
@@ -4411,7 +4442,11 @@
     paintModel();
     // `#3008`: and the open session's waiting count lands on the press that answers it. Read from
     // the same rows, so the rail's word and the button cannot disagree about how many are waiting.
-    paintWaiting((rows.find(s => s.id === sessionId) || {}).waiting || 0);
+    const open = rows.find(s => s.id === sessionId) || {};
+    paintWaiting(open.waiting || 0);
+    // `#2995`: and the Continue control follows the same row's recorded verdict — one rule, drawn
+    // from the server's own word rather than from anything this page inferred about the reply.
+    paintContinue(open.verdict && open.verdict.kind);
     return true;
   }
 

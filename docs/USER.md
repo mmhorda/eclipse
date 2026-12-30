@@ -5186,6 +5186,17 @@ have to know which word resumes it. If the summary call itself fails, the reply 
 terms and names the way forward: ask again here, `/retry`, `/resume`, or raise the cap with
 `/set agent.max_iterations <n>`.
 
+**`#2995`: every front that can start a run offers that same continuation.** A `budget` verdict is
+an offer, not just a word. The terminal draws `· ▶ continue (c)` on its readout when the newest turn
+ended at the cap, and `c` — on an empty composer, nothing running — sends the same sentence; type a
+letter and `c` is a letter again. The dashboard draws a `▶ Continue` button in the composer row from
+the session's recorded verdict (`s.verdict.kind === 'budget'`) and sends the same sentence through
+the composer's own submit. One prompt constant (`BUDGET_CONTINUE_PROMPT`), one rule, three fronts;
+the Telegram card is unchanged. An `answered`, `stopped`, `interrupted` or `failed` turn draws no
+control anywhere, because the verdict is only news when it says there is work left. `/retry` stays a
+different thing: it re-sends the last question as a fresh attempt, and the model has no idea it is
+being asked twice.
+
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
 log records the person — not the lane — as the decider. **Allow for this session** is a

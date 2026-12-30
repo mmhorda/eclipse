@@ -601,6 +601,11 @@ pub struct App {
     /// `#2407`: the masked secret prompt, while one is up.
     pub secret: Option<SecretPrompt>,
     pub running: bool,
+    /// `#2995`: the newest turn ended at the iteration cap, so there is work left and a way to
+    /// carry on. Set from the run's own `RunEnd` when it settles and cleared when the next run
+    /// starts, because it describes *that* turn — a verdict that outlived its turn would offer a
+    /// Continue for work that is already done.
+    pub budget_ended: bool,
     /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
     /// run ends, so a second run in one session counts from its own start rather than from the
     /// moment the TUI was launched — which is what `Status::started` means.
@@ -1340,6 +1345,7 @@ impl App {
             asking: None,
             secret: None,
             running: false,
+            budget_ended: false,
             run_started: None,
             queued: Vec::new(),
             profile,
@@ -2279,7 +2285,15 @@ impl App {
         self.pending_questions.clear();
     }
 
-    pub fn on_done(&mut self, outcome: Result<String, String>) {
+    pub fn on_done(&mut self, outcome: Result<(String, eclipse_core::runtime::RunEnd), String>) {
+        // `#2995`: a run that spent its budget is the one ending with work left in it, so the
+        // verdict line offers `▶ Continue` for exactly this turn and no other. Recorded from the
+        // engine's own `RunEnd`, not inferred from the reply — a summary and an answer are both
+        // text, and only the ending says which one was read.
+        self.budget_ended = matches!(
+            outcome,
+            Ok((_, eclipse_core::runtime::RunEnd::BudgetReached))
+        );
         self.running = false;
         self.clear_cards();
         self.run_started = None;
@@ -2303,7 +2317,7 @@ impl App {
             }
         }
         match outcome {
-            Ok(id) => {
+            Ok((id, _)) => {
                 self.session = Some(id);
                 self.status.session = self.session.clone();
                 self.last_error = None;
@@ -3434,7 +3448,7 @@ mod tests {
         assert_eq!(a.pending_approvals.len(), 1);
         assert_eq!(a.pending_questions.len(), 1);
 
-        a.on_done(Ok("session-1".into()));
+        a.on_done(Ok(("session-1".into(), Default::default())));
         assert!(a.approval.is_none());
         assert!(a.asking.is_none());
         assert!(a.pending_approvals.is_empty(), "a dead run's card survived");
@@ -3738,7 +3752,7 @@ mod tests {
             }
         )));
 
-        a.on_done(Ok("s1".into()));
+        a.on_done(Ok(("s1".into(), Default::default())));
 
         for block in &a.blocks {
             match block {
@@ -3757,7 +3771,7 @@ mod tests {
     fn a_done_run_records_the_session_and_a_failure_does_not() {
         let mut a = app();
         a.running = true;
-        a.on_done(Ok("s1".into()));
+        a.on_done(Ok(("s1".into(), Default::default())));
         assert_eq!(a.session.as_deref(), Some("s1"));
         assert!(!a.running);
         assert_eq!(a.activity, Activity::Idle);
