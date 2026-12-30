@@ -1216,6 +1216,12 @@
     background:transparent; color:var(--dim); border:1px solid var(--line); }
   button.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.stop[hidden] { display:none; }
+  /* `#3008`: the paused-turn press. In the alert colour the approval cards use, because it is the
+     one control on this row that is *asking* for something rather than offering. */
+  button.waiting { align-self:flex-end; height:34px; padding:0 14px; border-radius:11px;
+    cursor:pointer; background:transparent; color:var(--warn); border:1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); }
+  button.waiting:hover { color:var(--fg); border-color:var(--warn); }
+  button.waiting[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
   /* `#2552`: the run's line, right above the box it describes. It speaks in the accent — the
      colour the phone client paints its working line — not in the dim body text.
@@ -1902,6 +1908,11 @@
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
       <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
+      <!-- `#3008`: a paused turn is a thing a person can see and answer. Drawn only when the open
+           session has calls waiting (`GET /api/sessions`'s `waiting`), because a control that is
+           always there is a control nobody reads. It answers them and carries the turn on through
+           `POST /api/sessions/:id/resume` — the same two steps `eclipse approve --all` takes. -->
+      <button class="waiting" id="waiting" type="button" hidden></button>
       <button id="voice" type="button" aria-label="Voice mode" title="hold to talk; click for hands-free"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="4" height="8" rx="2"/><path d="M3.8 7.5a4.2 4.2 0 0 0 8.4 0M8 11.7V14M5.8 14h4.4"/></svg></button>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send"
               title="send — while a run is working this joins it"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
@@ -1979,6 +1990,41 @@
   const cmdmenu = document.getElementById('cmdmenu');
   const go = document.getElementById('go');
   const stop = document.getElementById('stop');
+  // `#3008`: the press that answers a paused turn and carries it on. Hidden unless the open session
+  // is holding calls, which the session list's `waiting` count says.
+  const waitingBtn = document.getElementById('waiting');
+  let waitingHere = 0;
+  function paintWaiting(n) {
+    waitingHere = n || 0;
+    waitingBtn.hidden = waitingHere === 0;
+    if (waitingHere === 0) return;
+    waitingBtn.textContent = waitingHere + ' waiting';
+    waitingBtn.title = waitingHere === 1
+      ? 'one call is waiting for an answer — press to approve it and carry the turn on'
+      : waitingHere + ' calls are waiting for an answer — press to approve them and carry the turn on';
+  }
+  waitingBtn.addEventListener('click', async () => {
+    if (!sessionId || waitingHere === 0) return;
+    waitingBtn.disabled = true;
+    try {
+      const r = await post('/api/sessions/' + encodeURIComponent(sessionId) + '/resume',
+        { approved: true });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d.error || ('the resume was refused (' + r.status + ')'));
+      }
+      const d = await r.json().catch(() => ({}));
+      paintWaiting(0);
+      // The run is real and registered, so the page attaches to it like any other: the frames are
+      // the server's, and the transcript it draws is the one the CLI's `approve` would produce.
+      if (d.run_id) watchRun(d.run_id);
+      refreshList();
+    } catch (e) {
+      holdStatus(String(e.message || e));
+    } finally {
+      waitingBtn.disabled = false;
+    }
+  });
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
   const showarchived = document.getElementById('showarchived');
@@ -4111,6 +4157,18 @@
       pinTag.title = (pinTag.title ? pinTag.title + '\n' : '') +
         'last turn: ' + s.verdict.kind + (why ? ' \u2014 ' + why : '');
     }
+    // `#3008`: calls this session is holding for an answer. Beside the verdict word on the same
+    // line, because both are "this row wants something from you" — and drawn **only when there is
+    // one**: a count of zero is not news, and a rail that says `0 waiting` on every row is a rail
+    // nobody reads. The number answers what the panel could not show, so the row is the one place
+    // a person can see that a stopped turn is still asking.
+    if (s.waiting) {
+      pinTag.classList.add('waiting');
+      pinTag.textContent += ' \u00b7 ' + s.waiting + ' waiting';
+      pinTag.title = (pinTag.title ? pinTag.title + '\n' : '') +
+        s.waiting + (s.waiting === 1 ? ' call is' : ' calls are') +
+        ' waiting for an answer \u2014 open the session and answer it';
+    }
     // `#2513`: the server's answer for what this row's next turn uses — the pin, else the last
     // recorded turn, else the lane's pick, else the chain head.
     if (s.target) li.dataset.targetJson = JSON.stringify(s.target);
@@ -4316,6 +4374,10 @@
         (s.target && s.target.route) || '', (s.target && s.target.model) || '',
         (s.served && s.served.route) || '', (s.served && s.served.model) || '',
         (s.served && s.served.effort) || '',
+        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call
+        // changes the signature and the list repaints — otherwise the row would keep saying
+        // `2 waiting` until something unrelated moved.
+        s.waiting || 0,
         s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : ''].join('\u001f'))
       .join('\u001e');
   }
@@ -4347,6 +4409,9 @@
     // `#2504`: the open session's pin lands on the pill the moment the list that carries it does
     // — the boot's own order asks for the session and the list together.
     paintModel();
+    // `#3008`: and the open session's waiting count lands on the press that answers it. Read from
+    // the same rows, so the rail's word and the button cannot disagree about how many are waiting.
+    paintWaiting((rows.find(s => s.id === sessionId) || {}).waiting || 0);
     return true;
   }
 

@@ -3583,8 +3583,32 @@ impl SessionStore {
         })
     }
 
-    /// Every session that has a pin, and what it pinned (`#2426`).
+    /// How many calls each session has waiting for an answer (`#3008`).
     ///
+    /// One query for the whole sidebar, like the pins beside it: the count is a property of the
+    /// list, and asking once per row would be a read of the approvals table for every session the
+    /// reader can see. Only undecided rows are counted — a call somebody answered is not waiting,
+    /// which is the same question [`pending_calls`](Self::pending_calls) answers per session and
+    /// [`crate::approvals::waiting`] answers with the rows themselves.
+    ///
+    /// A session with nothing waiting is **absent** from the map rather than present with `0`: the
+    /// rail draws nothing for it, and an entry reading zero would make every row say something.
+    pub fn waiting_counts(&self) -> Result<std::collections::BTreeMap<String, usize>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, count(*) FROM approvals WHERE decision IS NULL \
+                 GROUP BY session_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+                })?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Every session that has a pin, and what it pinned (`#2426`).    ///
     /// The read-out side of the same row: "which sessions are pinned and to what" is a question a
     /// list of sessions can answer in one query, rather than one `session_pin` per row. A session
     /// with no entry here answers on the lane default — the distinction the issue asks the

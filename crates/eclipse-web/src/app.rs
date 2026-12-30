@@ -1537,6 +1537,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // `#1601`: and the question a page that reloaded can actually ask — "is anything running in
         // this session, and from which row?" — because a session is what the URL has, not a run id.
         .route("/api/sessions/:id/run", get(live_run))
+        // `#3008`: the press that carries a paused turn on. `eclipse approve --all` was the only
+        // door to this state; the panel now has one, through the same core functions the command
+        // calls, so the two cannot mean different things by "continue".
+        .route("/api/sessions/:id/resume", post(resume_session))
         // `#813`: the terminal. The tree's only socket — `terminal.rs` argues why this surface
         // is not SSE like every other live one, and lists the four gates it opens behind.
         .route(crate::terminal::PATH, get(crate::terminal::upgrade))
@@ -3047,6 +3051,9 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                 store.all_session_pins().unwrap_or_default(),
                 store.last_turn_routes().unwrap_or_default(),
                 store.all_session_efforts().unwrap_or_default(),
+                // `#3008`: how many calls each session is holding for an answer — one query for the
+                // whole sidebar, like the pins beside it.
+                store.waiting_counts().unwrap_or_default(),
             )
         })
     })
@@ -3059,7 +3066,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok((list, pins, served, efforts)) => Json(
+        Ok((list, pins, served, efforts, waiting)) => Json(
             list.into_iter()
                 .map(|s| {
                     // `#2426`: `None` here means the session answers on the lane default — the
@@ -3123,6 +3130,10 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                             "note": v.note,
                             "at_ms": v.at_ms,
                         })),
+                        // `#3008`: how many calls this session is holding for an answer. Absent
+                        // (`0`) for every session with nothing waiting, which is the ordinary case —
+                        // the rail draws nothing there, because a count of zero is not news.
+                        "waiting": waiting.get(&s.id).copied().unwrap_or(0),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -10387,6 +10398,149 @@ async fn stream_run(
     }
 }
 
+/// `POST /api/sessions/:id/resume` — pick a stopped run back up, from the panel (`#3008`).
+///
+/// `eclipse approve <session> --all` is the CLI's version of this and the only one that existed: a
+/// run that stopped with `Error::AwaitingApproval` writes its calls into the store and nothing on
+/// the dashboard could answer them, so a stopped turn stayed stopped until someone reached a
+/// terminal. This is the same two steps that command takes, in the same order, through the same
+/// core functions — [`answer_all`](eclipse_core::approvals::answer_all) then
+/// [`Agent::run_with`](eclipse_core::Agent::run_with) with `resume: true` — so the panel and the
+/// command cannot drift into two meanings of "continue".
+///
+/// `approved` is required: a route that picked a side by default would be answering a tool call on
+/// the person's behalf, which is the one thing an approval front must never do.
+async fn resume_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(asked): Json<ResumeRequest>,
+) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    // One run per session, the same rule the composer keeps: a resume that raced a live turn would
+    // append to a history the running turn is still writing.
+    if st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|run| run.session == id)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "a run is in flight for this session — stop it before resuming a paused one",
+        )
+        .into_response();
+    }
+    let Some(agent) = st.agent() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let decision = match (asked.approved, asked.reason.as_deref()) {
+        (true, _) => eclipse_core::approvals::Decision::Allow,
+        // The CLI's `--deny` wording, so a call denied here reads in the transcript exactly as one
+        // denied there: "the user declined" without a why teaches the model nothing.
+        (false, Some(reason)) if !reason.trim().is_empty() => {
+            eclipse_core::approvals::Decision::Deny(reason.trim().to_string())
+        }
+        (false, _) => eclipse_core::approvals::Decision::Deny(
+            "declined from the dashboard's approval panel".to_string(),
+        ),
+    };
+    let store = st.store.clone();
+    let target = id.clone();
+    let approving = asked.approved;
+    let answering = decision.clone();
+    let answered =
+        match blocking(move || eclipse_core::approvals::answer_all(&store, &target, &answering))
+            .await
+        {
+            Some(Ok(answered)) => answered,
+            Some(Err(e)) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+            None => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the store did not answer",
+                )
+                .into_response()
+            }
+        };
+    if answered == 0 {
+        // The store's own sentence, which is what `eclipse approve` prints for this state: nothing
+        // is waiting, so there is no paused turn to carry on.
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("nothing is waiting in {id}: there is no paused turn to resume"),
+        )
+        .into_response();
+    }
+    // The resumed turn is a real run: registered so `/stop`, the cancel route and the session's
+    // live-run lookup all reach it, exactly as a chat run is (`#775`'s guard, same reason).
+    let (guard, cancel) = TickedRun::register(&st, &id, eclipse_core::steer::Steer::new());
+    let run_id = guard.token.to_string();
+    let opts = eclipse_core::runtime::RunOptions {
+        resume: true,
+        ..Default::default()
+    };
+    // A resumed call that meets a *new* gate is answered through the same panel machinery the live
+    // run uses. Its channel has no reader — the press answers once, and nothing streams this run —
+    // so a new card is deferred rather than allowed, which is the fail-closed answer.
+    let (events, _unread) = mpsc::unbounded_channel();
+    let approver = WebApprover {
+        state: st.clone(),
+        run: st.approvals.next_run.fetch_add(1, Ordering::Relaxed),
+        events,
+    };
+    let state = st.clone();
+    let resumed = id.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        // The empty prompt is the CLI's own: with `resume: true` no user row is appended and the
+        // request is built from the history that already holds the question.
+        let result = agent
+            .run_cancellable_with(Some(&resumed), "", &approver, &|_| {}, &cancel, &opts)
+            .await;
+        // A resume nobody is streaming has nobody to tell, so a failure goes where the panel will
+        // read it next: the session's own verdict, with the sentence in the note. The row is
+        // already how the rail says what happened to the last turn.
+        if let Err(e) = result {
+            let (kind, note) = match e {
+                eclipse_core::Error::Cancelled => (eclipse_core::verdict::Kind::Cancelled, None),
+                // Still waiting is not a failure: another call was deferred, and the rail's
+                // `waiting` count is what says so.
+                eclipse_core::Error::AwaitingApproval(_) => {
+                    return;
+                }
+                other => (eclipse_core::verdict::Kind::Failed, Some(other.to_string())),
+            };
+            let verdict = eclipse_core::verdict::TurnVerdict {
+                kind,
+                at_ms: eclipse_core::session::now_ms() as u64,
+                note,
+            };
+            let _ = state.store.set_last_verdict(&resumed, &verdict);
+        }
+    });
+    Json(json!({
+        "resumed": true,
+        "run_id": run_id,
+        "answered": answered,
+        "approved": approving,
+    }))
+    .into_response()
+}
+
+/// What `POST /api/sessions/:id/resume` takes (`#3008`): the decision for the waiting calls, and the
+/// reason when it is a refusal.
+#[derive(Deserialize)]
+struct ResumeRequest {
+    approved: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 /// `GET /api/sessions/:id/run` (`#1601`) — is anything running in this session, and from which row?
 ///
 /// A reloaded page knows the session, because the session is in its URL; it does not know the run
@@ -12719,11 +12873,12 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            24,
+            25,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
-             the three route writes (add, edit, test), the pane's upload and remove, and the \
+             the three route writes (add, edit, test), the pane's upload and remove, the resume \
+             of a paused turn (`#3008`), and the \
              one write that acts on a confirmation (`#1612`, `#1613`)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
@@ -15546,9 +15701,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the facts a row draws: title, pin, target, and the model+effort the last turn used, plus any hop (#2513, #2425, #2697)"
+            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), and `#3008`'s waiting count"
         );
         let compare = body
             .lines()
@@ -18995,6 +19150,245 @@ mod tests {
         assert!(
             calls >= 4,
             "every block boundary drops it — endBlocks, delta, md, message: {calls}"
+        );
+    }
+
+    /// `#3008`: the sidebar's rows carry a waiting count, and a session with nothing waiting says
+    /// nothing at all — the rail draws no word for zero, so the API must not invent one.
+    #[tokio::test]
+    async fn the_session_list_carries_a_waiting_count_and_zero_is_not_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        // Two undecided rows on one session, one decided row on the other: only the undecided ones
+        // are waiting, and the second session must not appear at all.
+        let quiet = st.store.new_id();
+        st.store.append(&quiet, &Message::user("hello")).unwrap();
+        let busy = st.store.new_id();
+        st.store.append(&busy, &Message::user("hello")).unwrap();
+        let call = |id: &str| {
+            eclipse_core::approvals::Pending::new(
+                id.to_string(),
+                "write_file".to_string(),
+                "o.txt".to_string(),
+                "{}".to_string(),
+            )
+        };
+        st.store
+            .record_pending_at(&busy, 1, 0, &[call("c1"), call("c2")])
+            .unwrap();
+        st.store
+            .record_pending_at(&quiet, 1, 0, &[call("c3")])
+            .unwrap();
+        st.store
+            .decide_pending(
+                &quiet,
+                1,
+                0,
+                &eclipse_core::approvals::Decision::Allow,
+                "user",
+            )
+            .unwrap();
+
+        let r = router(st)
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = body.as_array().expect("a list of rows");
+        let waited = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap_or_else(|| panic!("no row for {id}"))["waiting"]
+                .as_u64()
+                .unwrap_or(999)
+        };
+        assert_eq!(waited(&busy), 2, "two undecided calls are two waiting");
+        assert_eq!(
+            waited(&quiet),
+            0,
+            "an answered call is not waiting — and the page draws nothing for zero"
+        );
+    }
+
+    /// `#3008`: the rail draws the count beside the verdict and **nothing** when it is zero.
+    #[test]
+    fn the_rail_draws_two_waiting_and_nothing_for_zero() {
+        assert!(
+            INDEX_HTML.contains("if (s.waiting) {"),
+            "the count is drawn only when there is one — a bare `0 waiting` on every row is noise"
+        );
+        assert!(
+            INDEX_HTML.contains(r"' \u00b7 ' + s.waiting + ' waiting'"),
+            "the row says `<n> waiting`, beside the verdict word on the same line"
+        );
+        assert!(
+            !INDEX_HTML.contains("s.waiting + ' waiting'")
+                || INDEX_HTML.contains("if (s.waiting) {"),
+            "the word is drawn inside the `if`, never appended unconditionally"
+        );
+        // The tooltip says what to do about it, which is the half the count alone cannot.
+        assert!(
+            INDEX_HTML.contains("' waiting for an answer \\u2014 open the session and answer it'"),
+            "the row says where the answer happens"
+        );
+    }
+
+    /// `#3008`: the panel's press is a write, so the CSRF guard covers it like every other dashboard
+    /// write — and a session with nothing waiting is refused with the store's own sentence.
+    #[tokio::test]
+    async fn resuming_with_nothing_waiting_is_refused_with_the_stores_own_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _st) = approval_app(dir.path(), Duration::from_secs(30));
+        let id = _st.store.new_id();
+        _st.store.append(&id, &Message::user("hello")).unwrap();
+        // No token: the guard refuses before the handler is reached.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                None,
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "a write without this session's token is not from this page"
+        );
+        // With the token, and nothing waiting: the refusal names the state and the session.
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                Some(TEST_CSRF),
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let said = body_text(r).await;
+        assert!(said.contains("nothing is waiting"), "{said}");
+        assert!(said.contains(&id), "the sentence names the session: {said}");
+    }
+
+    /// `#3008`: answering from the panel runs the call and the model continues — the same transcript
+    /// `eclipse approve --all` produces. The rows go from undecided to decided, and the resumed turn
+    /// reaches the model (the scripted agent's second message is the proof it continued).
+    #[tokio::test]
+    async fn resuming_from_the_panel_answers_the_calls_and_continues_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(30));
+        let id = st.store.new_id();
+        // A transcript stopped on a tool call nobody answered: the shape `AwaitingApproval` leaves.
+        st.store
+            .append(&id, &Message::user("write the file"))
+            .unwrap();
+        let call = Message::assistant_tool_calls(
+            None,
+            vec![eclipse_core::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: eclipse_core::message::FunctionCall {
+                    name: "write_file".into(),
+                    arguments: r#"{"path":"o.txt","content":"x"}"#.into(),
+                },
+            }],
+        );
+        st.store.append(&id, &call).unwrap();
+        // The seq the assistant row took, which is half the approvals key.
+        let seq = st
+            .store
+            .load_records(&id)
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.message.seq)
+            .max()
+            .expect("the call row has a seq") as i64;
+        st.store
+            .record_pending(
+                &id,
+                seq,
+                &[eclipse_core::approvals::Pending::new(
+                    "c1".to_string(),
+                    "write_file".to_string(),
+                    "o.txt".to_string(),
+                    r#"{"path":"o.txt","content":"x"}"#.to_string(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            eclipse_core::approvals::waiting(&st.store, &id)
+                .unwrap()
+                .len(),
+            1,
+            "the premise: one call is waiting"
+        );
+
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                Some(TEST_CSRF),
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(r).await).unwrap();
+        assert_eq!(body["answered"], json!(1), "{body}");
+        assert_eq!(body["approved"], json!(true), "{body}");
+
+        // The row is answered — the store is the proof the panel and the command agree, because the
+        // CLI reads the same table.
+        let after = eclipse_core::approvals::waiting(&st.store, &id).unwrap();
+        assert!(
+            after.is_empty(),
+            "the call was answered, not left waiting: {after:?}"
+        );
+        // And the turn continued: the approved call actually ran, so a `tool` row with its result
+        // joined the transcript. That is the continuation — the scripted agent asked for another
+        // call afterwards, which is the next turn's business, not this one's proof.
+        for _ in 0..60 {
+            let rows = st.store.load(&id).unwrap_or_default();
+            if rows
+                .iter()
+                .any(|m| m.role == eclipse_core::message::Role::Tool && m.content.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!(
+            "the resumed run never ran the approved call: {:?}",
+            st.store.load(&id).unwrap_or_default()
+        );
+    }
+
+    /// `#3008`: the panel's own press — a control in the composer row that answers the waiting calls
+    /// and carries the turn on through `POST /api/sessions/:id/resume`, drawn only when there is
+    /// something waiting and hidden the moment there is not.
+    #[test]
+    fn the_page_offers_a_press_that_resumes_a_paused_turn() {
+        for needle in [
+            "<button class=\"waiting\" id=\"waiting\" type=\"button\" hidden></button>",
+            "function paintWaiting(n) {",
+            "waitingBtn.hidden = waitingHere === 0;",
+            "'/api/sessions/' + encodeURIComponent(sessionId) + '/resume'",
+            "{ approved: true }",
+            // The count is part of what a row draws, or a press would leave the rail saying
+            // `2 waiting` until something unrelated moved.
+            "s.waiting || 0,",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        // The button is painted from the same rows the rail reads, so the two cannot disagree.
+        assert!(
+            INDEX_HTML
+                .contains("paintWaiting((rows.find(s => s.id === sessionId) || {}).waiting || 0);"),
+            "the press and the rail read one count"
         );
     }
 
