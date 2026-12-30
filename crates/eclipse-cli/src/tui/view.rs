@@ -1407,21 +1407,33 @@ fn build_lines_from(
                 // clipped reason still reads as a reason, and a row with no command on it says
                 // nothing at all about what was declined.
                 const COMMAND_FLOOR: usize = 12;
+                // `#3038`: every budget below was measured in `chars()` while the row itself is
+                // cut in cells — and the tool's own icon is two of them (`💻`, `📄`), so the
+                // command and verdict were charged a cell less than they cost and the row ran
+                // past `room`.
+                let cells = |t: &str| UnicodeWidthStr::width(t);
+                // `#3038`: the diff badge (`· +12 −3`) is appended after the head is cut, so the
+                // head's budget has to be what is left once the badge has taken its cells.
+                let badge = if diff.is_empty() {
+                    0
+                } else {
+                    let (added, removed) = eclipse_core::diff::change(diff);
+                    cells(&format!(" · +{added} ")) + cells(&format!("\u{2212}{removed}"))
+                };
+                let room = room.saturating_sub(badge);
                 let mut verdict = verdict;
                 if !open {
                     if let Some(block) = &phrase.block {
                         let one: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let full_room =
-                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5);
+                        let full_room = room.saturating_sub(cells(&head) + cells(&verdict) + 5);
                         let spare = if full_room >= 8 {
                             full_room
                         } else {
                             // The verdict gives way, down to whatever the row can still spend.
-                            let left =
-                                room.saturating_sub(head.chars().count() + COMMAND_FLOOR + 5);
-                            let take = left.min(verdict.chars().count().saturating_sub(2));
-                            verdict = truncate(&verdict, verdict.chars().count() - take);
-                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5)
+                            let left = room.saturating_sub(cells(&head) + COMMAND_FLOOR + 5);
+                            let take = left.min(cells(&verdict).saturating_sub(2));
+                            verdict = truncate(&verdict, cells(&verdict) - take);
+                            room.saturating_sub(cells(&head) + cells(&verdict) + 5)
                         };
                         if spare >= 8 {
                             head.push_str(" · ");
@@ -8223,6 +8235,45 @@ mod tool_row_tests {
             output: output.into(),
             diff: Vec::new(),
         }
+    }
+
+    /// `#3038`: a folded row with a diff badge appended the badge *after* the head had already
+    /// been cut to the full width, so the row ran past `room` by the badge's cells and wrapped —
+    /// and the command and verdict budgets counted chars while the row is cut in cells, so a
+    /// two-cell tool icon undercharged the row by a cell.
+    #[test]
+    fn a_tool_row_with_a_diff_badge_stays_inside_the_width() {
+        let diff: Vec<eclipse_core::diff::Row> = (0..12)
+            .map(|n| eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Add,
+                old: None,
+                new: Some(n),
+                text: format!("added line {n}"),
+            })
+            .collect();
+        let mut app = app_with(vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            args: r#"{"path":"/w/a.rs","content":"x"}"#.into(),
+            state: ToolState::Ok,
+            output: "wrote 12 lines".into(),
+            diff,
+        }]);
+        app.tool_display = eclipse_core::config::ToolDisplay::Folded;
+        for w in [40usize, 60, 80, 110] {
+            for line in transcript_lines(&app, w, usize::MAX) {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let cells = UnicodeWidthStr::width(text.as_str());
+                assert!(cells <= w, "at {w} cols the row is {cells} cells: {text:?}");
+            }
+        }
+        // The badge is still on the row, not clipped away to make room for itself.
+        let row: String = transcript_lines(&app, 110, usize::MAX)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(row.contains("+12"), "the diff badge is gone: {row:?}");
     }
 
     /// `#2834`: a failed call whose *output* happens to carry the word `declined` was drawn with
