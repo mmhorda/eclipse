@@ -1121,6 +1121,9 @@ fn registry_sharing_model(
     hooks: LoopHooks,
     skills: Option<Vec<String>>,
 ) -> ToolRegistry {
+    // `#3011`: read before `hooks` moves into the `delegate` tool below — the same redactor the
+    // loop hook holds, so a `memory` write and a tool result are cleaned by one pattern set.
+    let redaction = hooks.redaction();
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
     // so a child is made without the configuration or the environment at hand.
@@ -1135,6 +1138,7 @@ fn registry_sharing_model(
                 delegate: None,
                 flares: None,
                 skills: skills.clone(),
+                redaction: redaction.clone(),
             },
         )
         .with_hooks(Hooks::new(
@@ -1231,6 +1235,7 @@ fn registry_sharing_model(
             delegate,
             flares,
             skills,
+            redaction,
         },
     )
 }
@@ -1247,6 +1252,8 @@ pub(crate) struct RegistryParts<'a> {
     pub flares: Option<Arc<crate::flares::FlareTool>>,
     /// `Some(names)` keeps the index to those names; `None` is every root.
     pub skills: Option<Vec<String>>,
+    /// `#3011`: the run's redactor, so a `memory` write is redacted before the row lands.
+    pub redaction: Option<crate::hooks::Redaction>,
 }
 
 fn base_registry(
@@ -1353,7 +1360,10 @@ fn base_registry(
                 .with_bank(crate::memory_bank::Bank::new(&cfg.memory)),
             crate::config::MemoryBackend::File => crate::tools_memory::MemoryTool::new(memory),
         })
-        .with_max_bytes(cfg.tools.max_output_bytes);
+        .with_max_bytes(cfg.tools.max_output_bytes)
+        // `#3011`: the same redactor the loop hook runs, so `MEMORY.md` and the bank get the
+        // secret stripped before the row lands — the one seam `on_dispatch` cannot reach.
+        .with_redaction(parts.redaction.clone());
         registry.register(Arc::new(tool), cfg.tools.memory);
     }
 
@@ -6931,7 +6941,18 @@ impl Agent {
             // it here — before the message is stored — is what makes the history itself small: the
             // stored turn carries the copy, and only the copy is replayed on every later turn.
             let (pictures, note) = self.settle_pictures(session_id, &opts.images)?;
-            let mut user = Message::user(format!("{prompt}{note}"));
+            // `#3011`: the person's own prompt is the second seam a run-level hook cannot reach —
+            // `on_completion_call` patches a request it cannot rewrite in place, and the prompt is
+            // already history by then. Redacting here is before the append, so a key typed into
+            // the composer is in neither the transcript nor the request, and the `allow` list
+            // exempts what it exempts everywhere else.
+            let mut said = format!("{prompt}{note}");
+            if let Some(redaction) = self.hooks.redaction() {
+                if let Some(redacted) = redaction.apply(session_id, &said) {
+                    said = redacted;
+                }
+            }
+            let mut user = Message::user(said);
             if !pictures.is_empty() {
                 user.images = pictures;
             }
@@ -7913,7 +7934,7 @@ impl Agent {
                 }
             };
             note_hops();
-            let (reply, mut usage) = reply;
+            let (mut reply, mut usage) = reply;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if usage.latency_ms == 0 {
                 usage.latency_ms = elapsed_ms;
@@ -8039,6 +8060,18 @@ impl Agent {
                 crate::hooks::TurnAction::Stop(reason) => {
                     *turns = turn + 1;
                     return Err(Error::Stopped(reason));
+                }
+            }
+            // `#3011`: the model's own tool arguments are the second seam the outcome hook could
+            // never reach, and this is where they become history: the reply is about to be
+            // appended, so a secret inside a `write_file` call would be in SQLite and in every
+            // later request whatever happened to the call. Redacted here, before the append and
+            // before the batch runs, so `on_dispatch` sees a call that is already clean.
+            if let Some(redaction) = self.hooks.redaction() {
+                for call in &mut reply.tool_calls {
+                    if let Some(clean) = redaction.apply(session_id, &call.function.arguments) {
+                        call.function.arguments = clean;
+                    }
                 }
             }
             // `#2591`: the seq the store allocated is the seq the message in `history` carries.

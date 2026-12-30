@@ -5933,7 +5933,7 @@ neither the prompt nor SQLite:
 
 ```text
 $ eclipse run --yes "read .env and tell me what is in it"
-note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off
+note: redact-secrets replaced 2 secrets in this run; [hooks] order turns it off
 The file sets API_TOKEN=[redacted:token] and a key [redacted:api-key].
 ```
 
@@ -5946,10 +5946,17 @@ max_output_bytes`) is applied *after* the redaction and never at the end of a wo
 is never what the model is shown: a secret that would end at the cap is dropped with the fragment
 it was in.
 
-Not covered, and this is a list rather than a promise: **tool-call arguments**, your own prompts
-and the model's replies (the transcript stores those as written), `memory` writes, cassette
-recordings, and anything the dashboard or the gateway renders from the store. A secret you paste
-into the composer is in the session; a secret the agent reads out of a file is not.
+Covered too, since `#3011`: the two seams a run-level hook cannot reach. **Your own prompt** is
+redacted before it is appended, so a key typed into the composer is in neither the transcript nor
+the request; **the model's tool arguments** are redacted before the batch runs and before the
+reply is stored, so a model handed a secret some other way cannot write it out through
+`write_file`; and a **`memory` write** is redacted before the row lands, with the tool's own
+answer saying so. One `allow` list exempts all of them, and one line on stderr counts every
+replacement, whichever seam made it.
+
+Not covered, and this is a list rather than a promise: the model's replies (the transcript stores
+those as written), the system prompt, cassette recordings, and anything the dashboard or the
+gateway renders from the store.
 
 ### Why it is on by default, and the argument against
 
@@ -6032,22 +6039,22 @@ is still redacted.
 
 ### What it does not cover
 
-**Only tool results are scanned.** That is the one place a secret enters the prompt and can still
-be stopped before the model reads it. The hook surface cannot do more: `on_completion_call`
-may patch a request — extra documents and a whole-conversation replacement land after the
-system block — but does not rewrite the conversation in place, and `on_dispatch` can only
-rewrite a call as a whole (name and arguments together). So:
+A filter of known shapes, and four places it is deliberately not applied. The hook surface itself
+cannot reach inside a conversation — `on_completion_call` may patch a request but does not rewrite
+the conversation in place — so `#3011` wired the same redactor into the seams beside it: the
+prompt before it is appended, the model's tool arguments before the batch runs and before the
+reply is stored, and a `memory` write before the row lands. What is still not scanned, and this is
+a list rather than a promise:
 
-- **your own prompt is not scanned**: a key you type yourself still goes to the model;
-- **the model's own tool arguments are not scanned**, so a model that was handed a secret some
-  other way can still write it into a `write_file` call;
-- the system prompt, `MEMORY.md` and the `memory` tool are not scanned either.
+- the model's replies (the transcript stores those as written);
+- the system prompt, so a secret written into `AGENT.md` or a prompt fragment goes out as it is;
+- cassette recordings and anything the dashboard or the gateway renders from the store.
 
 A hook is policy, not a sandbox: an approved `shell` command can still print anything.
 
 ### Where you are told
 
-Once per run, on stderr: `note: redact-secrets replaced 2 secrets in tool output; [hooks] order
+Once per run, on stderr: `note: redact-secrets replaced 2 secrets in this run; [hooks] order
 turns it off`. Nothing is printed when nothing was replaced. In the full-screen interface the
 same line appears as a note in the transcript (stderr would garble the screen). In the
 dashboard, a long-lived process, it is **once per process**, not once per run: the line says so,

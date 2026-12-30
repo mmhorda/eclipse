@@ -1186,7 +1186,9 @@ allow = []                       # literal strings that are never redacted
 - Scanning the user's prompt, the model's tool arguments, the system prompt, `MEMORY.md` and the
   `memory` tool. `RequestPatch` can carry documents and replace the conversation, and
   `on_dispatch` can rewrite a call as a whole, but neither rewrites the conversation in place.
-  **Still open — filed as `#3011`.**
+  **Landed as `#3011`**: the same redactor at the seams beside the hook — the prompt before it is
+  appended, the reply's tool arguments before the batch runs and before the reply is stored, and
+  a `memory` write before the row lands. The system prompt is still not scanned.
 - A regex engine or any new dependency; the scanner is hand-written. **Deliberate — not filed.**
 - More hooks, per-hook `[hooks.<name>]` settings beyond `allow`, or hook-defined hooks from
   plugins: a policy worth sharing is a plugin, and nothing asks for them yet. **Deliberate.**

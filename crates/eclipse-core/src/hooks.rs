@@ -354,6 +354,14 @@ pub enum OutcomeAction {
 /// only what you need.
 #[async_trait]
 pub trait LoopHook: Send + Sync {
+    /// `#3011`: the redaction state this hook holds, when it holds one. The two seams a hook
+    /// surface cannot reach — the user's own prompt, before it is stored, and a tool's own
+    /// arguments, before the row lands — ask the loop for this instead of matching a pattern
+    /// twice; there is one `[hooks.redact-secrets]`, so there is one answer.
+    fn redaction(&self) -> Option<Redaction> {
+        None
+    }
+
     async fn on_run_start(&self, _ev: RunStart<'_>) -> RunStartAction {
         RunStartAction::Proceed
     }
@@ -405,6 +413,13 @@ impl LoopHooks {
 
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
+    }
+
+    /// `#3011`: the redaction state of the redact hook, when one of these hooks is it. `None`
+    /// when `[hooks] order` does not name `redact-secrets` — an install that turned the filter
+    /// off gets nothing redacted at any seam, which is what turning it off means.
+    pub fn redaction(&self) -> Option<Redaction> {
+        self.hooks.iter().find_map(|h| h.redaction())
     }
 
     /// `Some(reason)` when a hook stopped the run before it started.
@@ -1227,28 +1242,53 @@ pub fn from_config_reporting(
     Ok(LoopHooks::new(built))
 }
 
-/// Replaces secrets in tool results before the model reads them, and before they are stored.
+/// `#3011`: the redaction state every seam shares.
 ///
-/// It sits at `on_outcome` because that is the one place a secret enters the conversation that
-/// a hook can still stop: the request patch cannot edit messages, and a dispatch hook cannot
-/// rewrite arguments, so what the user types and what the model writes in a call are not
-/// scanned.
-pub struct RedactSecrets {
-    allow: Vec<String>,
+/// One `[hooks.redact-secrets]` config is one pattern set, one `allow` list and — because the
+/// once-per-run line on stderr has to count what the run actually lost — one tally. So a secret
+/// found in the user's own prompt, in the model's tool arguments and in a tool result is counted
+/// into the same sentence, and an exemption the person wrote exempts all three.
+#[derive(Clone)]
+pub struct Redaction {
+    allow: std::sync::Arc<Vec<String>>,
     reporting: Reporting,
     /// Secrets replaced so far in each run that has not settled yet.
-    counts: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    announced: std::sync::atomic::AtomicBool,
+    counts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    announced: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl RedactSecrets {
+impl Redaction {
     pub fn new(allow: Vec<String>, reporting: Reporting) -> Self {
         Self {
-            allow,
+            allow: std::sync::Arc::new(allow),
             reporting,
             counts: Default::default(),
             announced: Default::default(),
         }
+    }
+
+    /// Redact `text` and count what was replaced. `None` when there was nothing to replace, so
+    /// a caller that has its own `String` keeps it instead of being handed an identical copy.
+    pub fn apply(&self, session: &str, text: &str) -> Option<String> {
+        let found = crate::redact::redact(text, &self.allow);
+        if found.count == 0 {
+            return None;
+        }
+        self.count(session, found.count);
+        Some(found.text)
+    }
+
+    /// `#2851`: in `once_per_process` there is no count to report after the one notice has gone
+    /// out — the tally exists only to be summed into that notice at [`Self::settled`], and a run
+    /// that never settles keeps its key forever. `RecallSessions` skips its per-session set under
+    /// the same condition.
+    fn count(&self, session: &str, n: usize) {
+        if self.reporting.once_per_process
+            && self.announced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        *self.counts().entry(session.to_string()).or_insert(0) += n;
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
@@ -1256,30 +1296,10 @@ impl RedactSecrets {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
 
-#[async_trait]
-impl LoopHook for RedactSecrets {
-    async fn on_outcome(&self, ev: Outcome<'_>) -> OutcomeAction {
-        let found = crate::redact::redact(ev.output, &self.allow);
-        if found.count == 0 {
-            return OutcomeAction::Proceed;
-        }
-        // `#2851`: in `once_per_process` there is no count to report after the one notice has gone
-        // out — the tally exists only to be summed into that notice at `on_run_settled`, and a run
-        // that never settles keeps its key forever. `RecallSessions::on_completion_call` skips its
-        // per-session set under the same condition; this does the same.
-        if self.reporting.once_per_process
-            && self.announced.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return OutcomeAction::ReplaceOutput(found.text);
-        }
-        *self.counts().entry(ev.session.to_string()).or_insert(0) += found.count;
-        OutcomeAction::ReplaceOutput(found.text)
-    }
-
-    async fn on_run_settled(&self, ev: Settled<'_>) {
-        let Some(count) = self.counts().remove(ev.session) else {
+    /// The run is over: one line for every replacement it made, whichever seam made it.
+    fn settled(&self, session: &str) {
+        let Some(count) = self.counts().remove(session) else {
             return;
         };
         if count == 0 {
@@ -1299,9 +1319,68 @@ impl LoopHook for RedactSecrets {
             ""
         };
         (self.reporting.sink)(&format!(
-            "note: redact-secrets replaced {count} {noun} in tool output; \
+            "note: redact-secrets replaced {count} {noun} in this run; \
              [hooks] order turns it off{tail}"
         ));
+    }
+}
+
+/// Replaces secrets on their way into the conversation, and before they are stored.
+///
+/// `#3011`: this used to sit at `on_outcome` alone — the tool result — because that was the one
+/// place a secret entered the prompt that a hook could still stop. Two seams it could not reach
+/// were left open, and both are the same redactor asked one question earlier: the user's own
+/// prompt (the append site, before any hook runs) and a `memory` write (a tool's own arguments,
+/// before the row lands). The runtime reaches both through [`Redaction`]; this hook is the
+/// `on_outcome` half, plus `on_dispatch` for a call that did not come from a fresh reply — a
+/// dangling call answered on resume, a deferred one, a `tool_call` re-dispatch.
+pub struct RedactSecrets {
+    inner: Redaction,
+}
+
+impl RedactSecrets {
+    pub fn new(allow: Vec<String>, reporting: Reporting) -> Self {
+        Self {
+            inner: Redaction::new(allow, reporting),
+        }
+    }
+
+    /// `#2851`'s proof reads the tally, and nothing outside the tests may: the tally is the
+    /// run's one line, and the `on_run_settled` half is what spends it.
+    #[cfg(test)]
+    fn counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.inner.counts()
+    }
+}
+
+#[async_trait]
+impl LoopHook for RedactSecrets {
+    fn redaction(&self) -> Option<Redaction> {
+        Some(self.inner.clone())
+    }
+
+    /// `#3011`: the model's own tool arguments — a model handed a secret some other way could
+    /// still write it into a `write_file` call. `Repair` is the hook surface that can say
+    /// anything about a call, and it changes what runs and what the rows around it store.
+    async fn on_dispatch(&self, ev: Dispatch<'_>) -> DispatchAction {
+        let Some(text) = self.inner.apply(ev.session, ev.arguments) else {
+            return DispatchAction::Proceed;
+        };
+        DispatchAction::Repair {
+            name: ev.tool.to_string(),
+            arguments: text,
+        }
+    }
+
+    async fn on_outcome(&self, ev: Outcome<'_>) -> OutcomeAction {
+        match self.inner.apply(ev.session, ev.output) {
+            Some(text) => OutcomeAction::ReplaceOutput(text),
+            None => OutcomeAction::Proceed,
+        }
+    }
+
+    async fn on_run_settled(&self, ev: Settled<'_>) {
+        self.inner.settled(ev.session);
     }
 }
 
@@ -1973,6 +2052,34 @@ mod tests {
         assert!(lines.lock().unwrap().is_empty());
     }
 
+    /// `#3011`: the dispatch seam, at the hook level. A call whose arguments carry a secret is
+    /// rewritten before it runs — the same redactor, the same `allow` list, the same tally as an
+    /// outcome — and a call with nothing in it is left alone rather than repaired into an
+    /// identical string.
+    #[tokio::test]
+    async fn dispatch_redacts_a_secret_in_the_arguments_and_counts_it_with_the_results() {
+        let (reporting, lines) = collecting();
+        let hooks = from_config_reporting(&config(""), &scratch_store(), reporting).unwrap();
+        let args = format!("{{\"path\":\"out.txt\",\"content\":\"key: {KEY}\"}}");
+        let repaired = hooks.dispatch("s", "write_file", &args).await.unwrap();
+        let repair = repaired.expect("the arguments carried a secret");
+        assert_eq!(repair.name, "write_file");
+        assert!(!repair.arguments.contains(KEY), "{}", repair.arguments);
+        assert!(repair.arguments.contains("[redacted:api-key]"));
+        // A clean call is not rewritten at all.
+        assert!(hooks
+            .dispatch("s", "read_file", "{\"path\":\"a.txt\"}")
+            .await
+            .unwrap()
+            .is_none());
+        // And it is the same tally as the one a tool result feeds: one line, one count.
+        run_with_secret(&hooks, "s", &format!("result {KEY}")).await;
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["note: redact-secrets replaced 2 secrets in this run; [hooks] order turns it off"]
+        );
+    }
+
     #[tokio::test]
     async fn the_report_comes_once_per_run_and_counts_every_secret_in_it() {
         let (reporting, lines) = collecting();
@@ -1985,7 +2092,7 @@ mod tests {
         run_with_secret(&hooks, "s", &format!("b {KEY} and password=hunter2hunter2")).await;
         assert_eq!(
             lines.lock().unwrap().as_slice(),
-            ["note: redact-secrets replaced 3 secrets in tool output; [hooks] order turns it off"]
+            ["note: redact-secrets replaced 3 secrets in this run; [hooks] order turns it off"]
         );
         // A clean run says nothing; the next run with a secret says it again.
         run_with_secret(&hooks, "t", "nothing here").await;

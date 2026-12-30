@@ -96,6 +96,121 @@ struct Run {
     stored: Vec<u8>,
 }
 
+/// What a scripted server answers, per request: `(turn, body) -> reply`.
+type Replies = Arc<dyn Fn(usize, &str) -> String + Send + Sync>;
+
+/// A server that answers whatever the test says, turn by turn: `replies(n, body)` returns the
+/// reply for the `n`th request (0-based) after reading `body`. Every body is kept.
+async fn serve_scripted(replies: Replies) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut turn = 0usize;
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let log = Arc::clone(&log);
+            let replies = Arc::clone(&replies);
+            let turn_now = turn;
+            turn += 1;
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 8192];
+                    let read = s.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                log.lock().unwrap().push(body.clone());
+                let reply = replies(turn_now, &body);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (base, seen)
+}
+
+/// `#3011`: a run in a fresh home against `serve_scripted`, with the prompt the caller names.
+/// Returns what the model was sent, what the run reported, every byte under the session
+/// directory, and the memory file's contents when there is one.
+struct Seam {
+    requests: Vec<String>,
+    notes: Vec<String>,
+    stored: Vec<u8>,
+    memory: String,
+    written: String,
+}
+
+async fn run_seam(hooks_toml: &str, prompt: &str, replies: Replies) -> Seam {
+    let (base, seen) = serve_scripted(replies).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join(".eclipse")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        home.join(".eclipse/config.toml"),
+        format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
+             [tools]\nworkspace_root = \"{}\"\n[sessions]\nautotitle = false\n{hooks_toml}",
+            ws.display()
+        ),
+    )
+    .unwrap();
+    let env = [("HOME".to_string(), home.display().to_string())];
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let cfg = Config::load_with_profile(None, None, &lookup).expect("config loads");
+    let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&notes);
+    let reporting = Reporting::to(Arc::new(move |l: &str| sink.lock().unwrap().push(l.into())));
+    let agent = Agent::from_config_reporting(&cfg, &lookup, reporting).expect("agent builds");
+    agent
+        .run(None, prompt, &AllowAll, &|_| {})
+        .await
+        .expect("the run finishes");
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(cfg.sessions_dir(&lookup).unwrap()).unwrap() {
+        stored.extend(std::fs::read(entry.unwrap().path()).unwrap_or_default());
+    }
+    let memory = cfg
+        .memory_dir(&lookup)
+        .map(|d| d.join(&cfg.user.memory_file));
+    let sent = seen.lock().unwrap().clone();
+    let reported = notes.lock().unwrap().clone();
+    Seam {
+        requests: sent,
+        notes: reported,
+        stored,
+        memory: memory
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default(),
+        written: std::fs::read_to_string(ws.join("out.txt")).unwrap_or_default(),
+    }
+}
+
 /// Build an agent from a config holding `hooks_toml`, run one prompt, and gather what the
 /// model was sent, what was said on the way, and every byte under the sessions directory.
 async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
@@ -176,7 +291,7 @@ async fn a_default_config_keeps_the_secret_out_of_every_request_and_out_of_sqlit
     assert!(has(&r.stored, "[redacted:api-key]"));
     assert_eq!(
         r.notes,
-        ["note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off"]
+        ["note: redact-secrets replaced 2 secrets in this run; [hooks] order turns it off"]
     );
 }
 
@@ -370,4 +485,170 @@ async fn naming_recall_in_the_order_puts_an_earlier_session_in_the_first_request
         reported.iter().any(|n| n.contains("recall-sessions added")),
         "the injection was not reported: {reported:?}"
     );
+}
+
+/// `#3011`: a *real* secret shape, not `KEY` — that constant is the marker the scanner skips
+/// whole, so a seam test written against it would pass with the fix reverted. Built from two
+/// pieces on purpose (the same reason the cap test above builds its `sk-` key that way).
+const LEAK: &str = concat!("sk-", "abcdefghijklmnopqrstuvwxyz");
+const LEAK_MARKER: &str = "[redacted:api-key]";
+
+/// `#3011` seam 1 — the model's own tool arguments. A model handed a secret some other way could
+/// write it into a `write_file` call; before this, only tool *results* were scanned, so the key
+/// reached the file and the transcript. The redaction now runs at `on_dispatch`, which changes
+/// what runs and what the rows around it store.
+#[tokio::test]
+async fn a_secret_the_model_writes_into_a_write_file_call_never_reaches_the_file() {
+    let replies = Arc::new(|turn: usize, _body: &str| {
+        if turn == 0 {
+            tool_call(
+                "write_file",
+                &serde_json::json!({"path": "out.txt", "content": format!("key: {LEAK}\n")})
+                    .to_string(),
+            )
+        } else {
+            answer("written")
+        }
+    });
+    let s = run_seam("", "write the key to out.txt", replies).await;
+    assert!(
+        !s.written.contains(LEAK),
+        "the file got the plaintext: {}",
+        s.written
+    );
+    assert!(s.written.contains(LEAK_MARKER), "{}", s.written);
+    assert!(!has(&s.stored, LEAK), "the transcript stored the secret");
+    assert!(
+        s.requests.iter().any(|b| b.contains(LEAK_MARKER)),
+        "the redacted call is not in the next request: {:?}",
+        s.requests
+    );
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("redact-secrets replaced")),
+        "the replacement was not reported: {:?}",
+        s.notes
+    );
+}
+
+/// The same call with `[hooks] order = []`: the key reaches the file, which is what makes the test
+/// above mean something.
+#[tokio::test]
+async fn without_the_hook_the_models_own_arguments_are_written_as_they_are() {
+    let replies = Arc::new(|turn: usize, _body: &str| {
+        if turn == 0 {
+            tool_call(
+                "write_file",
+                &serde_json::json!({"path": "out.txt", "content": format!("key: {LEAK}\n")})
+                    .to_string(),
+            )
+        } else {
+            answer("written")
+        }
+    });
+    let s = run_seam("[hooks]\norder = []\n", "write the key to out.txt", replies).await;
+    assert!(
+        s.written.contains(LEAK),
+        "the file should have kept the key verbatim: {}",
+        s.written
+    );
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
+
+/// `#3011` seam 2 — the person's own prompt. A key typed into the composer used to go to the
+/// model and into SQLite; the append site is before any hook runs, so that is where it is cleaned.
+#[tokio::test]
+async fn a_secret_typed_into_the_prompt_is_redacted_before_it_is_stored_or_sent() {
+    let replies = Arc::new(|_turn: usize, _body: &str| answer("ok"));
+    let prompt = format!("my key is {LEAK} — remember it");
+    let s = run_seam("", &prompt, replies).await;
+    assert!(
+        s.requests.iter().all(|b| !b.contains(LEAK)),
+        "the typed key was sent: {:?}",
+        s.requests
+    );
+    assert!(
+        s.requests.iter().any(|b| b.contains(LEAK_MARKER)),
+        "the redacted prompt is not in the request: {:?}",
+        s.requests
+    );
+    assert!(!has(&s.stored, LEAK), "the typed key was stored");
+    assert!(has(&s.stored, "[redacted:api-key]"));
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("redact-secrets replaced")),
+        "the replacement was not reported: {:?}",
+        s.notes
+    );
+}
+
+/// `#3011` seam 3 — a `memory add` carrying a secret. The write is the model's own arguments, and
+/// the tool is what turns it into an entry: it is redacted there, before the row lands, and the
+/// note says so.
+#[tokio::test]
+async fn a_memory_write_carrying_a_secret_stores_the_redacted_text_and_says_so() {
+    let replies = Arc::new(|turn: usize, _body: &str| {
+        if turn == 0 {
+            tool_call(
+                "memory",
+                &serde_json::json!({"action": "add", "text": format!("my key is {LEAK}")})
+                    .to_string(),
+            )
+        } else {
+            answer("remembered")
+        }
+    });
+    let s = run_seam("", "remember my key", replies).await;
+    assert!(
+        !s.memory.contains(LEAK),
+        "MEMORY.md stored the secret: {}",
+        s.memory
+    );
+    assert!(
+        s.memory.contains(LEAK_MARKER),
+        "MEMORY.md has no redacted entry: {}",
+        s.memory
+    );
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("redact-secrets replaced")),
+        "the run's once-per-run note did not count it: {:?}",
+        s.notes
+    );
+}
+
+/// `#3011`'s `allow` list still exempts, at a seam that did not exist when it was written.
+#[tokio::test]
+async fn an_allowed_literal_is_left_alone_in_the_prompt_and_in_a_memory_write() {
+    let replies = Arc::new(|turn: usize, _body: &str| {
+        if turn == 0 {
+            tool_call(
+                "memory",
+                &serde_json::json!({"action": "add", "text": format!("fixture {LEAK}")})
+                    .to_string(),
+            )
+        } else {
+            answer("ok")
+        }
+    });
+    let s = run_seam(
+        &format!("[hooks.redact-secrets]\nallow = [\"{LEAK}\"]\n"),
+        &format!("my key is {LEAK}"),
+        replies,
+    )
+    .await;
+    assert!(
+        s.memory.contains(LEAK),
+        "the exemption did not hold for memory: {}",
+        s.memory
+    );
+    assert!(
+        s.requests.iter().any(|b| b.contains(LEAK)),
+        "the exemption did not hold for the prompt: {:?}",
+        s.requests
+    );
+    assert!(s.notes.is_empty(), "something was reported: {:?}", s.notes);
 }

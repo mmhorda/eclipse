@@ -6746,7 +6746,7 @@ fn a_run_redacts_what_a_tool_read_and_says_so_once_on_stderr() {
     assert!(bodies[1].contains("[redacted:token]") && bodies[1].contains("[redacted:api-key]"));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
-        err.matches("note: redact-secrets replaced 2 secrets in tool output")
+        err.matches("note: redact-secrets replaced 2 secrets in this run")
             .count(),
         1,
         "{err}"
