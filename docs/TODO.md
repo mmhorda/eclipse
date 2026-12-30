@@ -17,6 +17,19 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.41.21**, dated **2026-12-30** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The 0.41.8 web audit lane: the seventeen
+  fixes in the dashboard page merged as #3024 after 0.41.20 was tagged, and the eighteenth issue
+  closed as falsified. A stats chip's accessible name is its measurement (`#2866`); a patch row
+  says its delta once (`#2897`); the MCP empty cell spans the full table (`#2900`); a diff is
+  `copy diff` (`#2871`) and its `▾ N more lines` marker is a button that draws the rest (`#2896`);
+  `web_search` hits copy (`#2870`); a failed preview is not `loaded` (`#2872`); replay keeps file
+  cards behind pictures (`#2867`); `loadOlder` does not collapse into the newest page (`#2868`);
+  `/new` clears the stats (`#2884`); a blank rename is not sent (`#2892`); archiving the open
+  session lets the pane go (`#2893`); a find hit is marked active (`#2894`); an orphaned paste chip
+  goes with its placeholder (`#2883`); `https://` is refused for its missing host (`#2885`); the
+  gateway pill agrees with its card (`#2898`); and a slow MCP save says so and disables the button
+  (`#2899`). Config shape unchanged: **40**.
 - **0.41.20**, dated **2026-12-30** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). The 0.41.8 minor pile finishes here: the
   whole TUI behaviour lane, 27 issues across four PRs, plus ten batched audit fixes and the last
@@ -189,6 +202,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.41.21** | The 0.41.8 web audit lane — 17 fixes in the dashboard page (17 issues) and #2869 closed as falsified. A chip's accessible name is its measurement (`#2866`); the patch delta is printed once (`#2897`); the MCP empty cell spans the table (`#2900`); a diff copies as `copy diff` (`#2871`) and its marker draws the rest (`#2896`); search hits copy (`#2870`); a failed preview is not `loaded` (`#2872`); replay keeps file cards (`#2867`); `loadOlder` does not collapse (`#2868`); `/new` clears the stats (`#2884`); a blank rename is not sent (`#2892`); archiving the open session lets the pane go (`#2893`); a find hit is marked active (`#2894`); an orphan paste chip goes (`#2883`); `https://` is refused for its missing host (`#2885`); the gateway pill agrees with its card (`#2898`); a slow MCP save says `saving…` (`#2899`) — config shape does not move (**40**) |
 | **0.41.20** | The 0.41.8 TUI lane finished — 27 issues in four PRs — plus ten batched audit fixes and the last CLI edges. `/help` is a page that pages (`#2925`); a drawn approval card takes the answer key at once (`#2923`); `/compress` on an empty session says there is nothing to compact (`#2927`); Ctrl+D mid-stream counts `1 turn (interrupted)` (`#2932`); a silent PTY exits 1 with a sentence (`#2933`); the `^T` summary promises the echo it gets (`#2910`); a streaming reply keeps every line (`#2909`) and a table split across a chunk stays whole (`#2905`); the legend names the row below the prompt (`#2928`) — config shape does not move (**40**) |
 | **0.41.19** | Seventeen off the 0.41.8 minor pile across three merged batches, plus #2981. `md::code_spans` is public and `md::highlight_lines` wraps it per line, `Lang::from_path` names a language from a path, and shell text colours `--flag` and the operators — so the dashboard and the TUI draw one tool body from one core table (`#2981`). A folded dashboard card no longer opens itself and carries `+N`/`−M` in colour; the TUI row carries the same counts and tokenizes an unfolded body. `Yolo::apply` toggles with `fetch_xor` (`#2793`); `${NAME}` says "set but empty" (`#2778`); a `Failed` run holding a tool call is `Interrupted` and keeps its note (`#2801`, `#2802`); `merge_and_write` refuses a `setup.json` it cannot read instead of wiping it (`#2791`); `download()` redacts its URL and its reqwest error (`#2777`); `Report::conclude` ignores `bootstrap` (`#2837`); `edition_of` reads `edition.workspace = true` from the same manifest (`#2843`) — config shape does not move (**40**) |
 | **0.41.18** | Four off the 0.41.8 minor pile: the test-guard quartet, one per file. `heading_issues` read only the first `(`#…)` group on a `### ` line, so a second group lost its issue from the duplicate check and the `shipped` set (`#2874`); `shape_steps` read one line at a time with `split_once`, dropping a second claim on that line and one wrapped across a break — a paragraph is unwrapped first and every occurrence read (`#2875`). `cancel_reach.rs`'s header claimed a `delegate` child it does not test; the proof is `tools_delegate::tests::a_cancelled_parent_stops_the_child_run`, so the header was corrected and pointed at it (`#2876`). The per-path lock test handshakes with a `Notify` permit instead of sleeping a fixed 20 ms that a delayed holder made vacuous (`#2877`) — config shape does not move (**40**) |
@@ -256,6 +270,14 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.41.21 is released**: the 0.41.8 web audit lane — seventeen fixes in the dashboard page, merged as #3024, and the eighteenth issue closed as falsified. A stats chip's accessible name is its own measurement (`#2866`); a patch row prints its delta once (`#2897`); the MCP empty-state cell spans all seven columns (`#2900`); a diff copies as `copy diff` (`#2871`) and its `▾ N more lines` marker is a button that draws the rest (`#2896`); a `web_search` row with hits copies the hits (`#2870`); a preview whose read failed is no longer marked loaded (`#2872`); replay keeps the file cards behind a picture (`#2867`) and `loadOlder` no longer collapses into the newest page (`#2868`); `/new` clears the stats row (`#2884`); a blank rename is not sent (`#2892`); archiving the open session lets the pane go (`#2893`); a session opened from a find hit is marked active (`#2894`); an orphaned paste chip goes with its placeholder (`#2883`); the prefilled `https://` is refused for its missing host (`#2885`); the gateway pill agrees with its own card (`#2898`); and a slow MCP save says `saving…` and disables the button (`#2899`). `#2869` needed no code — `mdPin` already pins a short row's cells to their columns, fixed in `668077e1` (0.41.10). Config shape does not move (**40**).
+
+The 0.41.8 pile is closed. What is open is the roadmap of enhancements — the per-turn timeout
+(`#3015`), redaction of a secret in an argument rather than only in a tool result (`#3011`), a
+skill's `requires` actually enforced (`#3012`), `POST /v1/chat/completions` with stream and tools
+(`#2999`), and an `Always allow` on the approval card (`#2996`) among them. Nothing in that list is
+started.
 
 **0.41.20 is released**: the 0.41.8 TUI behaviour lane is finished — 27 issues across four PRs — with ten batched audit fixes and the last CLI edges beside it. `/help` opens a bordered page that pages rather than printing thirty-three rows off the top (`#2925`); an approval card is settled by the frame that draws it, so the answer key stops leaking into the composer (`#2923`); a turn cut off by Ctrl+D reads `1 turn (interrupted)` instead of `no turns` (`#2932`); a terminal that never answers the cursor-position query gets a sentence and exit 1 instead of a panic (`#2933`); a streaming reply stops dropping a line out of its own window (`#2909`) and a table split across a chunk is handed over whole (`#2905`); the summary row promises the echo `^T` will actually give it (`#2910`); `/compress` on an empty session says there is nothing to compact (`#2927`); and the transcript-scrolling finding closed on its documented answer — the interface never enters the alternate screen, so the terminal's own scrollback is the scrollback (`#2906`). Config shape does not move (**40**).
 
