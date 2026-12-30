@@ -390,6 +390,58 @@ impl std::fmt::Display for TerminalInitError {
 
 impl std::error::Error for TerminalInitError {}
 
+/// How long a burst of resize events has to go quiet before the screen is re-docked, and how long
+/// the loop waits before trying again when the attempt could not read the cursor (`#3029`).
+///
+/// Dragging a terminal edge emits dozens of `SIGWINCH` events a second, and every one of them used
+/// to clear the screen and build a fresh inline terminal — each of which asks the terminal where
+/// the cursor is (`\x1b[6n`) and waits for the reply. While the window is moving that reply can
+/// miss crossterm's read timeout, and the error went straight out of `run()` with a `?`: one drag
+/// ended the session with `The cursor position could not be read within a normal duration`.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
+const REDOCK_RETRY: Duration = Duration::from_millis(150);
+
+/// When the next re-dock is due, and why the last one has not happened yet (`#3029`).
+///
+/// A value rather than three locals in `run()` so the coalescing can be tested: a burst of resize
+/// events has to collapse into one due time, an error has to schedule a retry instead of escaping,
+/// and neither may spin.
+#[derive(Debug, Default)]
+struct Redock {
+    due: Option<std::time::Instant>,
+}
+
+impl Redock {
+    /// A resize arrived: put the re-dock off until the burst goes quiet. Called for every event in
+    /// the burst, which is what makes them one re-dock instead of forty.
+    fn resized(&mut self, now: std::time::Instant) {
+        self.due = Some(now + RESIZE_DEBOUNCE);
+    }
+
+    /// The attempt failed: try again shortly rather than ending the session (`#3029`).
+    fn failed(&mut self, now: std::time::Instant) {
+        self.due = Some(now + REDOCK_RETRY);
+    }
+
+    /// Whether one is due now, and whether any is outstanding at all.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.due.is_some_and(|at| now >= at)
+    }
+
+    /// The attempt worked: nothing more to do until the next resize.
+    fn done(&mut self) {
+        self.due = None;
+    }
+
+    /// How long the loop may wait before this has to fire, or `None` when nothing is scheduled.
+    ///
+    /// The wait is the deadline, not the ordinary tick: a 60 ms debounce behind a 90 ms timeout
+    /// would fire a tick late every time.
+    fn left(&self, now: std::time::Instant) -> Option<Duration> {
+        self.due.map(|at| at.saturating_duration_since(now))
+    }
+}
+
 /// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
 ///
 /// The same viewport [`Terminal::enter`] makes, without the raw mode, the panic hook and bracketed
@@ -398,6 +450,17 @@ impl std::error::Error for TerminalInitError {}
 /// that — ratatui's inline resize keeps the cursor at the same *relative* row inside the viewport,
 /// so a terminal that reflowed its rows on the way down left the composer and the read-out floating
 /// wherever the scroll happened to land, with dead rows underneath.
+/// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
+///
+/// The same viewport [`Terminal::enter`] makes, without the raw mode, the panic hook and bracketed
+/// paste it also turns on: those are the guard's and stay on across a resize. This exists because
+/// the live region's origin is computed once, from the cursor, and a `SIGWINCH` does not re-run
+/// that — ratatui's inline resize keeps the cursor at the same *relative* row inside the viewport,
+/// so a terminal that reflowed its rows on the way down left the composer and the read-out floating
+/// wherever the scroll happened to land, with dead rows underneath.
+///
+/// `#3029`: the cursor query this makes can time out while the window is being dragged, and the
+/// error used to end the session. `Redock` is what makes the next attempt a retry.
 fn inline_terminal() -> anyhow::Result<ratatui::DefaultTerminal> {
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let terminal = ratatui::Terminal::with_options(
@@ -742,6 +805,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // First paint before the first keystroke: an empty terminal is not an interface.
     paint(&mut terminal, &mut app)?;
 
+    // `#3029`: a resize is coalesced and a failed re-dock is retried, not fatal.
+    let mut dock = Redock::default();
+
     while !app.quit {
         // `#410`: a `kill` or a `systemctl stop` does not run `Drop`, so the terminal would keep
         // raw mode and bracketed paste — echo off and `?2004h` still set — until the reader typed
@@ -750,7 +816,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         if terminating() {
             break;
         }
-        let event = rx.recv_timeout(Duration::from_millis(90));
+        // `#3029`: a pending re-dock is a deadline, so the wait is the time left to it rather
+        // than the ordinary tick — a debounce that waited 90 ms to fire would be a 90 ms stutter.
+        let wait = dock
+            .left(std::time::Instant::now())
+            .unwrap_or(Duration::from_millis(90))
+            .min(Duration::from_millis(90));
+        let event = rx.recv_timeout(wait);
         if terminating() {
             break;
         }
@@ -771,7 +843,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // `redock` clears the visible screen, prints the tail of the finished transcript back
             // at the new width and re-anchors the live region at the bottom.
             Ok(UiEvent::Resized) => {
-                redock(&mut terminal, &mut app)?;
+                // `#3029`: a drag emits dozens of these, and each one used to clear the screen and
+                // build a fresh inline terminal — a cursor query the terminal can fail to answer
+                // while it is busy reflowing, and the `?` then ended the session. The burst is
+                // coalesced into one re-dock once it goes quiet.
+                dock.resized(std::time::Instant::now());
                 redraw = true;
             }
             Ok(UiEvent::LoopNote(said)) => {
@@ -1643,6 +1719,23 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // timeout is the clock that guarantees it comes.
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // `#3029`: the re-dock a resize asked for, once the burst has gone quiet. A failure here
+        // is a terminal that could not be asked where its cursor is while it was busy reflowing —
+        // transient, and no reason to end the session: the retry is scheduled and the loop keeps
+        // taking input, so the next attempt lands on a terminal that can answer.
+        if dock.due(std::time::Instant::now()) {
+            match redock(&mut terminal, &mut app) {
+                Ok(()) => dock.done(),
+                Err(why) => {
+                    dock.failed(std::time::Instant::now());
+                    app.note(
+                        NoteKind::Warn,
+                        format!("could not redraw at the new size yet: {why:#}"),
+                    );
+                }
+            }
+            redraw = true;
         }
         if redraw {
             // `#723`: the queued section reads the run's own queue, so a message leaves the list at
@@ -8326,5 +8419,81 @@ mod request_note_tests {
         take_paste_into(&mut app, "/model some/path");
         assert_eq!(app.input, "/model some/path", "{:?}", app.input);
         assert!(notes(&app).is_empty(), "{:?}", app.blocks);
+    }
+
+    /// `#3029`: dragging a terminal edge emits dozens of resize events a second, and every one of
+    /// them used to clear the screen and build a fresh inline terminal — a cursor query the
+    /// terminal can fail to answer while it is busy reflowing. The error went straight out of
+    /// `run()` with a `?`, so one drag ended the session with `The cursor position could not be
+    /// read within a normal duration`.
+    ///
+    /// Two things are pinned here: a burst collapses into ONE due time, and a failed attempt
+    /// schedules a retry rather than escaping.
+    #[test]
+    fn a_burst_of_resize_events_becomes_one_redock_and_a_failure_is_retried() {
+        use std::time::{Duration, Instant};
+
+        let mut dock = Redock::default();
+        let start = Instant::now();
+        assert!(
+            !dock.due(start),
+            "nothing is scheduled before a resize arrives"
+        );
+        assert!(
+            dock.left(start).is_none(),
+            "and there is no deadline to wait for"
+        );
+
+        // Forty events over a drag, one every 4 ms: each pushes the due time out, so no re-dock
+        // happens while the window is still moving.
+        for i in 0..40u64 {
+            let at = start + Duration::from_millis(i * 4);
+            dock.resized(at);
+            assert!(
+                !dock.due(at),
+                "re-docked mid-drag, at event {i} — the screen would be cleared forty times"
+            );
+        }
+        // When the burst goes quiet, the one re-dock it earned comes due — not before.
+        let quiet_from = start + Duration::from_millis(39 * 4);
+        assert!(
+            !dock.due(quiet_from + Duration::from_millis(RESIZE_DEBOUNCE.as_millis() as u64 - 1)),
+            "the burst re-docked before the quiet period was up"
+        );
+        assert!(
+            dock.due(quiet_from + RESIZE_DEBOUNCE),
+            "the re-dock never came due: the resize would leave the pane where it was"
+        );
+
+        // A failed attempt is retryable: `run()` no longer `?`-exits on it.
+        dock.failed(quiet_from + RESIZE_DEBOUNCE);
+        let after = quiet_from + RESIZE_DEBOUNCE;
+        assert!(
+            !dock.due(after),
+            "the retry fired immediately — it would spin on a terminal that cannot answer"
+        );
+        assert!(
+            dock.due(after + REDOCK_RETRY),
+            "the retry was never scheduled: one dropped cursor query would strand the screen"
+        );
+        // And a success ends it: nothing is outstanding until the next resize.
+        dock.done();
+        assert!(!dock.due(after + REDOCK_RETRY + REDOCK_RETRY));
+        assert!(dock.left(after).is_none());
+
+        // The loop waits for the deadline, not the ordinary 90 ms tick, so a debounce does not
+        // cost a stutter.
+        dock.resized(after);
+        let left = dock
+            .left(after)
+            .expect("a scheduled re-dock has a deadline to wait for");
+        assert_eq!(
+            left, RESIZE_DEBOUNCE,
+            "the wait is not the time left to the deadline"
+        );
+        assert!(
+            left < Duration::from_millis(90),
+            "the debounce is longer than the tick it is meant to beat"
+        );
     }
 }
