@@ -1025,3 +1025,74 @@ mode = "native"
         "no request was sent to a route forced blind"
     );
 }
+
+/// `#3014`: a manifest's capability row refuses an option the model cannot take **before** the
+/// request, all the way through `Agent::from_config_with_env` — the constructor the runtime uses,
+/// so this proves the wiring from the plugin directory to the request path and not just the struct.
+///
+/// `tool_choice` is the option because it is the one the config can ask for directly: a route whose
+/// model is declared unable to take it must fail without a single body reaching the server.
+#[tokio::test]
+async fn a_manifest_capability_row_refuses_an_option_before_the_request() {
+    let (base, bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    let manifest = home.path().join(".eclipse/plugins/blind-choices");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("plugin.toml"),
+        concat!(
+            "name = \"blind-choices\"\nversion = \"0.1.0\"\n\n",
+            "[[provider_profile]]\nname = \"blind\"\n\n",
+            "[provider_profile.capabilities.\"stub-stream\"]\n",
+            "tool_choice = false\n",
+        ),
+    )
+    .unwrap();
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{base}"
+model = "stub-stream"
+api_key = "none"
+profile = "blind"
+tool_choice = "required"
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["blind-choices"]
+"#
+    ))
+    .unwrap();
+    let env = env_of(home.path());
+    let agent = Agent::from_config_with_env(&cfg, &env).unwrap();
+    // A registry with one tool, so the body would carry `tool_choice` if it got that far.
+    let id = agent.store().new_id();
+    agent
+        .store()
+        .append(&id, &eclipse_core::message::Message::user("read the file"))
+        .unwrap();
+    let result = agent
+        .run_with(
+            Some(&id),
+            "read the file",
+            &AllowAll,
+            &|_| {},
+            &eclipse_core::runtime::RunOptions::default(),
+        )
+        .await;
+    let said = match result {
+        Ok(run) => format!("the run answered instead of refusing: {}", run.reply),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        said.contains("stub-stream") && said.contains("tool_choice"),
+        "the refusal names the model and the feature: {said}"
+    );
+    assert!(
+        bodies.lock().unwrap().is_empty(),
+        "no request reached the server: {:?}",
+        bodies.lock().unwrap()
+    );
+}

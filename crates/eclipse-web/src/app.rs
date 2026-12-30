@@ -3949,7 +3949,9 @@ async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> 
             "models": models,
         }))
         .into_response(),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        // `#3014`: a rate-limited or broken model server reaches this route as a `Provider` error,
+        // and the caller gets the upstream's own status and request id beside the sentence.
+        Err(e) => error_of(StatusCode::BAD_GATEWAY, &e).into_response(),
     }
 }
 
@@ -5553,6 +5555,40 @@ const MAX_ITERATIONS_BOUND: usize = 200;
 
 fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
+}
+
+/// `#3014`: the two things a provider failure knows that a rendered sentence loses — the model
+/// server's own status and the id it asked to be quoted — put beside the sentence as fields.
+///
+/// Beside, not instead of: the `error` string is what every pane prints and it does not change, so
+/// a page that reads the sentence keeps working and a client that has to branch on "the upstream
+/// said 429, not this process" no longer has to parse prose to find out. The name is
+/// `upstream_status` and not `status` because the body travels under a response whose own status
+/// is this dashboard's (a 502): two numbers called `status` in one answer is how a caller comes to
+/// report the wrong one. Nothing is added when the failure is not the upstream's — a store error
+/// has no remote status to name, and a field that said `null` would invite a branch on it.
+fn with_failure_fields(mut body: serde_json::Value, e: &eclipse_core::Error) -> serde_json::Value {
+    let Some(failure) = e.provider_failure() else {
+        return body;
+    };
+    if let Some(status) = failure.status() {
+        body["upstream_status"] = json!(status);
+    }
+    if let Some(id) = failure.request_id() {
+        body["request_id"] = json!(id);
+    }
+    body
+}
+
+/// [`error`] for a failure that may have come from the model server: the same one-sentence body,
+/// plus [`with_failure_fields`]. Every handler that answers a [`Error`](eclipse_core::Error) uses
+/// this, so a caller can branch on an upstream status wherever one reaches the dashboard rather
+/// than only where somebody remembered to keep the structure.
+fn error_of(status: StatusCode, e: &eclipse_core::Error) -> ApiError {
+    (
+        status,
+        Json(with_failure_fields(json!({"error": e.to_string()}), e)),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -8962,7 +8998,9 @@ enum Out {
     /// The run stopped because it was cancelled (the browser's Stop button, or the
     /// connection closing).
     Cancelled,
-    Failed(String),
+    /// A run that failed. The failure travels whole rather than as its sentence (`#3014`), so the
+    /// frame can carry the upstream's status and request id beside the words the pane prints.
+    Failed(eclipse_core::Error),
     Done,
 }
 
@@ -9841,7 +9879,7 @@ async fn chat(
                 let _ = tx.send(Out::Cancelled);
             }
             Err(e) => {
-                let _ = tx.send(Out::Failed(e.to_string()));
+                let _ = tx.send(Out::Failed(e));
             }
         }
         let _ = tx.send(Out::Done);
@@ -10188,7 +10226,14 @@ impl RenderCtx {
             ),
             Out::SecretResolved { id } => Frame::new("secret_resolved", json!({ "id": id })),
             Out::Cancelled => Frame::new("cancelled", json!({})),
-            Out::Failed(message) => Frame::new("error", json!({"message": message})),
+            // `#3014`: the sentence the pane prints is unchanged; a failure that came from the
+            // model server also names its status and request id, so a page can branch on "the
+            // upstream refused this" instead of reading prose.
+            Out::Failed(e) => {
+                let mut body = json!({"message": e.to_string()});
+                body = with_failure_fields(body, &e);
+                Frame::new("error", body)
+            }
             Out::Done => Frame::new("done", json!({})),
         }
     }
@@ -20693,6 +20738,77 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
         let body = text(r).await;
         assert!(body.contains("\"error\""), "{body}");
+    }
+
+    /// `#3014`: a model server that refuses the request reaches the dashboard as fields, not only
+    /// as a sentence. The status and the id the server asked to be quoted are what a caller has to
+    /// branch on and what support asks for, and `to_string()` loses both into prose — so the body
+    /// carries `upstream_status` and `request_id` beside the unchanged `error` sentence.
+    #[tokio::test]
+    async fn an_upstream_refusal_reaches_the_dashboard_with_its_status_and_request_id_as_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refusing = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("x-request-id", "req_8f21c")],
+                    Json(json!({"error": {"message": "slow down"}})),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, refusing).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _agent) = provider_state(dir.path(), &format!("http://{addr}/v1"), "m");
+        let r = router(st)
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_GATEWAY,
+            "the dashboard's own answer is still a 502"
+        );
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        // The sentence every pane prints is unchanged: this added fields, it did not move them.
+        let sentence = body["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            sentence.contains("HTTP 429"),
+            "the sentence still names the upstream's status: {sentence}"
+        );
+        assert_eq!(
+            body["upstream_status"],
+            json!(429),
+            "the status is a number a caller can branch on, not a word in prose: {body}"
+        );
+        assert_eq!(
+            body["request_id"],
+            json!("req_8f21c"),
+            "the id support asks for survives the trip: {body}"
+        );
+    }
+
+    /// The other half of the same rule (`#3014`): a failure with **no** upstream behind it carries
+    /// no such fields. A store that will not answer is this process's problem, and a body that said
+    /// `"upstream_status": null` would invite a caller to branch on a status that was never sent.
+    #[tokio::test]
+    async fn a_local_failure_carries_no_upstream_fields_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "m");
+        let r = router(st)
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        // A refused connection is still the upstream's shape — it names no status, so only the
+        // sentence goes out.
+        assert!(body.get("upstream_status").is_none(), "{body}");
+        assert!(body.get("request_id").is_none(), "{body}");
+        assert!(body["error"].is_string(), "{body}");
     }
 
     /// A verb needs no model: a dashboard started without a provider still answers `/help`, and

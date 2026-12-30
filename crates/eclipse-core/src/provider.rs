@@ -200,6 +200,81 @@ pub struct ProviderProfile {
     /// What this route can do that the request body does not say. Reported by `config check` and
     /// `tools schema`, so "can this backend see an image" is answerable without reading a manifest.
     pub vision: Option<bool>,
+    /// `#3014`: what this backend's *models* can and cannot be asked for, keyed by the model id it
+    /// serves. A row that marks a feature `false` refuses that option before the request is sent,
+    /// naming the model and the feature; a model with no row here is not described at all and
+    /// behaves exactly as it did before this table existed.
+    ///
+    /// It lives beside [`vision`](Self::vision) and not in a file of its own because it is the same
+    /// fact in a bigger shape: what this route's model can do, declared by the manifest that serves
+    /// it. A missing feature is absent from the row, never `true` by default — an empty table must
+    /// not become a claim that every model refuses everything.
+    pub capabilities: std::collections::BTreeMap<String, ModelCapabilities>,
+}
+
+/// `#3014`: one model's declared capabilities, as a manifest writes them.
+///
+/// Both fields are `Option` so that "the manifest said nothing" is distinguishable from "the
+/// manifest said no": only an explicit `false` refuses an option, and a model whose row names
+/// neither field is refused nothing. That distinction is the whole reason this is not two `bool`s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    /// Whether `tool_choice` may be sent to this model. `Some(false)` refuses a configured choice
+    /// (and `/tools`'s per-turn one) with a sentence naming the model and the feature.
+    pub tool_choice: Option<bool>,
+    /// Whether `response_format` may be sent — the typed lane's schema, and `[agent]
+    /// output_schema`. `Some(false)` refuses the request instead of letting the server drop it.
+    pub response_format: Option<bool>,
+}
+
+impl ModelCapabilities {
+    /// Why `feature` may not be asked of this model, or `None` when it may. The sentence names both,
+    /// because "this backend does not support that" is not something a person can act on.
+    pub fn refusal(&self, model: &str, feature: Feature) -> Option<String> {
+        let allowed = match feature {
+            Feature::ToolChoice => self.tool_choice,
+            Feature::ResponseFormat => self.response_format,
+        };
+        // `None` is "not described", which is not a refusal: the table exists to add refusals, not
+        // to take away everything it was not told about.
+        if allowed != Some(false) {
+            return None;
+        }
+        Some(format!(
+            "`{model}` cannot be asked for {}: the profile that serves it declares that it does \
+             not support it, so the request was refused before it was sent rather than answered \
+             with a 400 that names nothing",
+            feature.what()
+        ))
+    }
+}
+
+/// `#3014`: an option a model may or may not support. Named here so a refusal and the table speak
+/// about the same thing, and so a new one is a compile error at every match rather than a string
+/// nobody greps for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    /// `tool_choice`: `auto`, `none`, `required`, or a tool's name.
+    ToolChoice,
+    /// `response_format`: the schema a typed run or `[agent] output_schema` sends.
+    ResponseFormat,
+}
+
+impl Feature {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Feature::ToolChoice => "tool_choice",
+            Feature::ResponseFormat => "response_format",
+        }
+    }
+
+    /// The words the refusal uses, which are the words a person reads.
+    fn what(self) -> &'static str {
+        match self {
+            Feature::ToolChoice => "`tool_choice` (a forced or withheld tool call)",
+            Feature::ResponseFormat => "`response_format` (a reply shaped by a schema)",
+        }
+    }
 }
 
 /// The standing request policy a profile declares: the knobs that depend on the model and the
@@ -290,6 +365,7 @@ impl ProviderProfile {
             models: std::collections::BTreeMap::new(),
             request: RequestPolicy::default(),
             vision: None,
+            capabilities: std::collections::BTreeMap::new(),
         }
     }
 
@@ -994,6 +1070,32 @@ fn over_the_ceiling(what: &str, streamed_chars: usize) -> Error {
 }
 
 impl OpenAiProvider {
+    /// `#3014`: the first option this body carries that the model's declared capabilities refuse,
+    /// as a sentence naming the model and the feature.
+    ///
+    /// Read off the finished body rather than off the config, because the body is what will be
+    /// sent: a `tool_choice` can arrive from four places — the config, the profile's default, a
+    /// hook's per-turn patch, and `#2999`'s `active_tools` collapse — and a check on the config
+    /// would pass whichever of the other three asked. A model with no row, and a row that does not
+    /// name the feature, both answer `None`: this table adds refusals, it does not take away what
+    /// it was never told about.
+    fn unsupported_option(&self, body: &Value) -> Option<String> {
+        let caps = self.profile.capabilities.get(&self.model)?;
+        // `tool_choice` only goes out with tools, so it is only a refusal when the body actually
+        // carries the field.
+        if body.get("tool_choice").is_some() {
+            if let Some(sentence) = caps.refusal(&self.model, Feature::ToolChoice) {
+                return Some(sentence);
+            }
+        }
+        if body.get("response_format").is_some() {
+            if let Some(sentence) = caps.refusal(&self.model, Feature::ResponseFormat) {
+                return Some(sentence);
+            }
+        }
+        None
+    }
+
     /// POST the request, retrying while the failure is one the taxonomy calls retryable —
     /// which is `408`/`429`/`5xx` and anything that never got an answer (a refused, reset or
     /// timed-out connection), because those are the server's own transient trouble rather
@@ -1007,6 +1109,19 @@ impl OpenAiProvider {
     /// with in [`OpenAiProvider::stream_with`], which knows whether the reader has already
     /// been shown text.
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
+        // `#3014`: the capability table is consulted here, on the body that is about to go out,
+        // rather than where each option is written into it. That is the one place every path
+        // passes through — the plain call, the patched call, the stream, and whatever gains a
+        // request next — so an unsupported option cannot reach a server by a route nobody
+        // remembered to guard. The refusal names the model and the feature, and it costs no
+        // request: a server that would have answered 400 with a sentence about a field now gets
+        // asked nothing at all.
+        if let Some(sentence) = self.unsupported_option(body) {
+            // `InvalidRequest`, not `Http`: this is a request we refused to make because we know
+            // the model cannot take it. It carries no status because no server spoke, which keeps
+            // the dashboard's `upstream_status` field off a failure that has no upstream status.
+            return Err(Error::Provider(ProviderFailure::other(sentence)));
+        }
         let wait = self.reply_wait(body);
         let mut retries = 0u32;
         loop {
@@ -3869,6 +3984,76 @@ mod tests {
         assert_eq!(shipped.tool_choice, custom.tool_choice);
     }
 
+    /// `#3014`: the table is declared in the manifest — beside `vision`, in the profile that serves
+    /// the model — and it survives the trip into the resolved profile. A shape nobody parses is a
+    /// shape nobody can use, so this reads a manifest the way a plugin ships one.
+    #[test]
+    fn a_manifest_declares_a_models_capabilities_beside_vision() {
+        let text = r#"
+name = "provider-profile-capabilities-test"
+version = "0.1.0"
+api = 1
+
+[[provider_profile]]
+name = "custom"
+vision = true
+
+[provider_profile.capabilities."mmnuc/no-tools"]
+tool_choice = false
+
+[provider_profile.capabilities."mmnuc/plain"]
+response_format = false
+"#;
+        let manifest: crate::plugins::Manifest = toml::from_str(text).expect("the manifest parses");
+        let def = manifest
+            .provider_profiles
+            .first()
+            .expect("one profile is declared");
+        let profile = crate::plugins::profile_from_def(def);
+        assert_eq!(profile.vision, Some(true), "vision is still where it was");
+        let no_tools = profile
+            .capabilities
+            .get("mmnuc/no-tools")
+            .expect("the row reached the profile");
+        assert_eq!(no_tools.tool_choice, Some(false), "declared, and false");
+        assert_eq!(
+            no_tools.response_format, None,
+            "a feature the row omits is not described — which is not the same as a refusal"
+        );
+        let plain = profile
+            .capabilities
+            .get("mmnuc/plain")
+            .expect("the second row too");
+        assert_eq!(plain.tool_choice, None);
+        assert_eq!(plain.response_format, Some(false));
+        // And a model nobody described is absent, not a row of defaults.
+        assert!(!profile.capabilities.contains_key("mmnuc/undeclared"));
+    }
+
+    /// A `#3014` refusal names the model and the feature, and only an explicit `false` refuses:
+    /// a row that names a feature must not become a refusal of the others.
+    #[test]
+    fn only_an_explicit_false_refuses_and_the_sentence_names_both() {
+        let caps = ModelCapabilities {
+            tool_choice: Some(false),
+            response_format: Some(true),
+        };
+        let tool = caps
+            .refusal("mmnuc/no-tools", Feature::ToolChoice)
+            .expect("false is a refusal");
+        assert!(tool.contains("mmnuc/no-tools"), "{tool}");
+        assert!(tool.contains("tool_choice"), "{tool}");
+        assert!(
+            caps.refusal("mmnuc/no-tools", Feature::ResponseFormat)
+                .is_none(),
+            "a feature declared true refuses nothing"
+        );
+        // An undescribed feature, and an undescribed model, both say nothing at all.
+        assert!(ModelCapabilities::default()
+            .refusal("anything", Feature::ToolChoice)
+            .is_none());
+    }
+
     /// The standing request policy: a context size where the manifest says it goes, a reply cap that
     /// is a ceiling rather than a default, a temperature the route will not take, and a
     /// `response_format` it refuses.
@@ -4192,6 +4377,7 @@ mod tests {
             models: std::collections::BTreeMap::new(),
             request: RequestPolicy::default(),
             vision: None,
+            capabilities: std::collections::BTreeMap::new(),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -4227,6 +4413,7 @@ mod tests {
             models: std::collections::BTreeMap::new(),
             request: RequestPolicy::default(),
             vision: None,
+            capabilities: std::collections::BTreeMap::new(),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -4261,6 +4448,7 @@ mod tests {
             models: std::collections::BTreeMap::new(),
             request: RequestPolicy::default(),
             vision: None,
+            capabilities: std::collections::BTreeMap::new(),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let patch = crate::hooks::RequestPatch {
@@ -5091,6 +5279,221 @@ mod tests {
         assert_eq!(
             body["tool_choice"],
             json!({"type": "function", "function": {"name": "read_file"}})
+        );
+    }
+
+    /// `#3014`: a model the profile's table marks as not supporting an option is refused that
+    /// option **before** the request — naming the model and the feature — and no request is sent
+    /// at all. `serve_once_typed` answers one call and hands back what the client asked, so the
+    /// empty string here is the proof that nothing went out.
+    #[tokio::test]
+    async fn an_option_a_models_capability_row_refuses_is_refused_before_the_request() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("custom".into());
+        c.tool_choice = Some(ToolChoice::Required);
+        let mut plugin = ProviderProfile {
+            name: "custom".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: Some("max_tokens".into()),
+            supports_tools: true,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+            capabilities: std::collections::BTreeMap::new(),
+        };
+        plugin.capabilities.insert(
+            "m".into(),
+            ModelCapabilities {
+                tool_choice: Some(false),
+                response_format: None,
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        c.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        // `#3014`: this listener never answers. If the check is gone the request goes out and this
+        // call hangs until its own budget, which is the failure; with the check it returns at once.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            p.chat(&[Message::user("hi")], &tools),
+        )
+        .await
+        .expect("the request was refused before it was sent, not left waiting on a server");
+        let err = refused.expect_err("the table refuses this model's tool_choice");
+        let said = err.to_string();
+        // The model and the feature, both: "unsupported option" alone is not actionable.
+        assert!(said.contains("`m`"), "the model is named: {said}");
+        assert!(said.contains("tool_choice"), "the feature is named: {said}");
+        assert!(
+            said.contains("before it was sent"),
+            "it says when it refused: {said}"
+        );
+        // The server was never asked. If the request had gone out, this listener would already hold
+        // a connection by the time `chat` returned — so an accept that finds none is the proof.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "no connection may reach the server"
+        );
+    }
+
+    /// The acceptance line that keeps this a table and not a gate: **a model with no row behaves
+    /// exactly as it did**, and a row that names a feature it *does* support refuses nothing.
+    #[tokio::test]
+    async fn a_model_with_no_capability_row_is_refused_nothing() {
+        let mut plugin = ProviderProfile {
+            name: "custom".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: Some("max_tokens".into()),
+            supports_tools: true,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+            capabilities: std::collections::BTreeMap::new(),
+        };
+        // A row for *another* model, and a row for this one that permits the feature: neither may
+        // refuse anything, and the second is what stops the check from becoming "has a row at all".
+        plugin.capabilities.insert(
+            "someone-else".into(),
+            ModelCapabilities {
+                tool_choice: Some(false),
+                response_format: Some(false),
+            },
+        );
+        plugin.capabilities.insert(
+            "m".into(),
+            ModelCapabilities {
+                tool_choice: Some(true),
+                response_format: None,
+            },
+        );
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("custom".into());
+        c.tool_choice = Some(ToolChoice::Required);
+        let (base, sent) = serve_once("200 OK", r#"{"choices":[]}"#).await;
+        c.base_url = base;
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        // The request goes out — the point is that nothing in the table stopped it.
+        let _ = p.chat(&[Message::user("hi")], &tools).await;
+        let body = sent.await.unwrap();
+        assert!(
+            body.contains("tool_choice"),
+            "a permitted feature still reaches the wire: {body:?}"
+        );
+
+        // And with no row at all for this model, the same: nothing is refused.
+        let mut bare = ProviderProfile {
+            name: "custom".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: Some("max_tokens".into()),
+            supports_tools: true,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+            capabilities: std::collections::BTreeMap::new(),
+        };
+        bare.capabilities.clear();
+        let (base2, sent2) = serve_once("200 OK", r#"{"choices":[]}"#).await;
+        let mut c2 = cfg(&base2);
+        c2.profile = Some("custom".into());
+        c2.tool_choice = Some(ToolChoice::Required);
+        let p2 = OpenAiProvider::with_profiles(&c2, &[bare]).unwrap();
+        let _ = p2.chat(&[Message::user("hi")], &tools).await;
+        let body2 = sent2.await.unwrap();
+        assert!(
+            body2.contains("tool_choice"),
+            "a model with no row behaves exactly as before: {body2:?}"
+        );
+    }
+
+    /// `#3014`: the refusal reads the *body*, not the config, so a per-turn patch cannot smuggle a
+    /// refused option past the table — a hook's `tool_choice` is the fourth way one arrives.
+    #[tokio::test]
+    async fn a_hooks_tool_choice_cannot_smuggle_a_refused_option_past_the_table() {
+        let mut plugin = ProviderProfile {
+            name: "custom".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: Some("max_tokens".into()),
+            supports_tools: true,
+            send_reasoning: false,
+            body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
+            capabilities: std::collections::BTreeMap::new(),
+        };
+        plugin.capabilities.insert(
+            "m".into(),
+            ModelCapabilities {
+                tool_choice: Some(false),
+                response_format: None,
+            },
+        );
+        let mut c = cfg("http://h/v1");
+        // Nothing in the *config* asks for a choice: only the patch below does.
+        c.profile = Some("custom".into());
+        c.tool_choice = None;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        c.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let patch = crate::hooks::RequestPatch {
+            tool_choice: Some(ToolChoice::Required),
+            ..Default::default()
+        };
+        // Same rule as the test above: this listener never answers, so a request that went out
+        // would hang here. The refusal is what makes it return.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            p.chat_stream_patched(&[Message::user("hi")], &tools, &|_| {}, &patch),
+        )
+        .await
+        .expect("the patched request was refused before it was sent");
+        let err = refused.expect_err("the patch asked for an option this model refuses");
+        assert!(err.to_string().contains("tool_choice"), "{err}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the patched request was not sent"
         );
     }
 

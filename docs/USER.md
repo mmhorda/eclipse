@@ -3793,6 +3793,7 @@ A profile is a manifest, so all of this is a file edit rather than a release:
 | `[provider_profile.request]` | `num_ctx` (and the field it goes in), a reply ceiling, a temperature mode, `response_format` types the route refuses, the `aux_model` it publishes |
 | `[provider_profile.request.models]` | per-model limits: a smaller ceiling, a different window |
 | `vision` | whether the route can see an image (reported, not inferred) |
+| `[provider_profile.capabilities.<model>]` | `#3014`: what that model can be asked for — `tool_choice` and `response_format`. A `false` refuses the option **before** the request, naming the model and the feature; a model with no row is refused nothing |
 | `[provider_profile.body]` | the escape hatch: merged into every request last, so a build-specific field needs no code change |
 
 **The off switch is not the same anywhere.** `off` takes a level (`"none"`), a bool (`false` for a
