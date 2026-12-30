@@ -2463,7 +2463,8 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Activity::Requesting => " thinking".to_string(),
         Activity::Streaming => " streaming".to_string(),
         Activity::Tool(t) => format!(" {t}"),
-        Activity::Retaining => " retaining".to_string(),
+        // `#3059`: `retaining` is the compaction module's verb; the bar says what it is doing.
+        Activity::Retaining => " saving memory".to_string(),
     };
 
     // `#2911`: each field of the left end says whether the bar cannot do without it. The model and
@@ -7876,6 +7877,20 @@ mod readout_bar_tests {
         let narrow = bar(&app, 80);
         assert!(narrow.contains(" · smart"), "{narrow:?}");
         assert!(!narrow.contains('…'), "the chip is not cut: {narrow:?}");
+    }
+
+    /// `#3059`: while the memory bank was taking its copy of the turn the bar said
+    /// `retaining` — the compaction module's verb, not a word a person reads on a status line.
+    #[test]
+    fn a_memory_write_says_what_it_is_doing_on_the_bar() {
+        let mut app = app();
+        app.activity = Activity::Retaining;
+        let bar = bar(&app, 110);
+        assert!(bar.contains("saving memory"), "{bar:?}");
+        assert!(
+            !bar.contains("retaining"),
+            "the module's own verb is not user-facing copy: {bar:?}"
+        );
     }
 
     /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply

@@ -538,7 +538,8 @@ pub async fn serve(
                         Err(e) => Answer::refused(e.to_string()),
                     },
                 },
-                other => Answer::refused(format!("/archive takes `list` or `off`, not {other:?}")),
+                // `#3059`: `{other:?}` put Rust's debug quotes around a word the person typed.
+                other => Answer::refused(format!("/archive takes `list` or `off`, not `{other}`")),
             }
         }
         // `#645`: the word the dashboard had no way to say. A run belongs to the server, so the

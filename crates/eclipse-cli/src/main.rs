@@ -62,6 +62,17 @@ use ui::{cells, clip, format_utc, pad, sanitize, EventPrinter, Style};
 /// refuses — bare `eclipse notices` already lists everything; `--ack all` marks them all read.
 const NOTICES_MISS: &str = "no notice with that id — `eclipse notices` lists them";
 
+/// How a server's credential variable is named in a sentence (`#3059`).
+///
+/// The two sites that print it wrote `token_env = {:?}`, so an unset one read `token_env = ""`
+/// — Rust's debug formatting leaked into prose, and an empty pair of quotes says nothing.
+fn token_env_text(var: Option<&str>) -> String {
+    match var {
+        Some(var) if !var.is_empty() => format!("`token_env = \"{var}\"`"),
+        _ => "an unset `token_env`".to_string(),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
 struct Cli {
@@ -1771,7 +1782,7 @@ fn repl_command(
                 "--all" => true,
                 other => {
                     return Some(ReplStep::Refused(format!(
-                        "/plan takes `--all` or nothing, not {other:?}"
+                        "/plan takes `--all` or nothing, not `{other}`"
                     )))
                 }
             };
@@ -1859,7 +1870,7 @@ fn repl_command(
                     },
                 },
                 other => {
-                    ReplStep::Refused(format!("/archive takes `list` or `off`, not {other:?}"))
+                    ReplStep::Refused(format!("/archive takes `list` or `off`, not `{other}`"))
                 }
             }
         }
@@ -1887,7 +1898,7 @@ fn repl_command(
                 }
                 match bg::choose(&spawner.registry.list(), arg) {
                     None => {
-                        ReplStep::Refused(format!("no task matches {arg:?}; `/tasks` lists them"))
+                        ReplStep::Refused(format!("no task matches `{arg}`; `/tasks` lists them"))
                     }
                     // Still running: its transcript is being written and it holds the session,
                     // so adopting it here would wait on a lock for as long as the task takes.
@@ -3200,9 +3211,9 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
             // `#517`: a token that does not resolve is said in the listing, not only when somebody
             // runs `test` — the row may read `off` for a disabled entry and never be tried at all.
             println!(
-                "{} its `token_env = {:?}` does not resolve — this server cannot authenticate",
+                "{} {} — this server cannot authenticate",
                 style.dim("          "),
-                s.token_env.as_deref().unwrap_or("")
+                token_env_text(s.token_env.as_deref())
             );
         }
     }
@@ -3385,8 +3396,8 @@ fn mcp_auth(cli: &Cli, style: &Style, name: &str, no_browser: bool, timeout: u64
     };
     if entry.auth != eclipse_core::mcp::AuthMode::OAuth {
         bail!(
-            "`{name}` does not ask for OAuth: its credential comes from `token_env = {:?}`. Declare `auth = \"oauth\"` (or `mcp add --oauth`) first",
-            entry.token_env.as_deref().unwrap_or("")
+            "`{name}` does not ask for OAuth: its credential comes from {}. Declare `auth = \"oauth\"` (or `mcp add --oauth`) first",
+            token_env_text(entry.token_env.as_deref())
         );
     }
     if entry.transport != eclipse_core::mcp::Transport::Http {
@@ -6047,7 +6058,7 @@ async fn real_main() -> Result<()> {
                                 eclipse_core::flares::Merge::Concat => "concat".to_string(),
                                 eclipse_core::flares::Merge::Lead => "lead".to_string(),
                             },
-                            None => bail!("`--merge` is `concat` or `lead`, not {m:?}"),
+                            None => bail!("`--merge` is `concat` or `lead`, not `{m}`"),
                         },
                     };
                     let n = count.unwrap_or(cfg.flares.count).max(1);
@@ -6162,7 +6173,7 @@ async fn real_main() -> Result<()> {
                 }
                 FlaresCmd::Show { run } => {
                     let Some((row, jobs)) = store.flare_run(run)? else {
-                        bail!("no flare run {run:?}");
+                        bail!("no flare run `{run}`");
                     };
                     println!("{}  {}", row.id, row.state);
                     println!("task: {}", row.task);
@@ -6213,7 +6224,7 @@ async fn real_main() -> Result<()> {
                         "flare run {run:?} has already finished — `eclipse flares list` says how \
                          it ended"
                     ),
-                    CancelRun::Unknown => bail!("no flare run {run:?}"),
+                    CancelRun::Unknown => bail!("no flare run `{run}`"),
                 },
             }
         }
@@ -6407,7 +6418,7 @@ async fn real_main() -> Result<()> {
                     let q = query.join(" ");
                     let hits = store.search(&q, *limit)?;
                     if hits.is_empty() {
-                        println!("no session mentions {q:?}");
+                        println!("no session mentions `{q}`");
                     }
                     for hit in hits {
                         println!(
@@ -6516,7 +6527,7 @@ async fn real_main() -> Result<()> {
                     }))?
                 );
             } else if feed.is_empty() {
-                println!("{}", style.dim("nothing has happened: no notices"));
+                println!("{}", style.dim("no notices"));
             } else {
                 // One row per notice: severity, when, the headline, and where it points. Unread
                 // rows say so — that is the whole reason for reading a feed of this kind in a
@@ -8458,5 +8469,69 @@ mod tests {
             Cli::try_parse_from(["eclipse", "notices", "--ack", "all"]).is_ok(),
             "and the form it should have named does parse"
         );
+    }
+
+    /// `#3059`: an invalid argument was reported with Rust's `{:?}`, so a word the person typed
+    /// came back wrapped in debug quotes — `not "lst"` instead of ``not `lst` ``. The refusal is
+    /// read as the text a person sees, so a debug quote anywhere in it fails.
+    #[test]
+    fn a_refusal_names_the_word_that_was_typed_in_backticks_not_debug_quotes() {
+        let status = repl_status();
+        // Both verbs check for an open session before they read their argument, so the refusal
+        // this test is about is the one after that.
+        let mut session: Option<String> = Some("s1".to_string());
+        let mut reasoning = reasoning_for_tests();
+        // `/archive` answers "no state directory" before it reads its argument, so it needs a
+        // place with a store behind it — the refusal this test is about is the one after that.
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let place = eclipse_core::config::Where {
+            profile: None,
+            config: None,
+            overlay: None,
+            home: Some(home.path().to_path_buf()),
+            sessions: Some(sessions),
+        };
+        for cmd in ["/archive lst", "/plan x"] {
+            let got = repl_command(
+                cmd,
+                &mut session,
+                &status,
+                &Style::plain(),
+                &yolo::Yolo::new(false),
+                Some(&place),
+                None,
+                None,
+                &mut reasoning,
+                &no_backend,
+                &no_effort,
+            );
+            let text = match got {
+                Some(ReplStep::Refused(why)) => why,
+                _ => panic!("{cmd} should be refused"),
+            };
+            assert!(
+                !text.contains('"'),
+                "{cmd} answered with Rust's debug quotes: {text}"
+            );
+            assert!(
+                text.contains('`'),
+                "{cmd} names the word it refused in backticks: {text}"
+            );
+        }
+    }
+
+    /// `#3059`: the two sites that name a server's credential variable wrote
+    /// `token_env = {:?}`, so an unset one read `token_env = ""` — debug formatting leaked into
+    /// a sentence, and an empty pair of quotes says nothing.
+    #[test]
+    fn a_credential_variable_is_named_in_a_sentence_not_debug_formatting() {
+        assert_eq!(
+            token_env_text(Some("GITHUB_TOKEN")),
+            "`token_env = \"GITHUB_TOKEN\"`"
+        );
+        assert_eq!(token_env_text(Some("")), "an unset `token_env`");
+        assert_eq!(token_env_text(None), "an unset `token_env`");
     }
 }

@@ -1429,7 +1429,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 ),
                                 Ok(feed) if feed.is_empty() => app.note(
                                     NoteKind::Info,
-                                    "nothing has happened: no notices",
+                                    "no notices",
                                 ),
                                 Ok(feed) => {
                                     let lines: Vec<String> = feed
@@ -1502,10 +1502,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                                 } => {
                                                     app.note(
                                                         NoteKind::Info,
+                                                        // `#3059`: "the page's stop on the
+                                                        // row" named a dashboard control to
+                                                        // someone looking at a terminal.
                                                         format!(
-                                                            "background task {id}: signalled \
-                                                             {pid}, which is what the page's \
-                                                             stop on the row does"
+                                                            "background task {id}: sent stop signal to pid {pid}"
                                                         ),
                                                     );
                                                 }
@@ -1948,7 +1949,8 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
         if !l.agent.route_infos_all().iter().any(|r| r.name == route) {
             app.note(
                 NoteKind::Warn,
-                format!("no route `{route}`: this agent has no such lane"),
+                // `#3059`: "lane" is this codebase's word, not one a person reads.
+                format!("unknown route `{route}`"),
             );
             return;
         }
@@ -3995,7 +3997,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 },
                 other => app.note(
                     NoteKind::Warn,
-                    format!("/archive takes `list` or `off`, not {other:?}"),
+                    format!("/archive takes `list` or `off`, not `{other}`"),
                 ),
             },
         },
