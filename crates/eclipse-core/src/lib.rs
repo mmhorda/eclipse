@@ -98,6 +98,7 @@ pub mod tools_script;
 pub mod tools_search;
 pub mod tools_session;
 pub mod tools_skills;
+pub mod tools_view;
 pub mod tools_web_search;
 pub mod update;
 pub mod usage;

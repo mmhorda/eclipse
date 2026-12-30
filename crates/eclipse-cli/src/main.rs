@@ -3183,15 +3183,14 @@ fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<Strin
 fn tool_schemas_total(cfg: &Config) -> String {
     let (registry, _problems) = build_registry(cfg);
     let described = registry.descriptors();
-    let advertised: Vec<_> = described.iter().filter(|d| d.advertised).collect();
-    let bytes: usize = advertised
-        .iter()
-        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
-        .sum();
-    let deferred = described.iter().filter(|d| d.deferred).count();
+    // `#2997`: the number comes from the one walk in core, so `context show` is the same figure
+    // the pane's totals line and `tools list`'s BYTES column carry.
+    let view = eclipse_core::tools_view::view(cfg, &described);
+    let deferred = view.deferred;
     format!(
-        "{bytes} bytes across {} advertised tool(s){}",
-        advertised.len(),
+        "{} bytes across {} advertised tool(s){}",
+        view.bytes,
+        view.offered,
         if deferred > 0 {
             format!(", {deferred} deferred")
         } else {
@@ -3200,35 +3199,21 @@ fn tool_schemas_total(cfg: &Config) -> String {
     )
 }
 
-/// `#2714`: what one tool's schema costs on the wire, in bytes.
-///
-/// The same shape [`ToolSpec`](eclipse_core::tools::ToolSpec) serialises to — `type`, `function`
-/// with the name, the description and the parameters — so the column adds up to the block a
-/// request carries. `json!` and `to_string` are the wire's own encoding; an estimate in characters
-/// would be a different number from the one the model is charged.
-fn tool_schema_bytes(name: &str, description: &str, parameters: &serde_json::Value) -> usize {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": parameters,
-        }
-    })
-    .to_string()
-    .len()
-}
-
 fn print_tools(cfg: &Config, style: &Style, json: bool) {
     let (registry, problems) = build_registry(cfg);
     let described = registry.descriptors();
     for problem in &problems {
         eprintln!("{} {problem}", style.yellow("warning:"));
     }
+    // `#2997`: the rows `GET /api/tools` answers with, from the one walk in
+    // `eclipse_core::tools_view` — the descriptor, plus what it costs and why it is hidden. The
+    // JSON is that array; every field the old descriptor carried is still here, so a reader that
+    // only knows the descriptor keeps working.
+    let view = eclipse_core::tools_view::view(cfg, &described);
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&described).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string_pretty(&view.rows).unwrap_or_else(|_| "[]".into())
         );
         return;
     }
@@ -3241,16 +3226,8 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
     // prompt on a stock install — so the listing says what each one costs. The number is the
     // schema as it goes on the wire: the name, the description and the parameters, `json!`-ed and
     // counted in bytes, so "defer this one" is a decision and not a guess.
-    let costs: Vec<usize> = described
-        .iter()
-        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
-        .collect();
-    let advertised_bytes: usize = described
-        .iter()
-        .zip(&costs)
-        .filter(|(d, _)| d.advertised)
-        .map(|(_, bytes)| *bytes)
-        .sum();
+    let costs: Vec<usize> = view.rows.iter().map(|r| r.bytes).collect();
+    let advertised_bytes: usize = view.bytes;
     println!(
         "{} {} tools, {} offered to the model, {} bytes of schema advertised",
         style.dim("registry:"),

@@ -134,6 +134,7 @@ never learns exists.
 | `tools_image` | `#1190`: `view_image`, so an agent that produced a screenshot, a render or a chart can see its own output; the bytes are checked to be a picture and returned as part of the tool result. |
 | `tools_cron` | `cronjob_manage`: the agent scheduling work for later, through the same `cron/jobs.toml` functions the CLI writes, so a job the model creates is one you can read and delete by hand. |
 | `tools_defer` | `tool_search`, `tool_describe` and `tool_call`: reaching a tool the model was not given, so an MCP server that registers forty tools does not cost forty descriptions in every turn's input. |
+| `tools_view` | `#2997`: the tools view — one walk over the registry's descriptors, drawn by `eclipse tools list --json` and by the dashboard's tools pane (`GET /api/tools`), so the two cannot answer differently. A row carries the descriptor plus what its schema costs (`schema_bytes` on the wire, `schema_chars` doctor's figure) and why it is hidden (`offered`, `deferred`, `disabled`, `denied`); `source_split` is the per-source arithmetic `doctor` prints, written once here. |
 | `tools_session` | `session_search`: read the archive a compiled handoff cites, around the `[#N]` row it cites — the citation is only worth printing if a ref can be followed. |
 | `worker` | `#1188`: `[[worker]]` hands one job to a program that is not this one — Pi, Copilot, Antigravity, anything speaking the Agent Client Protocol — with the one-JSON-object-per-line protocol this module defines. |
 | `flares` | `#171`: `FlareTool`, the per-group/per-route slot scheduler (`slots`, `RouteSlot`, and `pool` — the `#800` narrowing of the slot table by `[flares] routes` and a pin), the allowlists (`READ_TOOLS`, `WRITE_TOOLS`), `NoChildApprovals` (keeps child flares off the lead's approval gate), `CloseOnDrop` ledger guard, and the write-capable worktree orchestration + merge reporting. |
@@ -1518,6 +1519,18 @@ description, JSON Schema for its arguments, policy, source (`builtin`, `plugin:<
 and the JSON Schema document `eclipse tools schema` prints. The CLI builds its registry through
 `runtime::registry_for`, the same function the agent uses, so a listing cannot describe a
 registry the agent does not have.
+
+`#2997`: the dashboard's tools pane is the fourth reader of that same walk. `tools_view::view` is
+the one place a descriptor becomes a **row** — the descriptor's own fields, plus what its schema
+costs (`schema_bytes`, the `json!` envelope as it goes on the wire; `schema_chars`, the figure
+`doctor` prints) and why it is hidden (`offered`, `deferred`, `disabled`, `denied`, with the reason
+naming `` `[tools] disabled` `` or the `[tools] deferred` entry that matched). `eclipse tools list
+--json` prints `view.rows` and `GET /api/tools` answers the same array, so the pane and the CLI
+cannot disagree about a tool; the pane's one write, `POST /api/tools/defer`, edits
+`[tools] deferred` through `apply_setting` — the same read-edit-prove-save `POST /api/settings`
+runs — so the two cannot disagree about the file. `tools_view::source_split` is the per-source
+byte split `doctor` prints, and `check_tool_schemas` now calls it, so there is one arithmetic and
+not two.
 
 `Tool::description(&self) -> &str` cannot be computed per call, so the `script` tool builds its
 description **once, when the registry is created**: it names the scripts directory and the

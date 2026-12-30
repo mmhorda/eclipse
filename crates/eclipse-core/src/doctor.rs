@@ -1866,25 +1866,15 @@ fn check_tool_schemas(
     }
     // What one schema costs: the name, the description and the arguments document, which is what
     // goes into the `tools` array. Close enough to the token cost to compare one source to another.
-    let cost = |d: &crate::tools::ToolDescriptor| {
-        d.name.chars().count()
-            + d.description.chars().count()
-            + d.parameters.to_string().chars().count()
-    };
+    // `#2997`: the figure and the per-source split are `tools_view`'s, so the dashboard's tools
+    // pane and this finding cannot disagree about what an install costs.
+    let cost = crate::tools_view::schema_chars;
     let total: usize = offered.iter().map(|d| cost(d)).sum();
     // Split by loader, biggest first: the reader wants to know which one to defer, not a table.
-    let mut by_source: std::collections::BTreeMap<String, (usize, usize)> =
-        std::collections::BTreeMap::new();
-    for d in &offered {
-        let entry = by_source.entry(d.source.label()).or_insert((0, 0));
-        entry.0 += 1;
-        entry.1 += cost(d);
-    }
-    let mut rows: Vec<(String, usize, usize)> = by_source
+    let rows: Vec<(String, usize, usize)> = crate::tools_view::source_split(&described)
         .into_iter()
-        .map(|(label, (count, chars))| (label, count, chars))
+        .map(|s| (s.source, s.tools, s.chars))
         .collect();
-    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     let split = rows
         .iter()
         .map(|(label, count, chars)| format!("{label} {count} tool(s) {chars} chars"))

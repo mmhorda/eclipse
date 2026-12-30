@@ -92,6 +92,30 @@ const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="backgro
   </section>
 "#;
 
+/// `#2997`: the tools pane — what the model is actually offered, what it costs, and the one key
+/// that moves a tool out of the request.
+///
+/// Always in the document, served hidden, and filled client-side from `GET /api/tools`: the
+/// registry is the server's, built for the same config `eclipse tools list` reads, so the pane
+/// cannot describe a registry no run has. The rows are the server's own — the pane adds up nothing
+/// and names no key it was not told.
+const TOOLS_PANE: &str = r#"  <section id="toolspane" hidden aria-label="tools">
+    <header>
+      <h2>tools</h2>
+      <small id="toolstotals"></small>
+      <span class="grow"></span>
+      <input id="toolsfind" type="search" placeholder="filter tools, sources and descriptions…"
+             autocomplete="off" aria-label="filter the tools">
+      <button id="toolsrefresh" type="button">refresh</button>
+    </header>
+    <div id="toolsmsg"></div>
+    <table id="toolstable">
+      <thead><tr><th>name</th><th>source</th><th>policy</th><th>offered</th><th>bytes</th><th>description</th><th></th></tr></thead>
+      <tbody id="toolsrows"></tbody>
+    </table>
+  </section>
+"#;
+
 /// The `file` kind's cap, decoded (`#1349`): one attachment, and the whole turn's worth.
 ///
 /// A PDF or a deck is small; a short clip is not. Base64 inflates by 4/3, so the body allowance
@@ -1586,6 +1610,12 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/mcp/:name", put(update_mcp).delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
         .route("/api/mcp/:name/test", post(test_mcp))
+        // `#2997`: the tools pane. The read answers the rows `eclipse tools list --json` prints,
+        // from the one walk in `eclipse_core::tools_view` — never a second registry walker. The
+        // write is the only one the pane has, and it edits `[tools] deferred` through the same
+        // settings path `/api/settings` uses, so the two cannot disagree about the file.
+        .route("/api/tools", get(list_tools))
+        .route("/api/tools/defer", post(defer_tool))
         // Routes: `[provider]`, `[[provider.route]]` and the role keys that name them. Every write
         // goes through the pure text editors under `config_writes`, proves the edited text before
         // saving with mode 0600, and rebuilds the live runtime.
@@ -2820,6 +2850,7 @@ title=\"background runs: start one with /bg in a terminal, watch it and stop it 
                 },
             ),
             ("TASKS_PANE", TASKS_PANE.to_string()),
+            ("TOOLS_PANE", TOOLS_PANE.to_string()),
             // `#723`: the panel above the composer, for the session the URL names. The client
             // repaints it from `/api/sessions/:id/activity`; this is what a reload shows before a
             // line of script has run, and what a reader with no session gets: nothing.
@@ -6440,6 +6471,160 @@ fn mcp_row(s: &eclipse_core::plugins::McpServerState) -> serde_json::Value {
         "server_name": s.server_name,
         "server_version": s.server_version,
     })
+}
+
+/// `GET /api/tools` — the tools pane (`#2997`).
+///
+/// The rows `eclipse tools list --json` prints, from the one walk in
+/// `eclipse_core::tools_view`: name, source, policy, whether the model is offered the tool, what
+/// its schema costs on the wire, and — for a hidden one — the reason it is hidden. Read from the
+/// file on each request, like `/api/settings`, and built through the same `registry_for` the agent
+/// and the CLI use, so neither surface can describe a registry the other does not have.
+async fn list_tools(State(st): State<Shared>) -> Response {
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    // Building the registry loads plugins and reads manifests — synchronous disk work, so it goes
+    // on the blocking pool the way `cron::views` does.
+    let Some(built) = blocking(move || {
+        let loaded = eclipse_core::plugins::load(
+            &cfg.plugins_dirs(&eclipse_core::config::process_env),
+            &cfg.plugins.enabled,
+        )
+        .with_scripts_dir(cfg.scripts_dir(&eclipse_core::config::process_env))
+        .with_mcp(eclipse_core::plugins::McpSettings::from_config(&cfg))
+        .with_config_mcp(&cfg);
+        let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
+        let mut problems = loaded.problems.clone();
+        let registry = eclipse_core::runtime::registry_for(
+            &cfg,
+            &loaded,
+            &workspace,
+            &eclipse_core::config::process_env,
+            &mut problems,
+        );
+        let described = registry.descriptors();
+        let view = eclipse_core::tools_view::view(&cfg, &described);
+        (view, problems)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    let (view, problems) = built;
+    Json(json!({
+        // The rows are the answer; the totals ride beside them so the pane does not add up a
+        // number of its own that `doctor` would print differently.
+        "rows": view.rows,
+        "registered": view.registered,
+        "offered": view.offered,
+        "bytes": view.bytes,
+        "chars": view.chars,
+        "deferred": view.deferred,
+        "disabled": view.disabled,
+        "totals": view.totals,
+        "by_source": view.by_source,
+        "problems": problems,
+        // The pane says so the way `/api/settings` does: the file is what the next run loads.
+        "applies": "a write here edits config.toml; the next run loads it",
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DeferWrite {
+    /// The tool whose deferral is being toggled.
+    name: String,
+    /// `true` to defer it, `false` to put it back in the request.
+    deferred: bool,
+}
+
+/// `POST /api/tools/defer` — the pane's one write (`#2997`).
+///
+/// It edits `[tools] deferred` and nothing else: the list already exists, so no new config key and
+/// no `CONFIG_VERSION` move. The write goes through `apply_setting` — the same read-edit-prove-save
+/// `POST /api/settings` and `/set` run, under the same `#399` single-writer lock and with the same
+/// proof before the file is replaced — so the pane cannot save something no run would load.
+async fn defer_tool(State(st): State<Shared>, Json(body): Json<DeferWrite>) -> Response {
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "name a tool to defer").into_response();
+    }
+    // Refuse a name this install does not register: a pattern is legal in `[tools] deferred`, but a
+    // typo from the pane would be a silent no-op in the file, and the pane has the list to check
+    // against.
+    let known = blocking({
+        let cfg = cfg.clone();
+        let name = name.clone();
+        move || {
+            let loaded = eclipse_core::plugins::load(
+                &cfg.plugins_dirs(&eclipse_core::config::process_env),
+                &cfg.plugins.enabled,
+            )
+            .with_scripts_dir(cfg.scripts_dir(&eclipse_core::config::process_env))
+            .with_mcp(eclipse_core::plugins::McpSettings::from_config(&cfg))
+            .with_config_mcp(&cfg);
+            let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
+            let mut problems = Vec::new();
+            let registry = eclipse_core::runtime::registry_for(
+                &cfg,
+                &loaded,
+                &workspace,
+                &eclipse_core::config::process_env,
+                &mut problems,
+            );
+            registry.names().iter().any(|n| n == &name)
+        }
+    })
+    .await;
+    match known {
+        Some(true) => {}
+        Some(false) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("no tool named `{name}` is registered — `GET /api/tools` lists the names"),
+            )
+            .into_response()
+        }
+        None => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the blocking pool did not take the read; try again",
+            )
+            .into_response()
+        }
+    }
+    let mut next = cfg.tools.deferred.clone();
+    next.retain(|p| p != &name);
+    if body.deferred {
+        next.push(name.clone());
+    }
+    // Written as the TOML array `[tools] deferred` holds, in the spelling `config set` accepts —
+    // that is the value `apply_setting` proves before it saves.
+    let literal = toml_string_array(&next);
+    match apply_setting(&st, "tools.deferred", Some(&literal)).await {
+        Ok(setting) => Json(setting).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
+    }
+}
+
+/// A list of strings as the TOML array literal `config set` reads back: `["a", "b"]`, with `"` and
+/// `\` escaped so a pattern that carries one cannot break the file.
+fn toml_string_array(values: &[String]) -> String {
+    let quoted: Vec<String> = values
+        .iter()
+        .map(|v| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 /// The whole report, on the blocking pool: `mcp_report` starts every server that is not
@@ -13220,14 +13405,15 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            27,
+            28,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
              the three route writes (add, edit, test), the pane's upload and remove, the resume \
              of a paused turn (`#3008`), the \
-             one write that acts on a confirmation (`#1612`, `#1613`), and `#3016`'s two — the \
-             bulk delete/archive and the tag write"
+             one write that acts on a confirmation (`#1612`, `#1613`), `#3016`'s two — the \
+             bulk delete/archive and the tag write — and `#2997`'s one, the tools pane's \
+             deferral toggle"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -27600,6 +27786,328 @@ for line in sys.stdin:
         // The listing reports what the server answered, not what the file promised.
         assert_eq!(row["protocol"], "2024-11-05", "{body}");
         assert_eq!(row["server_name"], "fake", "{body}");
+    }
+
+    /// `#2997`: the page carries the tools pane, its filter box, its totals line and the one route
+    /// it reads and writes — drawn as text, with the row built the way the other panes build theirs.
+    #[tokio::test]
+    async fn the_page_has_a_tools_pane_that_talks_to_the_tools_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        for needle in [
+            "id=\"tools\"",
+            "id=\"toolspane\"",
+            "id=\"toolstotals\"",
+            "id=\"toolsfind\"",
+            "id=\"toolsrows\"",
+            "id=\"toolstable\"",
+            "id=\"toolsrefresh\"",
+        ] {
+            assert!(page.contains(needle), "the pane has {needle}");
+        }
+        // The read and the one write, both from the routes the server serves.
+        assert!(
+            page.contains("fetch('/api/tools')"),
+            "the pane reads the list"
+        );
+        assert!(
+            page.contains("post('/api/tools/defer'"),
+            "the pane's write goes through the helper that carries the token"
+        );
+        // The pane is a view of the column, like cron and mcp: `setView` owns the class, the
+        // button and `aria-expanded` together.
+        let helper = function_body(&page, "setView").expect("setView is the one switch");
+        for bit in [
+            "main').classList.toggle('tools'",
+            "toolsBtn.classList.toggle('on'",
+            "toolsPane.hidden",
+            "if (tools) loadTools()",
+        ] {
+            assert!(
+                helper.contains(bit),
+                "`setView` handles the tools view ({bit}): {helper}"
+            );
+        }
+        // A tool's name, source and description are the registry's words, so every cell is written
+        // as text — no markup is built from data.
+        assert!(!page.contains("toolsRows.innerHTML"));
+        assert!(page.contains("name.textContent = t.name"));
+        assert!(page.contains("desc.textContent = t.description"));
+        // The totals line is the server's sentence, not one the pane adds up.
+        assert!(page.contains("toolsTotals.textContent = data.totals"));
+    }
+
+    /// `#2997`: the pane's byte cost comes from the same walk `eclipse tools list --json` prints —
+    /// the one registry walker — and `tools list --json` still carries every descriptor field.
+    #[tokio::test]
+    async fn the_tools_route_and_the_cli_share_one_walk_of_the_registry() {
+        // The core module is the one walker: both surfaces call `tools_view::view`. The CLI's
+        // `--json` is `view.rows` and the route's `rows` is the same field, so a row read on one
+        // surface and a row read on the other cannot be two shapes.
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/../v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let listing = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listing).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("a built-in row");
+        // The fields the descriptor has always carried are still on the row, under the same names,
+        // so a reader that only knows `tools list --json`'s descriptor keeps working.
+        for field in [
+            "name",
+            "description",
+            "parameters",
+            "policy",
+            "source",
+            "advertised",
+            "deferred",
+            "disabled",
+            "bytes",
+            "state",
+            "reason",
+        ] {
+            assert!(row.get(field).is_some(), "the row carries `{field}`: {row}");
+        }
+        // And `bytes` is that row's own schema cost, not the whole list's: a row that carried the
+        // total would make every row read like the biggest one.
+        let row_bytes = row["bytes"].as_u64().expect("a byte cost");
+        let all_bytes = view["bytes"].as_u64().expect("a total");
+        assert!(
+            row_bytes > 0 && row_bytes < all_bytes,
+            "one tool's schema is a part of the block: {row_bytes} of {all_bytes}"
+        );
+        assert!(
+            view["offered"].as_u64().unwrap() > 1,
+            "the built-ins are more than one, so that subtraction means something"
+        );
+    }
+
+    /// `#2997`: the tools pane's read answers the rows `eclipse tools list --json` prints — the
+    /// same descriptor fields, plus the byte cost — and the totals it carries are the numbers
+    /// `doctor` prints, not a second arithmetic that could drift from them.
+    #[tokio::test]
+    async fn the_tools_route_answers_the_rows_the_cli_prints_with_doctors_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let listing = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listing).expect("json");
+        let rows = view["rows"].as_array().expect("rows");
+        assert!(
+            !rows.is_empty(),
+            "a stock config registers built-ins: {listing:.200}"
+        );
+        let read = rows
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .unwrap_or_else(|| panic!("read_file missing from {listing:.400}"));
+        // Every field the pane draws, and every field the descriptor carries.
+        assert_eq!(read["source"], "builtin");
+        assert_eq!(read["policy"], "allow");
+        assert_eq!(read["state"], "offered");
+        assert_eq!(read["advertised"], true);
+        assert!(
+            read["bytes"].as_u64().expect("a byte cost") > 0,
+            "a row carries what its schema costs on the wire: {read}"
+        );
+        assert!(
+            read["parameters"].is_object(),
+            "the schema travels with the row"
+        );
+        assert_eq!(read["reason"], "", "an offered tool is hidden by nothing");
+
+        // The totals are the rows, added up — not a number the pane computes for itself.
+        let offered = rows.iter().filter(|r| r["advertised"] == true).count();
+        let bytes: u64 = rows
+            .iter()
+            .filter(|r| r["advertised"] == true)
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(view["offered"], json!(offered), "{listing:.400}");
+        assert_eq!(view["bytes"], json!(bytes), "{listing:.400}");
+        assert_eq!(view["registered"], json!(rows.len()));
+        assert_eq!(
+            view["totals"],
+            json!(format!(
+                "{offered} tools offered · {bytes} bytes per request · {} deferred",
+                view["deferred"].as_u64().unwrap()
+            )),
+            "the totals line is the model's bill: {listing:.400}"
+        );
+        // `chars` is `doctor`'s figure for the same block — the split that finding prints by
+        // source adds up to it, so the pane and `eclipse doctor` cannot disagree.
+        let chars: u64 = view["by_source"]
+            .as_array()
+            .expect("the per-source split")
+            .iter()
+            .map(|s| s["chars"].as_u64().unwrap())
+            .sum();
+        assert_eq!(view["chars"], json!(chars), "{listing:.400}");
+        assert!(chars > 0);
+    }
+
+    /// `#2997`: deferring a tool from the pane writes `[tools] deferred` through the settings path,
+    /// and `GET /api/tools` — like `eclipse tools list` — agrees with the file afterwards. The read
+    /// is free; the write needs the token every other dashboard write needs.
+    #[tokio::test]
+    async fn deferring_a_tool_from_the_pane_writes_the_list_and_the_route_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        // Without the token: refused, exactly like `POST /api/settings`.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                None,
+                Some(json!({"name": "read_file", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !std::fs::read_to_string(dir.path().join("config.toml"))
+                .unwrap()
+                .contains("deferred"),
+            "a refused write leaves the file alone"
+        );
+
+        // With the token: the list grows by that name, and the row goes deferred.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "read_file", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let answer = body_text(r).await;
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            text.contains("deferred = [\"read_file\"]") || text.contains("read_file"),
+            "`[tools] deferred` took the name: {text}"
+        );
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("still registered");
+        assert_eq!(
+            row["state"], "deferred",
+            "the next read follows the file it just wrote: {answer}"
+        );
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("`[tools] deferred`"),
+            "a deferred row says why it is hidden: {row}"
+        );
+
+        // And undoing it puts the row back in the request.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "read_file", "deferred": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("still registered");
+        assert_eq!(
+            row["state"], "offered",
+            "undoing restores the row: {listed:.400}"
+        );
+    }
+
+    /// `#2997`: the pane's write refuses a name this install does not register, so a typo cannot
+    /// land in the file as a pattern that matches nothing.
+    #[tokio::test]
+    async fn deferring_a_tool_that_is_not_registered_is_refused_and_the_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "no_such_tool", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let said = body_text(r).await;
+        assert!(
+            said.contains("no_such_tool") && said.contains("/api/tools"),
+            "the refusal names the name and where the list is: {said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            before,
+            "a refused write leaves the file exactly as it was"
+        );
     }
 
     #[tokio::test]

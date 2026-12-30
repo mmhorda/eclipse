@@ -398,8 +398,11 @@ the listing genuinely has to report.
 
 **Left for later, deliberately:** `[tools] disabled` is a list of names, not a pattern or a
 group — **deliberate, not filed** (a wildcard belongs to `[tools] deferred`, `#3010`). The
-dashboard has no tool view at all today — when it gets one, it should read `tools list --json`
-rather than grow a second registry walker — **filed as `#2997`.** And the hand-written table in
+dashboard had no tool view at all — **filed as `#2997`, and landed**: the Tools pane reads the
+same walk `eclipse tools list --json` prints (`eclipse_core::tools_view`, one registry walker for
+both, no second one grew), shows every registered tool with its source, policy, state and
+byte cost, names the key that hides a hidden one, and its one write edits `[tools] deferred`
+through the settings path. And the hand-written table in
 `docs/USER.md` stays: it documents the *default policies*, which the arguments schema does not
 carry, while `eclipse tools list` is authoritative for a particular install.
 

@@ -505,35 +505,35 @@
   #sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
   .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
   #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-  #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane {
+  #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane {
     scrollbar-width:thin;
     scrollbar-color:color-mix(in srgb, var(--fg) 14%, transparent) transparent; }
   :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
     .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
     #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-    #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar {
+    #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar {
     width:8px; height:8px; }
   :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
     .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
     #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-    #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb {
+    #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb {
     background:color-mix(in srgb, var(--fg) 12%, transparent);
     border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
   :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
     .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
     #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-    #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb:hover {
+    #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-thumb:hover {
     background:color-mix(in srgb, var(--fg) 22%, transparent);
     border-radius:8px; border:2px solid transparent; background-clip:padding-box; }
   :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
     .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
     #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-    #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-track {
+    #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-track {
     background:transparent; border:0; }
   :is(#sessions, #log, .prows, #filestree, #filepreview pre, details.tool .preview pre,
     .md-code pre, .md-code-orphan, details.tool .diff, details.msg.user.big .pasted,
     #setrows, #setsections, #models, #effortmenu, #cmdmenu, #gwpanel,
-    #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-button {
+    #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane)::-webkit-scrollbar-button {
     display:none; width:0; height:0; }
 
   /* The session list: a scroll column that fades into its own edges, glass rows, the accent only on
@@ -1454,6 +1454,8 @@
   main.cron #thinkbar, main.cron #notice, main.cron #open, main.cron #panel { display:none; }
   main.mcp #log, main.mcp #statsrow, main.mcp #statstrip, main.mcp #status, main.mcp #form,
   main.mcp #thinkbar, main.mcp #notice, main.mcp #open, main.mcp #panel { display:none; }
+  main.tools #log, main.tools #statsrow, main.tools #statstrip, main.tools #status, main.tools #form,
+  main.tools #thinkbar, main.tools #notice, main.tools #open, main.tools #panel { display:none; }
   main.problems #log, main.problems #statsrow, main.problems #statstrip, main.problems #status, main.problems #form,
   main.problems #thinkbar, main.problems #notice, main.problems #open, main.problems #panel { display:none; }
   main.bots #log, main.bots #statsrow, main.bots #statstrip, main.bots #status, main.bots #form,
@@ -1464,66 +1466,76 @@
   main.tasks #thinkbar, main.tasks #notice, main.tasks #open, main.tasks #panel { display:none; }
   main.notices #log, main.notices #statsrow, main.notices #statstrip, main.notices #status, main.notices #form,
   main.notices #thinkbar, main.notices #notice, main.notices #open, main.notices #panel { display:none; }
-  #cronpane, #mcppane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane {
+  #cronpane, #mcppane, #toolspane, #problemspane, #noticepane, #botspane, #flarespane, #taskspane {
     display:none; flex:1; overflow-y:auto; padding:22px max(20px, calc((100% - 1000px) / 2)) 40px; }
-  main.cron #cronpane, main.mcp #mcppane, main.problems #problemspane, main.notices #noticepane,
-  main.bots #botspane, main.flares #flarespane, main.tasks #taskspane { display:block; }
-  #cronpane header, #mcppane header, #problemspane header, #noticepane header, #botspane header,
-  #flarespane header, #taskspane header { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+  main.cron #cronpane, main.mcp #mcppane, main.tools #toolspane, main.problems #problemspane,
+  main.notices #noticepane, main.bots #botspane, main.flares #flarespane, main.tasks #taskspane {
+    display:block; }
+  #cronpane header, #mcppane header, #toolspane header, #problemspane header, #noticepane header,
+  #botspane header, #flarespane header, #taskspane header { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
     margin:0 0 18px; }
-  #cronpane h2, #mcppane h2, #problemspane h2, #noticepane h2, #botspane h2, #flarespane h2, #taskspane h2 {
+  #cronpane h2, #mcppane h2, #toolspane h2, #problemspane h2, #noticepane h2, #botspane h2,
+  #flarespane h2, #taskspane h2 {
     margin:0; font-size:21px; font-weight:600; letter-spacing:-.01em; color:var(--fg); }
-  #cronpane header small, #mcppane header small, #problemspane header small, #noticepane header small,
-  #botspane header small, #flarespane header small, #taskspane header small {
+  #cronpane header small, #mcppane header small, #toolspane header small, #problemspane header small,
+  #noticepane header small, #botspane header small, #flarespane header small, #taskspane header small {
     color:var(--faint); font:11px/1.4 ui-monospace, monospace; padding:3px 10px;
     border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:999px;
     background:color-mix(in srgb, var(--panel) 45%, transparent);
     max-width:44ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #cronpane header .grow, #mcppane header .grow, #problemspane header .grow, #noticepane header .grow,
-  #botspane header .grow, #flarespane header .grow, #taskspane header .grow { flex:1 1 auto; }
-  #cronpane button, #mcppane button, #problemspane button, #noticepane button, #botspane button,
-  #flarespane button, #taskspane button {
+  #cronpane header .grow, #mcppane header .grow, #toolspane header .grow, #problemspane header .grow,
+  #noticepane header .grow, #botspane header .grow, #flarespane header .grow,
+  #taskspane header .grow { flex:1 1 auto; }
+  #cronpane button, #mcppane button, #toolspane button, #problemspane button, #noticepane button,
+  #botspane button, #flarespane button, #taskspane button {
     height:30px; padding:0 13px; border-radius:999px; cursor:pointer;
     background:color-mix(in srgb, var(--panel) 50%, transparent); color:var(--dim);
     border:1px solid var(--line); font:12px/1 inherit; white-space:nowrap;
     transition:color .13s ease, border-color .13s ease, background .13s ease; }
   #cronpane button:hover:not(:disabled), #mcppane button:hover:not(:disabled),
-  #problemspane button:hover:not(:disabled), #noticepane button:hover:not(:disabled), #botspane button:hover:not(:disabled),
+  #toolspane button:hover:not(:disabled), #problemspane button:hover:not(:disabled),
+  #noticepane button:hover:not(:disabled), #botspane button:hover:not(:disabled),
   #flarespane button:hover:not(:disabled), #taskspane button:hover:not(:disabled) {
     color:var(--fg); border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
-  #cronpane button:disabled, #mcppane button:disabled, #botspane button:disabled,
-  #flarespane button:disabled, #taskspane button:disabled { opacity:.45; cursor:default; }
-  #cronpane button.go, #mcppane button.go, #botspane button.go, #flarespane button.go,
-  #taskspane button.go { color:var(--ink); font-weight:600; border:0; min-width:0;
+  #cronpane button:disabled, #mcppane button:disabled, #toolspane button:disabled,
+  #botspane button:disabled, #flarespane button:disabled, #taskspane button:disabled {
+    opacity:.45; cursor:default; }
+  #cronpane button.go, #mcppane button.go, #toolspane button.go, #botspane button.go,
+  #flarespane button.go, #taskspane button.go { color:var(--ink); font-weight:600; border:0; min-width:0;
     background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 62%, var(--fg)), var(--accent)); }
-  #cronpane button.bad:hover, #mcppane button.bad:hover, #botspane button.bad:hover,
-  #flarespane button.bad:hover, #taskspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  #cronpane button.bad:hover, #mcppane button.bad:hover, #toolspane button.bad:hover,
+  #botspane button.bad:hover, #flarespane button.bad:hover, #taskspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
   /* The one accented control a pane's header carries is the one that makes a row. */
   #cronnew, #mcpnew { color:color-mix(in srgb, var(--accent) 72%, var(--fg));
     border-color:color-mix(in srgb, var(--accent) 40%, var(--line));
     background:color-mix(in srgb, var(--accent) 12%, transparent); }
-  #cronmsg, #mcpmsg, #problemsmsg, #noticemsg, #botsmsg, #flaresmsg, #tasksmsg {
+  #cronmsg, #mcpmsg, #toolsmsg, #problemsmsg, #noticemsg, #botsmsg, #flaresmsg, #tasksmsg {
     font-size:12px; min-height:1.2em; margin:0 0 12px; color:var(--dim); }
-  #cronmsg.bad, #mcpmsg.bad, #problemsmsg.bad, #noticemsg.bad, #botsmsg.bad, #flaresmsg.bad, #tasksmsg.bad {
+  #cronmsg.bad, #mcpmsg.bad, #toolsmsg.bad, #problemsmsg.bad, #noticemsg.bad, #botsmsg.bad,
+  #flaresmsg.bad, #tasksmsg.bad {
     color:var(--bad); }
   /* One table card: the frame is the table, so the rows cannot float out of its radius. */
-  #crontable, #mcptable, #problemstable, #botstable, #flaretable, #taskstable {
+  #crontable, #mcptable, #toolstable, #problemstable, #botstable, #flaretable, #taskstable {
     width:100%; border-collapse:separate; border-spacing:0; font-size:13px;
     border:1px solid color-mix(in srgb, var(--fg) 7%, transparent); border-radius:14px;
     background:color-mix(in srgb, var(--panel) 50%, transparent); overflow:hidden; }
-  #crontable th, #mcptable th, #problemstable th, #botstable th, #flaretable th, #taskstable th {
+  #crontable th, #mcptable th, #toolstable th, #problemstable th, #botstable th, #flaretable th,
+  #taskstable th {
     text-align:left; color:var(--faint); font:600 10px/1.4 ui-monospace, monospace;
     letter-spacing:.09em; text-transform:uppercase; padding:10px 12px; white-space:nowrap;
     border-bottom:1px solid color-mix(in srgb, var(--fg) 7%, transparent);
     background:color-mix(in srgb, var(--panel) 35%, transparent); }
-  #crontable td, #mcptable td, #problemstable td, #botstable td, #flaretable td, #taskstable td {
+  #crontable td, #mcptable td, #toolstable td, #problemstable td, #botstable td, #flaretable td,
+  #taskstable td {
     border-bottom:1px solid color-mix(in srgb, var(--fg) 5%, transparent);
     padding:10px 12px; vertical-align:top; color:var(--fg); }
-  #crontable tr:last-child td, #mcptable tr:last-child td, #problemstable tr:last-child td,
-  #botstable tr:last-child td, #flaretable tr:last-child td, #taskstable tr:last-child td {
+  #crontable tr:last-child td, #mcptable tr:last-child td, #toolstable tr:last-child td,
+  #problemstable tr:last-child td, #botstable tr:last-child td, #flaretable tr:last-child td,
+  #taskstable tr:last-child td {
     border-bottom:0; }
-  #crontable tbody tr:hover td, #mcptable tbody tr:hover td, #problemstable tbody tr:hover td,
-  #botstable tbody tr:hover td, #flaretable tbody tr:hover td, #taskstable tbody tr:hover td {
+  #crontable tbody tr:hover td, #mcptable tbody tr:hover td, #toolstable tbody tr:hover td,
+  #problemstable tbody tr:hover td, #botstable tbody tr:hover td, #flaretable tbody tr:hover td,
+  #taskstable tbody tr:hover td {
     background:color-mix(in srgb, var(--fg) 3%, transparent); }
   /* per-table fields */
   #crontable td.name, #mcptable td.name, #botstable td.name {
@@ -1682,6 +1694,11 @@
             title="the jobs the timer runs — the same ones `eclipse cron` shows">Scheduled jobs</button>
     <button id="mcp" type="button" aria-expanded="false"
             title="the MCP servers — the same ones `eclipse mcp list` shows">MCP servers</button>
+    <!-- `#2997`: the tools the model is offered, what their schemas cost on every request, and the
+         one key that moves one out of it. The rows come from `GET /api/tools` — the same walk
+         `eclipse tools list --json` prints — so the pane adds up nothing of its own. -->
+    <button id="tools" type="button" aria-expanded="false"
+            title="the tools the model is offered — the same ones `eclipse tools list` shows">Tools</button>
     <button id="problems" type="button" aria-expanded="false"
             title="what the loaders complained about — the same warnings the CLI prints">Problems</button>
     <button id="notices" type="button" aria-expanded="false"
@@ -1773,6 +1790,7 @@
   {{BOTS_PANE}}
   {{FLARES_PANE}}
   {{TASKS_PANE}}
+  {{TOOLS_PANE}}
   <section id="cronpane" hidden aria-label="scheduled jobs">
     <header>
       <h2>scheduled jobs</h2>
@@ -10353,6 +10371,8 @@
   function setView(view) {
     const cron = view === 'cron';
     const mcp = view === 'mcp';
+    // `#2997`: the tools pane is always in the document, so the view is always askable.
+    const tools = view === 'tools' && Boolean(toolsBtn);
     const problems = view === 'problems';
     const notices = view === 'notices';
     // `#2885`: the status line belongs to the view that wrote it. A composer validation sentence
@@ -10370,12 +10390,14 @@
     const tasks = view === 'tasks' && Boolean(tasksBtn) && !tasksBtn.hidden;
     cronOpen = cron;
     mcpOpen = mcp;
+    toolsOpen = tools;
     problemsOpen = problems;
     noticesOpen = notices;
     botsOpen = bots;
     flaresOpen = flares;
     cronPane.hidden = !cron;
     mcpPane.hidden = !mcp;
+    if (toolsPane) toolsPane.hidden = !tools;
     problemsPane.hidden = !problems;
     noticePane.hidden = !notices;
     if (botsPane) botsPane.hidden = !bots;
@@ -10384,6 +10406,7 @@
     tasksOpen = tasks;
     document.querySelector('main').classList.toggle('cron', cron);
     document.querySelector('main').classList.toggle('mcp', mcp);
+    document.querySelector('main').classList.toggle('tools', tools);
     document.querySelector('main').classList.toggle('problems', problems);
     document.querySelector('main').classList.toggle('notices', notices);
     document.querySelector('main').classList.toggle('bots', bots);
@@ -10394,18 +10417,21 @@
     if (tasks) loadTasks(true);
     cronBtn.classList.toggle('on', cron);
     mcpBtn.classList.toggle('on', mcp);
+    if (toolsBtn) toolsBtn.classList.toggle('on', tools);
     problemsBtn.classList.toggle('on', problems);
     noticesBtn.classList.toggle('on', notices);
     if (botsBtn) botsBtn.classList.toggle('on', bots);
     if (flaresBtn) flaresBtn.classList.toggle('on', flares);
     cronBtn.setAttribute('aria-expanded', String(cron));
     mcpBtn.setAttribute('aria-expanded', String(mcp));
+    if (toolsBtn) toolsBtn.setAttribute('aria-expanded', String(tools));
     problemsBtn.setAttribute('aria-expanded', String(problems));
     noticesBtn.setAttribute('aria-expanded', String(notices));
     if (botsBtn) botsBtn.setAttribute('aria-expanded', String(bots));
     if (flaresBtn) flaresBtn.setAttribute('aria-expanded', String(flares));
     if (cron) loadCron(); else cancelForm();
     if (mcp) loadMcp(); else cancelMcpForm();
+    if (tools) loadTools();
     if (problems) loadProblems();
     if (notices) loadNotices();
     if (bots) loadBots();
@@ -11406,6 +11432,143 @@
   function showMcp(open) { setView(open ? 'mcp' : 'session'); }
 
   mcpBtn.addEventListener('click', () => showMcp(!mcpOpen));
+
+  // ---------------------------------------------------------------------------------------
+  // `#2997`: the tools pane. A viewer of the registry the model is offered, and one write — the
+  // `[tools] deferred` entry that moves a tool out of every request. The rows are the server's:
+  // `GET /api/tools` answers the same walk `eclipse tools list --json` prints, so the pane adds no
+  // number of its own and the totals line beside the title is the server's sentence. The write goes
+  // through `post()`, the same helper every other dashboard write uses, so it cannot be the one
+  // request that forgot the token.
+  // ---------------------------------------------------------------------------------------
+  const toolsBtn = document.getElementById('tools');
+  const toolsPane = document.getElementById('toolspane');
+  const toolsRows = document.getElementById('toolsrows');
+  const toolsMsg = document.getElementById('toolsmsg');
+  const toolsTotals = document.getElementById('toolstotals');
+  const toolsFind = document.getElementById('toolsfind');
+  let toolsOpen = false;
+  let toolsAll = [];
+  let toolsBusy = new Set();   // tool names whose defer write has not come back yet
+
+  function toolsSay(text, bad) {
+    toolsMsg.textContent = text || '';
+    toolsMsg.className = bad ? 'bad' : '';
+  }
+
+  // The word a row's `state` is drawn as, and the tooltip that explains it. The server decides
+  // which of the four a tool is; the pane only spells it.
+  const TOOL_STATE = {
+    offered: ['yes', 'described in the request: the model is offered it'],
+    deferred: ['deferred', 'registered and callable through `tool_call`, withheld from the request'],
+    disabled: ['no (disabled)', 'hidden by `[tools] disabled`: not offered, not callable'],
+    denied: ['no (policy)', 'a `deny` policy: registered, and a call naming it is refused'],
+  };
+
+  function renderTools() {
+    toolsRows.textContent = '';
+    const needle = (toolsFind ? toolsFind.value : '').trim().toLowerCase();
+    // The filter is a substring over the four fields a person would search by — the name, the
+    // source, the policy and the description — and it narrows what is drawn, never what is counted:
+    // the totals beside the title are the registry's, not the filter's.
+    const shown = needle
+      ? toolsAll.filter(t => (t.name + ' ' + t.source + ' ' + t.policy + ' ' + t.description)
+          .toLowerCase().includes(needle))
+      : toolsAll;
+    if (!shown.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.className = 'when';
+      td.textContent = toolsAll.length
+        ? 'no tool matches that'
+        : 'no tool is registered — a build with no built-in is not one this dashboard expects';
+      tr.appendChild(td);
+      toolsRows.appendChild(tr);
+      return;
+    }
+    for (const t of shown) {
+      const tr = document.createElement('tr');
+      if (t.state !== 'offered') tr.className = 'off';
+      const name = document.createElement('td');
+      name.className = 'name';
+      name.textContent = t.name;
+      tr.appendChild(name);
+      tr.appendChild(mcpCell(document.createElement('td'), t.source, 'when'));
+      tr.appendChild(mcpCell(document.createElement('td'), t.policy, 'when'));
+      const word = TOOL_STATE[t.state] || [t.state, ''];
+      const stateTd = mcpCell(document.createElement('td'), word[0], 'state');
+      // The reason the server gave is the tooltip, so "why is this not in my model's list" is
+      // answered on the row that raised the question — and it names the key that hid it.
+      stateTd.title = t.reason || word[1];
+      tr.appendChild(stateTd);
+      tr.appendChild(mcpCell(document.createElement('td'), String(t.bytes), 'when'));
+      const desc = document.createElement('td');
+      desc.className = 'prompt';
+      desc.textContent = t.description;
+      tr.appendChild(desc);
+      const acts = document.createElement('td');
+      acts.className = 'acts';
+      // One verb, and only where it means something: a denied or disabled tool is hidden by a
+      // different hand, so deferring it would change nothing a person could see.
+      if (t.state === 'offered' || t.state === 'deferred') {
+        const busy = toolsBusy.has(t.name);
+        const defer = t.state === 'offered';
+        const btn = rowButton(busy ? '…' : (defer ? 'defer' : 'offer'),
+          defer ? 'write this name into `[tools] deferred`: it costs no tokens until tool_search finds it'
+                : 'take this name out of `[tools] deferred`: the model is offered it again',
+          () => setDeferred(t.name, defer));
+        btn.disabled = busy;
+        acts.appendChild(btn);
+      }
+      tr.appendChild(acts);
+      toolsRows.appendChild(tr);
+    }
+  }
+
+  async function loadTools(quiet) {
+    let r;
+    try { r = await fetch('/api/tools'); }
+    catch (e) { toolsSay('the dashboard is not answering', true); return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toolsSay(data.error || ('could not read the tools (' + r.status + ')'), true);
+      return;
+    }
+    toolsAll = data.rows || [];
+    // The totals line is the server's sentence — `N tools offered · M bytes per request ·
+    // K deferred` — so the pane cannot print a figure doctor would print differently.
+    if (toolsTotals) toolsTotals.textContent = data.totals || '';
+    renderTools();
+    const problems = data.problems || [];
+    if (problems.length) toolsSay(problems.join(' · '));
+    else if (!quiet) toolsSay(data.applies || '');
+  }
+
+  async function setDeferred(name, defer) {
+    toolsBusy.add(name);
+    renderTools();
+    let r;
+    try { r = await post('/api/tools/defer', { name: name, deferred: defer }); }
+    catch (e) { toolsBusy.delete(name); renderTools(); return toolsSay('the dashboard is not answering', true); }
+    const data = await r.json().catch(() => ({}));
+    toolsBusy.delete(name);
+    if (r.status === 401) return location.reload();
+    if (!r.ok) { renderTools(); return toolsSay(data.error || ('could not change it (' + r.status + ')'), true); }
+    toolsSay((defer ? 'deferred ' : 'offered again ') + name + ' — the next run loads it');
+    await loadTools(true);
+  }
+
+  if (toolsBtn) {
+    toolsBtn.addEventListener('click', () => setView(toolsOpen ? 'session' : 'tools'));
+    const toolsRefresh = document.getElementById('toolsrefresh');
+    if (toolsRefresh) toolsRefresh.addEventListener('click', () => loadTools());
+    // A filter box that redraws on every keystroke, over the rows already in the page: no request
+    // per letter, and the totals stay the registry's.
+    if (toolsFind) toolsFind.addEventListener('input', renderTools);
+    loadTools(true);
+  }
 
   // `#1601`: is a run in flight in this session, and from which store row does it start?
   //

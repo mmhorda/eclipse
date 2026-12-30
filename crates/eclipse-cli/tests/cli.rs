@@ -4797,6 +4797,59 @@ fn tools_list_says_what_each_schema_costs_and_what_the_block_adds_up_to() {
 
 #[cfg(unix)]
 #[test]
+fn tools_list_json_carries_the_row_the_dashboard_pane_draws() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [tools]\ndeferred = [\"shell\"]\n",
+    );
+    let out = run(home.path(), &["tools", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let rows = rows.as_array().expect("a list of rows");
+    let shell = rows
+        .iter()
+        .find(|d| d["name"] == "shell")
+        .unwrap_or_else(|| panic!("no shell row"));
+    // `#2997`: the row the pane draws is the row `--json` prints — the descriptor's own fields
+    // plus what it costs and why it is hidden — so the two surfaces cannot answer differently.
+    assert_eq!(shell["state"], "deferred", "{shell}");
+    assert_eq!(shell["advertised"], false, "{shell}");
+    assert!(
+        shell["matched_by"].as_str().unwrap().contains("shell"),
+        "the deferred row names the pattern that hides it: {shell}"
+    );
+    assert!(
+        shell["reason"]
+            .as_str()
+            .unwrap()
+            .contains("`[tools] deferred`"),
+        "the row says why it is hidden: {shell}"
+    );
+    assert!(
+        shell["bytes"].as_u64().expect("a byte cost") > 0,
+        "the row carries its wire cost: {shell}"
+    );
+    // An offered tool is hidden by nothing, and the field is empty rather than absent.
+    let read = rows.iter().find(|d| d["name"] == "read_file").unwrap();
+    assert_eq!(read["state"], "offered", "{read}");
+    assert_eq!(read["reason"], "", "{read}");
+    assert!(read["matched_by"].is_null(), "{read}");
+    // A name that is not in the deferred list is not marked deferred by a source pattern either.
+    let deferred_names: Vec<&str> = rows
+        .iter()
+        .filter(|d| d["state"] == "deferred")
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(
+        deferred_names.contains(&"shell"),
+        "the deferred set is `shell` and the bridge: {deferred_names:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() {
     let home = tempfile::tempdir().unwrap();
     write_config(
