@@ -2117,6 +2117,66 @@ fn write_config(home: &std::path::Path, text: &str) {
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
+/// `#3048`: `SIGTERM` used to kill the process outright — `watch_for_interrupt` listened for
+/// `SIGINT` alone — so nothing unwound and `approve::Restore` never put the terminal back: the
+/// shell the run was started from was left in raw mode with the cursor hidden. It now cancels the
+/// same flag `^C` does, which the approval prompt polls, and the run ends as a cancellation with
+/// the terminal restored.
+#[cfg(unix)]
+#[test]
+fn a_sigterm_cancels_the_run_instead_of_killing_the_terminal() {
+    let (base, arrived, server, _listener) = hanging_provider();
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["run", "--session", "terminated", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure only calls async-signal-safe libc functions, in the forked child
+    // between fork and exec.
+    unsafe { cmd.pre_exec(unblock_ctrl_c) };
+    let mut child = cmd.spawn().unwrap();
+    arrived
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run never reached the provider");
+
+    let started = std::time::Instant::now();
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let deadline = started + Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "SIGTERM must cancel the run, not wait for the model call to finish"
+    );
+    // The default disposition of `SIGTERM` is a death with no code and no unwinding; a run that
+    // took this path says so and exits as a cancellation, which is what tells the two apart.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "SIGTERM should end as a cancellation, not a signal death: {out:?} {err}"
+    );
+    assert!(err.contains("[cancelled]"), "{err}");
+    let _ = server.join();
+}
+
 #[cfg(unix)]
 #[test]
 fn plugins_list_shows_what_is_installed_enabled_and_broken() {

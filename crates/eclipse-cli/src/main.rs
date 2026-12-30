@@ -1222,15 +1222,56 @@ fn markdown_on(pref: Option<bool>, out: Style) -> bool {
     }
 }
 
-/// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
-/// ignores cancellation must never trap the terminal).
+/// Cancel the current run on Ctrl-C — or on `SIGTERM` — and a second signal exits immediately
+/// (a run whose tool ignores cancellation must never trap the terminal).
+///
+/// `#3048`: only `SIGINT` was listened for, so a `SIGTERM` killed the process outright with no
+/// unwinding: `approve::Restore` never ran and the shell it returned to was left in raw mode with
+/// the cursor hidden. The first `SIGTERM` now cancels the same flag `^C` does — which is what the
+/// approval prompts poll — and the second leaves at once, putting the terminal back first.
 fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
+        // `#432`: register the `SIGTERM` handler here, before the wait is spawned. `signal()`
+        // installs it before returning, so a `SIGTERM` that lands in the gap before this future is
+        // first polled is caught rather than taking the default action.
+        #[cfg(unix)]
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+        let fired = {
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            #[cfg(unix)]
+            match term.as_mut() {
+                Some(term) => tokio::select! {
+                    r = &mut ctrl_c => r.is_ok(),
+                    r = term.recv() => r.is_some(),
+                },
+                None => (&mut ctrl_c).await.is_ok(),
+            }
+            #[cfg(not(unix))]
+            (&mut ctrl_c).await.is_ok()
+        };
+        if !fired {
             return;
         }
         cancel.cancel();
-        if tokio::signal::ctrl_c().await.is_ok() {
+
+        let again = {
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            #[cfg(unix)]
+            match term.as_mut() {
+                Some(term) => tokio::select! {
+                    r = &mut ctrl_c => r.is_ok(),
+                    r = term.recv() => r.is_some(),
+                },
+                None => (&mut ctrl_c).await.is_ok(),
+            }
+            #[cfg(not(unix))]
+            (&mut ctrl_c).await.is_ok()
+        };
+        if again {
             leave_now();
         }
     })
@@ -1488,7 +1529,9 @@ async fn run_prompt(
         // calls and stop. `--yes` still wins, because it is the user saying they answered already.
         Gate::Nobody => &defer_everything,
         Gate::Terminal(allows) => {
-            tty = TtyApprover::new(err_style, allows);
+            // `#3048`: the prompt polls this flag, so a `^C` or a `SIGTERM` that reached it is
+            // something the menu can see instead of a terminal held raw until a keypress.
+            tty = TtyApprover::new(err_style, allows).with_cancel(cancel.clone());
             &tty
         }
     };
@@ -6666,7 +6709,9 @@ async fn real_main() -> Result<()> {
             let approver: Box<dyn Approver> = if allow_all(cli.yes, &cfg) {
                 Box::new(AllowAll)
             } else {
-                Box::new(TtyApprover::new(err_style, SessionAllows::new()))
+                Box::new(
+                    TtyApprover::new(err_style, SessionAllows::new()).with_cancel(cancel.clone()),
+                )
             };
             let opts = eclipse_core::runtime::RunOptions {
                 resume: true,

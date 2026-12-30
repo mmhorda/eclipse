@@ -95,6 +95,12 @@ impl SessionAllows {
 pub struct TtyApprover {
     style: Style,
     session: SessionAllows,
+    /// `#3048`: the run's own stop flag, when the caller has one. `menu` and `secret_line` block
+    /// inside crossterm's reader with the terminal in raw mode — and the menu with the cursor
+    /// hidden — so nothing else can tell them the run was cancelled. Polling the flag between
+    /// short waits is what lets them leave through `Restore`'s drop instead of sitting there for
+    /// ever, and is why a `SIGTERM` no longer leaves the shell raw.
+    cancel: Option<eclipse_core::cancel::Cancel>,
 }
 
 /// `#2650`: how long a non-interactive approval read may wait for an answer before the call is
@@ -123,7 +129,25 @@ async fn bounded<T>(
 
 impl TtyApprover {
     pub fn new(style: Style, session: SessionAllows) -> Self {
-        Self { style, session }
+        Self {
+            style,
+            session,
+            cancel: None,
+        }
+    }
+
+    /// `#3048`: hand the gate the run's stop flag, so a prompt that is blocking on the keyboard
+    /// can see it and unwind. Every caller that has a `Cancel` passes it: a `SIGTERM` that only
+    /// reached the flag used to leave the menu holding raw mode and a hidden cursor for the life
+    /// of the shell it returned to.
+    pub fn with_cancel(mut self, cancel: eclipse_core::cancel::Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Whether the run was asked to stop while this gate was waiting.
+    fn stopped(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 }
 
@@ -138,34 +162,59 @@ impl Approver for TtyApprover {
         let tool_owned = tool.to_string();
         let summary_owned = summary.to_string();
         let style = self.style;
-        let read = tokio::task::spawn_blocking(move || {
-            if interactive {
-                menu(&style, &tool_owned, &summary_owned)
-                    // A terminal that cannot be put in raw mode is not a reason to refuse:
-                    // ask the plain question instead.
-                    .or_else(|| line_prompt(&style, &tool_owned, &summary_owned))
-            } else {
-                line_prompt(&style, &tool_owned, &summary_owned)
-            }
-        });
-        // `#2650`: an interactive prompt waits for the person as long as it takes — there *is*
-        // someone at the keyboard. A non-interactive read has nobody: a pipe that stays open and
-        // silent used to hang `eclipse run` forever instead of parking the call. The read itself
-        // cannot be interrupted (a blocking `read_line` in a pool thread), so the *await* is what
-        // is bounded — the run stops here and the call is recorded undecided, exit 3.
-        let choice = match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
-            Some(joined) => joined.ok().flatten(),
-            None => {
-                eprintln!(
-                    "{}",
-                    self.style.dim(&format!(
-                        "no approval answer in {} s — parking the call",
-                        APPROVAL_READ_TIMEOUT.as_secs()
-                    ))
-                );
-                return Decision::Defer;
+        // `#3048`: the flag the prompt polls while it waits for a key. Cloned rather than borrowed
+        // because the read happens on a blocking thread that outlives this future's poll.
+        let stopped: Option<eclipse_core::cancel::Cancel> = self.cancel.clone();
+        let answer = if self.stopped() {
+            // Cancelled before the card was even drawn: nothing to ask, nothing to block on.
+            None
+        } else {
+            let poll = stopped.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                if interactive {
+                    let asked = poll.clone();
+                    match menu(&style, &tool_owned, &summary_owned, &move || {
+                        asked.as_ref().is_some_and(|c| c.is_cancelled())
+                    }) {
+                        // `#3048`: a stop is not a broken terminal. Falling back to the line prompt
+                        // here would block in `read_line` with the run already cancelled.
+                        MenuOutcome::Chose(choice) => Some(choice),
+                        MenuOutcome::Stopped => None,
+                        // A terminal that cannot be put in raw mode is not a reason to refuse:
+                        // ask the plain question instead.
+                        MenuOutcome::Unreadable => line_prompt(&style, &tool_owned, &summary_owned),
+                    }
+                } else {
+                    line_prompt(&style, &tool_owned, &summary_owned)
+                }
+            });
+            // `#2650`: an interactive prompt waits for the person as long as it takes — there *is*
+            // someone at the keyboard. A non-interactive read has nobody: a pipe that stays open
+            // and silent used to hang `eclipse run` forever instead of parking the call. The read
+            // itself cannot be interrupted (a blocking `read_line` in a pool thread), so the *await*
+            // is what is bounded — the run stops here and the call is recorded undecided, exit 3.
+            match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
+                Some(joined) => joined.ok().flatten(),
+                None => {
+                    eprintln!(
+                        "{}",
+                        self.style.dim(&format!(
+                            "no approval answer in {} s — parking the call",
+                            APPROVAL_READ_TIMEOUT.as_secs()
+                        ))
+                    );
+                    return Decision::Defer;
+                }
             }
         };
+        // `#3048`: the run was stopped while this gate was waiting — the answer it did not give is
+        // not a refusal and not a deferral, and the caller is unwinding. `Defer` is the decision
+        // that decides nothing, which is the only honest one here, and the loop's own check of the
+        // flag turns the cancellation into `Error::Cancelled` on the way out.
+        if self.stopped() {
+            return Decision::Defer;
+        }
+        let choice = answer;
 
         // `#869`: no answer at all — the input ended, or there was never a keyboard — is not a
         // refusal. The call is recorded undecided and the run stops (exit 3), the same shape a
@@ -236,24 +285,35 @@ impl Approver for TtyApprover {
     ) -> eclipse_core::question::SecretAnswer {
         let style = self.style;
         let asked = asked.clone();
-        tokio::task::spawn_blocking(move || secret_line(&style, &asked))
-            .await
-            .unwrap_or_else(|_| {
-                eclipse_core::question::SecretAnswer::Declined(
-                    "the password prompt could not be read in this run".to_string(),
-                )
+        // `#3048`: same flag as the menu — a secret prompt left open holds the echo off.
+        let poll = self.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            secret_line(&style, &asked, &move || {
+                poll.as_ref().is_some_and(|c| c.is_cancelled())
             })
+        })
+        .await
+        .unwrap_or_else(|_| {
+            eclipse_core::question::SecretAnswer::Declined(
+                "the password prompt could not be read in this run".to_string(),
+            )
+        })
     }
 }
 
 /// `#2407`: read one secret line with the echo off — dots for each character, nothing kept.
+///
+/// `#3048`: the read waits in slices while the terminal is raw and the echo is off, so a run that
+/// is cancelled mid-prompt — or a `SIGTERM` that reached the flag — leaves through `Restore` and
+/// gives the echo back, instead of holding it until somebody presses a key.
 fn secret_line(
     style: &Style,
     asked: &eclipse_core::question::SecretAsked,
+    stopped: &dyn Fn() -> bool,
 ) -> eclipse_core::question::SecretAnswer {
     use eclipse_core::question::SecretAnswer;
     use ratatui::crossterm::{
-        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        event::{KeyCode, KeyEventKind, KeyModifiers},
         terminal,
     };
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
@@ -279,56 +339,67 @@ fn secret_line(
     let _ = err.flush();
     let mut text = String::new();
     loop {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Enter => {
-                    let _ = writeln!(err);
-                    let _ = err.flush();
-                    if text.is_empty() {
-                        return SecretAnswer::Declined(
-                            "nothing was typed at the password prompt".to_string(),
-                        );
-                    }
-                    // The password is taken exactly as typed — trimming would break one with
-                    // leading or trailing spaces.
-                    return SecretAnswer::Answered(text);
-                }
-                KeyCode::Esc => {
-                    let _ = writeln!(err);
-                    return SecretAnswer::Declined(
-                        "escape was pressed at the password prompt".to_string(),
-                    );
-                }
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let _ = writeln!(err);
-                    return SecretAnswer::Declined(
-                        "ctrl-c was pressed at the password prompt".to_string(),
-                    );
-                }
-                KeyCode::Backspace => {
-                    if text.pop().is_some() {
-                        let _ = write!(err, "\u{8} \u{8}");
-                        let _ = err.flush();
-                    }
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !c.is_control() =>
-                {
-                    text.push(c);
-                    let _ = write!(err, "\u{2022}");
-                    let _ = err.flush();
-                }
-                _ => {}
-            },
-            Ok(_) => {}
-            Err(_) => {
+        let key = match wait_for_key(stopped) {
+            Waited::Key(key) => key,
+            // `#3048`: the run was stopped while the password was half typed. Nothing was taken,
+            // and the echo is already back via `Restore`'s drop.
+            Waited::Stopped => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "the run was cancelled while the password was being typed".to_string(),
+                );
+            }
+            Waited::Unreadable => {
                 return SecretAnswer::Declined(
                     "the terminal stopped answering the password prompt".to_string(),
                 )
             }
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                let _ = writeln!(err);
+                let _ = err.flush();
+                if text.is_empty() {
+                    return SecretAnswer::Declined(
+                        "nothing was typed at the password prompt".to_string(),
+                    );
+                }
+                // The password is taken exactly as typed — trimming would break one with
+                // leading or trailing spaces.
+                return SecretAnswer::Answered(text);
+            }
+            KeyCode::Esc => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "escape was pressed at the password prompt".to_string(),
+                );
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "ctrl-c was pressed at the password prompt".to_string(),
+                );
+            }
+            KeyCode::Backspace => {
+                if text.pop().is_some() {
+                    let _ = write!(err, "\u{8} \u{8}");
+                    let _ = err.flush();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                text.push(c);
+                let _ = write!(err, "\u{2022}");
+                let _ = err.flush();
+            }
+            _ => {}
         }
     }
 }
@@ -498,6 +569,48 @@ fn line_prompt(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
 #[derive(Debug, Default)]
 struct Unreadable(u8);
 
+/// How long a prompt waits for a key before it looks at the run's stop flag again.
+///
+/// `#3048`: short enough that a cancelled run leaves the prompt at once, long enough that a person
+/// typing does not make the prompt spin.
+const KEY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What waiting for one key produced.
+///
+/// `#3048`: `event::read()` blocks until something arrives and cannot be interrupted, so a prompt
+/// held the terminal in raw mode — the menu with the cursor hidden — for as long as nobody typed,
+/// even after the run had been cancelled or a `SIGTERM` had arrived. Waiting in slices and looking
+/// at the flag in between is what lets both prompts leave through `Restore`'s drop.
+enum Waited {
+    Key(ratatui::crossterm::event::KeyEvent),
+    /// The run was asked to stop: the prompt must unwind now, not wait for a keypress.
+    Stopped,
+    /// The terminal would not answer at all.
+    Unreadable,
+}
+
+/// One key from the terminal, or the reason there was none.
+///
+/// Split out from both prompts so the stop rule is one thing and can be asserted without a PTY.
+fn wait_for_key(stopped: impl Fn() -> bool) -> Waited {
+    use ratatui::crossterm::event::{self, Event};
+    loop {
+        if stopped() {
+            return Waited::Stopped;
+        }
+        match event::poll(KEY_POLL) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) => return Waited::Key(key),
+                // A resize, a focus change, a paste: nothing to decide.
+                Ok(_) => continue,
+                Err(_) => return Waited::Unreadable,
+            },
+            Ok(false) => continue,
+            Err(_) => return Waited::Unreadable,
+        }
+    }
+}
+
 impl Unreadable {
     /// How many failures in a row before the menu stops and lets the caller fall back.
     const GIVE_UP: u8 = 3;
@@ -565,15 +678,14 @@ fn menu_key(key: &ratatui::crossterm::event::KeyEvent, selected: &mut usize) -> 
 }
 
 /// Draw the menu, read keys until one is confirmed. `None` means the terminal would not
-/// co-operate and the caller should fall back to the line prompt.
-fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
-    use ratatui::crossterm::{
-        cursor,
-        event::{self, Event, KeyEventKind},
-        terminal,
-    };
+/// co-operate, or the run was stopped while the menu was up, and the caller should fall back to
+/// the line prompt — except after a stop, where it must not (`#3048`).
+fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) -> MenuOutcome {
+    use ratatui::crossterm::{cursor, event::KeyEventKind, terminal};
 
-    terminal::enable_raw_mode().ok()?;
+    if terminal::enable_raw_mode().is_err() {
+        return MenuOutcome::Unreadable;
+    }
     let restore = Restore;
     let mut err = std::io::stderr();
     let _ = write!(err, "{}", cursor::Hide);
@@ -618,16 +730,18 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         let _ = err.flush();
         drawn = count_lines(&block);
 
-        let key = match event::read() {
-            Ok(Event::Key(key)) => {
+        let key = match wait_for_key(stopped) {
+            Waited::Key(key) => {
                 unreadable.readable();
                 key
             }
-            // Not a key event (a resize, focus, paste): nothing to decide, ask again.
-            Ok(_) => continue,
-            Err(_) => {
+            // `#3048`: the run was stopped while the menu was up. Leave through `Restore` — raw
+            // mode off, cursor back — and tell the caller so it does not fall back to a line
+            // prompt that would block in `read_line` with the shell still raw.
+            Waited::Stopped => return MenuOutcome::Stopped,
+            Waited::Unreadable => {
                 if unreadable.failed() {
-                    return None;
+                    return MenuOutcome::Unreadable;
                 }
                 continue;
             }
@@ -663,7 +777,21 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     drop(restore);
     let _ = write!(err, "{}", cursor::Show);
     let _ = err.flush();
-    Some(choice)
+    MenuOutcome::Chose(choice)
+}
+
+/// What the menu produced (`#3048`).
+///
+/// A `Choice` is the answer; the other two are the ways out that are not one, and they are not the
+/// same thing: an unreadable terminal lets the caller fall back to the plain `[y/s/N]` line, while
+/// a stopped run must not — falling back would block in `read_line` after the run was cancelled and
+/// leave the shell it was typed in raw.
+enum MenuOutcome {
+    Chose(Choice),
+    /// The run was asked to stop while the menu was up.
+    Stopped,
+    /// Raw mode would not take, or the terminal gave up answering.
+    Unreadable,
 }
 
 /// Restores the terminal however the menu is left, panics included.
@@ -965,6 +1093,30 @@ mod tests {
             read_answer(&asked, "7\n"),
             Answer::Answered(vec!["7".into()])
         );
+    }
+
+    /// `#3048`: a prompt that is waiting for a key has to see that the run was stopped, or the
+    /// terminal stays in raw mode — the menu with the cursor hidden — until somebody presses a key
+    /// after the process was told to go. `event::read()` cannot be interrupted, so the wait is in
+    /// slices with the flag read in between; this is that read.
+    #[test]
+    fn a_stopped_run_does_not_leave_the_prompt_waiting_for_a_key() {
+        assert!(
+            matches!(wait_for_key(|| true), Waited::Stopped),
+            "a cancelled run has to leave the prompt at once, not wait for a keypress"
+        );
+        // And a flag that is not set is not a stop: the wait is the ordinary one, which is what
+        // `event::poll` decides — asserted through the approver that carries the flag.
+        let gate = TtyApprover::new(Style::plain(), SessionAllows::new());
+        assert!(
+            !gate.stopped(),
+            "a gate with no cancel token, or an uncancelled one, is not stopped"
+        );
+        let cancel = eclipse_core::cancel::Cancel::new();
+        let gate = gate.with_cancel(cancel.clone());
+        assert!(!gate.stopped(), "nothing has cancelled it yet");
+        cancel.cancel();
+        assert!(gate.stopped(), "and now the run is stopped");
     }
 
     /// A `multi` question takes several numbers and says so; a single one takes exactly one.
