@@ -22995,33 +22995,95 @@ mod tests {
     /// `#2526`: the flares tab and the background button are dock rows like the rest — the shared
     /// rule names both, the hover/open state covers them, and `hidden` still hides the background
     /// button until a run exists.
+    ///
+    /// `#3068`: `#tools` was left out of every one of these lists, so the Tools button kept the
+    /// browser's own grey fill, border and centred text while its siblings were dock rows. The
+    /// loop below now covers it, and the pane's own rules are asserted further down.
     #[test]
     fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
         let rule = INDEX_HTML
-            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #notices, #settings, #logout button {")
+            .split(
+                "#cron, #bots, #flares, #tasks, #mcp, #tools, #problems, #notices, #settings, \
+                 #logout button {",
+            )
             .nth(1)
-            .expect("the dock row rule names flares and tasks");
+            .expect("the dock row rule names flares, tasks and tools");
         assert!(rule.contains("background:transparent"), "{rule}");
         assert!(rule.contains("color:var(--dim)"), "{rule}");
         assert!(rule.contains("border:0"), "{rule}");
         assert!(rule.contains("border-radius:9px"), "{rule}");
         assert!(
             INDEX_HTML.contains(
-                "#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on, #notices.on,"
+                "#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #tools.on, #problems.on, \
+                 #notices.on,"
             ),
-            "the flares and background buttons have the open state the rest have"
+            "the flares, tools and background buttons have the open state the rest have"
         );
         for view in [
-            "cron", "bots", "flares", "tasks", "mcp", "problems", "notices",
+            "cron", "bots", "flares", "tasks", "mcp", "tools", "problems", "notices",
         ] {
             assert!(
                 INDEX_HTML.contains(&format!("#{view}:hover")),
                 "the {view} row has the hover state the rest have"
             );
+            assert!(
+                INDEX_HTML.contains(&format!("#{view}::before")),
+                "the {view} row has the glyph the rest have"
+            );
         }
         assert!(
             INDEX_HTML.contains("#tasks[hidden] { display:none; }"),
             "hidden still hides the background button: display:block would otherwise show it"
+        );
+    }
+
+    /// `#3068`: the Tools pane's rows already carried the right classes — what was missing were
+    /// the rules. Every sibling view colours its name column, its actions column, its off rows and
+    /// its state cells; the tools table was in none of those selector lists, so a deferred tool
+    /// drew exactly like an offered one and its name was body text. Each assertion below names a
+    /// rule the pane cannot be themed without, so reverting one line fails here.
+    #[test]
+    fn the_tools_pane_rows_are_themed_like_the_other_views() {
+        // The name column: accent + monospace, as the cron, mcp and bots tables have.
+        assert!(
+            INDEX_HTML.contains("#crontable td.name, #mcptable td.name, #toolstable td.name"),
+            "the tools name column is not in the name rule"
+        );
+        // The action column and the pill buttons in it.
+        assert!(
+            INDEX_HTML.contains("#toolstable td.acts"),
+            "the defer/offer column has no right-aligned rule"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolstable td.acts button"),
+            "the defer/offer buttons have no pill sizing rule"
+        );
+        // A non-offered tool is drawn with `tr.className = 'off'`, so without this rule a deferred
+        // tool looks exactly like an offered one.
+        assert!(
+            INDEX_HTML.contains("#toolstable tr.off td.name, #toolstable tr.off td.when"),
+            "a deferred tool is not dimmed: renderTools sets tr.className = 'off'"
+        );
+        // The state cell carries a word, not a class, so the colour hangs off data-state.
+        for state in ["offered", "deferred", "disabled", "denied"] {
+            assert!(
+                INDEX_HTML.contains(&format!("#toolstable td.state[data-state=\"{state}\"]")),
+                "the tools state cell has no colour for `{state}`"
+            );
+        }
+        // ...and renderTools has to set the attribute those rules match on.
+        assert!(
+            INDEX_HTML.contains("stateTd.dataset.state = t.state;"),
+            "renderTools does not stamp the state on the cell the rules colour"
+        );
+        // The filter input is the one pane search box with no material of its own.
+        assert!(
+            INDEX_HTML.contains("#toolsfind {"),
+            "the filter input has no themed rule"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolsfind:focus-visible {"),
+            "the filter input has no keyboard-focus ring"
         );
     }
 

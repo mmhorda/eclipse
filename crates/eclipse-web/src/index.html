@@ -1401,15 +1401,15 @@
     border-top:1px solid color-mix(in srgb, var(--fg) 6%, transparent);
     background:linear-gradient(180deg, transparent, color-mix(in srgb, var(--bg) 55%, transparent)); }
   #dock .docksep { height:1px; margin:6px 10px; background:color-mix(in srgb, var(--fg) 6%, transparent); }
-  #cron, #bots, #flares, #tasks, #mcp, #problems, #notices, #settings, #logout button {
+  #cron, #bots, #flares, #tasks, #mcp, #tools, #problems, #notices, #settings, #logout button {
     display:flex; align-items:center; gap:10px; width:100%; height:32px; margin:0; padding:0 10px;
     background:transparent; color:var(--dim); border:0; border-radius:9px; cursor:pointer;
     font:12.75px/1 inherit; text-align:left;
     transition:background .13s ease, color .13s ease; }
-  #cron:hover, #bots:hover, #flares:hover, #tasks:hover, #mcp:hover, #problems:hover, #notices:hover,
-  #settings:hover, #logout button:hover { color:var(--fg);
+  #cron:hover, #bots:hover, #flares:hover, #tasks:hover, #mcp:hover, #tools:hover, #problems:hover,
+  #notices:hover, #settings:hover, #logout button:hover { color:var(--fg);
     background:color-mix(in srgb, var(--fg) 5%, transparent); }
-  #cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on, #notices.on,
+  #cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #tools.on, #problems.on, #notices.on,
   #settings[aria-expanded="true"] { color:var(--fg);
     background:color-mix(in srgb, var(--accent) 12%, transparent); }
   #problems.has, #notices.has { color:var(--warn); }
@@ -1422,7 +1422,8 @@
   #problems.has .cnt, #notices.has .cnt { color:var(--warn); background:color-mix(in srgb, var(--warn) 16%, transparent);
     border-color:color-mix(in srgb, var(--warn) 26%, transparent); }
   /* One glyph per dock item, drawn by a mask so it inherits the row's colour like an inline icon. */
-  #cron::before, #bots::before, #flares::before, #tasks::before, #mcp::before, #problems::before, #notices::before,
+  #cron::before, #bots::before, #flares::before, #tasks::before, #mcp::before, #tools::before,
+  #problems::before, #notices::before,
   #settings::before, #logout button::before { content:''; width:15px; height:15px; flex:none;
     background-color:var(--faint);
     -webkit-mask-position:center; mask-position:center;
@@ -1430,16 +1431,21 @@
     -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat;
     transition:background-color .13s ease; }
   #cron:hover::before, #bots:hover::before, #flares:hover::before, #tasks:hover::before,
-  #mcp:hover::before, #problems:hover::before, #notices:hover::before, #settings:hover::before, #logout button:hover::before {
+  #mcp:hover::before, #tools:hover::before, #problems:hover::before, #notices:hover::before,
+  #settings:hover::before, #logout button:hover::before {
     background-color:var(--accent); }
   #cron.on::before, #bots.on::before, #flares.on::before, #tasks.on::before, #mcp.on::before,
-  #problems.on::before, #notices.on::before, #settings[aria-expanded="true"]::before { background-color:var(--accent); }
+  #tools.on::before, #problems.on::before, #notices.on::before,
+  #settings[aria-expanded="true"]::before { background-color:var(--accent); }
   #problems.has::before, #notices.has::before { background-color:var(--warn); }
   #bots::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='10' height='8' rx='2'/%3E%3Cpath d='M8 5V3.2M6.5 8.5h.01M9.5 8.5h.01M3 9.5H1.6M13 9.5h1.4'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='10' height='8' rx='2'/%3E%3Cpath d='M8 5V3.2M6.5 8.5h.01M9.5 8.5h.01M3 9.5H1.6M13 9.5h1.4'/%3E%3C/svg%3E"); }
   #flares::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'/%3E%3C/svg%3E"); }
   #tasks::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4h11M2.5 8h11M2.5 12h6'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4h11M2.5 8h11M2.5 12h6'/%3E%3C/svg%3E"); }
   #cron::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M8 5v3.2l2.2 1.3'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M8 5v3.2l2.2 1.3'/%3E%3C/svg%3E"); }
   #mcp::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3v4M10 3v4M4.5 7h7v2a3.5 3.5 0 0 1-7 0zM8 12.5V14'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3v4M10 3v4M4.5 7h7v2a3.5 3.5 0 0 1-7 0zM8 12.5V14'/%3E%3C/svg%3E"); }
+  /* `#3068`: a wrench, one diagonal, with its open jaw at the top right — the same 15px masked
+     mark as its siblings, so it reads at the dock's size and takes the row's colour. */
+  #tools::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.6 2.2a3.2 3.2 0 0 0-2.9 4.6L2.6 11.9a1.4 1.4 0 0 0 2 2l5.1-5.1a3.2 3.2 0 0 0 4.1-4.2l-1.9 1.9-1.6-.4-.4-1.6z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.6 2.2a3.2 3.2 0 0 0-2.9 4.6L2.6 11.9a1.4 1.4 0 0 0 2 2l5.1-5.1a3.2 3.2 0 0 0 4.1-4.2l-1.9 1.9-1.6-.4-.4-1.6z'/%3E%3C/svg%3E"); }
   #problems::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2 1.8 13h12.4z'/%3E%3Cpath d='M8 6.5v3M8 11.2h.01'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2 1.8 13h12.4z'/%3E%3Cpath d='M8 6.5v3M8 11.2h.01'/%3E%3C/svg%3E"); }
   #settings::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='2.2'/%3E%3Cpath d='M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='2.2'/%3E%3Cpath d='M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1'/%3E%3C/svg%3E"); }
   #logout button::before { -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.5H3.5v11H6M10.5 5 13.5 8l-3 3M13.5 8H6.5'/%3E%3C/svg%3E"); }
@@ -1538,21 +1544,34 @@
   #taskstable tbody tr:hover td {
     background:color-mix(in srgb, var(--fg) 3%, transparent); }
   /* per-table fields */
-  #crontable td.name, #mcptable td.name, #botstable td.name {
+  #crontable td.name, #mcptable td.name, #toolstable td.name, #botstable td.name {
     font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
   #crontable td.when, #mcptable td.when, #flaretable td.age, #flaretable td.jobs,
   #flaretable td.cost { color:var(--dim); white-space:nowrap; }
   #mcptable td.cmd { font-family:ui-monospace, monospace; overflow-wrap:anywhere; color:var(--dim); }
   #mcptable td.token { color:var(--dim); font-family:ui-monospace, monospace; }
   #mcptable td.token.unset { color:var(--bad); }
-  #crontable td.acts, #mcptable td.acts, #botstable td.acts, #flaretable td.acts, #taskstable td.acts {
+  #crontable td.acts, #mcptable td.acts, #toolstable td.acts, #botstable td.acts, #flaretable td.acts,
+  #taskstable td.acts {
     text-align:right; white-space:nowrap; }
-  #crontable td.acts button, #mcptable td.acts button, #botstable td.acts button,
-  #flaretable td.acts button { margin-left:4px; height:26px; padding:0 10px; }
+  #crontable td.acts button, #mcptable td.acts button, #toolstable td.acts button,
+  #botstable td.acts button, #flaretable td.acts button { margin-left:4px; height:26px; padding:0 10px; }
   #crontable tr.off td.name, #crontable tr.off td.when,
-  #mcptable tr.off td.name, #mcptable tr.off td.when { color:var(--dim); text-decoration:line-through; }
+  #mcptable tr.off td.name, #mcptable tr.off td.when,
+  #toolstable tr.off td.name, #toolstable tr.off td.when, #toolstable tr.off td.prompt {
+    color:var(--dim); text-decoration:line-through; }
   #crontable td.last.ok, #mcptable td.state.ok, #flaretable td.state.done { color:var(--ok); }
   #crontable td.last.failed, #mcptable td.state.failed { color:var(--bad); }
+  /* `#3068`: the tools row's state cell carries the server's own word (`yes`, `deferred`,
+     `no (disabled)`, `no (policy)`) rather than a class, so the colour hangs off the
+     `data-state` `renderTools` puts beside it — the machine value, not a spelling of it, so a
+     reworded sentence cannot silently uncolour the cell. */
+  #toolstable td.state { white-space:nowrap; font-family:ui-monospace, monospace; }
+  #toolstable td.state[data-state="offered"] { color:var(--ok); }
+  #toolstable td.state[data-state="deferred"] { color:var(--warn); }
+  #toolstable td.state[data-state="disabled"], #toolstable td.state[data-state="denied"] {
+    color:var(--bad); }
+  #toolstable td.bytes { color:var(--dim); font-family:ui-monospace, monospace; }
   #flaretable td.run { color:var(--fg); font-family:ui-monospace, monospace; white-space:nowrap; }
   #flaretable td.run .task { display:block; color:var(--dim); font-family:inherit; font-weight:normal;
     font-size:11px; max-width:46ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1618,6 +1637,26 @@
   #mcpform .editing { color:var(--accent); font-size:12px; margin:0 0 10px; }
   #mcpform .editing:empty { display:none; }
   #cronlogs { margin-top:18px; }
+  /* `#3068`: the tools pane's filter is the one pane search input with no material of its own —
+     it sat as a native search box in a header of pill buttons. Same glass, same hairline, same
+     pill radius, and the accent ring on keyboard focus only so a click does not flash it. */
+  #toolsfind { height:30px; padding:0 13px; border-radius:999px; cursor:text;
+    background:color-mix(in srgb, var(--panel) 50%, transparent); color:var(--fg);
+    border:1px solid var(--line); font:12px/1 inherit; min-width:0; max-width:34ch;
+    transition:border-color .13s ease, background .13s ease; }
+  #toolsfind::placeholder { color:var(--dim); }
+  #toolsfind:hover { border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  #toolsfind:focus { outline:none; border-color:color-mix(in srgb, var(--accent) 55%, var(--line));
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent); }
+  #toolsfind:focus-visible { outline:none;
+    border-color:color-mix(in srgb, var(--accent) 55%, var(--line));
+    box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent); }
+  #toolsfind::-webkit-search-cancel-button { -webkit-appearance:none; appearance:none;
+    width:9px; height:9px; margin-left:6px; cursor:pointer;
+    background-color:var(--dim);
+    -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 4l8 8M12 4l-8 8'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 4l8 8M12 4l-8 8'/%3E%3C/svg%3E");
+    -webkit-mask-size:contain; mask-size:contain;
+    -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; }
   #cronlogs h3 { font-size:13px; margin:0 0 8px; color:var(--dim); }
   #cronlogs article { border:1px solid color-mix(in srgb, var(--fg) 6%, transparent); border-radius:12px;
     background:color-mix(in srgb, var(--panel) 45%, transparent); padding:10px 12px; margin-bottom:10px; }
@@ -11501,8 +11540,13 @@
       // The reason the server gave is the tooltip, so "why is this not in my model's list" is
       // answered on the row that raised the question — and it names the key that hid it.
       stateTd.title = t.reason || word[1];
+      // `#3068`: the word is the server's sentence; the machine value beside it is what the
+      // stylesheet colours on, so a reworded sentence cannot leave the cell uncoloured.
+      stateTd.dataset.state = t.state;
       tr.appendChild(stateTd);
-      tr.appendChild(mcpCell(document.createElement('td'), String(t.bytes), 'when'));
+      const bytes = mcpCell(document.createElement('td'), String(t.bytes), 'when');
+      bytes.className = 'bytes';
+      tr.appendChild(bytes);
       const desc = document.createElement('td');
       desc.className = 'prompt';
       desc.textContent = t.description;
