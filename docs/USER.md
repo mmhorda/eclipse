@@ -4798,9 +4798,11 @@ deferred = ["shell", "patch"]
 ```
 
 A pattern is matched against a tool's **name** *and* its **source** (`builtin`, `plugin:<name>`,
-`plugin:mcp:<server>`, `config:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
-server published (`mcp_github_list_issues` is the server's, not Eclipse's), so they cannot be
-deferred by name:
+`plugin:mcp:<server>`, `config:mcp:<server>`). `*` stands for any run of characters and may appear
+**anywhere** in the pattern (`#3010`) — `config:*:osv` is as valid as `plugin:mcp:*`, and
+`comfy_*_image` names a middle. A pattern with no `*` is the exact name. That is how "every MCP
+tool" is spelled — MCP tools keep the name their server published (`mcp_github_list_issues` is the
+server's, not Eclipse's), so they cannot be deferred by name:
 
 ```toml
 [tools]
@@ -4826,7 +4828,7 @@ Three tools exist to reach them, and are registered only if something is deferre
 
 | Tool | Default | What it does |
 |------|---------|--------------|
-| `tool_search` | `allow` | Keyword search over the deferred tools' names and descriptions, best match first. |
+| `tool_search` | `allow` | Keyword search over the deferred tools' names, descriptions and parameter descriptions, best match first. |
 | `tool_describe` | `allow` | The full argument schema of one tool, or a list of them. |
 | `tool_call` | `allow` | Run a tool by name. |
 

@@ -109,6 +109,35 @@ fn words_of(text: &str) -> Vec<String> {
     out
 }
 
+/// The text a tool is searchable by: its name, its description, and the description of every
+/// parameter its schema names (`#3010`).
+///
+/// The parameters used to be left out, so a tool whose *purpose* is stated in its arguments was
+/// unfindable by the word a person would use — asking `tool_search` "which tool takes a
+/// `selector`" matched nothing, though `d.parameters` was already in hand. Only
+/// `properties.*.description` is walked: a parameter's own name is not a sentence a person asks in,
+/// and types (`string`, `object`) are the same word in every tool and would only dilute the
+/// inverse document frequency the ranking turns on (`#2444`).
+fn searchable_text(d: &crate::tools::ToolDescriptor) -> String {
+    let mut text = format!("{} {}", d.name, d.description);
+    let properties = d
+        .parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.values()
+                .filter_map(|schema| schema.get("description").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if !properties.is_empty() {
+        text.push(' ');
+        text.push_str(&properties);
+    }
+    text
+}
+
 /// Tools matching `query`, best first.
 ///
 /// Four tiers, because a model asks in its own words rather than the tool's: the name contains
@@ -135,7 +164,7 @@ where
         .into_iter()
         .map(|d| {
             let name_words = words_of(&d.name);
-            let text_words = words_of(&format!("{} {}", d.name, d.description));
+            let text_words = words_of(&searchable_text(d));
             (d, name_words, text_words)
         })
         .collect();
@@ -231,9 +260,14 @@ impl Tool for ToolSearch {
     fn description(&self) -> &str {
         // The registered names, not a reading of them (`#772`): the model calls what this text
         // names, and `tool describe` was a name no session has.
-        "Find tools this session has but does not describe: keyword search over their names and \
-         descriptions. Use it when the tool you want is not in your list — then `tool_describe` \
-         it and `tool_call` it. A tool you can already see needs neither."
+        // `#3010`: the searchable text is the name, the description **and** the parameter
+        // descriptions, so the one sentence here names all three — a tool whose purpose lives in
+        // its arguments is findable by the word a person asks with, and the model has to know it
+        // may ask that way.
+        "Find tools this session has but does not describe: keyword search over their names, \
+         descriptions and parameter descriptions. Use it when the tool you want is not in your \
+         list — then `tool_describe` it and `tool_call` it. A tool you can already see needs \
+         neither."
     }
 
     fn parameters(&self) -> Value {
@@ -569,15 +603,50 @@ impl ToolCall {
     }
 }
 
-/// A `[tools] deferred` pattern: exact, or a prefix when it ends in `*`.
+/// A `[tools] deferred` pattern: a glob where `*` stands for any run of characters, anywhere.
 ///
-/// `"*"` is the prefix `""`, which is every name — so it needs no special case, and neither does
-/// `"mcp_github_*"`.
+/// `#3010`: only a **trailing** `*` used to be honoured, so `config:mcp:*` worked and
+/// `config:*:osv` did not — and deferring every `comfy_*` tool a plugin registers had no spelling
+/// at all. `*` is now honoured in any position, and a pattern with no `*` is still an exact match,
+/// so a typo still matches nothing (and the caller still reports the list of what exists).
+///
+/// A hand-rolled matcher rather than a glob crate: the whole language is `*` and every other
+/// character literal, there is no class or `?` to support, and the crate would cost a dependency
+/// in the path that runs on every tool's registration.
 pub(crate) fn matches_pattern(pattern: &str, name: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => pattern == name,
+    // The literal segments, in order; `*` between them means "any run of characters, including
+    // none". A pattern that begins and/or ends with `*` has an empty first/last segment, which the
+    // walk below handles by consuming no characters there.
+    let segments: Vec<&str> = pattern.split('*').collect();
+    if segments.len() == 1 {
+        return pattern == name;
     }
+    let mut rest = name;
+    for (i, segment) in segments.iter().enumerate() {
+        if i == 0 {
+            // An anchored head has to be a prefix of the name.
+            match rest.strip_prefix(segment) {
+                Some(tail) => rest = tail,
+                None => return false,
+            }
+            continue;
+        }
+        if i == segments.len() - 1 {
+            // An anchored tail has to be a suffix of what is left — and only if the pattern did
+            // not end in `*`, which is what puts an empty last segment here.
+            if segment.is_empty() {
+                return true;
+            }
+            return rest.len() >= segment.len() && rest.ends_with(segment);
+        }
+        // A middle segment: find it anywhere ahead, then carry on from what is left. The earliest
+        // match is the right one because every later segment may only start after this one ends.
+        match rest.find(segment) {
+            Some(at) => rest = &rest[at + segment.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -746,14 +815,20 @@ mod tests {
         specs.iter().map(|s| s.function.name.clone()).collect()
     }
 
+    /// `#3010`: a pattern with no `*` is the exact name; `*` stands for any run of characters.
+    /// The name changed with the fix — this test used to say `..._unless_it_ends_in_a_star`,
+    /// which was the limitation the issue removed.
     #[test]
-    fn a_pattern_is_exact_unless_it_ends_in_a_star() {
+    fn a_pattern_is_exact_unless_it_carries_a_star() {
         assert!(matches_pattern("notes_add", "notes_add"));
         assert!(!matches_pattern("notes_add", "notes"));
         assert!(matches_pattern("notes_*", "notes_add"));
         assert!(!matches_pattern("notes_*", "web_thing"));
         // `*` is the prefix `""`: every name, with no special case for the operator.
         assert!(matches_pattern("*", "anything"));
+        // And the case the old rule could not spell: a `*` that is not the last character.
+        assert!(matches_pattern("notes_*_add", "notes_x_add"));
+        assert!(matches_pattern("*_add", "notes_add"));
     }
 
     #[test]
@@ -814,6 +889,118 @@ mod tests {
             ["a"],
             "a pattern that matched nothing defers nothing"
         );
+    }
+
+    /// `#3010`: a tool whose purpose is stated in its **arguments** is findable now.
+    ///
+    /// The search text was `name + description` only, so a tool that says what it does in a
+    /// parameter's description was invisible to the word a person asks with. Nothing else in the
+    /// tool changes: the ranking is still whole-word + IDF (`#2444`).
+    #[tokio::test]
+    async fn search_reads_a_tools_parameter_descriptions_too() {
+        struct Picker;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Picker {
+            fn name(&self) -> &str {
+                "page_element"
+            }
+            fn description(&self) -> &str {
+                "Act on one element of a page that is already open."
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{
+                    "selector":{"type":"string","description":"A CSS selector naming the element to act on."},
+                    "what":{"type":"string","description":"Which action to take on it."}
+                },"required":["selector"]})
+            }
+            async fn call(&self, _args: Value) -> Result<String, ToolError> {
+                Ok("ok".into())
+            }
+        }
+        let mut r = registry(Policy::Allow, &["notes_add", "web_thing"]);
+        r.register(Arc::new(Picker), Policy::Ask);
+        r.defer(&["page_element".to_string()]);
+
+        // "selector" is not in the name and not in the description — only in the schema.
+        let out = run(&r, SEARCH, json!({"query": "selector"}), &AllowAll).await;
+        assert!(
+            out.output.contains("page_element"),
+            "a word from a parameter description finds the tool: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("notes_add") && !out.output.contains("web_thing"),
+            "and it does not drag in the tools that do not carry it: {}",
+            out.output
+        );
+        // `#3010`'s other acceptance point: the ranking is unchanged — a word from a parameter
+        // description must not outrank a tool whose *name* says it.
+        let named = run(&r, SEARCH, json!({"query": "notes"}), &AllowAll).await;
+        let first = named
+            .output
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            first.contains("notes_add"),
+            "a name still outranks a mention: {}",
+            named.output
+        );
+    }
+
+    /// `#3010`: `*` is honoured anywhere in a `[tools] deferred` pattern, not only at the end.
+    ///
+    /// Only a trailing `*` used to work, so `config:mcp:*` deferred and `config:*:osv` silently
+    /// matched nothing — and there was no way to spell "every `comfy_*` tool a plugin registers".
+    /// The unmatched list is what makes a typo visible, and it is untouched.
+    #[test]
+    fn a_deferred_pattern_honours_a_wildcard_anywhere() {
+        // The middle: this was the impossible one.
+        assert!(matches_pattern("config:*:osv", "config:mcp:osv"));
+        assert!(matches_pattern("config:*:osv", "config:scan:osv"));
+        assert!(!matches_pattern("config:*:osv", "config:mcp:other"));
+        assert!(!matches_pattern("config:*:osv", "plugin:mcp:osv"));
+        // The head, the tail, and both ends, exactly as before.
+        assert!(matches_pattern("config:mcp:*", "config:mcp:osv"));
+        assert!(matches_pattern("config:mcp:*", "config:mcp:"));
+        assert!(!matches_pattern("config:mcp:*", "plugin:mcp:osv"));
+        assert!(matches_pattern("*_image", "generate_image"));
+        assert!(!matches_pattern("*_image", "generate_image_two"));
+        assert!(matches_pattern("*", "anything"));
+        assert!(matches_pattern("comfy_*_image", "comfy_generate_image"));
+        // Two wildcards in the middle, and adjacent ones.
+        assert!(matches_pattern("a*b*c", "axxbyyc"));
+        assert!(matches_pattern("a**c", "abc"));
+        assert!(!matches_pattern("a*b*c", "axxc"));
+        // A pattern with no `*` is still the exact name — a typo matches nothing, and the
+        // unmatched list is what reports it.
+        assert!(matches_pattern("notes_add", "notes_add"));
+        assert!(!matches_pattern("notes_ad", "notes_add"));
+        assert!(!matches_pattern("notes", "notes_add"));
+        // A trailing `*` matches the empty run: `middle*` is `middle` too, as it always was.
+        assert!(matches_pattern("middle*", "middle"));
+        assert!(!matches_pattern("middle", "middle*"));
+        assert!(!matches_pattern("iddle*", "middle"));
+    }
+
+    /// `#3010`: the wildcard reaches the registry, not just the matcher — a typo is still reported
+    /// with the list of what does exist, which is the thing that makes it visible.
+    #[test]
+    fn a_pattern_that_matches_nothing_is_still_reported_with_what_exists() {
+        let mut r = registry(Policy::Allow, &["notes_add"]);
+        // `notes_*` matches; `notes_*x` does not. The unmatched list is what makes a typo visible
+        // and it is untouched by the new wildcard.
+        let unmatched = r.defer(&["notes_*x".to_string()]);
+        assert_eq!(
+            unmatched,
+            vec!["notes_*x".to_string()],
+            "a pattern that matches nothing is named, not swallowed"
+        );
+        // A source glob (one carrying `:`) is not reported — that rule predates this change and
+        // is why an installation's `plugin:mcp:*` never warns.
+        let mut r2 = registry(Policy::Allow, &["notes_add"]);
+        assert!(r2.defer(&["config:*:osv".to_string()]).is_empty());
     }
 
     #[tokio::test]

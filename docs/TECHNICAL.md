@@ -5102,7 +5102,8 @@ Search is keyword over whole words: the query is split into words (camelCase rea
 words, so `llm__GetDateTime` answers "time") and stop words are dropped unless a tool *name* uses
 the word — "off" is grammar in "turn off the lights" and the whole verb in
 `intent__HassTurnOff`. Four tiers: whole query in the name; every query word in the name; every
-query word across the combined name and description; and *some* query words. Within every tier,
+query word across the combined name, description and parameter descriptions; and *some* query
+words. Within every tier,
 matches are ranked by inverse-document-frequency score, with a name match counting three times, and
 ties broken by tool name. The fourth tier exists because of an
 observed failure: asked for "edit file", a tool whose description says "text file" matched
