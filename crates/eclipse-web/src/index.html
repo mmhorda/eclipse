@@ -1130,9 +1130,12 @@
     border:1px solid var(--line); margin:4px 0 10px; }
   details.tool[open] > summary { padding-bottom:6px; }
   /* `#1611`: a row's diff is capped, and the cap is a count rather than a silent cut — the same
-     bargain the terminal's `… N more` row strikes. */
+     bargain the terminal's `… N more` row strikes. `#2896`: the count is a button, so it needs the
+     button's own reset — no chrome, a pointer, and the faint colour kept from the div it was. */
   details.tool .diff .more { margin-top:2px; padding:4px 8px 6px; border-top:1px solid var(--line);
-    color:var(--faint); }
+    border-left:0; border-right:0; border-bottom:0; background:transparent; width:100%;
+    text-align:left; font:inherit; cursor:pointer; color:var(--faint); }
+  details.tool .diff .more:hover { color:var(--fg); }
   /* `#2561`: this bar is the chat column's header, so it is a row: the rail's toggle and
      `expand all thinking` at the left, the gateway's dot and the workspace pane's toggle at the
      right. `position:relative` because the gateway card still hangs from whichever control the
@@ -2623,8 +2626,17 @@
     // `#2232`: a call still streaming in is announced by the `composing` placeholder at the end of
     // the pane, so the row a repeat has to be compared with is the one *before* the placeholder —
     // the placeholder itself is not a call and carries no name or arguments.
-    const prev = composing && composing.parentElement === log
-      ? composing.previousElementSibling : log.lastElementChild;
+    //
+    // `#2868`: while `loadOlder` is painting an older page, `log.lastElementChild` is the bottom
+    // of the *newest* page — a row the reader is not looking at. An older call identical to it
+    // collapsed into it and never joined `fresh`, so the top of the transcript was missing the
+    // call and its `×N` badge counted a page apart. An older page is new to this pane's end:
+    // nothing to collapse against.
+    let prev = null;
+    if (!prepending) {
+      prev = composing && composing.parentElement === log
+        ? composing.previousElementSibling : log.lastElementChild;
+    }
     if (!hidden && prev && prev.classList.contains('call') && prev.classList.contains('running')
         && prev.dataset.name === el.dataset.name && prev.dataset.args === el.dataset.args) {
       const n = Number(prev.dataset.count || 1) + 1;
@@ -2754,9 +2766,11 @@
       // `#2678`: the page holds at most `DIFF_ROWS` rows, so the copy carries what is painted and
       // says so — a button that copies a slice of a result without a word is worse than none. The
       // whole file is on the card's own `copy`, which reads it from the server.
+      // `#2871`: a `.diff` is always a diff, never the file. Labelling it `copy file` while the
+      // rows are the context/removed/added lines promised something the payload does not hold.
       const more = diff.querySelector('.more');
       return {
-        label: more ? 'copy diff' : 'copy file',
+        label: 'copy diff',
         text: rows,
         note: more ? 'this page drew only the first ' + DIFF_ROWS + ' rows' : '',
       };
@@ -2771,16 +2785,18 @@
     const rule = COPY_ARGUMENT[name];
     if (rule) {
       const [label, keys] = rule;
+      // `#2870`: a search row's hits are objects, and the branch that copies them sat *inside*
+      // `typeof v === 'string'` — so it could never run, and the button fell through to the raw
+      // query. The question is a string and the answer is not, so the structured branch is asked
+      // first, on its own key.
+      if (label === 'results' && Array.isArray(args.results) && args.results.length) {
+        const text = args.results.map(x => [x.title, x.url, x.snippet].filter(Boolean).join('\n'))
+          .join('\n\n');
+        if (text.trim()) return { label: 'copy results', text };
+      }
       for (const key of keys) {
         const v = args[key];
         if (typeof v === 'string' && v.trim()) {
-          // A search row with hits copies the hits, as blocks, rather than the query that found
-          // them: the hits are the answer, the query is the question.
-          if (label === 'results' && Array.isArray(args.results) && args.results.length) {
-            const text = args.results.map(x => [x.title, x.url, x.snippet].filter(Boolean).join('\n'))
-              .join('\n\n');
-            if (text.trim()) return { label: 'copy results', text };
-          }
           return { label: 'copy ' + label, text: v };
         }
       }
@@ -2854,6 +2870,40 @@
     refreshCopy(el);
   }
 
+  // `#2896`: one painted diff row, and the control that offers the ones the page did not draw.
+  // The marker used to be a `div` wearing a disclosure caret with nothing behind it; it is a
+  // button now, and the press draws the rest of `_allRows` rather than saying there is more.
+  function diffRow(row) {
+    const line = document.createElement('div');
+    line.className = 'row ' +
+      (row.kind === 'add' ? 'add' : row.kind === 'remove' ? 'del' :
+       row.kind === 'context' ? 'ctx' : 'sep');
+    line.textContent = row.text;
+    return line;
+  }
+
+  function paintMore(box, open) {
+    const rows = box._allRows || [];
+    if (rows.length <= DIFF_ROWS) return;
+    const kept = box.querySelector('.more');
+    if (kept) kept.remove();
+    if (open) return;
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'more';
+    more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
+    more.title = 'draw every line of this diff';
+    more.setAttribute('aria-label', 'show all ' + (rows.length - DIFF_ROWS) + ' remaining diff lines');
+    more.addEventListener('click', () => {
+      // The whole list, not a second page: a diff is read to see the change, and a reader who
+      // asked for the rest does not want a third press for the rows after that.
+      for (const row of rows.slice(DIFF_ROWS)) box.appendChild(diffRow(row));
+      paintMore(box, true);
+      refreshCopy(box.parentElement || box);
+    });
+    box.appendChild(more);
+  }
+
   // An edit is the one call that draws more than its row (`#656`). The rows are parsed once in
   // Rust (`eclipse_core::diff`) and travel beside the result, live and on reload, so this page
   // paints them instead of re-reading the output — a rule in JavaScript would be a rule no test
@@ -2869,20 +2919,29 @@
       // `#2981`: the count was one flat `--dim` label. It is two badges now, the added count in
       // `--ok` and the removed one in `--bad` — the same two numbers the server already sent as
       // `added`/`removed`, so the folded row says what the diff did at a glance.
-      const count = document.createElement('span');
-      count.className = 'change';
-      if (change.added || change.removed) {
-        const add = document.createElement('span');
-        add.className = 'diff-add';
-        add.textContent = '+' + change.added;
-        const del = document.createElement('span');
-        del.className = 'diff-del';
-        del.textContent = '\u2212' + change.removed;
-        count.append(' · ', add, ' ', del);
-      } else if (change.label) {
-        count.textContent = ' · ' + change.label;
+      //
+      // `#2897`: the row's verdict *already* says it for a patch — `present::patch_verdict`
+      // writes `1 hunk · +60 −60` — so the summary read `1 hunk · +60 −60 · +60 −60`. The same
+      // two numbers twice on one line is noise, and the second copy is the one this page added.
+      const said = summary.querySelector('.verdict');
+      const delta = '+' + change.added + ' \u2212' + change.removed;
+      const dup = (change.added || change.removed) && said && said.textContent.includes(delta);
+      if (!dup) {
+        const count = document.createElement('span');
+        count.className = 'change';
+        if (change.added || change.removed) {
+          const add = document.createElement('span');
+          add.className = 'diff-add';
+          add.textContent = '+' + change.added;
+          const del = document.createElement('span');
+          del.className = 'diff-del';
+          del.textContent = '\u2212' + change.removed;
+          count.append(' · ', add, ' ', del);
+        } else if (change.label) {
+          count.textContent = ' · ' + change.label;
+        }
+        summary.appendChild(count);
       }
-      summary.appendChild(count);
     }
     // `#1689`: this call's own output and diff, never another call's — a collapsed row keeps one
     // pair per id, so an earlier write's diff survives the result that follows it.
@@ -2896,24 +2955,18 @@
     if (!box) box = newSlot(el, id, 'diff', 'diff');
     box.textContent = '';
     const rows = change.rows || [];
-    for (const row of rows.slice(0, DIFF_ROWS)) {
-      const line = document.createElement('div');
-      line.className = 'row ' +
-        (row.kind === 'add' ? 'add' : row.kind === 'remove' ? 'del' :
-         row.kind === 'context' ? 'ctx' : 'sep');
-      line.textContent = row.text;
-      box.appendChild(line);
-    }
+    for (const row of rows.slice(0, DIFF_ROWS)) box.appendChild(diffRow(row));
     // The cap is a count, never a silent cut (`#1611`), the same bargain the terminal's `… N more`
     // row strikes.
-    if (rows.length > DIFF_ROWS) {
-      const more = document.createElement('div');
-      more.className = 'more';
-      more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
-      box.appendChild(more);
-    }
-    // `#2678`: the row now holds a diff, so its copy control copies the diff (`copy diff` when the
-    // page clamped it, `copy file` when it drew all of it).
+    //
+    // `#2896`: the marker wore a disclosure caret and was a bare `div` with no handler — clicking
+    // it did nothing, and the rows the page left out were thrown away with the slice, so nothing
+    // could have unfolded them. The full row list is kept on the box and the marker is a button:
+    // it says how many lines it is holding, and one press draws them.
+    box._allRows = rows;
+    paintMore(box, false);
+    // `#2678`: the row now holds a diff, so its copy control copies the diff — and `#2871` says
+    // it is named `copy diff` whether the page clamped it or drew all of it.
     refreshCopy(el);
     // `#2231`: `full` opens every card and keeps it open (`#1626`), so a diff must not fold the
     // ones before it. `hidden` draws no card at all, so there is nothing here to open either.
@@ -3200,14 +3253,16 @@
             note.textContent = body.bytes + ' bytes';
           }
           sheet.appendChild(note);
-          sheet.dataset.loaded = '1';
+          // `#2872`: `loaded` means "there is something here to read", not "a request came back".
+          // It was set on the refusal and on the network failure too, and the click handler
+          // returns on it — so one 5xx locked the pane to the error note until a reload.
+          if (r.ok) sheet.dataset.loaded = '1';
         })
         .catch(() => {
           const note = document.createElement('div');
           note.className = 'note';
           note.textContent = 'the dashboard did not answer';
           sheet.appendChild(note);
-          sheet.dataset.loaded = '1';
         });
     });
 
@@ -3706,10 +3761,12 @@
       span.className = i === 0 ? 'chipstat ctxcell' : 'chipstat';
       if (i === 0) span.append(...ctxNodes(f.text));
       else span.textContent = f.text;
-      if (f.title) {
-        span.title = f.title;
-        span.setAttribute('aria-label', f.title);
-      }
+      // `#2866`: `aria-label` is the chip's *name*, and the tooltip sentence is not it. Setting
+      // `aria-label = f.title` announced "decode speed, tokens per second — the server's own
+      // decode timing when it reports one" where the measurement was, so `↑95 t/s`, `ctx …`,
+      // `first …` never reached a screen reader at all. The sentence stays on the hover title;
+      // a chip whose text is not a sentence keeps its own text as its name.
+      if (f.title) span.title = f.title;
       return span;
     });
     if (age) {
@@ -3930,6 +3987,12 @@
       const mine = li.dataset.id === sessionId;
       li.classList.toggle('active', mine);
       if (mine && !li.isConnected) parked = li;
+    }
+    // `#2894`: while a query is in the find box the rail holds *hit* rows, not session rows, and
+    // they are not in `master` — so opening a hit switched the URL and the transcript and left
+    // every row unmarked. A hit row carries the same `dataset.id`, so the same test applies.
+    for (const li of list.querySelectorAll('li[data-id]')) {
+      li.classList.toggle('active', li.dataset.id === sessionId);
     }
     const here = parked ? sectionOf(parked) : null;
     for (const btn of list.querySelectorAll('.grouptoggle')) {
@@ -4441,6 +4504,10 @@
     // explain what was sent — and the model's answer is about something the reader can see.
     const pictures = m.images || [];
     const drawWords = () => {
+      // `#2867`: the file cards a turn delivered ride every assistant message, live and replayed
+      // alike — the live path draws them unconditionally (`drawFiles(box, data.files, true)`).
+      // Replay drew them only in the `else if (m.content)` arm, so a delivered card vanished after
+      // a reload whenever the message also carried a picture or had no text of its own.
       if (pictures.length) {
         const box = m.role === 'user' ? userMessage(m.content || '')
           : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
@@ -4453,10 +4520,13 @@
             (picture.seen ? ' — described: ' + picture.seen : '');
           box.appendChild(img);
         }
+        if (m.role === 'assistant') drawFiles(box, m.files);
       } else if (m.content) {
         if (m.role === 'user') userMessage(m.content);
         else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
         else add(m.role, m.content);
+      } else if (m.role === 'assistant' && (m.files || []).length) {
+        drawFiles(replyBubble(m), m.files);
       }
     };
     // `#2145`: one stored assistant row can carry both the words said before a call and the call
@@ -4766,7 +4836,12 @@
       const shown = (li.querySelector('.name') || {}).textContent || '';
       const title = window.prompt('Title for this session', shown.replace(MARKS, ''));
       if (title === null) return;
-      if (await sessionWrite(id, 'rename', { title })) {
+      // `#2892`: an empty or blank answer used to go out as a request the store refuses
+      // (`400 session error: title is empty`), which is a console error and a status line for
+      // something the person already knows. Nothing typed is nothing to do.
+      const trimmed = title.trim();
+      if (!trimmed) return;
+      if (await sessionWrite(id, 'rename', { title: trimmed })) {
         status.textContent = 'renamed ' + id;
         await afterWrite();
       }
@@ -4786,6 +4861,16 @@
         status.textContent = (act === 'archive'
           ? 'archived ' + id + ' — still in the find box'
           : 'unarchived ' + id + ' — back in the list');
+        // `#2893`: archiving the session on screen took its rail row away and left the URL, the
+        // transcript and the stats showing it — a pane with no row to come back to, and the same
+        // after a reload. With the `Archived` filter off the rail can no longer show this
+        // session, so the pane lets go of it exactly as `delete` does; with the filter on the row
+        // stays under `Archived` and the pane keeps it.
+        if (act === 'archive' && id === sessionId && !showarchived.checked) {
+          disownRead();
+          sessionId = null; enterDraft(null); clearLog(); clearStats(); markActive();
+          paintPanel(null); writeUrl(null); paintTurnQueue(null);
+        }
         await afterWrite();
       }
       return;
@@ -7871,7 +7956,10 @@
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one. The URL goes with it, so a reload lands on the same blank pane.
-        if (data.clear_session) { sessionId = null; runId = null; enterDraft(null); markActive(); paintPanel(null); writeUrl(null); }
+        // `#2884`: `/new` clears the session id, the transcript and the URL — and left the stats
+        // row reading the session that had just gone, with its `just now` tag. `newSession()` and
+        // `delete` both reset it; a cleared session has no turn to report.
+        if (data.clear_session) { sessionId = null; runId = null; enterDraft(null); markActive(); paintPanel(null); clearStats(); writeUrl(null); }
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
@@ -8026,6 +8114,20 @@
     for (const paste of pastes) out = out.replace(paste.chip, () => paste.text);
     return out;
   }
+
+  // `#2883`: a chip whose placeholder was deleted out of the box by hand was still offered in the
+  // paste bar and still counted on Send, where `expandPastes` silently skipped it — the text was
+  // gone from the message and the reader had no way to know. The box is the truth: a paste whose
+  // marker is no longer in `#input` is not attached to this message.
+  function prunePastes() {
+    const before = pastes.length;
+    for (let i = pastes.length - 1; i >= 0; i--) {
+      if (input.value.indexOf(pastes[i].chip) < 0) pastes.splice(i, 1);
+    }
+    if (pastes.length !== before) renderPastes();
+  }
+
+  input.addEventListener('input', prunePastes);
 
   // `#2392`: words held for a run that never named itself go back into the box with their chips.
   // `typed` carries `[Pasted #N: …]` placeholders, and `expandPastes` can only resolve one while the
@@ -8374,6 +8476,10 @@
     }
     if (kind === 'path') {
       closeAttach();
+      // `#2885`: a refusal from the last attach was left in `#status` through the next attach
+      // action — the prompt was cancelled or answered blank and returned early, so the old
+      // sentence stood as if it were about this one.
+      status.textContent = '';
       const typed = window.prompt('Path to a file on this machine (the agent reads it with read_file)', '');
       if (typed === null) return;
       const value = typed.trim();
@@ -8402,12 +8508,25 @@
     }
     if (kind === 'url') {
       closeAttach();
+      status.textContent = '';
       const typed = window.prompt('Link (the agent fetches it)', 'https://');
       if (typed === null) return;
       const value = typed.trim();
       if (!value) return;
-      if (!/^https?:\/\/\S+$/.test(value) || value.length > 2048) {
-        status.textContent = 'a link starts with http:// or https:// and holds no spaces';
+      // `#2885`: the prompt comes prefilled with `https://`, and that default was refused with
+      // "a link starts with http:// or https:// and holds no spaces" — a sentence about a rule
+      // the value already meets, for a link that is simply missing its host. The two refusals
+      // are different mistakes and get their own words.
+      if (!/^https?:\/\//.test(value)) {
+        status.textContent = 'a link starts with http:// or https://';
+        return;
+      }
+      if (value.length > 2048 || /\s/.test(value)) {
+        status.textContent = 'a link holds no spaces and at most 2048 characters';
+        return;
+      }
+      if (!/^https?:\/\/[^\s/]+/.test(value)) {
+        status.textContent = 'a link needs a host after http:// or https://';
         return;
       }
       attached.push({ kind: 'url', name: '', value });
@@ -9785,6 +9904,10 @@
     const mcp = view === 'mcp';
     const problems = view === 'problems';
     const notices = view === 'notices';
+    // `#2885`: the status line belongs to the view that wrote it. A composer validation sentence
+    // ("a link starts with…") followed the reader into cron, mcp, problems, notices, bots, flares,
+    // tasks and back to the session, where it read as a refusal of whatever they did next.
+    status.textContent = '';
     // `#509`: the Bots tab exists only when a bot was declared, so its button and pane can be
     // absent — the view is still asked for, and a page with no bots simply has no such view.
     const bots = view === 'bots' && Boolean(botsBtn);
@@ -10640,7 +10763,10 @@
     if (!mcpServers.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 6;
+      // `#2900`: the table has seven columns (`name source tools command token state` + the acts
+      // cell). Six left the last one outside the empty-state cell, so the row stopped short of
+      // the table's own edge.
+      td.colSpan = 7;
       td.className = 'when';
       td.textContent = 'no MCP server is configured — “+ add server” writes the first entry';
       tr.appendChild(td);
@@ -10796,8 +10922,21 @@
       token_env: mpToken.value.trim() || null,
     };
     const editing = mcpEditingName;
-    const r = await write(editing ? 'PUT' : 'POST',
-      editing ? '/api/mcp/' + encodeURIComponent(editing) : '/api/mcp', body);
+    // `#2899`: a save that starts a server and waits for its handshake takes seconds — the button
+    // stayed enabled and `#mcpmsg` went on showing the refusal from the last attempt, so the only
+    // read-out of "the save started" was nothing at all and a second press sent the entry twice.
+    mcpSave.disabled = true;
+    mcpSay('saving…');
+    let r;
+    try {
+      r = await write(editing ? 'PUT' : 'POST',
+        editing ? '/api/mcp/' + encodeURIComponent(editing) : '/api/mcp', body);
+    } catch (err) {
+      mcpSave.disabled = false;
+      return mcpSay('the dashboard is not answering', true);
+    } finally {
+      mcpSave.disabled = false;
+    }
     const data = await r.json().catch(() => ({}));
     if (!r.ok) return mcpSay(data.error || 'could not save it', true);
     cancelMcpForm();
@@ -11128,7 +11267,13 @@
       raise(health);
       add(lane.lane, '\u25cf ' + laneLine(lane, now), health);
     }
-    if (!lanes.length) add('Lanes', 'none attached', 'warn');
+    // `#2898`: an empty lanes list is a `warn`, and the pill's own reader already said so — but
+    // this path only *added* the row, so `worst` stayed `ok` and opening the card flipped the pill
+    // to "every lane is attached" over a card reading "Lanes none attached".
+    if (!lanes.length) {
+      add('Lanes', 'none attached', 'warn');
+      raise('warn');
+    }
     for (const e of endpoints) {
       add(e.kind === 'dashboard' ? 'Dashboard' : e.kind === 'api' ? 'API' : e.kind,
         '\u25cf ' + (e.live ? 'live' : 'down'), e.live ? 'ok' : 'bad');
