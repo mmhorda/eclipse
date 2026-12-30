@@ -2243,24 +2243,33 @@ impl App {
         self.children = children.to_vec();
     }
 
-    pub fn on_done(&mut self, outcome: Result<String, String>) {
-        self.running = false;
-        // `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
-        // gone. Left up, it took every key and said nothing.
+    /// `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
+    /// gone. Left up, it took every key and said nothing.
+    ///
+    /// `#1089`: and the same for the cards still waiting their turn. `#870` cleared the two on the
+    /// frame; the queues behind them outlived a `/stop` or a failed run, so the next run's first
+    /// answered card pulled a dead call's approval up — with a oneshot whose receiver was gone, and
+    /// an approval in the transcript that belonged to no run.
+    ///
+    /// `#3049`: the same list when the *interface* is leaving rather than the run, which is why it
+    /// is one method both call. A card missed here is a `oneshot::Sender` outliving the run that is
+    /// waiting on it, and that kept the run blocked for the whole three-second exit flush.
+    pub fn clear_cards(&mut self) {
         self.approval = None;
         self.asking = None;
         self.secret = None;
+        self.pending_approvals.clear();
+        self.pending_questions.clear();
+    }
+
+    pub fn on_done(&mut self, outcome: Result<String, String>) {
+        self.running = false;
+        self.clear_cards();
         self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
         // to the next turn. Either way the readout stops counting it here.
         self.queued.clear();
-        // `#1089`: and the same for the cards still waiting their turn. `#870` cleared the two on
-        // the frame; the queues behind them outlived a `/stop` or a failed run, so the next run's
-        // first answered card pulled a dead call's approval up — with a oneshot whose receiver was
-        // gone, and an approval in the transcript that belonged to no run.
-        self.pending_approvals.clear();
-        self.pending_questions.clear();
         // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
         // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
         // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was

@@ -156,6 +156,32 @@ struct UiApprover {
     allows: SessionAllows,
     /// `#825`: how long the modal waits for a person, `None` for as long as they take.
     timeout: Option<std::time::Duration>,
+    /// `#3049`: the run's own stop flag. A card whose answer can no longer come — the interface is
+    /// on its way out, and `app.clear_cards()` has dropped the sender — used to hold the run here
+    /// for the whole three-second exit flush, because this awaited the receiver and nothing raced
+    /// it. Racing the flag is what lets the run actually stop when it was told to.
+    cancel: Option<Cancel>,
+}
+
+/// Park on a card's answer until either it arrives or the run is stopped (`#3049`).
+///
+/// `None` is the stop: the caller answers it the same way as a dropped card, because in both cases
+/// nobody decided. Without the race an interface on its way out held the run here — the sender is
+/// cleared on the way out, and the await had nothing to wake it but a drop it might never see.
+async fn race_cancel<T>(
+    cancel: Option<&Cancel>,
+    answer: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match cancel {
+        Some(flag) => {
+            tokio::select! {
+                biased;
+                _ = flag.cancelled() => None,
+                answer = answer => Some(answer),
+            }
+        }
+        None => Some(answer.await),
+    }
 }
 
 #[async_trait::async_trait]
@@ -209,9 +235,15 @@ impl Approver for UiApprover {
             // `#997`: a card dropped without an answer (a second gate replaced it, or the run was
             // cancelled) is not the person declining it. `Deny(..)` said "declined in the panel"
             // in their name, and a timeout said the clock refused it.
-            None => match rx.await {
-                Ok(choice) => choice,
-                Err(_) => return deferred(),
+            //
+            // `#3049`: and the flag is raced here, because the sender may not be dropped at all —
+            // an interface that is on its way out clears the cards, and this used to sit on a
+            // receiver nobody could answer for as long as it took the process to exit.
+            None => match race_cancel(self.cancel.as_ref(), rx).await {
+                Some(Ok(choice)) => choice,
+                // The card was dropped, or the run was cancelled under it: the same answer either
+                // way — nobody decided, so the run stops with the call on record.
+                Some(Err(_)) | None => return deferred(),
             },
         };
         if choice == Choice::Session {
@@ -243,7 +275,12 @@ impl Approver for UiApprover {
         {
             return eclipse_core::question::Answer::Deferred;
         }
-        rx.await.unwrap_or(eclipse_core::question::Answer::Deferred)
+        // `#3049`: raced like the approval card, so a question with nobody left to answer it does
+        // not hold the run past the exit flush.
+        race_cancel(self.cancel.as_ref(), rx)
+            .await
+            .and_then(|r| r.ok())
+            .unwrap_or(eclipse_core::question::Answer::Deferred)
     }
 
     /// `#2407`: the masked prompt on the same event channel as a question.
@@ -262,7 +299,10 @@ impl Approver for UiApprover {
         {
             return eclipse_core::question::SecretAnswer::Deferred;
         }
-        rx.await
+        // `#3049`: and the same race here.
+        race_cancel(self.cancel.as_ref(), rx)
+            .await
+            .and_then(|r| r.ok())
             .unwrap_or(eclipse_core::question::SecretAnswer::Deferred)
     }
 }
@@ -1762,25 +1802,17 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // managed to store by then is what the session keeps.
     if let Some(flight) = &running {
         flight.cancel.cancel();
+        // `#3049`: and the cards go with the cancel. A card left up or queued is a
+        // `oneshot::Sender` still alive in this process, and `UiApprover::answer` awaits its
+        // receiver with nothing racing it — so the run stayed blocked on a card nobody could press
+        // for the whole three-second wait below, and the flush had nothing to wait for.
+        app.clear_cards();
     }
     // `#2932`: the turn that was in flight when the reader quit is counted as *interrupted* —
     // a cancelled run never reaches `TurnStats`, so `totals.turns` stayed 0 and this line said
     // `no turns` about a session a question had been asked in and streamed into. Unless the flush
     // wait below sees the run finish on its own, the turn is one that did not complete.
-    let mut finished_during_flush = false;
-    if running.is_some() {
-        let wait_until = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < wait_until {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(UiEvent::Done(Ok(_))) => {
-                    finished_during_flush = true;
-                    break;
-                }
-                Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => break,
-                _ => {}
-            }
-        }
-    }
+    let finished_during_flush = running.is_some() && wait_for_flush(&rx, Duration::from_secs(3));
     note_interrupted_turn(&mut app.status, running.is_some(), finished_during_flush);
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
     // half-drawn screen reads exactly like a crash. So: give the terminal back (the guard's Drop
@@ -1791,6 +1823,38 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
     Ok(())
+}
+
+/// The exit flush: wait for the cancelled run's `Done`, up to `limit`.
+///
+/// `#2931` is the wait and `#3049` is what it must stop doing. Two things were swallowed by the
+/// `_ => {}` arm: a `^C`, a `^D` or a `UiEvent::Quit` that arrives *during* the wait — a person
+/// pressing again because the first press appeared to do nothing — and the cards, whose senders
+/// are dropped by the caller before this is reached so the run can actually finish.
+///
+/// `true` means the run landed its own `TurnStats` during the wait. A stop key returns `false`: the
+/// turn did not complete, and saying it did would print a tally for a run that was cut.
+fn wait_for_flush(rx: &std::sync::mpsc::Receiver<UiEvent>, limit: Duration) -> bool {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    let wait_until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < wait_until {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(UiEvent::Done(Ok(_))) => return true,
+            Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => return false,
+            // `#3049`: a second stop leaves at once. The first one already cancelled the run; this
+            // is a person saying they do not want to wait for the flush either.
+            Ok(UiEvent::Quit) => return false,
+            Ok(UiEvent::Key(key))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) =>
+            {
+                return false
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The rows a paint owes the scrollback, and the state they are printed in (`#758`, `#2910`).
@@ -3594,6 +3658,7 @@ fn submit_as(
             tx: tx.clone(),
             allows,
             timeout: approval_timeout,
+            cancel: Some(cancel.clone()),
         };
         // Read once, at the moment the turn starts: a `/yolo` typed while this turn is running
         // applies to the next one, which is exactly what "the next turn" means.
@@ -4577,6 +4642,7 @@ mod tests {
             tx,
             allows: crate::approve::SessionAllows::new(),
             timeout: Some(std::time::Duration::from_secs(60)),
+            cancel: None,
         };
         let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
         let answering = approver.decide(&call);
@@ -4603,6 +4669,7 @@ mod tests {
             tx,
             allows: crate::approve::SessionAllows::new(),
             timeout: Some(std::time::Duration::from_millis(20)),
+            cancel: None,
         };
         let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
         let answering = approver.decide(&call);
@@ -5695,6 +5762,101 @@ mod tests {
             "{}",
             crate::farewell::line(&s)
         );
+    }
+
+    /// `#3049`: the exit flush used to swallow every event that was not `Done` — a second `Ctrl+C`,
+    /// a `Ctrl+D`, a `UiEvent::Quit` — so a person pressing again because the first press looked
+    /// like it did nothing waited out the whole three seconds. Each of those ends the wait at once,
+    /// and says the turn did not complete.
+    #[test]
+    fn a_second_stop_key_ends_the_exit_flush_at_once() {
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for (what, event) in [
+            ("Ctrl+C", UiEvent::Key(ctrl('c'))),
+            ("Ctrl+D", UiEvent::Key(ctrl('d'))),
+            ("the reader thread ending", UiEvent::Quit),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(event).unwrap();
+            let start = std::time::Instant::now();
+            let finished = wait_for_flush(&rx, Duration::from_secs(3));
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{what} must end the exit flush at once, not run out the three seconds"
+            );
+            assert!(
+                !finished,
+                "{what}: a run cut short did not land its own TurnStats"
+            );
+        }
+        // A plain key is not a stop: the flush keeps waiting for the run it cancelled.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(UiEvent::Key(key(KeyCode::Char('x')))).unwrap();
+        tx.send(UiEvent::Done(Ok("s1".into()))).unwrap();
+        assert!(
+            wait_for_flush(&rx, Duration::from_secs(3)),
+            "an ordinary key is not a stop"
+        );
+    }
+
+    /// `#3049`: the cards had to go with the cancel. A card left up, or still in either queue, is a
+    /// `oneshot::Sender` alive in this process — and the run awaiting that receiver had nothing
+    /// racing it, so it stayed blocked on a card nobody could press for the whole flush.
+    #[test]
+    fn the_exit_clears_every_card_so_the_run_is_not_left_waiting_on_one() {
+        let mut a = app();
+
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new(
+            "shell".into(),
+            "rm -rf /tmp/x".into(),
+            approval_tx,
+        ));
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        a.pending_approvals
+            .push_back(Approval::new("patch".into(), "a write".into(), queued_tx));
+        let (asking_tx, asking_rx) = tokio::sync::oneshot::channel();
+        a.asking = Some(app::Asking::new(
+            eclipse_core::question::Asked::parse(&serde_json::json!({
+                "question": "Which one?",
+                "options": [{ "label": "a" }, { "label": "b" }],
+            }))
+            .unwrap(),
+            asking_tx,
+        ));
+        let (question_tx, question_rx) = tokio::sync::oneshot::channel();
+        a.pending_questions.push_back(app::Asking::new(
+            eclipse_core::question::Asked::parse(&serde_json::json!({
+                "question": "And which other?",
+                "options": [{ "label": "c" }, { "label": "d" }],
+            }))
+            .unwrap(),
+            question_tx,
+        ));
+        let (secret_tx, secret_rx) = tokio::sync::oneshot::channel();
+        a.secret = Some(app::SecretPrompt::new(
+            eclipse_core::question::SecretAsked::new("the sudo password", "shell"),
+            secret_tx,
+        ));
+
+        a.clear_cards();
+
+        assert!(a.approval.is_none(), "the card on the frame goes");
+        assert!(a.asking.is_none(), "the question on the frame goes");
+        assert!(a.secret.is_none(), "the secret prompt goes");
+        assert!(a.pending_approvals.is_empty(), "and so does the queue");
+        assert!(a.pending_questions.is_empty(), "both queues");
+        // Every sender is gone, so every receiver the run is waiting on is closed — which is what
+        // lets `UiApprover` answer instead of parking for the whole flush.
+        for (what, closed) in [
+            ("approval", approval_rx.blocking_recv().is_err()),
+            ("queued approval", queued_rx.blocking_recv().is_err()),
+            ("question", asking_rx.blocking_recv().is_err()),
+            ("queued question", question_rx.blocking_recv().is_err()),
+            ("secret", secret_rx.blocking_recv().is_err()),
+        ] {
+            assert!(closed, "the {what} receiver has to be closed");
+        }
     }
 
     /// `#2933`: a PTY that never answers the cursor-position query took the process out with a raw
