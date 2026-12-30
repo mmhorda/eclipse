@@ -341,6 +341,8 @@ fn secret_line(
     loop {
         let key = match wait_for_key(stopped) {
             Waited::Key(key) => key,
+            // `#3063`: a resize does not change what the password line is; the read goes on.
+            Waited::Resized(_) => continue,
             // `#3048`: the run was stopped while the password was half typed. Nothing was taken,
             // and the echo is already back via `Restore`'s drop.
             Waited::Stopped => {
@@ -583,6 +585,10 @@ const KEY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// at the flag in between is what lets both prompts leave through `Restore`'s drop.
 enum Waited {
     Key(ratatui::crossterm::event::KeyEvent),
+    /// The window changed size under the prompt (`#3063`). The menu has to cut its rows again:
+    /// swallowed here, they kept the width they were cut at, wrapped in the new one, and the
+    /// `count_lines` redraw then moved up fewer rows than it drew. The width is all it cuts by.
+    Resized(u16),
     /// The run was asked to stop: the prompt must unwind now, not wait for a keypress.
     Stopped,
     /// The terminal would not answer at all.
@@ -601,7 +607,9 @@ fn wait_for_key(stopped: impl Fn() -> bool) -> Waited {
         match event::poll(KEY_POLL) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) => return Waited::Key(key),
-                // A resize, a focus change, a paste: nothing to decide.
+                // `#3063`: a resize is an answer of its own — the caller cuts its rows again.
+                Ok(Event::Resize(w, _)) => return Waited::Resized(w),
+                // A focus change, a paste: nothing to decide.
                 Ok(_) => continue,
                 Err(_) => return Waited::Unreadable,
             },
@@ -693,11 +701,11 @@ fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) ->
 
     // A window that reports no size (a bare PTY, some multiplexer panes) still needs a width
     // to cut against: 80 is the conventional guess and beats drawing nothing.
-    let width = terminal::size()
+    let mut width = terminal::size()
         .map(|(w, _)| w as usize)
         .unwrap_or(80)
         .max(20);
-    let (header, summary, rows, hint) = menu_text(tool, summary, width);
+    let (mut header, mut summary_row, mut rows, mut hint) = menu_text(tool, summary, width);
     let mut selected = Choice::default_index();
     let mut drawn = 0usize;
     // A terminal that will not answer is not a terminal that said yes. `event::read` failing once is
@@ -713,7 +721,7 @@ fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) ->
             style.yellow("?"),
             style.bold(&header)
         ));
-        block.push_str(&format!("  {}\r\n\r\n", style.dim(&summary)));
+        block.push_str(&format!("  {}\r\n\r\n", style.dim(&summary_row)));
         for (i, row) in rows.iter().enumerate() {
             if i == selected {
                 block.push_str(&format!("  {} {}\r\n", style.cyan("›"), style.bold(row)));
@@ -734,6 +742,18 @@ fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) ->
             Waited::Key(key) => {
                 unreadable.readable();
                 key
+            }
+            // `#3063`: the window changed size while the menu was up. The rows were cut once, before
+            // the loop, so a shrink wrapped them and `count_lines` then moved up fewer rows than it
+            // had drawn — stale menu lines left above the prompt, on the one screen that decides
+            // whether a dangerous call runs. Cut them again for the new width and draw.
+            Waited::Resized(w) => {
+                unreadable.readable();
+                width = (w as usize).max(20);
+                // `summary` here is the parameter, not the row: re-cutting from the row would cut
+                // an already-cut string and lose the tail for good.
+                (header, summary_row, rows, hint) = menu_text(tool, summary, width);
+                continue;
             }
             // `#3048`: the run was stopped while the menu was up. Leave through `Restore` — raw
             // mode off, cursor back — and tell the caller so it does not fall back to a line

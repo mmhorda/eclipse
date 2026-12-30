@@ -66,9 +66,21 @@ unsafe impl Sync for Slot {}
 #[cfg(unix)]
 static SAVED: Slot = Slot(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
 
+/// The quiet attributes, so a resume can put the mute back (`#3063`). Written before the mute takes
+/// and read only by the `SIGCONT` handler.
+#[cfg(unix)]
+static MUTED: Slot = Slot(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+
 /// Whether a guard has armed the shared slot above. One secret is prompted at a time.
 #[cfg(unix)]
 static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The descriptor the guard quieted, for the handlers below (`#3063`): `StartupQuiet` can be handed
+/// a terminal of its own instead of stdin, and the handlers used to write stdin's attributes back
+/// whatever the guard had touched.
+#[cfg(unix)]
+static QUIET_FD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(libc::STDIN_FILENO);
 
 /// Put the terminal's echo back, then die of the signal that was sent (`#1062`).
 #[cfg(unix)]
@@ -78,11 +90,83 @@ extern "C" fn restore_then_reraise(sig: libc::c_int) {
     unsafe {
         if ARMED.load(std::sync::atomic::Ordering::SeqCst) {
             let saved = *(*SAVED.0.get()).as_ptr();
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &saved);
+            let fd = QUIET_FD.load(std::sync::atomic::Ordering::SeqCst);
+            libc::tcsetattr(fd, libc::TCSAFLUSH, &saved);
         }
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
     }
+}
+
+/// Put the terminal's echo back, then stop — `Ctrl-Z` at a prompt that was hiding what was typed
+/// (`#3063`).
+///
+/// A stopped job hands the terminal straight back to the shell, and the shell is about to echo what
+/// is typed at *it*. The muted attributes stayed on the tty, so the shell echoed nothing — and for
+/// `StartupQuiet` also read without `ICANON` and mapped no `CR` — until the job was resumed. The
+/// same restore-then-reraise shape, with the stop the signal's own default action.
+#[cfg(unix)]
+extern "C" fn restore_then_stop(sig: libc::c_int) {
+    // SAFETY: as above — `tcsetattr`, `signal` and `raise` are all async-signal-safe, and both
+    // slots were filled before this handler was armed.
+    unsafe {
+        if ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+            let saved = *(*SAVED.0.get()).as_ptr();
+            let fd = QUIET_FD.load(std::sync::atomic::Ordering::SeqCst);
+            libc::tcsetattr(fd, libc::TCSANOW, &saved);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Put the mute back when the stopped job resumes (`#3063`).
+///
+/// `restore_then_stop` left `SIGTSTP` at `SIG_DFL` on its way out, so the second `Ctrl-Z` would
+/// stop the job with the terminal unquieted. Re-armed here, before the mute is written.
+#[cfg(unix)]
+extern "C" fn mute_again_on_continue(_: libc::c_int) {
+    // SAFETY: `signal` and `tcsetattr` are async-signal-safe, and `MUTED` was filled before the
+    // handler was armed.
+    unsafe {
+        if ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+            libc::signal(
+                libc::SIGTSTP,
+                restore_then_stop as *const () as libc::sighandler_t,
+            );
+            let muted = *(*MUTED.0.get()).as_ptr();
+            let fd = QUIET_FD.load(std::sync::atomic::Ordering::SeqCst);
+            libc::tcsetattr(fd, libc::TCSANOW, &muted);
+        }
+    }
+}
+
+/// Install the handlers that give the terminal back on every way out of a quiet read (`#1062`,
+/// `#3063`), and return what each replaced so `Drop` can put it back.
+///
+/// The three that end the process restore and re-raise; `SIGTSTP` restores and stops; `SIGCONT`
+/// puts the mute back when the job resumes. Written once because both guards arm exactly this set
+/// and a signal missed from one of the two lists is the bug this module exists to prevent.
+#[cfg(unix)]
+fn arm_restore_handlers() -> Vec<(libc::c_int, libc::sighandler_t)> {
+    let reraise = restore_then_reraise as *const () as libc::sighandler_t;
+    let stop = restore_then_stop as *const () as libc::sighandler_t;
+    let resume = mute_again_on_continue as *const () as libc::sighandler_t;
+    let mut handlers = Vec::new();
+    for (sig, handler) in [
+        (libc::SIGINT, reraise),
+        (libc::SIGTERM, reraise),
+        (libc::SIGHUP, reraise),
+        (libc::SIGTSTP, stop),
+        (libc::SIGCONT, resume),
+    ] {
+        // SAFETY: each handler is an `extern "C"` fn that only calls async-signal-safe functions.
+        let previous = unsafe { libc::signal(sig, handler) };
+        if previous != libc::SIG_ERR {
+            handlers.push((sig, previous));
+        }
+    }
+    handlers
 }
 
 #[cfg(unix)]
@@ -106,21 +190,20 @@ impl Quiet {
                 return None;
             }
             let saved = term;
-            // `#1088`: the slot and the handlers come first and the mute second. Muting first left a
-            // window where a signal arrived with the default disposition in place and the terminal
-            // already quiet — the one failure this module exists to prevent.
+            // `#3063`: the quiet attributes are computed before the handlers are armed — the
+            // `SIGCONT` handler writes them back, so they have to be there before it can run —
+            // but they are only written to the terminal after, for the reason below.
+            let mut muted = term;
+            muted.c_lflag &= !libc::ECHO;
+            // `#1088`: the slots and the handlers come first and the mute second. Muting first left
+            // a window where a signal arrived with the default disposition in place and the
+            // terminal already quiet — the one failure this module exists to prevent.
             *SAVED.0.get() = std::mem::MaybeUninit::new(saved);
+            *MUTED.0.get() = std::mem::MaybeUninit::new(muted);
+            QUIET_FD.store(libc::STDIN_FILENO, std::sync::atomic::Ordering::SeqCst);
             ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
-            let mut handlers = Vec::new();
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                let previous =
-                    libc::signal(sig, restore_then_reraise as *const () as libc::sighandler_t);
-                if previous != libc::SIG_ERR {
-                    handlers.push((sig, previous));
-                }
-            }
-            term.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &term) != 0 {
+            let mut handlers = arm_restore_handlers();
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &muted) != 0 {
                 // Nothing was quieted, so there is nothing to restore: put the handlers back and
                 // stay inert rather than leaving a handler armed for a guard that never existed.
                 //
@@ -222,26 +305,23 @@ impl StartupQuiet {
                 };
             }
             let saved = term;
-            // The slot and the handlers first and the mute second, for the reason `Quiet::arm`
-            // records: a signal in the other order finds a quiet terminal with the default
-            // disposition.
-            *SAVED.0.get() = std::mem::MaybeUninit::new(saved);
-            ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
-            let mut handlers = Vec::new();
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                let previous =
-                    libc::signal(sig, restore_then_reraise as *const () as libc::sighandler_t);
-                if previous != libc::SIG_ERR {
-                    handlers.push((sig, previous));
-                }
-            }
-            term.c_lflag &= !(libc::ECHO | libc::ICANON);
+            // `#3063`: what the mute will be, computed before the handlers that can write it back.
+            let mut muted = term;
+            muted.c_lflag &= !(libc::ECHO | libc::ICANON);
             // `#2901`: `ICRNL` too. Left on, the tty hands the interface a `\n` for the Enter
             // key, and crossterm reads a `\n` while raw mode is on as `Ctrl+J` (`#371`) — the
             // submit becomes a letter in the composer, which is the second half of this bug.
             // Cleared here, Enter arrives as `\r` and survives the handover as Enter.
-            term.c_iflag &= !libc::ICRNL;
-            if libc::tcsetattr(fd, libc::TCSANOW, &term) != 0 {
+            muted.c_iflag &= !libc::ICRNL;
+            // The slots and the handlers first and the mute second, for the reason `Quiet::arm`
+            // records: a signal in the other order finds a quiet terminal with the default
+            // disposition.
+            *SAVED.0.get() = std::mem::MaybeUninit::new(saved);
+            *MUTED.0.get() = std::mem::MaybeUninit::new(muted);
+            QUIET_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+            ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut handlers = arm_restore_handlers();
+            if libc::tcsetattr(fd, libc::TCSANOW, &muted) != 0 {
                 for (sig, previous) in handlers.drain(..) {
                     libc::signal(sig, previous);
                 }

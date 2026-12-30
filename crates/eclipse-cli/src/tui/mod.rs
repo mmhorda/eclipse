@@ -30,7 +30,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::widgets::Widget as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -653,16 +653,20 @@ pub struct Setup {
     pub reasoning: Option<ReasoningSetup>,
 }
 
-/// Set by the terminating-signal handler. An atomic because that is the whole of what a signal
-/// handler may touch: no allocation, no lock, no `std::io`.
+/// The signal that asked this process to stop, or `0` for "none yet". An atomic because that is
+/// the whole of what a signal handler may touch: no allocation, no lock, no `std::io`.
+///
+/// `#3063`: this was a `bool`, and the number went with it — so a `SIGTERM` to the interface gave
+/// back a clean terminal and then exited **0**, which reads as success to every supervisor that
+/// asked it to stop.
 #[cfg(unix)]
-static TERMINATING: AtomicBool = AtomicBool::new(false);
+static TERMINATING: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-extern "C" fn note_termination(_: libc::c_int) {
+extern "C" fn note_termination(sig: libc::c_int) {
     // `SeqCst` on both sides: the store is what the loop's load is waiting for, and the cost of one
     // atomic per signal is not a cost.
-    TERMINATING.store(true, Ordering::SeqCst);
+    TERMINATING.store(sig, Ordering::SeqCst);
 }
 
 /// Ask to be told about `SIGTERM`, `SIGHUP` and `SIGINT` instead of dying in the middle of a frame.
@@ -691,17 +695,47 @@ fn catch_termination() {
 #[cfg(not(unix))]
 fn catch_termination() {}
 
-/// Whether a terminating signal has been caught since this process started.
-fn terminating() -> bool {
+/// The signal that asked this process to stop, if one did (`#3063`).
+fn terminating_signal() -> Option<i32> {
     #[cfg(unix)]
     {
-        TERMINATING.load(Ordering::SeqCst)
+        let sig = TERMINATING.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
     }
     #[cfg(not(unix))]
     {
-        false
+        None
     }
 }
+
+/// Whether a terminating signal has been caught since this process started.
+fn terminating() -> bool {
+    terminating_signal().is_some()
+}
+
+/// Leave the way the signal that stopped us would have left (`#3063`).
+///
+/// By the time this runs the terminal is the reader's again and the farewell line is printed, so
+/// there is nothing left to unwind: the disposition goes back to `SIG_DFL` and the signal is raised
+/// again. That is the status a shell or a `systemctl stop` reads as "killed by `SIGTERM`"; the `0`
+/// this used to exit with said the process had finished its work, which is the one thing a stop is
+/// not. The same shape [`crate::term`]'s `restore_then_reraise` uses for a secret prompt.
+#[cfg(unix)]
+fn die_of_terminating_signal() {
+    let Some(sig) = terminating_signal() else {
+        return;
+    };
+    // SAFETY: `SIG_DFL` for the very signal this process was sent, then `raise` of it — both on
+    // POSIX's async-signal-safe list. Neither returns: the default action of `SIGTERM`, `SIGHUP`
+    // and `SIGINT` is to end the process.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+#[cfg(not(unix))]
+fn die_of_terminating_signal() {}
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
 /// thread of its own) on a multi-threaded runtime.
@@ -1840,6 +1874,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(terminal);
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
+    // `#3063`: last, once the terminal is the reader's again and the farewell is printed. A stop
+    // that arrived while the interface was up leaves as that signal did, with its status, instead
+    // of returning `Ok(())` and exiting 0.
+    die_of_terminating_signal();
     Ok(())
 }
 

@@ -11326,3 +11326,430 @@ fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
         "no scroll region was ever set, so insert_before took the fallback: {text:?}"
     );
 }
+
+/// `#3063`: a `SIGTERM` to the full-screen interface gave the terminal back cleanly — the `#410`
+/// handler — and then exited **0**, which reads as "finished" to the shell, the supervisor or the
+/// `systemctl stop` that asked it to stop. `note_termination` stored a `bool` and the number went
+/// with it; the run now leaves by re-raising the signal it was sent, so the status is the death of
+/// that signal and not a success.
+#[cfg(unix)]
+#[test]
+fn a_sigterm_to_the_interface_ends_it_as_a_sigterm_not_a_success() {
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [context]\nwindow_tokens = 327680\n",
+    );
+
+    let (master, slave) = pty();
+    // A pty has no window of its own, and ratatui draws nothing into a 0x0 area.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 45;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut answered = 0usize;
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let mut full = screen.lock().unwrap();
+                full.push_str(&chunk);
+                // ratatui asks where the cursor is at init (`ESC[6n`) and refuses to start
+                // without an answer. A pty is not a terminal, so this test has to be one.
+                let queries = full.matches("\u{1b}[6n").count();
+                let asking = queries > answered;
+                if asking {
+                    answered = queries;
+                }
+                drop(full);
+                if asking {
+                    let reply = "\u{1b}[1;1R";
+                    let reply = reply.as_bytes();
+                    // SAFETY: one write of a fixed buffer to a descriptor this thread owns.
+                    unsafe { libc::write(master, reply.as_ptr() as *const _, reply.len()) };
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    // The welcome pane first: nothing is meaningful before the interface drew it, and the signal
+    // has to land while the loop is up rather than during startup.
+    let drew = {
+        let began = std::time::Instant::now();
+        let mut drew = false;
+        while began.elapsed() < Duration::from_secs(30) {
+            let text = screen.lock().unwrap().clone();
+            if text.contains("/ commands") || text.contains("new session") {
+                drew = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drew
+    };
+    assert!(
+        drew,
+        "the welcome pane never drew: {:?}",
+        screen.lock().unwrap()
+    );
+
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+        }
+    };
+
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "a SIGTERM to the interface must end it as that signal; its code was {:?} — 0 is the \
+         status a shell reads as a clean finish",
+        status.code()
+    );
+}
+
+/// `#3063`: `Ctrl-Z` at a prompt that was hiding what was typed left the tty's echo **off** in the
+/// shell the job handed the terminal back to. `term.rs` armed handlers for `SIGINT`, `SIGTERM` and
+/// `SIGHUP` only, so a stop restored nothing: the reader typed at their own shell invisibly until
+/// the job was resumed or killed. The guard now restores on `SIGTSTP` and mutes again on `SIGCONT`.
+///
+/// Driven through a real prompt: `eclipse web passwd --user max` on a pty, which is the `EchoOff`
+/// guard over a read that blocks until somebody types.
+#[cfg(unix)]
+#[test]
+fn a_stopped_secret_prompt_gives_the_tty_its_echo_back_and_takes_it_again_on_resume() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(".env"),
+        "ECLIPSE_WEB_USER=max\nECLIPSE_WEB_AUTH_TOKEN=[redacted:token]\n",
+    )
+    .unwrap();
+
+    let (master, slave) = pty();
+    // The attribute reads below have to happen while the reader thread owns the master, so this is
+    // a duplicate of the same pty: the two ends share one `termios`, and `tcgetattr` on either
+    // answers what the shell would inherit.
+    // SAFETY: `dup` of a descriptor this test just opened.
+    let probe = unsafe { libc::dup(master) };
+    assert!(probe >= 0, "could not duplicate the pty master");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["web", "passwd", "max"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    // The echo bit the prompt is holding on the tty, read from the master end — the same tty, and
+    // the same attributes the shell would inherit while the job is stopped.
+    let echo_is_on = |fd: libc::c_int| -> bool {
+        // SAFETY: `tcgetattr` writes one `termios` for a descriptor this test owns.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(fd, &mut term),
+                0,
+                "could not read the pty's attributes: {}",
+                std::io::Error::last_os_error()
+            );
+            term.c_lflag & libc::ECHO != 0
+        }
+    };
+    // Wait for the prompt: the guard is armed before `read_line` blocks, and the prompt is printed
+    // in front of it.
+    let began = std::time::Instant::now();
+    let mut shown = false;
+    while began.elapsed() < Duration::from_secs(20) {
+        if screen.lock().unwrap().contains("Password:") {
+            shown = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        shown,
+        "the password prompt never appeared: {:?}",
+        screen.lock().unwrap()
+    );
+    assert!(
+        !echo_is_on(probe),
+        "the prompt should be hiding what is typed, and the tty is echoing"
+    );
+
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTSTP) }, 0);
+    let stopped = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            // SAFETY: `waitpid` with `WUNTRACED` reports the stop without reaping the child.
+            let rc = unsafe {
+                libc::waitpid(
+                    child.id() as i32,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED,
+                )
+            };
+            if rc == child.id() as i32 && libc::WIFSTOPPED(status) {
+                stopped = true;
+                break;
+            }
+            if rc == child.id() as i32 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stopped
+    };
+    assert!(stopped, "the prompt did not stop on SIGTSTP");
+    assert!(
+        echo_is_on(probe),
+        "the shell inherits this tty when the job stops, and it cannot echo:  `Ctrl-Z` at the \
+         password prompt left the terminal mute"
+    );
+
+    // SAFETY: the child is stopped, not gone.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGCONT) }, 0);
+    let remuted = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut remuted = false;
+        while std::time::Instant::now() < deadline {
+            if !echo_is_on(probe) {
+                remuted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        remuted
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        remuted,
+        "resuming the prompt left the tty echoing the password being typed"
+    );
+}
+
+/// `#3063`: `approve::menu` read the terminal width **once**, before its loop, and dropped
+/// `Event::Resize` on the floor. Shrinking the window while an approval prompt was up left the
+/// rows cut for the width they no longer had: they wrapped, `count_lines` then moved up fewer rows
+/// than the block it drew, and stale menu lines sat above the prompt — on the one screen that
+/// decides whether a dangerous call runs. The menu now cuts its rows again on every resize.
+///
+/// The observable is the re-cut itself: at 120 cells the session row reads `Allow shell for this
+/// session` whole, and only a re-cut for a 20-cell window can produce `Allow shell for…`.
+#[cfg(unix)]
+#[test]
+fn a_resize_re_cuts_the_approval_menu_it_cut_when_the_prompt_opened() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, _bodies, server) =
+        serve_tool_then_reply("shell", r#"{"command":"rm -rf build"}"#, "ok");
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\nshell = \"ask\"\n",
+            workspace.display()
+        ),
+    );
+
+    let (master, slave) = pty();
+    // The reader thread below takes ownership of `master`; this duplicate is what the resize below
+    // ioctls. Both refer to the same pty, so the window size is one fact.
+    // SAFETY: `dup` of a descriptor this test just opened.
+    let resize_fd = unsafe { libc::dup(master) };
+    assert!(resize_fd >= 0, "could not duplicate the pty master");
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 40;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(resize_fd, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["run", "go"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) });
+    // The pty has to be the child's *controlling terminal*, or the kernel sends no `SIGWINCH` when
+    // the master's window size changes and crossterm never hears about the resize. `stdin` is
+    // already the slave here: Rust applies the stdio redirections before the `pre_exec` hooks.
+    // SAFETY: `setsid` and `tcsetattr`-family ioctls are async-signal-safe, and `TIOCSCTTY` is a
+    // plain ioctl on the descriptor the child just inherited.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    let wait_for = |want: &str, secs: u64| -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(secs) {
+            if screen.lock().unwrap().contains(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+
+    // The menu is up, cut for the 120-cell window: the session row is whole.
+    assert!(
+        wait_for("Allow shell for this session", 20),
+        "the approval menu never drew at the wide size: {:?}",
+        screen.lock().unwrap()
+    );
+
+    // Shrink the window. The kernel sends `SIGWINCH` to the child's process group because the pty
+    // is its controlling terminal, crossterm reads the new size, and the menu has to cut again.
+    let mut narrow: libc::winsize = unsafe { std::mem::zeroed() };
+    narrow.ws_row = 40;
+    narrow.ws_col = 20;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(resize_fd, libc::TIOCSWINSZ, &narrow) };
+    assert_eq!(
+        rc,
+        0,
+        "could not shrink the pty: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let recut = wait_for("Allow shell for\u{2026}", 10);
+    let _ = child.kill();
+    let _ = child.wait();
+    // The run is killed at the prompt, so the provider's second turn never arrives: the server
+    // thread is left to time out on its own and must not be joined (its `accept_within` panics).
+    drop(server);
+    assert!(
+        recut,
+        "the menu kept the rows it cut at 120 cells after the window shrank to 20: {:?}",
+        screen.lock().unwrap()
+    );
+}
