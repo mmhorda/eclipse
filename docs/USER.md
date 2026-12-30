@@ -3397,22 +3397,27 @@ you> ...
 | `/archive` | file this session away: out of `sessions list` and the dashboard, still in `sessions search`. `/archive list` shows what is filed away and `/archive off` puts this one back |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs, and what each one last did (`/tasks 2` opens one) |
+| `/clear` | clear the transcript: the next message starts a new session, the way `/new` does — the plain REPL has no screen, so the transcript it clears is the session itself |
+| `/resume`, `/sessions` | the stored sessions; `/resume <n>` opens the one the last list printed at that number, `/resume <id>` opens any by id |
+| `/model` | the models the endpoint serves; `/model <n|name>` switches this session to one |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
-use, so the three cannot disagree. **Four commands exist only in the full-screen interface** —
-`/clear`, `/activity`, `/cancel` and `/route` — because the plain REPL has no screen to clear, no
-panel above the prompt to expand or stop a row of, and no header naming the lanes. Others live in
-a front this one is not: `/stop` and `/model` in the dashboard and the Telegram lane, `/resume`
-(also `/sessions`) in the interface and the Telegram lane. Typing one here says where it does live
+use, so the three cannot disagree. **Three commands exist only in the full-screen interface** —
+`/activity`, `/cancel` and `/route` — because the plain REPL has no panel above the prompt to
+expand or stop a row of, and no header naming the lanes. Others live in a front this one is not:
+`/stop` in the dashboard and the Telegram lane. Typing one here says where it does live
 (`/stop is only in the full-screen interface, the dashboard and the Telegram lane (run eclipse
 without --plain)`) rather than "unknown command". Any other `/word` prints `unknown command; try
 /help`. Blank lines are ignored.
 
 **Tab completes a command** on a terminal, while the command word is being typed (the line
 starts with `/` and has no space yet): `/ne` + Tab becomes `/new`; `/` + Tab lists every
-command. Anywhere else — ordinary prose, or after the command word — Tab inserts nothing, as before (the terminal
-may beep). The piped fallback has no editor, so no
+command. Past the command word Tab offers the argument where the candidates are already in hand:
+`/model <prefix>` completes from the models the last `/model` listing printed, and
+`/resume <prefix>` from the ids the last `/resume` listing printed — nothing is asked of the
+endpoint or the store from a key handler, so with nothing listed yet Tab inserts nothing (the
+terminal may beep). The piped fallback has no editor, so no
 completion.
 
 - **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line

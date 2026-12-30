@@ -120,8 +120,9 @@ pub struct Command {
 
 /// Every slash command, in the order `/help` and the menu list them.
 ///
-/// `/clear`, `/resume` and `/model` are full-screen-only today: the plain REPL has no screen
-/// to clear and no picker to open. Giving it plain-text versions is a separate change.
+/// `/clear`, `/resume` and `/model` have plain-text versions in the REPL (`#3009`): the REPL has
+/// no screen to clear and no picker to open, but `/clear` is "new session" there, `/resume` is
+/// the lane's numbered list, and `/model` lists then takes a number or a name.
 pub const COMMANDS: &[Command] = &[
     Command {
         name: "/new",
@@ -134,11 +135,12 @@ pub const COMMANDS: &[Command] = &[
         name: "/resume",
         aliases: &["/sessions"],
         // The TUI's way in is the picker, so the table does not teach a positional form there;
-        // the lane has no screen to open one, so it takes `/resume <n|id>` and says so in the
-        // answer (`#1494`). The argument is `Unshown` rather than `Shown` for the picker's sake.
+        // the lane and the plain REPL have no screen to open one, so they take `/resume <n|id>`
+        // and say so in the answer (`#1494`, `#3009`). The argument is `Unshown` rather than
+        // `Shown` for the picker's sake.
         args: Args::Unshown,
         help: "open a stored session",
-        fronts: &[Tui, Telegram],
+        fronts: &[Tui, Repl, Telegram],
     },
     Command {
         name: "/retry",
@@ -209,7 +211,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::Unshown,
         help: "pick a model (↑↓, enter)",
-        fronts: &[Tui, Web, Telegram],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/route",
@@ -353,7 +355,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "clear the transcript",
-        fronts: &[Tui],
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/help",
@@ -667,6 +669,9 @@ mod tests {
             ["/resume"],
             "the lane's one command of its own: a numbered list, not a picker"
         );
+        // `#3009`: the REPL also takes `/resume` (and `/model`, `/clear`) in plain-text form,
+        // but that is the terminal's business, not the lane's.
+        assert!(lookup("/resume").unwrap().serves(Front::Repl));
         // The lane's way in is an argument the table does not advertise, because the TUI's way
         // in is the picker (`commands.rs`: no screen, no picker — the row is not a picker here).
         let resume = lookup("/resume").expect("in the table");
@@ -675,11 +680,12 @@ mod tests {
             resume.serves(Front::Telegram) && resume.serves(Front::Tui),
             "both fronts, neither alone"
         );
-        // A command the lane does not have says where it lives, in the front's own name.
+        // `/clear` lives on the two terminals now (`#3009`), and the lane's refusal says so.
         let said = lookup("/clear")
             .expect("in the table")
             .unavailable_in(Front::Telegram);
         assert!(said.contains("the full-screen interface"), "{said}");
+        assert!(said.contains("the plain REPL"), "{said}");
         assert!(
             !said.contains("Telegram lane"),
             "it is not offered here: {said}"
@@ -740,15 +746,17 @@ mod tests {
     fn matching_only_offers_what_the_front_end_has() {
         assert_eq!(
             names(&matching("/s", Front::Repl)),
-            ["/settings", "/set", "/status"]
+            ["/resume", "/settings", "/set", "/status"]
         );
         assert_eq!(
             names(&matching("/", Front::Repl)),
             [
                 "/new",
+                "/resume",
                 "/retry",
                 "/bg",
                 "/tasks",
+                "/model",
                 "/id",
                 "/profile",
                 "/gateway",
@@ -765,11 +773,12 @@ mod tests {
                 "/status",
                 "/compress",
                 "/archive",
+                "/clear",
                 "/help",
                 "/exit"
             ]
         );
-        assert!(matching("/cl", Front::Repl).is_empty());
+        assert_eq!(names(&matching("/cl", Front::Repl)), ["/clear"]);
         assert_eq!(names(&matching("/cl", Front::Tui)), ["/clear"]);
     }
 
@@ -856,9 +865,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "/new",
+                "/resume",
                 "/retry",
                 "/bg",
                 "/tasks",
+                "/model",
                 "/id",
                 "/profile",
                 "/gateway",
@@ -875,6 +886,7 @@ mod tests {
                 "/status",
                 "/compress",
                 "/archive",
+                "/clear",
                 "/help",
                 "/exit",
                 // Not a command — the one accepted line here that does not start with a slash —
@@ -882,7 +894,9 @@ mod tests {
                 "!command"
             ]
         );
-        for tui_only in ["/clear", "/resume", "/model", "/cancel"] {
+        // `#3009`: the four the plain REPL still does not have — a panel and a route header,
+        // neither of which the plain REPL draws.
+        for tui_only in ["/notices", "/activity", "/cancel", "/route"] {
             assert!(!repl.contains(tui_only), "{repl}");
         }
     }
@@ -899,7 +913,15 @@ mod tests {
         );
         assert_eq!(
             parse("/clear", Front::Repl),
-            Parsed::Elsewhere(lookup("/clear").unwrap())
+            Parsed::Run(lookup("/clear").unwrap(), "")
+        );
+        assert_eq!(
+            parse("/resume 3", Front::Repl),
+            Parsed::Run(lookup("/resume").unwrap(), "3")
+        );
+        assert_eq!(
+            parse("/model", Front::Repl),
+            Parsed::Run(lookup("/model").unwrap(), "")
         );
         assert_eq!(parse("/nope", Front::Tui), Parsed::Unknown("/nope"));
         assert_eq!(parse("/new now", Front::Tui), Parsed::Unknown("/new now"));
@@ -992,11 +1014,14 @@ mod tests {
 
     #[test]
     fn an_unavailable_command_says_where_it_is() {
-        let said = lookup("/clear").unwrap().unavailable_in(Front::Repl);
+        // `#3009`: `/clear` is on both terminals now, so the dashboard is the front that hears
+        // the sentence — and it names both, not one of them.
+        let said = lookup("/clear").unwrap().unavailable_in(Front::Web);
         assert!(
-            said.contains("/clear") && said.contains("full-screen"),
+            said.contains("only in the full-screen interface and the plain REPL"),
             "{said}"
         );
+        assert!(said.contains("run eclipse without --plain"), "{said}");
         // Two fronts have `/bg`, so both are named: a sentence that picked one would send the
         // reader to the interface they may not be able to run.
         let bg = lookup("/bg").unwrap().unavailable_in(Front::Web);
@@ -1009,7 +1034,9 @@ mod tests {
         // the dashboard's own words.
         let resume = lookup("/resume").unwrap().unavailable_in(Front::Web);
         assert!(
-            resume.contains("only in the full-screen interface"),
+            resume.contains(
+                "only in the full-screen interface, the plain REPL and the Telegram lane"
+            ),
             "{resume}"
         );
         assert!(resume.contains("run eclipse without --plain"), "{resume}");

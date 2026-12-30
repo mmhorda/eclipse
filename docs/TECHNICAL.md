@@ -3491,8 +3491,9 @@ read by `unavailable_in`'s sentence: `/bg` from the dashboard is "only in the fu
 and the plain REPL (run eclipse without --plain)", naming both places rather than picking one.
 
 `parse(line, front)` is the parser both interfaces call first: it resolves the word through
-`lookup` and returns `Run(command, args)`, `Elsewhere(command)` (a real command the other
-interface has: "`/clear` is only in the full-screen interface" rather than "unknown"), or
+`lookup` and returns `Run(command, args)`, `Elsewhere(command)` (a real command this interface
+does not have: `/cancel` from the REPL is "only in the full-screen interface" rather than
+"unknown"), or
 `Unknown`. A command given text it takes no argument for is `Unknown`, as it was before.
 
 **Why dispatch stays a `match` and is not a table of closures.** The handlers need different

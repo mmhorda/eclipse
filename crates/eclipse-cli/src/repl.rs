@@ -29,14 +29,43 @@ pub fn history_path(state_dir: Option<PathBuf>) -> Option<PathBuf> {
     state_dir.map(|d| d.join("history"))
 }
 
-/// Tab completion for the command word, and nothing else.
-pub struct CommandHelper;
+/// Tab completion for the command word, and for the argument of `/model` and `/resume`
+/// (`#3009`).
+///
+/// The argument candidates are the ones already in hand: the names the last `/model` listing
+/// printed, and the ids the last `/resume` listing printed. A key handler must not call the
+/// endpoint or read the store, so with nothing listed Tab stops — the same edge as before, now
+/// with a way to fill it.
+#[derive(Default)]
+pub struct CommandHelper {
+    /// What the last `/model` listing printed, in the order it printed it.
+    models: Vec<String>,
+    /// What the last `/resume` listing printed, in the order it printed it.
+    resume_ids: Vec<String>,
+}
 
 impl CommandHelper {
-    fn candidates(line: &str, pos: usize) -> Vec<Pair> {
+    fn candidates(&self, line: &str, pos: usize) -> Vec<Pair> {
         // Only at the end of the line: completing in the middle would leave the tail behind.
         if pos != line.len() {
             return Vec::new();
+        }
+        // `#3009`: past the command word the candidates come from the last listing, never from
+        // a call. `/model <prefix>` and `/resume <prefix>` are the two the issue names.
+        if let Some((word, rest)) = line.split_once(char::is_whitespace) {
+            let pool = match word {
+                "/model" => &self.models,
+                "/resume" | "/sessions" => &self.resume_ids,
+                _ => return Vec::new(),
+            };
+            return pool
+                .iter()
+                .filter(|c| c.starts_with(rest))
+                .map(|c| Pair {
+                    display: c.clone(),
+                    replacement: format!("{word} {c}"),
+                })
+                .collect();
         }
         let found = match commands::complete(line, Front::Repl) {
             Completion::Unique(c) => vec![c],
@@ -62,7 +91,7 @@ impl Completer for CommandHelper {
         pos: usize,
         _ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        Ok((0, Self::candidates(line, pos)))
+        Ok((0, self.candidates(line, pos)))
     }
 }
 
@@ -139,6 +168,17 @@ impl LineReader {
             e.remember(line);
         }
     }
+
+    /// `#3009`: teach Tab what the last `/model` and `/resume` listings printed. The plain
+    /// reader has no completion at all, so this is a no-op there.
+    pub fn teach(&mut self, models: &[String], resume_ids: &[String]) {
+        if let LineReader::Editing(e) = self {
+            if let Some(helper) = e.editor.helper_mut() {
+                helper.models = models.to_vec();
+                helper.resume_ids = resume_ids.to_vec();
+            }
+        }
+    }
 }
 
 impl Editing {
@@ -155,7 +195,7 @@ impl Editing {
             .completion_show_all_if_ambiguous(true)
             .build();
         let mut editor = LineEditor::with_config(config)?;
-        editor.set_helper(Some(CommandHelper));
+        editor.set_helper(Some(CommandHelper::default()));
         if let Some(p) = &path {
             if let Err(e) = load_history(&mut editor, p) {
                 eprintln!("warning: cannot read history {}: {e}", p.display());
@@ -315,10 +355,23 @@ mod tests {
         assert!(e.entries().len() <= 1);
     }
 
+    fn with_helper(helper: &CommandHelper, line: &str) -> Vec<(String, String)> {
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (start, found) = helper
+            .complete(line, line.len(), &ctx)
+            .expect("completing cannot fail");
+        let _ = start;
+        found
+            .into_iter()
+            .map(|p| (p.display, p.replacement))
+            .collect()
+    }
+
     fn answers(line: &str) -> Vec<(String, String)> {
         let history = DefaultHistory::new();
         let ctx = Context::new(&history);
-        let (start, found) = CommandHelper
+        let (start, found) = CommandHelper::default()
             .complete(line, line.len(), &ctx)
             .expect("completing cannot fail");
         assert_eq!(start, 0, "the whole line is replaced");
@@ -344,9 +397,11 @@ mod tests {
             shown,
             [
                 "/new",
+                "/resume",
                 "/retry",
                 "/bg",
                 "/tasks",
+                "/model",
                 "/id",
                 "/profile",
                 "/gateway",
@@ -363,12 +418,14 @@ mod tests {
                 "/status",
                 "/compress",
                 "/archive",
+                "/clear",
                 "/help",
                 "/exit"
             ]
         );
-        assert!(answers("/cl").is_empty());
-        assert!(answers("/mo").is_empty());
+        // `#3009`: the three the REPL gained are here now, so `/cl` and `/mo` no longer stop.
+        assert_eq!(answers("/cl").len(), 1);
+        assert_eq!(answers("/mo").len(), 1);
     }
 
     #[test]
@@ -381,6 +438,41 @@ mod tests {
     #[test]
     fn an_alias_completes_to_what_was_typed_and_the_cursor_must_be_at_the_end() {
         assert_eq!(answers("/qu"), [("/quit".to_string(), "/quit".to_string())]);
-        assert!(CommandHelper::candidates("/ne", 2).is_empty());
+        assert!(CommandHelper::default().candidates("/ne", 2).is_empty());
+    }
+
+    /// `#3009`: Tab after `/model ` offers what the last listing printed, and with nothing
+    /// listed it stops — no call to the endpoint from a key handler.
+    #[test]
+    fn tab_after_model_offers_the_last_listing_and_stops_when_none_was_shown() {
+        // Nothing listed: the argument completes to nothing, exactly as before.
+        assert!(answers("/model ").is_empty());
+        assert!(answers("/resume ").is_empty());
+
+        let helper = CommandHelper {
+            models: vec![
+                "gemma-4 27b".to_string(),
+                "gemma-3 12b".to_string(),
+                "llama".to_string(),
+            ],
+            resume_ids: vec!["s-abc".to_string(), "s-def".to_string()],
+        };
+
+        // A prefix narrows; the replacement keeps the command word.
+        assert_eq!(
+            with_helper(&helper, "/model gemma"),
+            [
+                ("gemma-4 27b".to_string(), "/model gemma-4 27b".to_string()),
+                ("gemma-3 12b".to_string(), "/model gemma-3 12b".to_string()),
+            ]
+        );
+        assert_eq!(
+            with_helper(&helper, "/resume s-d"),
+            [("s-def".to_string(), "/resume s-def".to_string())]
+        );
+        // An empty argument lists the pool.
+        assert_eq!(with_helper(&helper, "/model ").len(), 3);
+        // A command with no argument completion still offers nothing past the word.
+        assert!(with_helper(&helper, "/set something").is_empty());
     }
 }

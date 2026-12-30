@@ -1604,6 +1604,7 @@ enum Turn {
 }
 
 /// What one line of the plain REPL asked for, when it was a slash command.
+#[derive(Debug, PartialEq, Eq)]
 enum ReplStep {
     Quit,
     /// Print this and prompt again.
@@ -1618,6 +1619,12 @@ enum ReplStep {
     Loop(String),
     /// `/goal …` (`#172`): the words, and the session whose row they change.
     Goal(String),
+    /// `/resume …` (`#3009`): the words, and the store the loop already holds. The REPL's list is
+    /// drawn by the loop, the same way the lane's is — `repl_command` reads no store.
+    Resume(String),
+    /// `/model …` (`#3009`): the words, and the agent the loop already holds — listing asks the
+    /// endpoint, and a key handler must not.
+    Model(String),
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -1699,6 +1706,141 @@ pub(crate) fn maintenance_check() -> anyhow::Result<String> {
     Ok(eclipse_core::maintenance::check(&bin)?)
 }
 
+/// `#3009`: `/resume` for the plain REPL — the lane's grammar on the store this process holds.
+/// An empty argument lists the stored sessions (the ones with messages in them, newest first,
+/// the same shape `sessions list` draws); `<n>` opens the row the last list printed at that
+/// number; `<id>` opens the row by id. Opening un-archives it and points this session at it,
+/// so the next question continues it. The answer is the whole print, and the refusal is the
+/// store's own sentence, not a second copy of one.
+fn resume_in_repl(
+    store: &SessionStore,
+    session: &mut Option<String>,
+    last: &mut Vec<String>,
+    arg: &str,
+    out: &Style,
+) -> Result<String, String> {
+    let rows = store
+        .list_all()
+        .map_err(|e| format!("could not read the store: {e:#}"))?
+        .into_iter()
+        .filter(|r| r.messages > 0)
+        .collect::<Vec<_>>();
+    let arg = arg.trim();
+    if arg.is_empty() {
+        if rows.is_empty() {
+            return Ok("nothing stored yet — the next message starts one".to_string());
+        }
+        *last = rows.iter().map(|r| r.id.clone()).collect();
+        let mut text = format!("{} stored — `/resume <n>` opens one\n", rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let name = row
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&row.id);
+            text.push_str(&format!(
+                "{}. {} · {} messages · {}\n",
+                i + 1,
+                out.dim(name),
+                row.messages,
+                eclipse_core::session::ago_words(row.updated_ms)
+            ));
+        }
+        return Ok(text.trim_end().to_string());
+    }
+    let id = match arg.parse::<usize>() {
+        Ok(n) => match last.get(n.wrapping_sub(1)) {
+            Some(id) => id.clone(),
+            None => {
+                return Err(format!(
+                    "no session at `{n}` — `/resume` with no argument lists them"
+                ))
+            }
+        },
+        Err(_) => {
+            if !store.exists(arg) {
+                return Err(format!(
+                    "no session `{arg}` — `/resume` with no argument lists them"
+                ));
+            }
+            arg.to_string()
+        }
+    };
+    store
+        .set_archived(&id, false)
+        .map_err(|e| format!("could not resume `{id}`: {e}"))?;
+    *session = Some(id.clone());
+    Ok(format!(
+        "opened {id} — the next question continues it; `/new` starts another"
+    ))
+}
+
+/// `#3009`: `/model` for the plain REPL — what the endpoint serves, then a pick by number or
+/// name. An empty argument lists the models (keeping the list in `last` for Tab and for the
+/// number that follows); `<n>` picks the row the last list printed; a name is proved by the
+/// agent before it is taken, the way every other front proves it. A session already open gets
+/// the pick as its pin (`#2426`); before the first turn the pick is the process default.
+async fn model_in_repl(
+    agent: &Agent,
+    session: &Option<String>,
+    last: &mut Vec<String>,
+    arg: &str,
+    status: &mut status::Status,
+) -> Result<String, String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let models = agent
+            .list_models()
+            .await
+            .map_err(|e| format!("could not ask what the endpoint serves: {e:#}"))?;
+        if models.is_empty() {
+            return Ok("the endpoint lists no models".to_string());
+        }
+        *last = models.clone();
+        let mut text = String::new();
+        for (i, name) in models.iter().enumerate() {
+            text.push_str(&format!("{}. {name}\n", i + 1));
+        }
+        text.push_str(&format!(
+            "the current one is {} — `/model <n|name>` picks another",
+            agent.model().unwrap_or_else(|| "(none)".to_string())
+        ));
+        return Ok(text.trim_end().to_string());
+    }
+    let name = match arg.parse::<usize>() {
+        Ok(n) => match last.get(n.wrapping_sub(1)) {
+            Some(name) => name.clone(),
+            None => {
+                return Err(format!(
+                    "no model at `{n}` — `/model` with no argument lists them"
+                ))
+            }
+        },
+        Err(_) => arg.to_string(),
+    };
+    match session {
+        Some(id) => {
+            agent
+                .pin_session_from("repl", id, None, Some(&name))
+                .map_err(|e| format!("could not switch: {e}"))?;
+        }
+        None => {
+            agent
+                .set_model(Some(name.clone()))
+                .map_err(|e| format!("could not switch: {e}"))?;
+        }
+    };
+    // The read-out names the model the next turn will use, so it follows the pick.
+    status.model = name.clone();
+    Ok(match session {
+        Some(_) => format!(
+            "model: {name} — this session uses it from the next turn, and keeps it across a \
+             restart; a new session starts on the configured default. config.toml is not touched"
+        ),
+        None => format!("model: {name} — the next turn uses it; config.toml is not touched"),
+    })
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1762,6 +1904,15 @@ fn repl_command(
             *session = None;
             ReplStep::Say(out.dim("new session"))
         }
+        // `#3009`: the REPL has no screen to clear, and what `/clear` means here is what it
+        // means for the session — the transcript the next question continues goes, exactly as
+        // `/new` does. The TUI keeps its own meaning (the blocks on screen), unchanged.
+        "/clear" => {
+            *session = None;
+            ReplStep::Say(out.dim("cleared — the next message starts a new session"))
+        }
+        "/resume" | "/sessions" => ReplStep::Resume(arg.to_string()),
+        "/model" => ReplStep::Model(arg.to_string()),
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
         "/settings" => ReplStep::Say(match place.map(|p| (p, p.config.as_deref())) {
             Some((at, Some(path))) => settings_cli::table(path, at.profile.as_deref()),
@@ -2036,6 +2187,11 @@ async fn repl(
     );
     let _ = std::io::stdout().flush();
     let mut reader = repl::LineReader::detect(repl::history_path(history), cfg.cli.history_size);
+    // `#3009`: the last `/resume` and `/model` listings. A number in the next argument means the
+    // row it was when the list went out, and Tab completes from these, so a key handler never
+    // calls the store or the endpoint.
+    let mut last_resume: Vec<String> = Vec::new();
+    let mut last_models: Vec<String> = Vec::new();
     // The badge, once at startup: the plain REPL has no fixed region to repaint, so a line above
     // the first prompt is the whole of the honest behaviour here. `/status` asks the same files
     // again, which is how it clears after an upgrade without restarting the session.
@@ -2378,6 +2534,31 @@ async fn repl(
                         }
                     }
                 }
+                continue;
+            }
+            Some(ReplStep::Resume(arg)) => {
+                // `#3009`: the lane's grammar, on the store this process already holds —
+                // `/resume` lists the stored sessions, `/resume <n|id>` opens one. A number
+                // means the row it was when the list went out, so the list is kept beside the
+                // prompt (in `last_resume`), not re-read when the number arrives.
+                match resume_in_repl(agent.store(), &mut session, &mut last_resume, &arg, &out) {
+                    Ok(said) => println!("{said}"),
+                    Err(why) => println!("{}", out.yellow(&why)),
+                }
+                sync_status_session(&mut status, &session);
+                // `#3009`: Tab now completes `/resume <prefix>` from the list just printed.
+                reader.teach(&last_models, &last_resume);
+                continue;
+            }
+            Some(ReplStep::Model(arg)) => {
+                // `#3009`: `/model` lists what the endpoint serves, `/model <n|name>` picks one.
+                // A number means the row it was when the list went out, so the list is kept in
+                // `last_models` — Tab completes from it, and never calls the endpoint itself.
+                match model_in_repl(&agent, &session, &mut last_models, &arg, &mut status).await {
+                    Ok(said) => println!("{said}"),
+                    Err(why) => println!("{}", out.yellow(&why)),
+                }
+                reader.teach(&last_models, &last_resume);
                 continue;
             }
             Some(ReplStep::Refused(text)) => {
@@ -8127,6 +8308,8 @@ mod tests {
                                 | ReplStep::Retry
                                 | ReplStep::Loop(_)
                                 | ReplStep::Goal(_)
+                                | ReplStep::Resume(_)
+                                | ReplStep::Model(_)
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:")
@@ -8230,12 +8413,96 @@ mod tests {
         ) else {
             panic!("/help did not print");
         };
-        for name in ["/new", "/id", "/status", "/help", "/exit"] {
+        for name in [
+            "/new", "/id", "/status", "/help", "/exit", "/clear", "/resume", "/model",
+        ] {
             assert!(help.contains(name), "{name} missing from\n{help}");
         }
-        for name in ["/clear", "/resume", "/model"] {
+        for name in ["/cancel", "/notices"] {
             assert!(!help.contains(name), "{name} is full-screen only:\n{help}");
         }
+    }
+
+    /// `#3009`: the three plain-text commands the REPL gained — `/clear` drops the open session,
+    /// `/resume` and `/model` hand their argument to the loop, which holds the store and the
+    /// agent. The fronts are the table's now; this is the match that serves them.
+    #[test]
+    fn clear_resume_and_model_reach_the_repl_loop() {
+        let status = repl_status();
+        let call = |line: &str, session: &mut Option<String>| {
+            repl_command(
+                line,
+                session,
+                &status,
+                &Style::plain(),
+                &yolo::Yolo::new(false),
+                None,
+                None,
+                None,
+                &mut reasoning_for_tests(),
+                &no_backend,
+                &no_effort,
+            )
+        };
+        let mut session = Some("s1".to_string());
+        assert!(matches!(
+            call("/clear", &mut session),
+            Some(ReplStep::Say(_))
+        ));
+        assert_eq!(session, None, "/clear drops the open session");
+        assert_eq!(
+            call("/resume 2", &mut session),
+            Some(ReplStep::Resume("2".to_string()))
+        );
+        assert_eq!(
+            call("/sessions", &mut session),
+            Some(ReplStep::Resume(String::new()))
+        );
+        assert_eq!(
+            call("/model", &mut session),
+            Some(ReplStep::Model(String::new()))
+        );
+        assert_eq!(
+            call("/model gemma", &mut session),
+            Some(ReplStep::Model("gemma".to_string()))
+        );
+    }
+
+    /// `#3009`: `/resume` lists what the store holds, a number opens the row the list printed,
+    /// an unknown id is refused in the store's words — and nothing here mints a session.
+    #[test]
+    fn resume_in_repl_lists_then_opens_the_number_it_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let one = store.new_id();
+        let two = store.new_id();
+        store
+            .append(&one, &eclipse_core::message::Message::user("first"))
+            .unwrap();
+        store
+            .append(&two, &eclipse_core::message::Message::user("second"))
+            .unwrap();
+        let out = Style::plain();
+        let mut session = None;
+        let mut last = Vec::new();
+        let listed = resume_in_repl(&store, &mut session, &mut last, "", &out).unwrap();
+        assert!(listed.contains("1."), "{listed}");
+        assert!(listed.contains("2."), "{listed}");
+        assert_eq!(last.len(), 2);
+        let opened = resume_in_repl(&store, &mut session, &mut last, "1", &out).unwrap();
+        assert_eq!(session.as_deref(), Some(last[0].as_str()));
+        assert!(opened.contains(&last[0]), "{opened}");
+        assert_eq!(
+            resume_in_repl(&store, &mut session, &mut last, "9", &out).unwrap_err(),
+            "no session at `9` — `/resume` with no argument lists them"
+        );
+        assert_eq!(
+            resume_in_repl(&store, &mut session, &mut last, "gone", &out).unwrap_err(),
+            "no session `gone` — `/resume` with no argument lists them"
+        );
+        let by_id = resume_in_repl(&store, &mut session, &mut last, &two, &out).unwrap();
+        assert_eq!(session.as_deref(), Some(two.as_str()));
+        assert!(by_id.contains(&two), "{by_id}");
     }
 
     /// `#228`: `/profile` answers with the struct the loader filled, `list` is the same renderer
