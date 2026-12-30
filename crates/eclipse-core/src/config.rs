@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 40;
+pub const CONFIG_VERSION: u32 = 41;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -282,7 +282,7 @@ fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
 /// resolved it against each front's own working directory — the gateway from `$HOME`, a shell from
 /// wherever the person stood — and one config named different folders on different fronts with
 /// nothing to say so. A path in this file is about the agent's own tree, so it is read that way.
-fn expand_dir(p: &Path, env: EnvFn) -> PathBuf {
+pub(crate) fn expand_dir(p: &Path, env: EnvFn) -> PathBuf {
     let p = expand_tilde(p, env);
     if p.is_absolute() {
         return p;
@@ -604,6 +604,17 @@ pub struct ProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "empty_is_none")]
     pub delegate: Option<String>,
+    /// `#3007`: a route named per role, by the role's own name — `[provider.roles]` with
+    /// `approver = "cheap"`, `title = "cheap"`, `judgement = "big"`, `delegate = "big"`. Only
+    /// meaningful directly under `[provider]`; a route that carries one is a config error.
+    ///
+    /// The precedence is the one the per-role keys already followed, with this table slotted in
+    /// the middle: **a role's own key** (`[provider] approver`, `title`, `judge`, `delegate`) **>
+    /// `[provider.roles].<role>` > `[provider] aux` > the selected route**, and a `--route` pin
+    /// still wins over all of it. So a file that names no table behaves exactly as it did, and one
+    /// that names both a table entry and a role's own key keeps the key.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub roles: std::collections::BTreeMap<String, String>,
     /// `[[provider.route]]`: named, complete provider configurations. Only meaningful
     /// directly under `[provider]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -924,6 +935,7 @@ impl Default for ProviderConfig {
             title: None,
             judge: None,
             delegate: None,
+            roles: std::collections::BTreeMap::new(),
             route: Vec::new(),
         }
     }
@@ -1011,6 +1023,11 @@ pub struct AgentConfig {
     /// model — twice at most — before the run may finish. `unverified` is stated in both modes and
     /// never blocks: it is the report that nothing was proven, not a failure to fix.
     pub verify_gate: crate::verify_gate::Gate,
+    /// `#3015`: the wall clock for one turn — a model reply plus the tool calls it leads to.
+    /// `0` (the default) is no bound, which is what every run had before this key. On expiry the
+    /// turn ends with its own reason and the reply is the summary of what got done, so the
+    /// work already paid for is not dropped (`RunOptions::turn_timeout` overrides it per run).
+    pub turn_timeout_secs: u64,
 }
 
 /// No cap. `usize::MAX` rather than an `Option` so every caller that multiplies, counts or
@@ -1079,6 +1096,7 @@ Use tools only when they are needed, and explain briefly what you did."
             trace_content: false,
             prompt_blocks: crate::prompt_blocks::Choice::Auto,
             verify_gate: crate::verify_gate::Gate::Warn,
+            turn_timeout_secs: 0,
         }
     }
 }
@@ -1141,6 +1159,11 @@ pub struct ToolsConfig {
     /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
     /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
     pub script: Policy,
+    /// `#3013`: the scripts that may run without asking, by the name a caller types
+    /// (`backup/run.sh`). The global `[tools] script` stays the rule for every other one, so an
+    /// install that grants nothing here asks about all of them, and a grant for one script never
+    /// widens another. A `{"list": true}` is a read either way and is never asked about.
+    pub script_allow: Vec<String>,
     /// The `execute_code` tool: a short program written for one job, run from a temporary file
     /// that is deleted afterwards, with a bridge back to the registry so the program can call
     /// tools. `ask` by default: it is arbitrary code, and a bridge makes it more useful, not
@@ -1169,6 +1192,13 @@ pub struct ToolsConfig {
     pub shell_timeout_secs: u64,
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,
+    /// `#2996`: the grants an `Always` answer on the approval card records, so the next run does
+    /// not ask again. A tool name (`web_search`) or `shell:<program>` — never a bare `shell`,
+    /// which [`crate::tools_allowlist::always_grants`] refuses, and never `script` or
+    /// `execute_code`, which the same reader refuses because what they run is a program the model
+    /// chose. `shell_allowlist` is never written to by a card: that key flips `shell` into
+    /// deny-everything-else mode, so a keypress must not be able to turn it on.
+    pub always_allow: Vec<String>,
     /// What a `shell` command can reach: `off` (a plain process), `process` (a private PID
     /// namespace, filesystem unchanged) or `fs` (also a read-only filesystem). `process` by
     /// default. Any mode but `off` needs bubblewrap, and refuses to run without it rather
@@ -1332,6 +1362,7 @@ impl Default for ToolsConfig {
             // `fetch` and `search`. One key for the five tools: the capability is one thing.
             browser: Policy::Ask,
             script: Policy::Ask,
+            script_allow: Vec::new(),
             execute_code: Policy::Ask,
             // `#1639`: config-declared, because widening it is a config edit rather than a
             // release. A durable-state name in this list is dropped and reported, not honoured.
@@ -1340,6 +1371,7 @@ impl Default for ToolsConfig {
             shell_ask: ShellAsk::Dangerous,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
+            always_allow: Vec::new(),
             shell_isolate: ShellIsolate::Process,
             shell_isolate_writable: Vec::new(),
             shell_isolate_hide: default_hidden_paths(),
@@ -3432,12 +3464,19 @@ pub struct SkillsConfig {
     /// Ceiling for the index in the system prompt, in characters. Entries that do not fit are
     /// left out and named in `eclipse context show`; 0 = no cap.
     pub index_budget_chars: usize,
+    /// `#3012`: extra directories searched for skills, after the profile's and the workspace's and
+    /// before the plugin roots — so a directory named here shadows the shared one, and is shadowed
+    /// by a plugin shipping a skill of the same name. `~` is the home directory, the same rule
+    /// `[tools] shell_isolate_writable` follows. A directory that is not there is skipped silently:
+    /// a list of places to look is not a promise that each one exists.
+    pub dirs: Vec<PathBuf>,
 }
 
 impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
             index_budget_chars: crate::skills::DEFAULT_INDEX_BUDGET_CHARS,
+            dirs: Vec::new(),
         }
     }
 }
@@ -3862,6 +3901,82 @@ impl Config {
         }
     }
 
+    /// `#2998`: the setting a declared route collides with, when the route's name is a role's own
+    /// key name and that key is empty.
+    ///
+    /// [`named_as_role`](Self::named_as_role) matches a route name against the role **values**,
+    /// never against the key a role is called by. So a person who writes
+    /// `[[provider.route]] name = "aux"` and leaves `[provider] aux` empty gets a route that drives
+    /// nothing, and [`routes_outside_chain`](Self::routes_outside_chain) then offers the two wrong
+    /// answers: add it to `fallback` (sends housekeeping turns to a chat model) or leave it by name
+    /// (leaves it dead). `[provider] aux = "aux"` — the one that makes the route live — is the one
+    /// nothing mentions. This returns it.
+    ///
+    /// `None` when the name is no role's key, and `None` when that key is already set: then
+    /// `named_as_role` has skipped the route already and there is nothing to report.
+    pub fn role_key_named(&self, name: &str) -> Option<&'static str> {
+        let p = &self.provider;
+        let provider: [(&'static str, &str); 5] = [
+            ("provider.aux", p.aux.as_deref().unwrap_or("")),
+            ("provider.delegate", p.delegate.as_deref().unwrap_or("")),
+            ("provider.approver", p.approver.as_deref().unwrap_or("")),
+            ("provider.title", p.title.as_deref().unwrap_or("")),
+            ("provider.judge", p.judge.as_deref().unwrap_or("")),
+        ];
+        let others: [(&'static str, &str); 4] = [
+            ("audio.transcribe", self.audio.transcribe.trim()),
+            ("audio.speak", self.audio.speak.trim()),
+            ("vision.route", self.vision.route.trim()),
+            ("generation.comfyui", self.generation.comfyui.trim()),
+        ];
+        provider
+            .iter()
+            .chain(others.iter())
+            .find(|(key, value)| {
+                // A key is called by its own last segment: `provider.aux` is `aux`.
+                key.rsplit('.').next() == Some(name) && value.trim().is_empty()
+            })
+            .map(|(key, _)| *key)
+    }
+
+    /// What to say about a route `[provider] fallback` does not name (`#730`).
+    ///
+    /// One sentence for both readers — `doctor`'s finding and `config check`'s note — because a
+    /// second copy is a second chance for the two to disagree. `#2998` is the case that made that
+    /// matter: a route named after an unset role key is not "reachable only with `--route`", it is
+    /// one setting away from being live, and the sentence has to say which.
+    pub fn unreached_route_detail(&self, name: &str) -> String {
+        match self.role_key_named(name) {
+            Some(key) => format!(
+                "route `{name}` is declared and `[{table}] {leaf}` is empty — the route drives \
+                 nothing: the `{name}` role falls back to the selected route",
+                table = key.rsplit_once('.').map(|(t, _)| t).unwrap_or("provider"),
+                leaf = key.rsplit('.').next().unwrap_or(name),
+            ),
+            None => format!(
+                "route `{name}` is declared but `[provider] fallback` does not name it — it is \
+                 reachable only with `--route {name}`"
+            ),
+        }
+    }
+
+    /// What to do about it (`#730`, `#2998`). For a name collision the fix is the **setting**, not
+    /// the chain: adding a housekeeping route to `fallback` sends ordinary turns to it.
+    pub fn unreached_route_fix(&self, name: &str) -> String {
+        match self.role_key_named(name) {
+            Some(key) => format!(
+                "set `[{table}] {leaf} = \"{name}\"` to make the route that role's, or delete the \
+                 route if you do not use it",
+                table = key.rsplit_once('.').map(|(t, _)| t).unwrap_or("provider"),
+                leaf = key.rsplit('.').next().unwrap_or(name),
+            ),
+            None => format!(
+                "add `\"{name}\"` to `[provider] fallback` to make it part of the chain, or leave \
+                 it as a route you reach by name"
+            ),
+        }
+    }
+
     /// Whether some role in the config sends requests to the route called `name`.
     fn named_as_role(&self, name: &str) -> bool {
         let vision = self.vision.route.trim();
@@ -4025,12 +4140,13 @@ impl Config {
                 || r.config.title.is_some()
                 || r.config.judge.is_some()
                 || r.config.delegate.is_some()
+                || !r.config.roles.is_empty()
                 || !r.config.route.is_empty()
             {
                 return Err(Error::Config(format!(
                     "route `{name}` has its own `fallback`, `aux`, `approver`, `title`, `judge`, \
-                     `delegate` or `route`; those belong directly under [provider], not inside a \
-                     route"
+                     `delegate`, `roles` or `route`; those belong directly under [provider], not \
+                     inside a route"
                 )));
             }
             if r.config.base_url.trim().is_empty() {
@@ -4128,6 +4244,32 @@ impl Config {
             if self.route_named(aux).is_none() {
                 return Err(Error::Config(format!(
                     "provider.aux names `{aux}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
+            }
+        }
+        // `#3007`: `[provider.roles]` is validated the way every other role key is — an unknown
+        // route is a load error naming the routes that exist, not a role that silently falls back
+        // to `aux` while the file says otherwise. An unknown *role* is refused too: the four
+        // names are the whole set, and a typo that matched nothing would be a pin that never
+        // applied.
+        for (role, route) in &p.roles {
+            if !crate::router::ROLES.contains(&role.as_str()) {
+                return Err(Error::Config(format!(
+                    "provider.roles names `{role}`, which is not a role. The roles are: {}",
+                    crate::router::ROLES.join(", ")
+                )));
+            }
+            if route.trim().is_empty() {
+                return Err(Error::Config(format!(
+                    "provider.roles.{role} is empty; name a route, or remove the key so the role \
+                     falls back to `[provider] aux` and then to the route the run is on"
+                )));
+            }
+            if self.route_named(route).is_none() {
+                return Err(Error::Config(format!(
+                    "provider.roles.{role} names `{route}`, which is not a route. Routes that \
+                     exist: {}",
                     self.route_names()
                 )));
             }
@@ -4416,17 +4558,27 @@ impl Config {
             let aux = self.provider.aux.as_deref().and_then(find);
             // `#799`: own key, else `aux`, else the run's route — the three-step order that a
             // config setting nothing already followed, so no existing file changes meaning.
+            // `#3007`: `[provider.roles]` slots into the middle of that ladder — a role's own key
+            // wins over the table, the table wins over `aux`, and `aux` wins over the run's route.
             let housekeeping = aux.clone();
-            let role = |own: Option<&String>| {
-                own.and_then(|name| find(name))
+            let role = |name: &str, own: Option<&String>| {
+                own.and_then(|n| find(n))
+                    .or_else(|| self.provider.roles.get(name).and_then(|n| find(n)))
                     .or_else(|| housekeeping.clone())
             };
             (
                 aux,
-                self.provider.delegate.as_deref().and_then(find),
-                role(self.provider.approver.as_ref()),
-                role(self.provider.title.as_ref()),
-                role(self.provider.judge.as_ref()),
+                // `delegate` has never fallen back to `aux` — a child agent is work, not
+                // housekeeping — so the table adds a step there and the ladder stays the length
+                // it was.
+                self.provider
+                    .delegate
+                    .as_ref()
+                    .and_then(|n| find(n))
+                    .or_else(|| self.provider.roles.get("delegate").and_then(|n| find(n))),
+                role("approver", self.provider.approver.as_ref()),
+                role("title", self.provider.title.as_ref()),
+                role("judgement", self.provider.judge.as_ref()),
             )
         };
         for (name, route) in [
@@ -11824,6 +11976,130 @@ name = \"cheap\"
 base_url = \"http://c/v1\"
 model = \"cm\"
 ";
+
+    #[test]
+    fn the_roles_table_names_a_route_per_role_and_the_own_key_still_wins() {
+        // `#3007`: `[provider.roles]` sets a different route for two roles.
+        let text = "\
+[provider]
+base_url = \"http://d/v1\"
+model = \"dm\"
+[[provider.route]]
+name = \"cheap\"
+base_url = \"http://c/v1\"
+model = \"cm\"
+[[provider.route]]
+name = \"big\"
+base_url = \"http://b/v1\"
+model = \"bm\"
+[provider.roles]
+approver = \"cheap\"
+judgement = \"big\"
+";
+        let chain = parse(text).chain().unwrap();
+        let roles = chain.roles();
+        let row = |name: &str| {
+            roles
+                .iter()
+                .find(|r| r.role == name)
+                .unwrap_or_else(|| panic!("no {name} row: {roles:?}"))
+                .to_string()
+        };
+        assert_eq!(row("approver"), "approver \u{2192} cheap");
+        assert_eq!(row("judgement"), "judgement \u{2192} big");
+        // `title` is not in the table and there is no `aux`, so it stays on the run's route.
+        assert_eq!(row("title"), "title \u{2192} default (no aux route set)");
+        assert_eq!(
+            row("delegate"),
+            "delegate \u{2192} default (no delegate route set)"
+        );
+
+        // The ladder: a role's own key > the table > `aux` > the selected route. Written both
+        // ways, the key wins.
+        let both = "\
+[provider]
+base_url = \"http://d/v1\"
+model = \"dm\"
+approver = \"big\"
+[[provider.route]]
+name = \"cheap\"
+base_url = \"http://c/v1\"
+model = \"cm\"
+[[provider.route]]
+name = \"big\"
+base_url = \"http://b/v1\"
+model = \"bm\"
+[provider.roles]
+approver = \"cheap\"
+judgement = \"big\"
+";
+        let c = parse(both).chain().unwrap();
+        assert_eq!(
+            c.roles()
+                .iter()
+                .find(|r| r.role == "approver")
+                .unwrap()
+                .to_string(),
+            "approver \u{2192} big",
+            "a role's own key wins over the table"
+        );
+        let with_aux = text.replace(
+            "[[provider.route]]\nname = \"cheap\"",
+            "aux = \"big\"\n[[provider.route]]\nname = \"cheap\"",
+        );
+        let c2 = parse(&with_aux).chain().unwrap();
+        assert_eq!(
+            c2.roles()
+                .iter()
+                .find(|r| r.role == "approver")
+                .unwrap()
+                .to_string(),
+            "approver \u{2192} cheap",
+            "the table wins over [provider] aux"
+        );
+        // And a pin wins over all of it.
+        let mut pinned = parse(text);
+        pinned.route_pin = Some("big".into());
+        let c3 = pinned.chain().unwrap();
+        assert_eq!(
+            c3.roles()
+                .iter()
+                .find(|r| r.role == "approver")
+                .unwrap()
+                .to_string(),
+            "approver \u{2192} big (pinned)"
+        );
+
+        // An unknown route is a load error naming the routes that exist, and an unknown role is
+        // refused too — a typo that matched nothing would be a pin that never applied.
+        let ghost = text.replace("approver = \"cheap\"", "approver = \"ghost\"");
+        let e = refusal(&ghost);
+        assert!(
+            e.contains("provider.roles.approver names `ghost`")
+                && e.contains("default, cheap, big"),
+            "{e}"
+        );
+        let typo = text.replace("approver = \"cheap\"", "approvver = \"cheap\"");
+        let e = refusal(&typo);
+        assert!(
+            e.contains("provider.roles names `approvver`, which is not a role")
+                && e.contains("approver, title, judgement, delegate"),
+            "{e}"
+        );
+        // And a route may not carry the table: it belongs directly under [provider].
+        let inside = "\
+[provider]
+fallback = [\"r\"]
+[[provider.route]]
+name = \"r\"
+base_url = \"http://r/v1\"
+model = \"rm\"
+[provider.route.roles]
+approver = \"r\"
+";
+        let e = refusal(inside);
+        assert!(e.contains("roles"), "{e}");
+    }
 
     #[test]
     fn aux_names_a_route_and_the_role_table_says_so() {

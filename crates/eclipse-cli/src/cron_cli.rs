@@ -79,6 +79,15 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
         } else {
             format!("{} · script", job.schedule.describe())
         };
+        // `#3004`: the two per-job settings a reader has to be able to see, on the row that
+        // already carries the schedule. A job that names neither renders exactly as before.
+        let mut marks = String::new();
+        if let Some(max) = job.max_iterations {
+            marks.push_str(&format!(" · max {max} turns"));
+        }
+        if let Some(session) = &job.session {
+            marks.push_str(&format!(" · session `{session}`"));
+        }
         out.push_str(&format!(
             "\n{}  {}  {}  {}",
             ui::pad(&job.name, name_w),
@@ -86,6 +95,9 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
             ui::pad(&next, 20),
             last
         ));
+        if !marks.is_empty() {
+            out.push_str(&marks);
+        }
     }
     Ok((out, problems))
 }
@@ -697,6 +709,44 @@ fn prompt_with(job: &Job, context: &[(String, String)], note: Option<&str>) -> S
 }
 
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
+/// `#3004`: the session a job resumes, or why it cannot use the one it named.
+///
+/// Two refusals, both about not writing into somebody else's conversation:
+///
+/// - a row that exists on a **`native`** origin is the person's own transcript — a cron tick
+///   appending to it would be the one thing a scheduled job must never do, and the sentence says
+///   which session and how to name another;
+/// - a row that exists on a `bot:` origin that is not *this job's* lane belongs to another job
+///   or another bot, for the same reason.
+///
+/// Otherwise the session is used as named: created on the job's own lane
+/// (`bot:cron:<job>`, [`Job::session_origin`]) when it does not exist yet, so the first tick
+/// opens it and the next one continues it.
+fn job_session(agent: &Agent, job: &Job, name: &str) -> Result<String> {
+    let store = agent.store();
+    let origin = job.session_origin();
+    match store.origin(name)? {
+        // First tick: open the row on the job's own lane, and hand the id back.
+        None => {
+            store.begin_job_session(name, &origin)?;
+            Ok(name.to_string())
+        }
+        Some(found) if found == origin => Ok(name.to_string()),
+        Some(found) => Err(anyhow::anyhow!(
+            "job `{}` names session `{name}`, and that session is {} — a job only ever continues \
+             its own lane (`{origin}`), so a tick can never append to a conversation somebody \
+             else is having. Name a session that does not exist yet (the first tick creates it), \
+             or one this job already owns",
+            job.name,
+            if found == "native" {
+                "a session you wrote".to_string()
+            } else {
+                format!("`{found}`, which is not this job's lane")
+            }
+        )),
+    }
+}
+
 async fn run_one(
     root: &Path,
     cfg: &Config,
@@ -730,6 +780,18 @@ async fn run_one(
     };
     let agent = Agent::from_config(&job_cfg)?;
 
+    // `#3004`: a job naming a session resumes *that* session rather than starting cold every
+    // tick. Refused when the row is one the person wrote — writing a cron tick into somebody's
+    // own transcript would be the one thing a scheduled job must never do — and created on the
+    // job's own lane (`bot:cron:<job>`) when it does not exist yet.
+    let session_id = match &job.session {
+        None => None,
+        Some(name) => {
+            let id = job_session(&agent, &job, name)?;
+            Some(id)
+        }
+    };
+
     // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
     // machine-wide `[agent] output_schema`. The schema rides in the request as `response_format`,
     // and the same check M15 uses judges the reply — "is this a JSON document", not field-by-field
@@ -761,7 +823,15 @@ async fn run_one(
     };
     let run = agent
         .run_checked(
-            None,
+            // `#3004`: a job naming a session resumes *that* session rather than starting cold
+            // every tick, so a daily "what changed since yesterday" job carries its own history.
+            // It is not `resume: true` — that skips appending the prompt, which is what answering
+            // a deferred approval looks like, not what asking a fresh question in an existing
+            // conversation looks like. The row is stamped with the job's own origin first, so
+            // the session is the job's lane and never the person's (`bot:cron:<job>`), and
+            // `sessions search` and recall both leave it out for the reason they leave any bot
+            // lane out.
+            session_id.as_deref(),
             &prompt,
             &AllowAll,
             &sink,
@@ -771,6 +841,9 @@ async fn run_one(
                 // A scheduled job runs in a process that is gone before a naming call could
                 // return, and its session carries the name its opening message gave it.
                 title: false,
+                // `#3004`: a job that is supposed to be cheap can cap its own turns; one that
+                // says nothing inherits `[agent] max_iterations`, exactly as it does today.
+                max_iterations: job.max_iterations,
                 ..Default::default()
             },
             shape.as_ref().map(|s| &*s.check),
@@ -854,6 +927,10 @@ pub fn add(
     workdir: Option<&str>,
     skills: Vec<String>,
     schema: Option<&str>,
+    // `#3004`: a per-job turn ceiling and the session it resumes. Both are optional and both
+    // keep today's behaviour when absent.
+    max_iterations: Option<usize>,
+    session: Option<&str>,
     style: &Style,
 ) -> Result<()> {
     // The prompt-side refusals belong to an agent job; a script job has no prompt to refuse.
@@ -894,6 +971,8 @@ pub fn add(
         workdir: workdir.map(|s| s.to_string()),
         skills,
         schema: schema.map(|s| s.to_string()),
+        max_iterations,
+        session: session.map(|s| s.to_string()),
         enabled: true,
     }
     // One rule for both front ends: the page submits the same `Draft` and gets the same sentences.
@@ -1318,6 +1397,27 @@ fn eclipse_bin() -> std::path::PathBuf {
     std::path::PathBuf::from("eclipse")
 }
 
+/// ` (+400 more chars in /path/run.md)` — what the shown line leaves out (`#3060`).
+///
+/// It used to print the *whole* run's char count, so a 500-char run whose answer showed 100
+/// characters claimed "500 more chars" above a 100-character excerpt: a number that was neither
+/// the length of what was shown nor of what was missing. And one missing char is a char.
+fn more_chars_line(run: &eclipse_core::cron::RunView) -> String {
+    let shown = run.answer.chars().count();
+    let more = run.chars.saturating_sub(shown);
+    if more > 0 {
+        format!(
+            " (+{more} more {} in {})",
+            if more == 1 { "char" } else { "chars" },
+            run.path
+        )
+    } else if run.truncated {
+        format!(" (truncated in {})", run.path)
+    } else {
+        String::new()
+    }
+}
+
 /// `/cron run <name>`: fire one job now, in a child process, and report what it did.
 ///
 /// Waits: the issue asks for the exit code, and an exit code that arrives later in another pane is
@@ -1371,11 +1471,7 @@ pub fn run_now(
             "{} {}{}",
             style.dim("said:"),
             run.answer,
-            if run.truncated || run.chars > run.answer.chars().count() {
-                format!(" (+{} more chars in {})", run.chars, run.path)
-            } else {
-                String::new()
-            }
+            more_chars_line(run)
         ));
     }
     if !out.is_empty() {
@@ -1486,6 +1582,8 @@ mod tests {
             skills: Vec::new(),
             deliver: None,
             schema: None,
+            max_iterations: None,
+            session: None,
         }
     }
 
@@ -1888,5 +1986,33 @@ mod tests {
         assert!(note.contains("outside the shown window"), "{note}");
         let note = monitor_note("before", "after");
         assert!(!note.contains("outside the shown window"), "{note}");
+    }
+
+    /// `#3060`: the line under a job's answer printed the *whole* run's char count, so a
+    /// 500-char run whose answer showed 100 characters claimed "500 more chars" over a 100-char
+    /// excerpt. What is missing is the difference, and one missing char is a char.
+    #[test]
+    fn a_job_answer_says_how_many_chars_are_missing_not_how_long_the_run_was() {
+        let run = |chars: usize, answer: &str, truncated: bool| eclipse_core::cron::RunView {
+            at_ms: 0,
+            at: String::new(),
+            answer: answer.to_string(),
+            text: answer.to_string(),
+            chars,
+            truncated,
+            path: "/tmp/run.md".into(),
+        };
+        let line = more_chars_line(&run(500, &"x".repeat(100), true));
+        assert!(line.contains("(+400 more chars in /tmp/run.md)"), "{line}");
+        let line = more_chars_line(&run(101, &"x".repeat(100), true));
+        assert!(
+            line.contains("(+1 more char in"),
+            "one char is a char: {line}"
+        );
+        // Nothing missing and nothing cut: no tail at all.
+        assert_eq!(more_chars_line(&run(100, &"x".repeat(100), false)), "");
+        // Cut with nothing left to count still says it was cut.
+        let line = more_chars_line(&run(100, &"x".repeat(100), true));
+        assert!(line.contains("(truncated in /tmp/run.md)"), "{line}");
     }
 }

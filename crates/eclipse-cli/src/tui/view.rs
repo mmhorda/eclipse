@@ -28,7 +28,9 @@ const USER: Color = rgb(eclipse_core::palette::USER);
 const OK: Color = rgb(eclipse_core::palette::OK);
 const BAD: Color = rgb(eclipse_core::palette::BAD);
 const WARN: Color = rgb(eclipse_core::palette::WARN);
-const DIM: Color = Color::DarkGray;
+// `#3037`: the ANSI slot 8 is darker than `(96, 96, 96)` on plenty of themes, which put the
+// secondary text *below* the faintest rules — the hierarchy upside down, and off the one table.
+const DIM: Color = rgb(eclipse_core::palette::DIM);
 const FAINT: Color = rgb(eclipse_core::palette::FAINT);
 
 /// One triple from [`eclipse_core::palette`], as the terminal's own colour. The table is the single
@@ -250,22 +252,34 @@ fn cells_line(cells: &[String], widths: &[usize], room: usize) -> String {
 /// top of the live region. Amber, because it is a thing to do rather than a thing that went
 /// wrong, and the command is dimmed so the version is what the eye lands on.
 fn badge(f: &mut Frame, app: &App, area: Rect) {
-    let Some(behind) = &app.update else {
-        return;
-    };
-    let text = behind.line();
-    // Cells, not chars (`#1466`): the badge is right-aligned on the row, so one wide glyph in the
-    // version line — the endpoint reports what it likes — used to push the tail past the pane.
-    let pad = (area.width as usize).saturating_sub(UnicodeWidthStr::width(text.as_str()));
-    let spans = vec![
-        Span::raw(" ".repeat(pad)),
-        Span::styled(
+    if let Some(line) = badge_line(app, area.width as usize) {
+        f.render_widget(Paragraph::new(line), area);
+    }
+}
+
+/// The badge's own row at `width` cells, or `None` when the install is current (`#3052`).
+///
+/// A separate function so the row can be measured: a `TestBackend` clips a draw at the rect the
+/// widget was given, so a badge that ran past the pane came back truncated in the buffer and an
+/// assertion on the frame passed against the bug. This is the row, before any clipping.
+fn badge_line(app: &App, width: usize) -> Option<Line<'static>> {
+    let behind = app.update.as_ref()?;
+    let pairs = vec![
+        (
             format!("↑ {} available", behind.shown_latest()),
             Style::default().fg(WARN),
         ),
-        Span::styled(" · eclipse upgrade", Style::default().fg(FAINT)),
+        (" · eclipse upgrade".to_string(), Style::default().fg(FAINT)),
     ];
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let shown: usize = pairs
+        .iter()
+        .map(|(t, _)| UnicodeWidthStr::width(t.as_str()))
+        .sum::<usize>()
+        .min(width);
+    let pad = width.saturating_sub(shown);
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    spans.extend(fitting(pairs, width.saturating_sub(pad)).spans);
+    Some(Line::from(spans))
 }
 
 /// What a ` · ` separator costs on the header, and the floors the two bounded fields keep when the
@@ -287,7 +301,10 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" {} ", env!("CARGO_PKG_VERSION")),
+            // `#3052`: this span used to carry a trailing space *and* the separator below leads
+            // with one, so the header read `eclipse 0.41.21  ·  …` — a double space between the
+            // version and the first field that no other pair of fields on the row has.
+            format!(" {}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(FAINT),
         ),
     ];
@@ -404,9 +421,34 @@ pub fn transcript_lines_between(
 /// were visible are blank. This is what puts the tail of the conversation back into them, and it
 /// stops at [`finished_blocks`] so a reply that is still streaming is drawn by the live window and
 /// nowhere else — printing it here as well would show it twice.
+///
+/// `#3030`: the exception is the part of a streaming answer that has *already* been handed over —
+/// its speaker head and `0..app.tail_chars`. Those rows are in the scrollback already and the live
+/// region deliberately does not redraw them, so a wipe would take them off the screen for good.
+/// They come back here, and only them.
 pub fn transcript_tail(app: &App, width: usize, height: usize, lines: usize) -> Vec<Line<'static>> {
     let finished = finished_blocks(app);
-    let all = transcript_lines_between(app, 0, finished, width, height);
+    let mut all = transcript_lines_between(app, 0, finished, width, height);
+    // `#3030`: an answer that has already handed part of itself to the scrollback is not in
+    // `finished_blocks` — it is still streaming — but the rows the reader had on screen held its
+    // head and its handed-over prefix. `build_lines_from` skips both for the live region while
+    // `app.tail_header` is true, so a redock that redrew only the finished blocks would leave the
+    // answer starting mid-sentence under no speaker. Put back exactly what was handed over: the
+    // head and `0..tail_chars`, so the live region still owns the rest and nothing is drawn twice.
+    //
+    // `finished == app.printed` asks whether the streaming reply is the next block to be printed
+    // and nothing finished sits in front of it; `tail_reply` then confirms it is an answer and
+    // that the hand-over really happened before `finished_blocks` stopped.
+    if app.tail_header && finished == app.printed {
+        if let Some((text, false)) = tail_reply(app) {
+            let (indent, budget) = margin(width);
+            all.extend(reply_head(app, width));
+            let upto = app.tail_chars.min(text.chars().count());
+            if upto > 0 {
+                all.extend(reply_lines(text, 0, upto, budget, indent));
+            }
+        }
+    }
     let keep = lines.min(all.len());
     all[all.len() - keep..].to_vec()
 }
@@ -1218,7 +1260,10 @@ fn build_lines_from(
                 if display.hidden() {
                     continue;
                 }
-                let wrapped = wrap(text, width.saturating_sub(4));
+                // `#3052`: the text starts at column 5 — two cells of margin and the three-cell
+                // glyph — so a row of `width - 4` cells ran one past the pane on its first row and
+                // the continuation rows were one cell short of the column above them.
+                let wrapped = wrap(text, width.saturating_sub(5));
                 // The fold state this block renders at: its own, once it has been printed, so a
                 // line already in the scrollback cannot change height under it. `^T` still opens
                 // the tail — everything not yet printed — which is the only part it can.
@@ -1277,7 +1322,12 @@ fn build_lines_from(
                     continue;
                 }
                 for (i, l) in shown.iter().enumerate() {
-                    let head = if i == 0 { "💭 " } else { "  " };
+                    // `#3052`: the first row opens with the three-cell `💭 ` prefix and every row
+                    // under it was indented two cells, so a wrapped thought stepped one cell left of
+                    // the one above it — and with the prefix counted, the row was one cell past the
+                    // pane as well. The echo (`reasoning_echo`) has always used three; this is the
+                    // same `if` the echo uses, and the wrap gives up that fifth cell.
+                    let head = if i == 0 { "💭 " } else { "   " };
                     // One ellipsis where a character clamp cut the preview, so the truncation is
                     // visible in the text rather than only in the count below it.
                     let body = match &cut {
@@ -1405,21 +1455,33 @@ fn build_lines_from(
                 // clipped reason still reads as a reason, and a row with no command on it says
                 // nothing at all about what was declined.
                 const COMMAND_FLOOR: usize = 12;
+                // `#3038`: every budget below was measured in `chars()` while the row itself is
+                // cut in cells — and the tool's own icon is two of them (`💻`, `📄`), so the
+                // command and verdict were charged a cell less than they cost and the row ran
+                // past `room`.
+                let cells = |t: &str| UnicodeWidthStr::width(t);
+                // `#3038`: the diff badge (`· +12 −3`) is appended after the head is cut, so the
+                // head's budget has to be what is left once the badge has taken its cells.
+                let badge = if diff.is_empty() {
+                    0
+                } else {
+                    let (added, removed) = eclipse_core::diff::change(diff);
+                    cells(&format!(" · +{added} ")) + cells(&format!("\u{2212}{removed}"))
+                };
+                let room = room.saturating_sub(badge);
                 let mut verdict = verdict;
                 if !open {
                     if let Some(block) = &phrase.block {
                         let one: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let full_room =
-                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5);
+                        let full_room = room.saturating_sub(cells(&head) + cells(&verdict) + 5);
                         let spare = if full_room >= 8 {
                             full_room
                         } else {
                             // The verdict gives way, down to whatever the row can still spend.
-                            let left =
-                                room.saturating_sub(head.chars().count() + COMMAND_FLOOR + 5);
-                            let take = left.min(verdict.chars().count().saturating_sub(2));
-                            verdict = truncate(&verdict, verdict.chars().count() - take);
-                            room.saturating_sub(head.chars().count() + verdict.chars().count() + 5)
+                            let left = room.saturating_sub(cells(&head) + COMMAND_FLOOR + 5);
+                            let take = left.min(cells(&verdict).saturating_sub(2));
+                            verdict = truncate(&verdict, cells(&verdict) - take);
+                            room.saturating_sub(cells(&head) + cells(&verdict) + 5)
                         };
                         if spare >= 8 {
                             head.push_str(" · ");
@@ -1514,29 +1576,43 @@ fn build_lines_from(
                 }
                 // An edit is the one call that draws more than its row (`#656`): the diff is the
                 // deliverable of the turn, and a reader deciding whether to keep it should not
-                // have to open the log. The marker column is the fallback a page or a pipe needs;
-                // here the colour is the signal, so the `+`/`-` stays out of the drawing.
+                // have to open the log.
+                //
+                // `#3053`: the marker column was left out here on the argument that the colour is
+                // the signal — which is no signal at all with `NO_COLOR`, on a monochrome theme, or
+                // to a reader who cannot tell red from green, and it is gone the moment the line is
+                // copied out of the scrollback. `print_diff` in `ui.rs` already carries `+`/`-`
+                // whenever colour is off; the pane carries them always, because a diff row has to
+                // say which side it is on before it says it in colour.
                 if !diff.is_empty() {
                     let (shown, hidden) = eclipse_core::diff::preview(diff, app::DIFF_ROWS);
                     let room = width.saturating_sub(indent.len() + 4);
                     for row in shown {
-                        let colour = match row.kind {
-                            eclipse_core::diff::Kind::Add => OK,
-                            eclipse_core::diff::Kind::Remove => BAD,
-                            eclipse_core::diff::Kind::Context => DIM,
-                            eclipse_core::diff::Kind::Sep => FAINT,
+                        let (mark, colour) = match row.kind {
+                            eclipse_core::diff::Kind::Add => ('+', OK),
+                            eclipse_core::diff::Kind::Remove => ('-', BAD),
+                            eclipse_core::diff::Kind::Context => (' ', DIM),
+                            eclipse_core::diff::Kind::Sep => (' ', FAINT),
                         };
                         out.push(Line::from(vec![
-                            Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                            Span::styled(format!("{indent} {mark}"), Style::default().fg(colour)),
                             Span::styled(
-                                truncate(&crate::ui::sanitize(&row.text, false), room),
+                                truncate(
+                                    &crate::ui::sanitize(&row.text, false),
+                                    room.saturating_sub(2),
+                                ),
                                 Style::default().fg(colour),
                             ),
                         ]));
                     }
                     if hidden > 0 {
+                        // `#3054`: `⋯` (midline) and `line(s)` here, `…` and a real plural in
+                        // every other count in this file. One ellipsis and one plural rule.
                         out.push(Line::from(Span::styled(
-                            format!("{indent}  ⋯ {hidden} more line(s)"),
+                            format!(
+                                "{indent}  … {hidden} more {}",
+                                if hidden == 1 { "line" } else { "lines" }
+                            ),
                             Style::default().fg(FAINT),
                         )));
                     }
@@ -1688,7 +1764,15 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
     // the only warning before the first tool call.
     facts.push((
         "approvals",
-        if welcome.approvals { "auto" } else { "ask" }.to_string(),
+        if welcome.approvals {
+            "auto"
+        } else if welcome.judged {
+            // `#3045`: `smart` settles some calls without asking, so it is not `ask`.
+            "smart"
+        } else {
+            "ask"
+        }
+        .to_string(),
     ));
     facts
 }
@@ -1889,7 +1973,7 @@ fn colour_for(label: &str, value: &str) -> Color {
         ("model", _) => USER,
         ("profile", _) => OK,
         // Amber, and only when it is on: `ask` is the ordinary answer and must not be dressed up.
-        ("approvals", "auto") => ACCENT,
+        ("approvals", "auto" | "smart") => ACCENT,
         _ => DIM,
     }
 }
@@ -1944,6 +2028,9 @@ fn has_detail(kind: app::PickerKind, item: &app::Picked) -> bool {
 /// the rows that have one, from whatever the frame has left after the names. It used to charge
 /// every row two lines before drawing anything, so five models wanted seventeen rows and came out
 /// as three (`#726`).
+/// The name of the filter row, and the cells it spends (`#3058`).
+const FILTER_LABEL: &str = " filter ";
+
 fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     // A frame shorter than the chrome still gets a box it fits in: the rows give way, the border
@@ -1951,6 +2038,11 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     let chrome = LIST_CHROME.min(area.height);
     let capacity = area.height.saturating_sub(chrome) as usize;
     let names = picker.items.len().min(capacity);
+    // `#3031`: an empty filter match drew one body row (`no match — esc clears the filter`) the
+    // height never charged for, so the box asked for three lines and pushed two into its one inner
+    // row — the footer went every time, and with it the filter the reader was typing into and the
+    // keys that would clear it. The row is charged here, and clamped to what the region has.
+    let empty_row = usize::from(picker.items.is_empty()).min(capacity);
     // A window that follows the cursor rather than moving the list.
     let first = picker.cursor.saturating_sub(names.saturating_sub(1));
     let detail_rows = picker
@@ -1960,9 +2052,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
         .take(names)
         .filter(|i| has_detail(picker.kind, i))
         .count()
-        .min(capacity.saturating_sub(names));
+        .min(capacity.saturating_sub(names).saturating_sub(empty_row));
     let h = chrome
-        .saturating_add(names as u16)
+        .saturating_add((names + empty_row) as u16)
         .saturating_add(detail_rows as u16);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -2008,7 +2100,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     // title, an empty middle and a footer. The command list already says `no command matches` in
     // that case, and this is the same sentence for the same reason: a list that vanishes reads as
     // a list that broke.
-    if picker.items.is_empty() {
+    // `#3031`: only when the region gave the row a line to sit on — on a three-row frame the
+    // footer the reader is typing into is worth more than the sentence saying there is no match.
+    if picker.items.is_empty() && empty_row > 0 {
         lines.push(Line::from(Span::styled(
             truncate("  no match — esc clears the filter", inner),
             Style::default().fg(FAINT),
@@ -2017,27 +2111,69 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     // The line under the rows: the filter, which is always drawn because a list you can type
     // into must say so, and the keys. It was a line above the title, a blank and a keys line —
     // four rows of chrome for the same two facts.
-    let mut footer = vec![(" filter ".to_string(), Style::default().fg(FAINT))];
-    if picker.query.is_empty() {
-        footer.push(("type to narrow".to_string(), Style::default().fg(FAINT)));
-    } else {
-        footer.push((picker.query.clone(), Style::default().fg(DIM)));
-    }
+    //
     // `#2913`: a filter that matches nothing drew a body with no rows and a footer still offering
     // `↑↓ choose · enter open` — the two halves of the box disagreeing with each other, and `enter`
     // on the empty box a no-op. The body says what happened and the keys say only what is left to
     // do, which is the shape the command list had already chosen (`menu_lines`).
-    if picker.items.is_empty() {
-        footer.push((
-            " · esc clears/closes".to_string(),
-            Style::default().fg(FAINT),
-        ));
+    //
+    // `#3028`: on the second `/model` step esc steps back to the provider list, so the footer has
+    // to say so — a hint promising `close` on a key that goes back is a hint that lies.
+    //
+    // `#3058`: and the verb is the key's own, in the mood the rest of the line uses. `esc` on a
+    // filter that holds something clears it, and on an empty one it closes the list (or steps
+    // back); `esc clears/closes` mixed two tenses in one slash and named the wrong action for
+    // whichever state the line was actually in. `enter` says what it does to the list it is on: a
+    // stored session or a task is opened, a provider is picked, a model is switched.
+    let esc = if !picker.query.is_empty() {
+        "esc clear"
+    } else if picker.has_back() {
+        "esc back"
     } else {
-        footer.push((
-            " · ↑↓ choose · enter open · esc clear/close".to_string(),
-            Style::default().fg(FAINT),
-        ));
+        "esc close"
+    };
+    // What the filter part of the line costs, so the keys can be given the rest of the row.
+    let filter = if picker.query.is_empty() {
+        "type to narrow".to_string()
+    } else {
+        picker.query.clone()
+    };
+    let keys = if picker.items.is_empty() {
+        // The body already says what happened and the arrows have no row to move on: only the key
+        // that leaves is left.
+        format!(" · {esc}")
+    } else {
+        let enter = match picker.kind {
+            app::PickerKind::Provider => "enter pick",
+            app::PickerKind::Model => "enter switch",
+            app::PickerKind::Sessions | app::PickerKind::Tasks | app::PickerKind::Children => {
+                "enter open"
+            }
+        };
+        // `#3058`: the keys have a short form, the way the question card and the approval do
+        // (`hint_for`), because a narrow box gave up the tail of the line instead — `… · enter …`,
+        // a key line that names half the key. `tab` is the first thing to go; `choose` is not,
+        // because it is the only thing on the row that says `↑↓` does anything.
+        let long = format!(" · ↑↓/tab choose · {enter} · {esc}");
+        let short = format!(" · ↑↓ choose · {enter} · {esc}");
+        let filter_w =
+            UnicodeWidthStr::width(FILTER_LABEL) + UnicodeWidthStr::width(filter.as_str());
+        hint_for(inner.saturating_sub(filter_w), &long, &short).to_string()
+    };
+    // `#3058`: the placeholder gives way before the keys do. A line reading
+    // ` filter type to narrow · ↑↓/tab choose · enter switch · esc close` fits a 54-cell box only
+    // while the hint is still offering itself; one cell narrower and the key line is what gets cut,
+    // and a cut key line is a key nobody knows about. The filter keeps its own name — that is what
+    // says the row is typeable — and drops the invitation. It is left out of the list entirely
+    // rather than pushed empty: `fitting` stops at a zero-width span and would take the keys with it.
+    let keys_w = UnicodeWidthStr::width(keys.as_str());
+    let label_w = UnicodeWidthStr::width(FILTER_LABEL);
+    let drops_placeholder = picker.query.is_empty() && label_w + filter.len() + keys_w > inner;
+    let mut footer = vec![(FILTER_LABEL.to_string(), Style::default().fg(FAINT))];
+    if !drops_placeholder {
+        footer.push((filter, Style::default().fg(FAINT)));
     }
+    footer.push((keys, Style::default().fg(FAINT)));
     // The keys are the last thing on the box's last line, so they are what a narrow terminal would
     // have pushed out; `fitting` cuts them instead of letting them wrap (`#1973`).
     lines.push(fitting(footer, inner));
@@ -2051,12 +2187,12 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
             format!(
                 " {} {} · {} ",
                 match picker.kind {
-                    app::PickerKind::Sessions => "Resume",
-                    app::PickerKind::Provider => "Ask",
-                    app::PickerKind::Model => "Switch",
+                    app::PickerKind::Sessions => "resume",
+                    app::PickerKind::Provider => "ask",
+                    app::PickerKind::Model => "switch",
                     // Opening a task or a child opens the session it runs in: the same verb, and
                     // the one the reader is about to do.
-                    app::PickerKind::Tasks | app::PickerKind::Children => "Open",
+                    app::PickerKind::Tasks | app::PickerKind::Children => "open",
                 },
                 picker.title,
                 picker.count_label()
@@ -2080,11 +2216,25 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
 /// reach it, while the rows above the composer sat blank. The page shows a window over the rows,
 /// with a title carrying the position so a reader knows how far down they are, and a footer naming
 /// the keys that move it.
+/// The width a modal box takes out of the frame: 70% of it, the same share the picker, the
+/// approval card and the question card use.
+///
+/// `#3035`: the help page wrapped to the *frame* and was then drawn at 70% of it, so every line
+/// lost a third of itself to the `…` cut. One helper, so the wrap and the box cannot disagree.
+pub(crate) fn help_box_width(frame_width: u16) -> u16 {
+    (frame_width as f32 * 0.7) as u16
+}
+
+/// The cells inside that box, which is what a line of the page is wrapped to (`#3035`).
+pub(crate) fn help_inner_width(frame_width: usize) -> usize {
+    help_box_width(frame_width as u16).saturating_sub(2) as usize
+}
+
 fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
     // The same box the picker and the approval card draw: two thirds of the frame, centred, with
     // the rows that fit inside it.
-    let w = (area.width as f32 * 0.7) as u16;
-    let inner = w.saturating_sub(2) as usize;
+    let w = help_box_width(area.width);
+    let inner = help_inner_width(area.width as usize);
     // Two borders and the footer line; the footer is what says how far down the page the reader is.
     let chrome = 3u16.min(area.height);
     let rows = area.height.saturating_sub(chrome).max(1) as usize;
@@ -2110,14 +2260,19 @@ fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
         )));
     }
     // The last row of the box: where the reader is, and the keys that move them. A page that fits
-    // says so and offers only `esc`, so it does not advertise movement it cannot do.
+    // says so and offers only the ways out, so it does not advertise movement it cannot do.
+    //
+    // `#3058`: the keys the routing actually binds (`act()`, the Help overlay) — `esc`, `q` and
+    // `enter` all close it, `j`/`k` and Tab/BackTab move a row, `space` is a pageful, and `g`/`G`
+    // are the two ends. The footer named only arrows, PgUp/PgDn and Home/End, so the letters a
+    // reader is most likely to try were the ones the box never mentioned.
     let fits = help.lines.len() <= rows;
     let footer = if fits {
-        " esc closes".to_string()
+        " esc/q/enter close".to_string()
     } else {
         let last = (top + rows).min(help.lines.len());
         format!(
-            " {}-{} of {} · ↑↓ · PgUp/PgDn · Home/End · esc closes{}",
+            " {}-{} of {} · ↑↓/jk · PgUp/PgDn/space · g/G · esc/q close{}",
             top + 1,
             last,
             help.lines.len(),
@@ -2136,7 +2291,7 @@ fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(" Help ", Style::default().fg(ACCENT)));
+        .title(Span::styled(" help ", Style::default().fg(ACCENT)));
     let _ = help;
     f.render_widget(
         Paragraph::new(Text::from(lines))
@@ -2179,7 +2334,9 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
     // no way back but clearing the line (#253).
     if menu.items.is_empty() {
         return vec![Line::from(Span::styled(
-            truncate("  no command matches — esc closes this", width),
+            // `#3058`: the trailing `— esc closes this` said the same thing as the footer row
+            // under it, which prints `esc close`. One box, one sentence, one key line.
+            truncate("  no command matches", width),
             Style::default().fg(FAINT),
         ))];
     }
@@ -2226,6 +2383,11 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
 /// (`menu_lines`). Offering `↑↓ choose · enter open` under that sentence is one box telling a
 /// person two things at once, and the arrow keys have no row to move on: the only key left with a
 /// meaning is the one that closes it.
+///
+/// `#3058`: `tab` fills the word the cursor is on — the routing binds it (`act()`, the Menu
+/// overlay) and this line never said so, so the one key that saves typing a whole command name was
+/// invisible. The empty-menu row also printed `esc close` twice: once in the sentence above
+/// (`no command matches — esc closes this`) and once here.
 fn menu_footer(hidden: usize, nothing: bool, width: usize) -> Line<'static> {
     let mut text = String::new();
     if hidden > 0 {
@@ -2234,7 +2396,7 @@ fn menu_footer(hidden: usize, nothing: bool, width: usize) -> Line<'static> {
     if nothing {
         text.push_str("esc close");
     } else {
-        text.push_str("↑↓ choose · enter open · esc close");
+        text.push_str("↑↓ choose · tab fill · enter run · esc close");
     }
     Line::from(Span::styled(
         truncate(&text, width),
@@ -2326,11 +2488,33 @@ pub(crate) fn prompt_rows(text: &str, room: usize) -> Vec<usize> {
 
 fn composer(f: &mut Frame, app: &App, area: Rect) {
     let prompt = Span::styled("❯ ", Style::default().fg(ACCENT));
+    // `#3051`: a masked secret prompt is raised *while* the call is running, so `busy()` was true
+    // and this row said `esc stops the run` under a card whose esc declines the password instead.
+    // The card's own footer wording is what this row repeats; the precedence is `draw()`'s, so the
+    // row and the card above it cannot describe different keys.
+    if app.secret.is_some() {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                prompt,
+                Span::styled(
+                    "entering a secret (enter sends, esc declines)",
+                    Style::default().fg(WARN),
+                ),
+            ])),
+            area,
+        );
+        return;
+    }
+    // `#3051`: the card prints `1-4 y/n` and `esc deny` (`#2918`, `#2996`) and this row named only
+    // the two ends of it — half the keys that answer a call which can delete files.
     if app.approval.is_some() {
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 prompt,
-                Span::styled("waiting for a decision (y / n)", Style::default().fg(WARN)),
+                Span::styled(
+                    "waiting for a decision (1-4 / y / n / enter / esc)",
+                    Style::default().fg(WARN),
+                ),
             ])),
             area,
         );
@@ -2417,7 +2601,12 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(Text::from(lines)), area);
-    if !app.busy() && app.approval.is_none() {
+    // `#3051`: the hardware cursor was hidden only under an approval or a run, so it stayed
+    // blinking in the composer behind `/new`, a picker or the help page — where the keys that move
+    // it go to the modal, not to the line. The guard is `Overlay::blocks_paste`'s question asked
+    // again: does a modal own the keyboard? Only the `/` menu is left out, because it is not a
+    // modal — it is drawn beside a line that is still taking text and still moving its cursor.
+    if !app.busy() && !app.overlay().blocks_paste() {
         let x = area.x + PROMPT_GUTTER + before_cursor as u16;
         let x = x.min(area.x + area.width.saturating_sub(1));
         let y = area.y + (at - top) as u16;
@@ -2453,7 +2642,8 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Activity::Requesting => " thinking".to_string(),
         Activity::Streaming => " streaming".to_string(),
         Activity::Tool(t) => format!(" {t}"),
-        Activity::Retaining => " retaining".to_string(),
+        // `#3059`: `retaining` is the compaction module's verb; the bar says what it is doing.
+        Activity::Retaining => " saving memory".to_string(),
     };
 
     // `#2911`: each field of the left end says whether the bar cannot do without it. The model and
@@ -2527,6 +2717,17 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             false,
         ));
     }
+    // `#2995`: the newest turn ran out of its iteration budget, so there is work left and this bar
+    // is the one place the terminal can offer a way to it. The word is the same one Telegram's card
+    // and the dashboard's verdict word use, and the key is the same `c` the dashboard draws — a
+    // second spelling for one action is how a person learns the wrong key. It goes away on the next
+    // run (`submit_as` clears it), so it never offers to continue work that is already done.
+    if app.budget_ended && !app.busy() {
+        left.push((
+            Span::styled(" · ▶ continue (c)".to_string(), Style::default().fg(ACCENT)),
+            false,
+        ));
+    }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
     //
@@ -2549,10 +2750,15 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     } else if s.judged {
         // `#340`: `smart` is on, so some calls run without a card. Silent for `ask`, which is the
         // default and the ordinary case — the word here means "something is deciding for you".
-        left.push((
-            Span::styled(" · approvals: judged", Style::default().fg(ACCENT)),
-            true,
-        ));
+        // `#3045`: the same word `Status::line` and the panel use — one mode, one name, and it is
+        // the mode's own (`smart`), not a second word for it. `#2926` shape: the long label, or
+        // the word it ends on when the bar is narrow.
+        let smart = if area.width >= READOUT_CHIP_WIDTH {
+            " · approvals: smart"
+        } else {
+            " · smart"
+        };
+        left.push((Span::styled(smart, Style::default().fg(ACCENT)), true));
     }
 
     let mut right: Vec<Span> = Vec::new();
@@ -2620,7 +2826,9 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             if app.busy() {
                 "esc stop "
             } else {
-                "/help · ⌃D quit "
+                // `#3054`: every other key hint in this interface writes a control key `^D`
+                // (49 of them); this was the one `⌃D`.
+                "/help · ^D quit "
             },
             Style::default().fg(FAINT),
         ),
@@ -2730,38 +2938,19 @@ fn essential_width(left: &[(Span, bool)]) -> usize {
         .sum()
 }
 
-/// `#714`: the model's question, in the approval's shape and the approval's frame.
+/// The rows the question card draws inside its border, and nothing else (`#3052`).
 ///
-/// Numbered rows, `e` for a line of your own, escape to decline with the cursor already resting
-/// there. The frame is ten rows tall, so a nine-option question is shown as a window around the
-/// cursor rather than a box that pushes the decline row off the bottom — the same lesson `#609`
-/// taught the approval.
-fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
-    let w = (area.width as f32 * 0.7) as u16;
-    let inner = w.saturating_sub(2) as usize;
+/// Extracted so the *rows* can be measured rather than the frame: a `TestBackend` clips a draw at
+/// the rect its widget was given, so a row that runs past the card's border shows up truncated in
+/// the buffer and an assertion on the frame passes against the bug. The overflow was real — it
+/// pushed the border and the cursor out of the card — and this is what a test has to read.
+fn asking_rows(
+    a: &crate::tui::app::Asking,
+    inner: usize,
+    first: usize,
+    shown: usize,
+) -> Vec<Line<'static>> {
     let rows = a.rows();
-    // Two borders, the question, a blank, the rows, a blank and one line of keys. Whatever is left
-    // is the window the rows get.
-    let chrome = 6u16;
-    let room = area.height.saturating_sub(chrome).max(1); // rows that fit
-    let shown = (rows as u16).min(room) as usize;
-    let h = chrome + shown as u16;
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-
-    // The window follows the cursor: the row it is on is always drawn.
-    let first = if a.at >= shown {
-        (a.at + 1).saturating_sub(shown)
-    } else {
-        0
-    };
     let mut lines = vec![
         Line::from(Span::styled(
             truncate(&a.asked.question, inner),
@@ -2795,35 +2984,58 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
             } else {
                 ""
             };
-            let mut row = vec![
-                lead,
-                Span::styled(format!("{}. ", n + 1), Style::default().fg(ACCENT)),
-                Span::styled(format!("{tick}{}", o.label), style),
+            // `#3052`: the option's label was pushed whole and the description was cut to
+            // `inner - 12` regardless of how much the label had already spent, so a long label ran
+            // past the box's border and a long description did too. `fitting` is the one helper
+            // that bills what it draws, and it is what the picker and the readout already use.
+            let mut pairs = vec![
+                (lead.content.to_string(), lead.style),
+                (format!("{}. ", n + 1), Style::default().fg(ACCENT)),
+                (format!("{tick}{}", o.label), style),
             ];
             if let Some(description) = &o.description {
-                row.push(Span::styled(
-                    format!("  {}", truncate(description, inner.saturating_sub(12))),
-                    Style::default().fg(FAINT),
-                ));
+                pairs.push((format!("  {description}"), Style::default().fg(FAINT)));
             }
-            lines.push(Line::from(row));
+            lines.push(fitting(pairs, inner));
         } else if Some(n) == a.done_row() {
-            lines.push(Line::from(vec![
-                lead,
-                Span::styled("done — send what is ticked", style),
-            ]));
+            lines.push(fitting(
+                vec![
+                    (lead.content.to_string(), lead.style),
+                    ("done — send what is ticked".into(), style),
+                ],
+                inner,
+            ));
         } else {
             // The decline row, and the typed line when it is open: they are the same row, because a
             // person who wants to say something else and a person who wants to say nothing are one
             // keypress apart.
+            let prompt = "type your answer: ";
             match &a.text {
-                Some(text) if at => lines.push(Line::from(vec![
-                    lead,
-                    Span::styled("type your answer: ", Style::default().fg(WARN)),
-                    Span::styled(text.clone(), Style::default()),
-                    Span::styled("▏", Style::default().fg(ACCENT)),
-                ])),
-                _ => lines.push(Line::from(vec![lead, Span::styled("decline", style)])),
+                // `#3052`: the typed text was drawn whole and pushed the accent cursor past the
+                // border as soon as the answer was longer than the box — `inner` less the lead,
+                // the label and the cursor's own one cell is what is left for the words.
+                Some(text) if at => {
+                    let room = inner
+                        .saturating_sub(UnicodeWidthStr::width(lead.content.as_ref()))
+                        .saturating_sub(UnicodeWidthStr::width(prompt))
+                        .saturating_sub(1);
+                    let chars: Vec<char> = text.chars().collect();
+                    let (start, _) = prompt_window(&chars, chars.len(), room);
+                    let tail: String = chars[start..].iter().collect();
+                    lines.push(Line::from(vec![
+                        lead,
+                        Span::styled(prompt, Style::default().fg(WARN)),
+                        Span::styled(tail, Style::default()),
+                        Span::styled("▏", Style::default().fg(ACCENT)),
+                    ]));
+                }
+                _ => lines.push(fitting(
+                    vec![
+                        (lead.content.to_string(), lead.style),
+                        ("decline".into(), style),
+                    ],
+                    inner,
+                )),
             }
         }
     }
@@ -2837,19 +3049,80 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
             Style::default().fg(WARN),
         )));
     }
+    lines
+}
+
+/// `#714`: the model's question, in the approval's shape and the approval's frame.
+///
+/// Numbered rows, `e` for a line of your own, escape to decline with the cursor already resting
+/// there. The frame is ten rows tall, so a nine-option question is shown as a window around the
+/// cursor rather than a box that pushes the decline row off the bottom — the same lesson `#609`
+/// taught the approval.
+fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
+    let w = (area.width as f32 * 0.7) as u16;
+    let inner = w.saturating_sub(2) as usize;
+    let rows = a.rows();
+    // Two borders, the question, a blank, the rows, a blank and one line of keys. Whatever is left
+    // is the window the rows get.
+    //
+    // `#3034`: a typed answer drawn *above* the decline row costs one row of its own, and the
+    // height never charged for it — so the box overflowed by exactly that line and clipped the key
+    // hint off the bottom. It is charged here, and clamped to the region.
+    let extra = u16::from(a.text.is_some() && a.at != a.decline_row());
+    let chrome = 6u16 + extra;
+    let room = area.height.saturating_sub(chrome).max(1); // rows that fit
+    let shown = (rows as u16).min(room) as usize;
+    let h = (chrome + shown as u16).min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    // The window follows the cursor: the row it is on is always drawn.
+    let first = if a.at >= shown {
+        (a.at + 1).saturating_sub(shown)
+    } else {
+        0
+    };
+    let mut lines = asking_rows(a, inner, first, shown);
     lines.push(Line::from(""));
     // The keys line is the one row of the frame that may be cut, and a cut key line is a key
     // nobody knows about: the short form says the same thing without the row that is printed on
     // every option anyway.
-    let full = if a.asked.multi {
-        "↑↓ move · 1-9 jump · enter tick · e type · esc decline"
+    //
+    // `#3058`: the verb follows the row the cursor is on. `enter` ticks an option of a multi
+    // question, sends the `done` row, declines on the decline row, and answers a single-choice one
+    // — printing `enter tick` on all four was the box offering a key that does something else. And
+    // while a typed answer is open the card is in a different mode altogether: `esc` goes back to
+    // the options (`a.text = None`) rather than declining, so the line says `esc back` and names no
+    // movement, because `↑↓` does nothing there.
+    let (full, short) = if a.text.is_some() {
+        ("enter send · esc back", "enter send · esc back")
+    } else if a.asked.multi && a.at == a.decline_row() {
+        (
+            "↑↓ move · 1-9 jump · enter decline · e type · esc decline",
+            "↑↓ · enter decline · e type · esc",
+        )
+    } else if a.asked.multi && Some(a.at) == a.done_row() {
+        (
+            "↑↓ move · 1-9 jump · enter send · e type · esc decline",
+            "↑↓ · enter send · e type · esc",
+        )
+    } else if a.asked.multi {
+        (
+            "↑↓ move · 1-9 jump · enter tick · e type · esc decline",
+            "↑↓ · enter tick · e type · esc",
+        )
     } else {
-        "↑↓ move · 1-9 jump · enter answer · e type · esc decline"
-    };
-    let short = if a.asked.multi {
-        "↑↓ · enter tick · e type · esc"
-    } else {
-        "↑↓ · enter answer · e type · esc"
+        (
+            "↑↓ move · 1-9 jump · enter answer · e type · esc decline",
+            "↑↓ · enter answer · e type · esc",
+        )
     };
     let hint = if UnicodeWidthStr::width(full) <= inner {
         full
@@ -2866,43 +3139,81 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
 }
 
 /// `#2407`: the masked secret prompt — the typed line is dots, never the characters.
+/// The ten-cell label and the one-cell cursor the dot budget has to leave room for (`#3032`).
+const LABEL: &str = "password: ";
+const CURSOR: &str = "\u{258f}";
+/// The secret prompt's key hint, long and short (`#3032`).
+const SECRET_HINT_FULL: &str = "type the secret · enter send · esc decline · it is never saved";
+const SECRET_HINT_SHORT: &str = "enter send · esc decline · never saved";
+
 fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
-    let h = 6u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-    let masked: String = "\u{2022}".repeat(s.text.chars().count().min(inner.saturating_sub(2)));
-    let lines = vec![
+    // `#3032`: the height was a hand-counted `6` for five content rows under two borders, so the
+    // key hint — the line that says the secret is never saved — was clipped off every time. The
+    // rect comes from the lines asked for, plus the two borders (`modal_rect`).
+    let label_room = UnicodeWidthStr::width(LABEL);
+    let cursor_room = UnicodeWidthStr::width(CURSOR);
+    // `#3032`: the dots were capped at `inner - 2` and ignored the ten-cell label and the cursor,
+    // so a long password ran past the box and took the cursor off the end of the row.
+    let dot_room = inner.saturating_sub(label_room).saturating_sub(cursor_room);
+    let masked: String = "\u{2022}".repeat(s.text.chars().count().min(dot_room));
+    let mut lines = vec![
         Line::from(Span::styled(
             truncate(&s.asked.summary(), inner),
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("password: ", Style::default().fg(WARN)),
+            Span::styled(LABEL, Style::default().fg(WARN)),
             Span::styled(masked, Style::default()),
-            Span::styled("\u{258f}", Style::default().fg(ACCENT)),
+            Span::styled(CURSOR, Style::default().fg(ACCENT)),
         ]),
         Line::from(""),
-        Line::from(Span::styled(
-            "type the secret · enter send · esc decline · it is never saved",
-            Style::default().fg(FAINT),
-        )),
     ];
+    // `#3032`: this sentence is 62 cells and the box is 54 wide at eighty columns, so it wrapped
+    // onto a second row and was cut anyway. Short form first, then cut — the same shape the
+    // approval card's hint took.
+    lines.push(Line::from(Span::styled(
+        truncate(hint_for(inner, SECRET_HINT_FULL, SECRET_HINT_SHORT), inner),
+        Style::default().fg(FAINT),
+    )));
+    let rect = modal_rect(area, w, lines.len());
+    f.render_widget(Clear, rect);
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(" secret ", Style::default().fg(ACCENT)));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
     rect
+}
+
+/// Where a modal sits and how tall it is: the rows it asked for under two borders (`#3032`).
+///
+/// Every modal used to carry its own hand-counted `h = 6` / `h = 8`, and two of them were off by
+/// one — the footer went and nobody saw it, because the tests that covered those boxes only
+/// looked for a word the body happened to contain too. Counting what is drawn cannot drift from
+/// what is drawn.
+fn modal_rect(area: Rect, w: u16, content_rows: usize) -> Rect {
+    let h = (content_rows as u16).saturating_add(2).min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// The longest of these that fits `inner` cells (`#3032`).
+///
+/// A hint that wraps is a hint whose last line is cut; a modal footer has to be one row, so it
+/// says the shorter thing rather than wrapping the longer one.
+fn hint_for<'a>(inner: usize, long: &'a str, short: &'a str) -> &'a str {
+    if UnicodeWidthStr::width(long) <= inner {
+        long
+    } else {
+        short
+    }
 }
 
 /// The rows an approval card gives its summary (`#2917`): the command wrapped to the card's inner
@@ -2923,17 +3234,37 @@ fn approval_summary(summary: &str, inner: usize, cap: usize) -> Vec<String> {
     // The last row is the count of what did not fit, so one row fewer of the command is shown.
     let hidden = wrapped.len() - cap + 1;
     let mut shown: Vec<String> = wrapped.into_iter().take(cap - 1).collect();
-    shown.push(truncate(&format!("… {hidden} more lines"), inner));
+    // `#3060`: one row left over read as "1 more lines".
+    shown.push(truncate(
+        &format!(
+            "… {hidden} more {}",
+            if hidden == 1 { "line" } else { "lines" }
+        ),
+        inner,
+    ));
     shown
 }
 
 fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
-    // The rows the card spends on everything but the summary: two borders, the title, the blank
-    // under the summary, one row per answer, the blank and the key hint — `7 + answers`, the
-    // height it shipped with when the summary was one line (`#609`).
-    let chrome = 7 + Choice::ALL.len();
+    // The rows the card spends on everything but the summary: two borders, the title, one row per
+    // answer and the key hint — `6 + answers` — plus the two blank rows it breathes with, which is
+    // the `7 + answers` the card shipped with when the summary was one line (`#609`).
+    //
+    // `#2996`: the fourth answer costs a row, and a card that spent it *and* its breathing room
+    // reached the composer row the person reads the keys on (`#3051`) — at `LIVE_HEIGHT` the card
+    // was eleven rows in a thirteen-row region and its bottom edge cut the composer row in half.
+    // So: the two blank rows are the rows that give way first, when the padded card would no longer
+    // leave the composer and the read-out their own. The frame is still the ceiling (`#2917`: a
+    // long command is what the decision is made on, and the card grows for it), and the answers,
+    // the keys and the summary's own rows are never what is spent.
+    let room = (area.height as usize).saturating_sub(2);
+    let answers = Choice::ALL.len();
+    let padded = 7 + answers;
+    let tight = 5 + answers;
+    let spaced = room > padded;
+    let chrome = if spaced { padded } else { tight };
     // One summary row is always shown; every row the frame can spare above the chrome is another.
     let cap = (area.height as usize).saturating_sub(chrome) + 1;
     let summary_rows = approval_summary(summary, inner, cap);
@@ -2966,7 +3297,12 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     for row in &summary_rows {
         lines.push(Line::from(Span::styled(row.clone(), Style::default())));
     }
-    lines.push(Line::from(""));
+    // `#2996`: the two blank rows go first when the band is too short for the padded card — the
+    // answers and the keys are what a decision is made on, and this is what makes `tight` above
+    // honest rather than a number that promised two rows it still drew.
+    if spaced {
+        lines.push(Line::from(""));
+    }
     for option in Choice::ALL {
         let label = truncate(&option.label(tool), label_room);
         lines.push(if option == choice {
@@ -2981,17 +3317,20 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
             ))
         });
     }
-    lines.push(Line::from(""));
-    // `#2918`: `1`, `2` and `3` are bound to the three answers and `y`/`n` to the two ends of them
-    // (`act()`, the Approval overlay) — the footer named neither, and the composer row below named
+    // `#2996`: the second blank goes with the first when the card is tight.
+    if spaced {
+        lines.push(Line::from(""));
+    }
+    // `#2918`: the digits are bound to the answers in the order they are drawn and `y`/`n` to the
+    // two ends of them (`act()`, the Approval overlay) — the footer named neither, and the composer row below named
     // only `y / n`. The short form is the one the card has always drawn; the full one is the same
     // line with the digits and the letters that do the same job. A key the card never printed is a
     // key nobody knows about, and this card answers a call that can delete files.
     // The short form keeps `enter confirm` and `esc deny` — they are the two words a card this
     // narrow has always printed, and a test pins both — and gives up the `y/n` spelling the
     // composer row right under it prints anyway.
-    let full = "↑↓ move · enter confirm · 1-3 y/n · esc deny";
-    let short = "↑↓ · enter confirm · 1-3 · esc deny";
+    let full = "↑↓ move · enter confirm · 1-4 y/n · esc deny";
+    let short = "↑↓ · enter confirm · 1-4 · esc deny";
     let hint = if UnicodeWidthStr::width(full) <= inner {
         full
     } else {
@@ -3023,17 +3362,10 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
 /// that changes nothing. `esc` is that same answer.
 fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
-    // Two borders, header, the sentence, blank, one row per answer, blank, keys.
-    let h = 8.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
+    // `#3033`: the height was a hand-counted `8` for nine rows — the comment above it enumerated
+    // all nine — so the key hint footer was clipped off at every size, and `.wrap()` could push
+    // it off a narrow pane even after the count was right.
+    let inner = w.saturating_sub(2) as usize;
     // One line, cut to the inner width, like the approval's summary: the frame is drawn in a
     // region that cannot grow, and a wrapped sentence pushes the second answer off the bottom.
     let mut lines = vec![
@@ -3068,9 +3400,18 @@ fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) -> Rect {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑↓ move · enter confirm · esc cancel",
+        truncate(
+            hint_for(
+                inner,
+                "↑↓ move · enter confirm · esc cancel",
+                "↑↓ · enter · esc cancel",
+            ),
+            inner,
+        ),
         Style::default().fg(FAINT),
     )));
+    let rect = modal_rect(area, w, lines.len());
+    f.render_widget(Clear, rect);
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
@@ -4100,6 +4441,110 @@ mod tests {
         );
     }
 
+    /// `#3052`: the wrapped rows of a reasoning block stepped one cell left of the row above them
+    /// — the head is the three-cell `💭 ` and the continuation indent was two cells — and the wrap
+    /// gave the text four cells of the pane when the margin and the glyph had already spent five.
+    /// The echo (`reasoning_echo`) has always indented three; the block now matches it, and a row
+    /// cannot be wider than the pane it is drawn in.
+    #[test]
+    fn a_wrapped_reasoning_block_keeps_its_column_and_stays_inside_the_pane() {
+        use crate::reasoning_cli::{Live, Mode};
+        let dial: eclipse_core::reasoning::Shared =
+            std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text:
+                "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+                    .into(),
+            done: true,
+        });
+        app.reasoning = Some(Live::new(dial, None, None, Mode::Full));
+
+        let width = 40usize;
+        let rows: Vec<String> = transcript_lines(&app, width, 24)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .filter(|r| !r.trim().is_empty())
+            .collect();
+        // The rows carrying the thought itself: the head has the glyph, the rest are indented.
+        let body: Vec<&String> = rows
+            .iter()
+            .filter(|r| {
+                r.starts_with("  ") && r.chars().any(|c| c.is_alphabetic()) && !r.contains('─')
+            })
+            .filter(|r| {
+                [
+                    "one", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                    "eleven", "twelve", "thirteen", "fourteen",
+                ]
+                .iter()
+                .any(|w| r.contains(w))
+            })
+            .collect();
+        assert!(
+            body.len() > 1,
+            "the thought did not wrap at {width} cells: {rows:?}"
+        );
+        // Every one of them starts its text in the same cell: `  ` margin, then `💭 ` on the head
+        // and three spaces under it. Two under the head is the bug this pins.
+        let starts: Vec<usize> = body
+            .iter()
+            .map(|r| {
+                UnicodeWidthStr::width(
+                    r.chars()
+                        .take_while(|c| !c.is_alphanumeric())
+                        .collect::<String>()
+                        .as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            starts.windows(2).all(|w| w[0] == w[1]),
+            "the wrapped rows are not under one column: {starts:?} in {body:?}"
+        );
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= width,
+                "{} cells in a {width}-cell pane: {row:?}",
+                UnicodeWidthStr::width(row.as_str())
+            );
+        }
+    }
+
+    /// `#3052`: the header printed `eclipse 0.41.21  ·  …` — a double space between the version and
+    /// the first field, because the version span carried a trailing space *and* the separator leads
+    /// with one. No other pair of fields on the row has two.
+    #[test]
+    fn the_header_separates_the_version_from_the_first_field_with_one_space() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.session = Some("s".into());
+        let line = header_line(&app, 80);
+        let text = text_of(std::slice::from_ref(&line));
+        assert!(
+            !text.contains("  ·"),
+            "the version and the first field are separated twice: {text:?}"
+        );
+        assert!(
+            text.contains(&format!("eclipse {} · ", env!("CARGO_PKG_VERSION"))),
+            "the header lost its shape: {text:?}"
+        );
+    }
+
     /// `#1466`: `header_line` spends its budget on the prefix and hands what is left to
     /// `short_path`. A CJK session id is two columns per `char`, so a `char` count left the
     /// workspace twelve cells of room on a row that had nine, and the header ran off the edge.
@@ -4802,6 +5247,7 @@ mod tests {
     fn sample_welcome() -> Welcome {
         Welcome {
             approvals: false,
+            judged: false,
             version: "0.1.0".into(),
             model: "basalt-inkling2".into(),
             endpoint: "127.0.0.1:18045".into(),
@@ -4967,6 +5413,17 @@ mod tests {
         assert_eq!(colour_for("approvals", "ask"), DIM);
         assert_eq!(colour_for("approvals", "auto"), ACCENT, "amber while on");
 
+        // `#3045`: a `smart` box drew as `ask` here — the one word on the pane that was actively
+        // wrong, because `smart` settles calls without asking. It says the mode's own word, in
+        // the accent colour `auto` gets.
+        welcome.judged = true;
+        let said = text_of(&welcome_lines(&welcome, None, 96));
+        assert!(
+            said.lines()
+                .any(|l| l.contains("approvals") && l.contains("smart")),
+            "the pane says what the mode is: {said}"
+        );
+        assert_eq!(colour_for("approvals", "smart"), ACCENT, "amber while on");
         welcome.approvals = true;
         let said = text_of(&welcome_lines(&welcome, None, 96));
         assert!(
@@ -5755,7 +6212,7 @@ mod tests {
             .expect("the removed row is drawn");
         assert_eq!(lines[removed].spans[1].style.fg, Some(BAD), "red removes");
         assert!(
-            text_of(&lines).contains("⋯ 3 more line(s)"),
+            text_of(&lines).contains("… 3 more lines"),
             "the cap is said out loud: {:#?}",
             text_of(&lines)
         );
@@ -6015,7 +6472,9 @@ mod tests {
         assert_eq!(lines.len(), 1, "one row, not none");
         let text = text_of(&lines);
         assert!(text.contains("no command matches"), "{text}");
-        assert!(text.contains("esc"), "and the way out: {text}");
+        // `#3058`: the way out is the footer's, not this row's — `esc closes this` here and
+        // `esc close` on the very next row said it twice, so this row states the fact only.
+        assert!(!text.contains("esc"), "the way out is the footer's: {text}");
         assert!(!text.contains("›"), "nothing is highlighted: {text}");
         // A narrow frame truncates it rather than spilling.
         let narrow = text_of(&menu_lines(&menu, 8, 12));
@@ -6093,7 +6552,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(screen.contains("Ask"), "{screen}");
+        assert!(screen.contains(" ask "), "{screen}");
         assert!(screen.contains("provider"), "{screen}");
         assert!(screen.contains("2 configured"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
@@ -6214,7 +6673,7 @@ mod tests {
         let rows = rows_of(&term);
         let top = rows
             .iter()
-            .position(|l| l.contains("Switch model"))
+            .position(|l| l.contains("switch model"))
             .expect("the box's top border");
         let bottom = rows
             .iter()
@@ -6323,7 +6782,13 @@ mod tests {
         let screen = rows.join("\n");
         let names = rows.iter().filter(|l| l.contains("model-")).count();
         assert_eq!(names, 9, "twelve minus the three chrome lines:\n{screen}");
-        assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
+        // `#3058`: the keys name `tab` as well now — it fills the word the cursor is on, and the
+        // line never said so. The keys still survive the twelve-row region.
+        assert!(
+            screen.contains("↑↓/tab choose"),
+            "the keys survive:\n{screen}"
+        );
+        assert!(screen.contains("esc close"), "and the way out:\n{screen}");
     }
 
     /// `#1973`: the box's height charges one row per name and one per detail line, so a label wider
@@ -6486,7 +6951,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(screen.contains("Switch"), "{screen}");
+        assert!(screen.contains("switch"), "{screen}");
         assert!(screen.contains("model"), "{screen}");
         assert!(screen.contains("3 served"), "{screen}");
         assert!(screen.contains("gemma-4-12b"), "{screen}");
@@ -6516,6 +6981,97 @@ mod tests {
             model_line.contains("current"),
             "the current mark is on the model's own row: {model_line:?}"
         );
+    }
+
+    /// `#2995`: a turn that spent its iteration budget says what got done and offers nothing to
+    /// press. The readout is where the terminal can offer one, and it draws `▶ continue (c)` for
+    /// exactly that ending — an answer, a cancel or a finished job draws no such word.
+    #[test]
+    fn the_readout_offers_continue_only_after_a_budget_ended_turn() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let readout_only = |app: &App| {
+            let mut term = ratatui::Terminal::new(TestBackend::new(110, 1)).expect("test terminal");
+            term.draw(|f| readout(f, app, f.area())).expect("draw");
+            rows_of(&term).join("\n")
+        };
+
+        // An ordinary frame carries no offer, which is the ordinary case.
+        assert!(
+            !readout_only(&app).contains("continue"),
+            "nothing to continue: {}",
+            readout_only(&app)
+        );
+
+        app.budget_ended = true;
+        let offered = readout_only(&app);
+        assert!(
+            offered.contains("▶ continue (c)"),
+            "the offer and its key are on the bar: {offered:?}"
+        );
+
+        // The offer belongs to a settled turn: while a run is working there is nothing to press.
+        app.running = true;
+        assert!(
+            !readout_only(&app).contains("continue"),
+            "a run in flight draws no offer: {}",
+            readout_only(&app)
+        );
+    }
+
+    /// `#2995`: the press is `c`, it sends the same constant Telegram's button sends, and it is
+    /// only a press while the offer is up — with a draft in the composer, `c` is a letter.
+    #[test]
+    fn c_sends_the_continue_prompt_and_is_a_letter_when_the_offer_is_not_up() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let press = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+
+        // No offer: `c` is the first letter of a word.
+        app.budget_ended = false;
+        assert!(
+            matches!(crate::tui::act(&mut app, press()), crate::tui::Action::None),
+            "a plain `c` is not a press"
+        );
+        assert_eq!(app.input, "c", "it went into the line, where a letter goes");
+
+        // The offer is up and the line is empty: the press sends the constant.
+        app.input.clear();
+        app.budget_ended = true;
+        match crate::tui::act(&mut app, press()) {
+            crate::tui::Action::Submit { text, bang } => {
+                assert_eq!(
+                    text,
+                    eclipse_core::BUDGET_CONTINUE_PROMPT,
+                    "the same prompt Telegram's ▶ Continue sends"
+                );
+                assert!(!bang, "a continuation is prose, not a shell line");
+            }
+            other => panic!("the press did not send: {other:?}"),
+        }
+
+        // A draft in the composer outranks the offer: `c` is a letter there too, and it lands at
+        // the cursor like every other keystroke.
+        app.budget_ended = true;
+        app.input = "write ".to_string();
+        app.cursor = app.input.chars().count();
+        assert!(matches!(
+            crate::tui::act(&mut app, press()),
+            crate::tui::Action::None
+        ));
+        assert_eq!(app.input, "write c", "the letter went into the draft");
     }
 
     /// The screen, row by row, as a reader would see it.
@@ -7560,7 +8116,7 @@ mod under_a_card_tests {
             "the safe answer is gone:\n{screen}"
         );
         assert!(
-            screen.contains("1-3 y/n"),
+            screen.contains("1-4 y/n"),
             "the keys row is gone with it:\n{screen}"
         );
 
@@ -7581,7 +8137,7 @@ mod under_a_card_tests {
         let app = approval_app();
         let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
         let screen = rows.join("\n");
-        for want in ["1-3", "y/n", "esc deny"] {
+        for want in ["1-4", "y/n", "esc deny"] {
             assert!(
                 screen.contains(want),
                 "the card never says {want:?}, so nobody knows the key exists:\n{screen}"
@@ -7596,6 +8152,115 @@ mod under_a_card_tests {
             composer_row.contains("y / n"),
             "the composer row still answers to the old key set: {composer_row:?}"
         );
+    }
+
+    /// `#3051`: the composer row named half the keys that answer a call which can delete files —
+    /// `1-4`, `enter` and `esc` were on the card and missing here. The row is what a person reads at
+    /// the line they are typing on, so it has to name the same set.
+    #[test]
+    fn the_composer_row_under_an_approval_names_every_key_the_card_offers() {
+        let app = approval_app();
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains("waiting for a decision"))
+            .unwrap_or_else(|| panic!("the composer row is gone: {rows:?}"));
+        for want in ["1-4", "y", "n", "enter", "esc"] {
+            assert!(
+                composer_row.contains(want),
+                "the composer row never says {want:?}, a key the card above it takes: \
+                 {composer_row:?}"
+            );
+        }
+    }
+
+    /// `#3051`: a masked secret prompt is raised while the call it belongs to is running, so the
+    /// composer row underneath was busy — and said `esc stops the run` under a card whose `esc`
+    /// declines the password instead. Two answers on one screen, and the wrong one at the line.
+    #[test]
+    fn the_composer_row_under_a_secret_prompt_says_what_esc_does_there() {
+        let mut app = app_with_model();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.secret = Some(app::SecretPrompt::new(
+            eclipse_core::question::SecretAsked::new("the API token for the registry", "shell"),
+            tx,
+        ));
+        // A secret prompt only ever appears mid-call: that is why the old row fell through to the
+        // running hint rather than to the placeholder.
+        app.running = true;
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let screen = rows.join("\n");
+        assert!(
+            !screen.contains("esc stops the run"),
+            "the composer row still claims esc stops the run:\n{screen}"
+        );
+        // The composer's own row, not the card's footer: the card has said `esc decline` all along.
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains('❯'))
+            .unwrap_or_else(|| panic!("the composer row is gone:\n{screen}"));
+        assert!(
+            composer_row.contains("esc declines"),
+            "the composer row says nothing about what esc does here: {composer_row:?}"
+        );
+    }
+
+    /// `#3051`: the hardware cursor was hidden under an approval and a run and nowhere else, so it
+    /// stayed blinking in the composer behind `/new`, a picker or the help page — over a line whose
+    /// keys go to the modal. The `/` menu is not one of those: the line under it still takes text.
+    #[test]
+    fn the_hardware_cursor_is_hidden_behind_every_modal_and_shown_at_the_plain_line() {
+        use ratatui::backend::TestBackend;
+
+        let cursor_shown = |app: &App| -> bool {
+            let mut term = ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT))
+                .expect("test terminal");
+            term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+            term.backend().cursor_visible()
+        };
+
+        // No modal: the cursor sits in the line a person is typing on.
+        let idle = app_with_model();
+        assert!(
+            cursor_shown(&idle),
+            "the cursor is gone from the bare composer"
+        );
+
+        // The `/` command menu is drawn beside the line, not over it — the line still takes text.
+        let mut menu = app_with_model();
+        menu.input = "/he".into();
+        menu.cursor = 3;
+        menu.refilter_menu();
+        assert!(menu.menu.is_some(), "the menu did not open");
+        assert!(
+            cursor_shown(&menu),
+            "the command menu is not a modal: the line under it still has the cursor"
+        );
+
+        // Each modal owns the keyboard, so the cursor does not blink in the composer behind it.
+        let mut with_confirm = app_with_model();
+        with_confirm.confirm_new = Some(app::NewConfirm::new());
+        let mut with_picker = app_with_model();
+        with_picker.set_sessions(vec![app::Picked {
+            id: "s1".into(),
+            title: Some("a session".into()),
+            note: String::new(),
+            ago: "1m".into(),
+            messages: 2,
+            preview: "hello".into(),
+        }]);
+        let mut with_help = app_with_model();
+        with_help.help = Some(app::Help::new("a page of keys", 60, 10));
+        for (name, app) in [
+            ("the /new confirmation", &with_confirm),
+            ("a picker", &with_picker),
+            ("the help page", &with_help),
+        ] {
+            assert!(
+                !cursor_shown(app),
+                "the hardware cursor is still blinking behind {name}"
+            );
+        }
     }
 
     /// `#2921`: under a `question` card the composer row read `esc stops the run` while the card
@@ -7679,6 +8344,147 @@ mod empty_list_tests {
         crate::tui::view::tests::rows_of(&term)
     }
 
+    /// `#3033`: the `/new` confirmation asked the frame for eight rows and drew nine, so the
+    /// `↑↓ move · enter confirm · esc cancel` footer was clipped at every size — the one line that
+    /// says how to back out of a prompt about filing your conversation.
+    #[test]
+    fn the_new_session_modal_shows_its_key_hint() {
+        let mut app = app();
+        app.confirm_new = Some(app::NewConfirm::new());
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("esc cancel"),
+            "the way out of the prompt was clipped off:\n{screen}"
+        );
+        assert!(screen.contains("enter confirm"), "{screen}");
+        // The two answers are above it, so the footer did not push them off either.
+        assert!(screen.contains("start a new session"), "{screen}");
+        // A narrow pane shortens the hint rather than wrapping it onto a second row.
+        let narrow = frame(&app, 44, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(narrow.contains("esc cancel"), "{narrow}");
+        assert!(
+            narrow.contains("↑↓ · enter · esc cancel"),
+            "the narrow footer is the short one:\n{narrow}"
+        );
+    }
+
+    /// `#3032`: the masked secret prompt asked for six rows and drew five content lines under two
+    /// borders, so the key hint — the line that says the secret is never saved — was clipped
+    /// every time; and the dot cap ignored the ten-cell label, so a long password ran past the box.
+    #[test]
+    fn the_secret_prompt_shows_its_key_hint_and_keeps_the_cursor_inside_the_box() {
+        let mut app = app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let asked = eclipse_core::question::SecretAsked::new("sudo needs your password", "shell");
+        let mut prompt = app::SecretPrompt::new(asked, tx);
+        // Longer than the box: the dots must stop where the cursor still fits.
+        prompt.text = "x".repeat(400);
+        app.secret = Some(prompt);
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("never saved"),
+            "the line saying the secret is not stored was clipped:\n{screen}"
+        );
+        assert!(screen.contains("esc decline"), "{screen}");
+        // Every box row is inside the frame: no row wider than the pane, and the cursor is on one.
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        assert!(
+            rows.iter().any(|r| r.contains('\u{258f}')),
+            "the cursor is off the box:\n{screen}"
+        );
+        for row in &rows {
+            assert!(
+                row.chars().count() <= 110,
+                "a row ran past the pane: {row:?}"
+            );
+        }
+    }
+
+    /// `#3034`: a typed answer drawn above the decline row costs one row, and the height never
+    /// charged for it — so the question box overflowed by exactly that line and the key hint went
+    /// off the bottom. Both the answer and the hint have to be on screen together.
+    #[test]
+    fn a_typed_answer_above_the_decline_row_keeps_the_key_hint_on_screen() {
+        let mut app = app();
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [{ "label": "eclipse-core" }, { "label": "eclipse-web" }],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut asking = app::Asking::new(asked, tx);
+        asking.at = 0;
+        asking.text = Some("custom".into());
+        app.asking = Some(asking);
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("type your answer: custom"),
+            "the typed answer is not on screen:\n{screen}"
+        );
+        // The box's own hint line, not the composer's — the composer row under the card says
+        // `esc declines` too, and matching that is how the first version of this test passed
+        // against the bug.
+        //
+        // `#3058`: while a typed answer is open the card is in typing mode — `esc` goes back to
+        // the options rather than declining, and `↑↓` does nothing — so the hint names those two
+        // keys and no movement. It is still the box's own line, and it is still on screen.
+        assert!(
+            screen.contains("enter send · esc back"),
+            "the question's key hint was clipped off the bottom:\n{screen}"
+        );
+        // `#3034`'s own promise: the answer and the key line are on screen together.
+        assert!(
+            screen.contains("type your answer: custom"),
+            "the typed answer is not on screen:\n{screen}"
+        );
+    }
+
+    /// `#3028`: a footer promising `esc clear/close` on a key that steps back to the provider
+    /// list is a hint that lies. The second `/model` step says `back`.
+    #[test]
+    fn the_model_list_footer_says_esc_goes_back() {
+        let mut app = app();
+        let infos = vec![
+            eclipse_core::router::RouteInfo {
+                name: "local".into(),
+                label: "local".into(),
+                model: "m".into(),
+                endpoint: "http://127.0.0.1:1/v1".into(),
+            },
+            eclipse_core::router::RouteInfo {
+                name: "cloud".into(),
+                label: "cloud".into(),
+                model: "m".into(),
+                endpoint: "https://ollama.example/v1".into(),
+            },
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        assert!(app.open_provider_step(&providers, Some("local")));
+        // The provider step has nowhere to go back to, so it says `close`. `#3058`: the word is
+        // the key's own now — one verb, in the mood the rest of the line uses — and what it says
+        // depends on the state the box is in, not on a slash with two words in it.
+        let first = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(first.contains("esc close"), "{first}");
+        assert!(
+            !first.contains("esc clear"),
+            "an empty filter has nothing to clear: {first}"
+        );
+        // Take a provider, then let the model list arrive.
+        app.pending_provider_picker = app.picker.take();
+        app.pending_provider_picker.as_mut().expect("held").back = None;
+        app.set_models_from(Some("cloud".into()), vec!["m1".into()]);
+        let second = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            second.contains("esc back"),
+            "the model list does not say esc goes back:\n{second}"
+        );
+        // `#3058`: and `enter` says `switch` on a model list, not `open`.
+        assert!(
+            second.contains("enter switch"),
+            "the model list does not name what enter does there:\n{second}"
+        );
+    }
+
     /// `#2913`: `/model` filtered to nothing drew a box with a title, an empty middle and a footer
     /// still offering `↑↓ choose · enter open` — and `enter` on it did nothing at all. The body
     /// says what happened and the footer offers only the key that works.
@@ -7695,7 +8501,7 @@ mod empty_list_tests {
             "the empty body says nothing about why it is empty:\n{screen}"
         );
         assert!(
-            !screen.contains("enter open"),
+            !screen.contains("enter switch"),
             "the footer still offers a key that does nothing:\n{screen}"
         );
         assert!(
@@ -7705,9 +8511,45 @@ mod empty_list_tests {
         // With a row in it the footer is the one it always was.
         app.picker.as_mut().expect("picker").clear_query();
         let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        // `#3058`: a model list switches rather than opens — the verb is the list's own.
         assert!(
-            screen.contains("enter open"),
+            screen.contains("enter switch"),
             "a list with rows in it lost its keys:\n{screen}"
+        );
+    }
+
+    /// `#3031`: the empty-filter picker asked the frame for three rows (the chrome) and then drew
+    /// two into its one inner row, so the footer — the filter the reader is typing into and the
+    /// key that clears it — was clipped off every time. The old test passed only because the body
+    /// row itself contains the word `esc`.
+    #[test]
+    fn an_empty_filter_picker_still_shows_its_filter_line_and_keys() {
+        let mut app = app();
+        app.open_models_from(None, vec!["muse-glimmer".to_string()]);
+        for c in "zzzz".chars() {
+            app.picker.as_mut().expect("picker").type_char(c);
+        }
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(screen.contains("no match"), "{screen}");
+        // The footer, which is the part that was cut: the word `filter` and what was typed into it.
+        assert!(
+            screen.contains("filter"),
+            "the filter line was clipped off the box:\n{screen}"
+        );
+        assert!(
+            screen.contains("zzzz"),
+            "the query the reader typed is not on screen:\n{screen}"
+        );
+        // `#3058`: the verb is the key's own and the state's: a filter holding `zzzz` is cleared
+        // by `esc`, not "clears/closes".
+        assert!(
+            screen.contains("esc clear"),
+            "the key that clears the filter is off the box:\n{screen}"
+        );
+        assert!(
+            !screen.contains("esc clears/closes"),
+            "the two-tense slash is back:
+{screen}"
         );
     }
 
@@ -7826,6 +8668,106 @@ mod readout_bar_tests {
         );
     }
 
+    /// `#3045`: `[cli] approval = "smart"` read as `judged` in this bar while `Status::line` and
+    /// the startup panel called it `smart` — one mode with two names. The bar says the mode's own
+    /// word, in the accent colour `auto` gets, and keeps a short form on a narrow bar (`#2926`).
+    #[test]
+    fn a_smart_approval_mode_reads_smart_in_the_readout() {
+        let mut app = app();
+        app.status.judged = true;
+        let wide = bar(&app, 110);
+        assert!(wide.contains("approvals: smart"), "{wide:?}");
+        assert!(
+            !wide.contains("judged"),
+            "no second word for the mode: {wide:?}"
+        );
+        let narrow = bar(&app, 80);
+        assert!(narrow.contains(" · smart"), "{narrow:?}");
+        assert!(!narrow.contains('…'), "the chip is not cut: {narrow:?}");
+    }
+
+    /// `#3027`: the readout row before the first turn carries no gauge — an idle TUI read
+    /// `ctx --/328K ░░░░░░░░│░`, an empty bar plus a red tripwire against a count nobody had
+    /// measured, while the dashboard has always printed `ctx --`. Measured on the drawn row, not
+    /// on `context_text`, because that is what a person sees.
+    #[test]
+    fn the_idle_readout_draws_no_gauge_and_no_tripwire() {
+        let mut app = app();
+        app.status.window = 327_680;
+        assert_eq!(app.status.context_tokens, None, "the fixture is idle");
+        let idle = bar(&app, 110);
+        assert!(
+            idle.contains("ctx --"),
+            "the idle readout says `ctx --`: {idle:?}"
+        );
+        assert!(
+            !idle.contains('░') && !idle.contains('█'),
+            "no gauge against a count nobody measured: {idle:?}"
+        );
+        assert!(
+            !idle.contains(status::MARKER),
+            "no red tripwire either: {idle:?}"
+        );
+        assert!(
+            !idle.contains("328K"),
+            "and no denominator on this one line: {idle:?}"
+        );
+        // A measured turn still draws the gauge, the window and the share.
+        app.status.context_tokens = Some(12_300);
+        let live = bar(&app, 110);
+        assert!(live.contains("ctx 12.3K/328K "), "{live:?}");
+        assert!(
+            live.contains('░') && live.contains(status::MARKER),
+            "the gauge and its tripwire are back once a turn was measured: {live:?}"
+        );
+        assert!(live.contains(" 4%"), "{live:?}");
+        // And a full-ish window fills it — past the tripwire the fill is `PAST_MARKER`, which is
+        // the mark that says the prompt has gone over the rail.
+        app.status.context_tokens = Some(286_294);
+        let full = bar(&app, 110);
+        assert!(
+            full.contains(eclipse_core::contextbar::PAST_MARKER),
+            "the fill is drawn: {full:?}"
+        );
+        assert!(full.contains(" 87%"), "{full:?}");
+    }
+
+    /// `#3059`: while the memory bank was taking its copy of the turn the bar said
+    /// `retaining` — the compaction module's verb, not a word a person reads on a status line.
+    #[test]
+    fn a_memory_write_says_what_it_is_doing_on_the_bar() {
+        let mut app = app();
+        app.activity = Activity::Retaining;
+        let bar = bar(&app, 110);
+        assert!(bar.contains("saving memory"), "{bar:?}");
+        assert!(
+            !bar.contains("retaining"),
+            "the module's own verb is not user-facing copy: {bar:?}"
+        );
+    }
+
+    /// `#3054`: the interface had grown a `⋯` beside its `…`, a `⌃D` beside its `^D`, and Title
+    /// Case modal titles beside lowercase ones. None is a bug on its own; together they are two
+    /// glyphs for two things. This pins what the surfaces actually draw, not the source text.
+    #[test]
+    fn the_readout_bar_writes_control_keys_the_way_the_rest_of_the_ui_does() {
+        let mut app = app();
+        let idle = bar(&app, 110);
+        assert!(
+            !idle.contains('⌃'),
+            "`⌃D` beside the `^D` the other key hints write: {idle:?}"
+        );
+        assert!(
+            idle.contains("^D quit"),
+            "the quit hint is still there: {idle:?}"
+        );
+        // While a run is in flight the bar says what esc does and names no control key at all.
+        app.running = true;
+        let busy = bar(&app, 110);
+        assert!(busy.contains("esc stop"), "{busy:?}");
+        assert!(!busy.contains('⌃'), "{busy:?}");
+    }
+
     /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply
     /// it had plainly streamed — a zero the interface cannot vouch for, next to `ctx 1.2K tokens`
     /// saying the prompt was measured. Nothing reported is nothing to total, so no chip.
@@ -7896,6 +8838,123 @@ mod tool_row_tests {
             state,
             output: output.into(),
             diff: Vec::new(),
+        }
+    }
+
+    /// `#3038`: a folded row with a diff badge appended the badge *after* the head had already
+    /// been cut to the full width, so the row ran past `room` by the badge's cells and wrapped —
+    /// and the command and verdict budgets counted chars while the row is cut in cells, so a
+    /// two-cell tool icon undercharged the row by a cell.
+    #[test]
+    fn a_tool_row_with_a_diff_badge_stays_inside_the_width() {
+        let diff: Vec<eclipse_core::diff::Row> = (0..12)
+            .map(|n| eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Add,
+                old: None,
+                new: Some(n),
+                text: format!("added line {n}"),
+            })
+            .collect();
+        let mut app = app_with(vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            args: r#"{"path":"/w/a.rs","content":"x"}"#.into(),
+            state: ToolState::Ok,
+            output: "wrote 12 lines".into(),
+            diff,
+        }]);
+        app.tool_display = eclipse_core::config::ToolDisplay::Folded;
+        for w in [40usize, 60, 80, 110] {
+            for line in transcript_lines(&app, w, usize::MAX) {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let cells = UnicodeWidthStr::width(text.as_str());
+                assert!(cells <= w, "at {w} cols the row is {cells} cells: {text:?}");
+            }
+        }
+        // The badge is still on the row, not clipped away to make room for itself.
+        let row: String = transcript_lines(&app, 110, usize::MAX)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(row.contains("+12"), "the diff badge is gone: {row:?}");
+    }
+
+    /// `#3053`: the pane drew a diff row with no marker column — only colour said which side it
+    /// was on. That is nothing at all with `NO_COLOR`, on a monochrome theme, to a reader who
+    /// cannot tell red from green, and gone the moment the line is copied out of the scrollback.
+    /// `ui.rs::print_diff` already carries `+`/`-` when colour is off; the pane carries them always.
+    #[test]
+    fn an_added_and_a_removed_line_are_told_apart_without_colour() {
+        let diff = vec![
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Add,
+                old: None,
+                new: Some(1),
+                text: "let added = true;".into(),
+            },
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Remove,
+                old: Some(2),
+                new: None,
+                text: "let removed = true;".into(),
+            },
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Context,
+                old: Some(3),
+                new: Some(3),
+                text: "let kept = true;".into(),
+            },
+        ];
+        let app = app_with(vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            args: r#"{"path":"/w/a.rs","content":"x"}"#.into(),
+            state: ToolState::Ok,
+            output: "wrote 3 lines".into(),
+            diff,
+        }]);
+        let rows: Vec<String> = transcript_lines(&app, 110, usize::MAX)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let added = rows
+            .iter()
+            .find(|r| r.contains("let added = true;"))
+            .unwrap_or_else(|| panic!("the added line is not on screen: {rows:?}"));
+        assert!(
+            added.trim_start().starts_with('+'),
+            "an added line carries no `+`: {added:?}"
+        );
+        let removed = rows
+            .iter()
+            .find(|r| r.contains("let removed = true;"))
+            .unwrap_or_else(|| panic!("the removed line is not on screen: {rows:?}"));
+        assert!(
+            removed.trim_start().starts_with('-'),
+            "a removed line carries no `-`: {removed:?}"
+        );
+        let kept = rows
+            .iter()
+            .find(|r| r.contains("let kept = true;"))
+            .unwrap_or_else(|| panic!("the context line is not on screen: {rows:?}"));
+        assert!(
+            kept.trim_start().starts_with("let kept"),
+            "a context line gained a marker it should not have: {kept:?}"
+        );
+        // The marker does not cost the row its width — the badge test above pins that, and this
+        // pins that the text still fits beside the extra cell.
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= 110,
+                "{} cells in a 110-cell pane: {row:?}",
+                UnicodeWidthStr::width(row.as_str())
+            );
         }
     }
 
@@ -8070,5 +9129,260 @@ mod narrow_tool_row_tests {
                 );
             }
         }
+    }
+
+    /// `#3037`: `DIM` was the terminal's ANSI slot 8 while everything else on this pane came from
+    /// `eclipse_core::palette`. On a theme where slot 8 sits darker than `(96, 96, 96)` the
+    /// secondary text fell *below* the faintest rules — the hierarchy upside down, and one colour
+    /// off the one table that is supposed to hold every colour this UI draws.
+    #[test]
+    fn dim_comes_from_the_palette_and_sits_above_faint() {
+        assert_eq!(DIM, rgb(eclipse_core::palette::DIM));
+        assert!(
+            eclipse_core::palette::luminance(eclipse_core::palette::DIM)
+                > eclipse_core::palette::luminance(eclipse_core::palette::FAINT),
+            "secondary text must stand above the faintest rules"
+        );
+    }
+
+    /// `#3052`: an `asking` option's label was pushed whole and its description was cut to
+    /// `inner - 12` whatever the label had already spent, so a long label or a long description
+    /// ran past the card's own border — and the typed answer was drawn whole, pushing the accent
+    /// cursor off the row.
+    ///
+    /// The *rows* are measured, not the frame: `TestBackend` clips a draw at the rect the widget
+    /// was given, so an overflowing row comes back cut in the buffer and an assertion on the frame
+    /// passes against the bug. `asking_rows` is the row list before any clipping.
+    #[test]
+    fn a_long_question_row_stays_inside_the_card_that_draws_it() {
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which of these very long option labels should this turn use?",
+            "options": [
+                {
+                    "label": "an option label that is far too long for a forty-column pane",
+                    "description": "and a description that is even longer than the label above it, running on and on"
+                },
+                { "label": "short" }
+            ],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut asking = app::Asking::new(asked, tx);
+        // The typed-answer row open and on screen: the cursor row is the widest this modal has.
+        asking.text = Some(
+            "a typed answer that is much too long to fit the box it is drawn inside of".into(),
+        );
+        asking.at = asking.decline_row();
+
+        // The inner width of the card at a forty-cell pane: 70% of it, less two borders.
+        let inner = ((40f32 * 0.7) as u16).saturating_sub(2) as usize;
+        let rows = asking_rows(&asking, inner, 0, asking.rows());
+        let screen = rows
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for line in &rows {
+            let cells: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(
+                cells <= inner,
+                "{cells} cells in a {inner}-cell card: {screen}"
+            );
+        }
+        // And the words the answer was cut down to are still there, not dropped.
+        assert!(
+            screen.contains("type your answer:"),
+            "the typed row left the card:\n{screen}"
+        );
+    }
+
+    /// `#3052`: the update badge is right-aligned on the row, so on a pane narrower than the
+    /// sentence it ran past the edge — the padding saturated at zero and the text kept going.
+    /// Measured on the row itself: a `TestBackend` clips the draw and would have hidden it.
+    #[test]
+    fn a_narrow_pane_cuts_the_update_badge_to_its_own_width() {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.update = Some(eclipse_core::update::Behind {
+            installed: "0.41.21".into(),
+            latest: "v9.99.999".into(),
+        });
+        for width in [24usize, 30, 80] {
+            let line = badge_line(&app, width).expect("the badge is drawn");
+            let cells: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(
+                cells <= width,
+                "{cells} cells in a {width}-cell pane: {:?}",
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            );
+        }
+        // No badge without an update behind: the row is not drawn at all.
+        let fresh = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        assert!(badge_line(&fresh, 80).is_none());
+    }
+
+    /// `#3058`: the four overlay footers named keys the routing does not bind and left out keys it
+    /// does. This pins each of the four against `act()`'s own bindings, so a footer cannot promise
+    /// a key that does nothing or hide one that works.
+    #[test]
+    fn every_overlay_footer_names_the_keys_its_overlay_actually_binds() {
+        use ratatui::backend::TestBackend;
+
+        let app_with = |setup: &dyn Fn(&mut App)| -> App {
+            let mut app = App::new(
+                crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+                "m",
+                "/w",
+                None,
+            );
+            setup(&mut app);
+            app
+        };
+        let screen_of = |app: &App| -> String {
+            let mut term = ratatui::Terminal::new(TestBackend::new(110, crate::tui::LIVE_HEIGHT))
+                .expect("test terminal");
+            term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+            crate::tui::view::tests::rows_of(&term).join("\n")
+        };
+
+        // --- Help: `esc`/`q`/`enter` close, `j`/`k` move, `space` is a pageful, `g`/`G` the ends.
+        // A page longer than the box, so the paging form is the one drawn.
+        let help = app_with(&|a| {
+            let text: String = (0..40).map(|i| format!("line {i} of the page\n")).collect();
+            a.help = Some(app::Help::new(&text, 60, 4));
+        });
+        let help_screen = screen_of(&help);
+        for want in ["esc/q close", "↑↓/jk", "PgUp/PgDn/space", "g/G"] {
+            assert!(
+                help_screen.contains(want),
+                "the help footer never says {want:?}, a key `act()` binds:\n{help_screen}"
+            );
+        }
+
+        // --- Picker on a model list: `tab` fills, `enter` switches, `esc` closes the empty filter.
+        let picker = app_with(&|a| a.open_models_from(None, vec!["m1".into(), "m2".into()]));
+        let picker_screen = screen_of(&picker);
+        assert!(
+            picker_screen.contains("↑↓/tab choose"),
+            "the picker footer never says tab, a key `act()` binds:\n{picker_screen}"
+        );
+        assert!(
+            picker_screen.contains("enter switch"),
+            "a model list is switched, not opened:\n{picker_screen}"
+        );
+        assert!(
+            picker_screen.contains("esc close"),
+            "and an empty filter has nothing to clear:\n{picker_screen}"
+        );
+        // With a query in it the same key is a clear, and nothing else.
+        let filtered = app_with(&|a| {
+            a.open_models_from(None, vec!["m1".into(), "m2".into()]);
+            a.picker.as_mut().expect("picker").type_char('m');
+        });
+        let filtered_screen = screen_of(&filtered);
+        assert!(
+            filtered_screen.contains("esc clear"),
+            "a filter with text in it is cleared by esc:\n{filtered_screen}"
+        );
+        assert!(
+            !filtered_screen.contains("esc clears/closes"),
+            "the two-tense slash is back:\n{filtered_screen}"
+        );
+
+        // --- Menu: `tab` fills, `enter` runs, and the empty body row does not repeat `esc close`.
+        let menu = app_with(&|a| {
+            a.input = "/mo".into();
+            a.cursor = 3;
+            a.refilter_menu();
+        });
+        let menu_screen = screen_of(&menu);
+        for want in ["↑↓ choose", "tab fill", "enter run", "esc close"] {
+            assert!(
+                menu_screen.contains(want),
+                "the command list footer never says {want:?}:\n{menu_screen}"
+            );
+        }
+        let nothing = app_with(&|a| {
+            a.input = "/effortx".into();
+            a.cursor = a.input.chars().count();
+            a.refilter_menu();
+        });
+        let nothing_screen = screen_of(&nothing);
+        assert!(
+            !nothing_screen.contains("esc closes this"),
+            "the empty body row says what the footer already says:\n{nothing_screen}"
+        );
+
+        // --- Question: the `enter` verb follows the row the cursor is on.
+        let multi = |at: usize| -> App {
+            app_with(&|a| {
+                let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+                    "question": "Which ones?",
+                    "multi": true,
+                    "options": [{ "label": "one" }, { "label": "two" }],
+                }))
+                .unwrap();
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let mut asking = app::Asking::new(asked, tx);
+                asking.at = at;
+                a.asking = Some(asking);
+            })
+        };
+        // On an option: `enter tick`.
+        let on_option = screen_of(&multi(0));
+        assert!(
+            on_option.contains("enter tick"),
+            "an option is ticked:\n{on_option}"
+        );
+        // On the `done` row: `enter send`.
+        let done_row = multi(0);
+        let done_at = done_row
+            .asking
+            .as_ref()
+            .expect("asking")
+            .done_row()
+            .expect("multi");
+        let on_done = screen_of(&multi(done_at));
+        assert!(
+            on_done.contains("enter send"),
+            "the done row sends, it does not tick:\n{on_done}"
+        );
+        assert!(
+            !on_done.contains("enter tick"),
+            "the done row still offers tick:\n{on_done}"
+        );
+        // On the decline row: `enter decline`.
+        let decline_row = multi(0);
+        let decline_at = decline_row.asking.as_ref().expect("asking").decline_row();
+        let on_decline = screen_of(&multi(decline_at));
+        assert!(
+            on_decline.contains("enter decline"),
+            "the decline row declines:\n{on_decline}"
+        );
     }
 }

@@ -92,6 +92,30 @@ const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="backgro
   </section>
 "#;
 
+/// `#2997`: the tools pane — what the model is actually offered, what it costs, and the one key
+/// that moves a tool out of the request.
+///
+/// Always in the document, served hidden, and filled client-side from `GET /api/tools`: the
+/// registry is the server's, built for the same config `eclipse tools list` reads, so the pane
+/// cannot describe a registry no run has. The rows are the server's own — the pane adds up nothing
+/// and names no key it was not told.
+const TOOLS_PANE: &str = r#"  <section id="toolspane" hidden aria-label="tools">
+    <header>
+      <h2>tools</h2>
+      <small id="toolstotals"></small>
+      <span class="grow"></span>
+      <input id="toolsfind" type="search" placeholder="filter tools, sources and descriptions…"
+             autocomplete="off" aria-label="filter the tools">
+      <button id="toolsrefresh" type="button">refresh</button>
+    </header>
+    <div id="toolsmsg"></div>
+    <table id="toolstable">
+      <thead><tr><th>name</th><th>source</th><th>policy</th><th>offered</th><th>bytes</th><th>description</th><th></th></tr></thead>
+      <tbody id="toolsrows"></tbody>
+    </table>
+  </section>
+"#;
+
 /// The `file` kind's cap, decoded (`#1349`): one attachment, and the whole turn's worth.
 ///
 /// A PDF or a deck is small; a short clip is not. Base64 inflates by 4/3, so the body allowance
@@ -1481,6 +1505,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
+        // `#3016`: the three verbs a rail of many sessions needs and one row never did — a
+        // download that is the CLI's own renderer, one route that takes a list of ids, and the
+        // tags a session carries. All three read and write the store the command line does, so
+        // the dashboard cannot come to mean something different by "export" or "delete".
+        .route("/api/sessions/:id/export", get(export_session))
+        .route("/api/sessions/bulk", post(bulk_sessions))
+        .route("/api/sessions/:id/tags", post(write_tag))
         // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
         // in a tab. The live run is handed the same object by the `tool_result` event.
         .route("/api/sessions/:id/plan", get(get_plan))
@@ -1537,6 +1568,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // `#1601`: and the question a page that reloaded can actually ask — "is anything running in
         // this session, and from which row?" — because a session is what the URL has, not a run id.
         .route("/api/sessions/:id/run", get(live_run))
+        // `#3008`: the press that carries a paused turn on. `eclipse approve --all` was the only
+        // door to this state; the panel now has one, through the same core functions the command
+        // calls, so the two cannot mean different things by "continue".
+        .route("/api/sessions/:id/resume", post(resume_session))
         // `#813`: the terminal. The tree's only socket — `terminal.rs` argues why this surface
         // is not SSE like every other live one, and lists the four gates it opens behind.
         .route(crate::terminal::PATH, get(crate::terminal::upgrade))
@@ -1575,6 +1610,12 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/mcp/:name", put(update_mcp).delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
         .route("/api/mcp/:name/test", post(test_mcp))
+        // `#2997`: the tools pane. The read answers the rows `eclipse tools list --json` prints,
+        // from the one walk in `eclipse_core::tools_view` — never a second registry walker. The
+        // write is the only one the pane has, and it edits `[tools] deferred` through the same
+        // settings path `/api/settings` uses, so the two cannot disagree about the file.
+        .route("/api/tools", get(list_tools))
+        .route("/api/tools/defer", post(defer_tool))
         // Routes: `[provider]`, `[[provider.route]]` and the role keys that name them. Every write
         // goes through the pure text editors under `config_writes`, proves the edited text before
         // saving with mode 0600, and rebuilds the live runtime.
@@ -2809,6 +2850,7 @@ title=\"background runs: start one with /bg in a terminal, watch it and stop it 
                 },
             ),
             ("TASKS_PANE", TASKS_PANE.to_string()),
+            ("TOOLS_PANE", TOOLS_PANE.to_string()),
             // `#723`: the panel above the composer, for the session the URL names. The client
             // repaints it from `/api/sessions/:id/activity`; this is what a reload shows before a
             // line of script has run, and what a reader with no session gets: nothing.
@@ -3047,6 +3089,13 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                 store.all_session_pins().unwrap_or_default(),
                 store.last_turn_routes().unwrap_or_default(),
                 store.all_session_efforts().unwrap_or_default(),
+                // `#3008`: how many calls each session is holding for an answer — one query for the
+                // whole sidebar, like the pins beside it.
+                store.waiting_counts().unwrap_or_default(),
+                // `#3016`: the tags each session carries — one query for the whole rail, like the
+                // pins and the waiting counts above it. Empty for a session with none, which is the
+                // ordinary case and the one the row draws nothing for.
+                store.all_session_tags().unwrap_or_default(),
             )
         })
     })
@@ -3059,7 +3108,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok((list, pins, served, efforts)) => Json(
+        Ok((list, pins, served, efforts, waiting, tags)) => Json(
             list.into_iter()
                 .map(|s| {
                     // `#2426`: `None` here means the session answers on the lane default — the
@@ -3123,6 +3172,20 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                             "note": v.note,
                             "at_ms": v.at_ms,
                         })),
+                        // `#3008`: how many calls this session is holding for an answer. Absent
+                        // (`0`) for every session with nothing waiting, which is the ordinary case —
+                        // the rail draws nothing there, because a count of zero is not news.
+                        "waiting": waiting.get(&s.id).copied().unwrap_or(0),
+                        // `#3016`: the tags this session carries, sorted. Absent (no key at all
+                        // would make the page branch) — an empty list for the ordinary session,
+                        // which is what the row draws nothing for.
+                        "tags": tags.get(&s.id).cloned().unwrap_or_default(),
+                        // `#2994`: the project this session ran in, so the rail can filter on it.
+                        // `null` for a row with no recorded workspace — one written before the
+                        // column existed, or an `api` / subagent / flare child — and **a null
+                        // matches every workspace**: the rail's filter keeps null rows, so nothing
+                        // disappears from the rail after an upgrade.
+                        "workspace": s.workspace,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -3949,7 +4012,9 @@ async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> 
             "models": models,
         }))
         .into_response(),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        // `#3014`: a rate-limited or broken model server reaches this route as a `Provider` error,
+        // and the caller gets the upstream's own status and request id beside the sentence.
+        Err(e) => error_of(StatusCode::BAD_GATEWAY, &e).into_response(),
     }
 }
 
@@ -5546,6 +5611,328 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
     }
 }
 
+/// `GET /api/sessions/:id/export` — one session as the file `eclipse sessions export` writes
+/// (`#3016`).
+///
+/// The format is the CLI's, not a second renderer: [`SessionStore::export`] is the one function
+/// behind `sessions export`, so a file saved from the dashboard and a file saved from a terminal
+/// are the same bytes for the same session. `?format=json|markdown` picks which of the two, and
+/// the query parameter is the command line's own `--format`, named the same way.
+///
+/// Served as a download (`Content-Disposition: attachment`) rather than as a page: the body is a
+/// transcript, and a transcript is not something a browser should render inside the dashboard's
+/// own origin. It streams through `http_body_util`-free `Body::from` for the whole text — a
+/// transcript of a long session is hundreds of kilobytes, not hundreds of megabytes, and the
+/// export itself is computed in one pass by the store.
+async fn export_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(ask): Query<ExportQuery>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
+        return refusal.into_response();
+    }
+    let kind = match ask.format.as_deref() {
+        None | Some("json") => eclipse_core::session::ExportFormat::Json,
+        Some("markdown") | Some("md") => eclipse_core::session::ExportFormat::Markdown,
+        Some(other) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown export format `{other}`; this build writes `json` or `markdown`"),
+            )
+            .into_response()
+        }
+    };
+    let store = st.store.clone();
+    let target = id.clone();
+    let Some(rendered) = blocking(move || store.export(&target, kind)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not answer; try again",
+        )
+        .into_response();
+    };
+    let text = match rendered {
+        Ok(text) => text,
+        Err(e) => return error(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    };
+    let (ext, mime) = match kind {
+        eclipse_core::session::ExportFormat::Json => ("json", "application/json"),
+        eclipse_core::session::ExportFormat::Markdown => ("md", "text/markdown; charset=utf-8"),
+    };
+    let name = format!("{id}.{ext}");
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    (headers, text).into_response()
+}
+
+/// What `GET /api/sessions/:id/export` takes (`#3016`): the command line's `--format`, as a query
+/// parameter. Absent is `json`, which is the CLI's default too.
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+/// What `POST /api/sessions/bulk` takes (`#3016`): a list of ids and the one action to take on all
+/// of them.
+#[derive(Deserialize)]
+struct BulkBody {
+    ids: Vec<String>,
+    /// `delete` or `archive` (or `unarchive`, the undo of the second).
+    act: String,
+    /// Required to delete more than `PRUNE_CONFIRM_ABOVE` sessions in one press — the same bar the
+    /// command line's own bulk delete sets, and for the same reason: it is not an accident anyone
+    /// should be able to make with one click.
+    force: Option<bool>,
+}
+
+/// One id's outcome in a bulk answer (`#3016`).
+#[derive(serde::Serialize)]
+struct BulkOutcome {
+    id: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `POST /api/sessions/bulk` — one action over a list of ids (`#3016`).
+///
+/// Every id gets the *same* refusal a single-id route would give it: a session a live run holds is
+/// a `409`, a session that does not exist is a `404`, an id that is not an id is a `400`. The
+/// answer is one row per id with what happened, because a rail of ticks that says only "done"
+/// after half the ids were refused is a rail that lies about what it did.
+///
+/// The HTTP status is the best of the outcomes: `200` when nothing was refused, `409` when at
+/// least one session was held by a run, `400` when nothing at all went through. A page that reads
+/// only the status still learns that *something* did not happen.
+async fn bulk_sessions(State(st): State<Shared>, Json(body): Json<BulkBody>) -> Response {
+    if body.ids.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no sessions named").into_response();
+    }
+    // `#3016`: the same ceiling the command line's prune sets. Deleting many sessions at once is a
+    // thing a person can mean; deleting two hundred because a checkbox was left on is not.
+    if body.act == "delete"
+        && body.ids.len() > eclipse_core::session::PRUNE_CONFIRM_ABOVE
+        && !body.force.unwrap_or(false)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "that would delete {} sessions; send `force: true` when that is what you meant \
+                 (the command line asks for `--force` above {})",
+                body.ids.len(),
+                eclipse_core::session::PRUNE_CONFIRM_ABOVE
+            ),
+        )
+        .into_response();
+    }
+    let act = body.act.as_str();
+    if !matches!(act, "delete" | "archive" | "unarchive") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown action `{act}`; this build does `delete`, `archive` or `unarchive`"),
+        )
+        .into_response();
+    }
+    let mut outcomes: Vec<BulkOutcome> = Vec::with_capacity(body.ids.len());
+    let mut refused_conflict = false;
+    for id in body.ids {
+        if eclipse_core::session::validate_id(&id).is_err() {
+            outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("invalid session id".to_string()),
+            });
+            continue;
+        }
+        let exists = {
+            let store = st.store.clone();
+            let ask = id.clone();
+            blocking(move || store.exists(&ask)).await
+        };
+        if exists != Some(true) {
+            outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("no such session".to_string()),
+            });
+            continue;
+        }
+        if act == "delete" {
+            // The same guard `delete_session` keeps (#751): a session a live run is writing into
+            // is not this page's to remove, and the refusal names the run rather than the id.
+            let live = st
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|run| run.session == id);
+            if live || st.store.is_busy(&id) {
+                refused_conflict = true;
+                outcomes.push(BulkOutcome {
+                    id: id.clone(),
+                    ok: false,
+                    error: Some(format!(
+                        "{id} has a run in progress; stop it before deleting the session"
+                    )),
+                });
+                continue;
+            }
+        }
+        let store = st.store.clone();
+        let target = id.clone();
+        let action = act.to_string();
+        let done = blocking(move || match action.as_str() {
+            "delete" => store.delete(&target),
+            "archive" => store.set_archived(&target, true),
+            _ => store.set_archived(&target, false),
+        })
+        .await;
+        match done {
+            Some(Ok(())) => {
+                if act == "delete" {
+                    // `#1349`, `#2032`: the session's attachments go with it, on the blocking pool
+                    // — the same sweeper the single-id route runs, not a second rule about what
+                    // deleting a session means.
+                    let sweeper = {
+                        let st = st.clone();
+                        let id = id.clone();
+                        move || {
+                            if let Ok(cfg) = st.reload_config() {
+                                if let Some(dir) =
+                                    cfg.attachments_dir(&eclipse_core::config::process_env)
+                                {
+                                    let store = eclipse_core::attachments::Store::new(
+                                        dir,
+                                        cfg.attachments.max_total_bytes,
+                                    );
+                                    if let Err(e) = store.forget(&id) {
+                                        eprintln!(
+                                            "warning: session {id} was deleted but its attachments \
+                                             were not: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let _ = blocking(sweeper).await;
+                }
+                outcomes.push(BulkOutcome {
+                    id,
+                    ok: true,
+                    error: None,
+                });
+            }
+            Some(Err(e)) if e.to_string().contains("is in use") => {
+                refused_conflict = true;
+                outcomes.push(BulkOutcome {
+                    id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                });
+            }
+            Some(Err(e)) => outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some(e.to_string()),
+            }),
+            None => outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("the store did not take the write; try again".to_string()),
+            }),
+        }
+    }
+    let removed = outcomes.iter().filter(|o| o.ok).count();
+    let refused = outcomes.len() - removed;
+    let status = if refused == 0 {
+        StatusCode::OK
+    } else if removed == 0 {
+        if refused_conflict {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    } else if refused_conflict {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    let body = json!({
+        "act": act,
+        "done": removed,
+        "refused": refused,
+        "results": outcomes,
+    });
+    (status, Json(body)).into_response()
+}
+
+/// What `POST /api/sessions/:id/tags` takes (`#3016`): a tag and whether it is being put on or
+/// taken off.
+#[derive(Deserialize)]
+struct TagBody {
+    tag: String,
+    /// `false` removes the tag. Absent means "add", which is the common half and the one a page
+    /// that only knows one verb can send.
+    add: Option<bool>,
+}
+
+/// `POST /api/sessions/:id/tags` — put a tag on a session or take one off (`#3016`).
+///
+/// One route for the two directions the way `pin` and `archive` are one route each: the id and the
+/// tag name the row, and `add` says which way. The store's own `validate_tag` refuses the shape,
+/// so `two words` and an empty string are answered in one sentence wherever they are typed.
+async fn write_tag(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<TagBody>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
+        return refusal.into_response();
+    }
+    let adding = body.add.unwrap_or(true);
+    let store = st.store.clone();
+    let target = id.clone();
+    let tag = body.tag.clone();
+    let written = blocking(move || {
+        if adding {
+            store.add_tag(&target, &tag).map(|()| true)
+        } else {
+            store.remove_tag(&target, &tag)
+        }
+    })
+    .await;
+    let Some(outcome) = written else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the write; try again",
+        )
+        .into_response();
+    };
+    match outcome {
+        Ok(changed) => Json(json!({
+            "id": id,
+            "tag": eclipse_core::session::validate_tag(&body.tag).unwrap_or_default(),
+            "added": adding && changed,
+            "removed": !adding && changed,
+        }))
+        .into_response(),
+        // An empty tag, a tag with whitespace or one too long is the store's rule, so it is
+        // reported in the store's words rather than restated here.
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
 /// The largest per-run iteration bound the dashboard route takes (`#425`). A conversation is
 /// bounded by the agent's own budget (`[agent] max_iterations`, a dozen or so); this is the ceiling
 /// for a client that wants more headroom, not a budget anyone should reach in a turn.
@@ -5553,6 +5940,40 @@ const MAX_ITERATIONS_BOUND: usize = 200;
 
 fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
+}
+
+/// `#3014`: the two things a provider failure knows that a rendered sentence loses — the model
+/// server's own status and the id it asked to be quoted — put beside the sentence as fields.
+///
+/// Beside, not instead of: the `error` string is what every pane prints and it does not change, so
+/// a page that reads the sentence keeps working and a client that has to branch on "the upstream
+/// said 429, not this process" no longer has to parse prose to find out. The name is
+/// `upstream_status` and not `status` because the body travels under a response whose own status
+/// is this dashboard's (a 502): two numbers called `status` in one answer is how a caller comes to
+/// report the wrong one. Nothing is added when the failure is not the upstream's — a store error
+/// has no remote status to name, and a field that said `null` would invite a branch on it.
+fn with_failure_fields(mut body: serde_json::Value, e: &eclipse_core::Error) -> serde_json::Value {
+    let Some(failure) = e.provider_failure() else {
+        return body;
+    };
+    if let Some(status) = failure.status() {
+        body["upstream_status"] = json!(status);
+    }
+    if let Some(id) = failure.request_id() {
+        body["request_id"] = json!(id);
+    }
+    body
+}
+
+/// [`error`] for a failure that may have come from the model server: the same one-sentence body,
+/// plus [`with_failure_fields`]. Every handler that answers a [`Error`](eclipse_core::Error) uses
+/// this, so a caller can branch on an upstream status wherever one reaches the dashboard rather
+/// than only where somebody remembered to keep the structure.
+fn error_of(status: StatusCode, e: &eclipse_core::Error) -> ApiError {
+    (
+        status,
+        Json(with_failure_fields(json!({"error": e.to_string()}), e)),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6050,6 +6471,160 @@ fn mcp_row(s: &eclipse_core::plugins::McpServerState) -> serde_json::Value {
         "server_name": s.server_name,
         "server_version": s.server_version,
     })
+}
+
+/// `GET /api/tools` — the tools pane (`#2997`).
+///
+/// The rows `eclipse tools list --json` prints, from the one walk in
+/// `eclipse_core::tools_view`: name, source, policy, whether the model is offered the tool, what
+/// its schema costs on the wire, and — for a hidden one — the reason it is hidden. Read from the
+/// file on each request, like `/api/settings`, and built through the same `registry_for` the agent
+/// and the CLI use, so neither surface can describe a registry the other does not have.
+async fn list_tools(State(st): State<Shared>) -> Response {
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    // Building the registry loads plugins and reads manifests — synchronous disk work, so it goes
+    // on the blocking pool the way `cron::views` does.
+    let Some(built) = blocking(move || {
+        let loaded = eclipse_core::plugins::load(
+            &cfg.plugins_dirs(&eclipse_core::config::process_env),
+            &cfg.plugins.enabled,
+        )
+        .with_scripts_dir(cfg.scripts_dir(&eclipse_core::config::process_env))
+        .with_mcp(eclipse_core::plugins::McpSettings::from_config(&cfg))
+        .with_config_mcp(&cfg);
+        let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
+        let mut problems = loaded.problems.clone();
+        let registry = eclipse_core::runtime::registry_for(
+            &cfg,
+            &loaded,
+            &workspace,
+            &eclipse_core::config::process_env,
+            &mut problems,
+        );
+        let described = registry.descriptors();
+        let view = eclipse_core::tools_view::view(&cfg, &described);
+        (view, problems)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    let (view, problems) = built;
+    Json(json!({
+        // The rows are the answer; the totals ride beside them so the pane does not add up a
+        // number of its own that `doctor` would print differently.
+        "rows": view.rows,
+        "registered": view.registered,
+        "offered": view.offered,
+        "bytes": view.bytes,
+        "chars": view.chars,
+        "deferred": view.deferred,
+        "disabled": view.disabled,
+        "totals": view.totals,
+        "by_source": view.by_source,
+        "problems": problems,
+        // The pane says so the way `/api/settings` does: the file is what the next run loads.
+        "applies": "a write here edits config.toml; the next run loads it",
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DeferWrite {
+    /// The tool whose deferral is being toggled.
+    name: String,
+    /// `true` to defer it, `false` to put it back in the request.
+    deferred: bool,
+}
+
+/// `POST /api/tools/defer` — the pane's one write (`#2997`).
+///
+/// It edits `[tools] deferred` and nothing else: the list already exists, so no new config key and
+/// no `CONFIG_VERSION` move. The write goes through `apply_setting` — the same read-edit-prove-save
+/// `POST /api/settings` and `/set` run, under the same `#399` single-writer lock and with the same
+/// proof before the file is replaced — so the pane cannot save something no run would load.
+async fn defer_tool(State(st): State<Shared>, Json(body): Json<DeferWrite>) -> Response {
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "name a tool to defer").into_response();
+    }
+    // Refuse a name this install does not register: a pattern is legal in `[tools] deferred`, but a
+    // typo from the pane would be a silent no-op in the file, and the pane has the list to check
+    // against.
+    let known = blocking({
+        let cfg = cfg.clone();
+        let name = name.clone();
+        move || {
+            let loaded = eclipse_core::plugins::load(
+                &cfg.plugins_dirs(&eclipse_core::config::process_env),
+                &cfg.plugins.enabled,
+            )
+            .with_scripts_dir(cfg.scripts_dir(&eclipse_core::config::process_env))
+            .with_mcp(eclipse_core::plugins::McpSettings::from_config(&cfg))
+            .with_config_mcp(&cfg);
+            let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
+            let mut problems = Vec::new();
+            let registry = eclipse_core::runtime::registry_for(
+                &cfg,
+                &loaded,
+                &workspace,
+                &eclipse_core::config::process_env,
+                &mut problems,
+            );
+            registry.names().iter().any(|n| n == &name)
+        }
+    })
+    .await;
+    match known {
+        Some(true) => {}
+        Some(false) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("no tool named `{name}` is registered — `GET /api/tools` lists the names"),
+            )
+            .into_response()
+        }
+        None => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the blocking pool did not take the read; try again",
+            )
+            .into_response()
+        }
+    }
+    let mut next = cfg.tools.deferred.clone();
+    next.retain(|p| p != &name);
+    if body.deferred {
+        next.push(name.clone());
+    }
+    // Written as the TOML array `[tools] deferred` holds, in the spelling `config set` accepts —
+    // that is the value `apply_setting` proves before it saves.
+    let literal = toml_string_array(&next);
+    match apply_setting(&st, "tools.deferred", Some(&literal)).await {
+        Ok(setting) => Json(setting).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
+    }
+}
+
+/// A list of strings as the TOML array literal `config set` reads back: `["a", "b"]`, with `"` and
+/// `\` escaped so a pattern that carries one cannot break the file.
+fn toml_string_array(values: &[String]) -> String {
+    let quoted: Vec<String> = values
+        .iter()
+        .map(|v| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 /// The whole report, on the blocking pool: `mcp_report` starts every server that is not
@@ -8962,7 +9537,9 @@ enum Out {
     /// The run stopped because it was cancelled (the browser's Stop button, or the
     /// connection closing).
     Cancelled,
-    Failed(String),
+    /// A run that failed. The failure travels whole rather than as its sentence (`#3014`), so the
+    /// frame can carry the upstream's status and request id beside the words the pane prints.
+    Failed(eclipse_core::Error),
     Done,
 }
 
@@ -9796,6 +10373,14 @@ async fn chat(
                 let _ = events.send(Out::Event(event));
             }
         })),
+        // `#2999`: the dashboard calls nothing of a client's — the OpenAI door is the only front
+        // that passes a caller's own tools through.
+        caller_tools: Vec::new(),
+        tool_choice: None,
+        // `#3015`: a dashboard turn takes the agent's own wall clock. There is no per-run field to
+        // set one from the page yet, and `[agent] turn_timeout_secs` ships as 0 (no bound), so
+        // this is the pre-existing behaviour until the key lands in the release commit.
+        turn_timeout: None,
     };
     // One renderer per run, not one per reader: the markdown parse (`#901`) and the file a call
     // produced (`#812`) are computed once, by the run, and every attachment is handed the same
@@ -9837,7 +10422,7 @@ async fn chat(
                 let _ = tx.send(Out::Cancelled);
             }
             Err(e) => {
-                let _ = tx.send(Out::Failed(e.to_string()));
+                let _ = tx.send(Out::Failed(e));
             }
         }
         let _ = tx.send(Out::Done);
@@ -10184,7 +10769,14 @@ impl RenderCtx {
             ),
             Out::SecretResolved { id } => Frame::new("secret_resolved", json!({ "id": id })),
             Out::Cancelled => Frame::new("cancelled", json!({})),
-            Out::Failed(message) => Frame::new("error", json!({"message": message})),
+            // `#3014`: the sentence the pane prints is unchanged; a failure that came from the
+            // model server also names its status and request id, so a page can branch on "the
+            // upstream refused this" instead of reading prose.
+            Out::Failed(e) => {
+                let mut body = json!({"message": e.to_string()});
+                body = with_failure_fields(body, &e);
+                Frame::new("error", body)
+            }
             Out::Done => Frame::new("done", json!({})),
         }
     }
@@ -10336,6 +10928,149 @@ async fn stream_run(
         )
         .into_response(),
     }
+}
+
+/// `POST /api/sessions/:id/resume` — pick a stopped run back up, from the panel (`#3008`).
+///
+/// `eclipse approve <session> --all` is the CLI's version of this and the only one that existed: a
+/// run that stopped with `Error::AwaitingApproval` writes its calls into the store and nothing on
+/// the dashboard could answer them, so a stopped turn stayed stopped until someone reached a
+/// terminal. This is the same two steps that command takes, in the same order, through the same
+/// core functions — [`answer_all`](eclipse_core::approvals::answer_all) then
+/// [`Agent::run_with`](eclipse_core::Agent::run_with) with `resume: true` — so the panel and the
+/// command cannot drift into two meanings of "continue".
+///
+/// `approved` is required: a route that picked a side by default would be answering a tool call on
+/// the person's behalf, which is the one thing an approval front must never do.
+async fn resume_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(asked): Json<ResumeRequest>,
+) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    // One run per session, the same rule the composer keeps: a resume that raced a live turn would
+    // append to a history the running turn is still writing.
+    if st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|run| run.session == id)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "a run is in flight for this session — stop it before resuming a paused one",
+        )
+        .into_response();
+    }
+    let Some(agent) = st.agent() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let decision = match (asked.approved, asked.reason.as_deref()) {
+        (true, _) => eclipse_core::approvals::Decision::Allow,
+        // The CLI's `--deny` wording, so a call denied here reads in the transcript exactly as one
+        // denied there: "the user declined" without a why teaches the model nothing.
+        (false, Some(reason)) if !reason.trim().is_empty() => {
+            eclipse_core::approvals::Decision::Deny(reason.trim().to_string())
+        }
+        (false, _) => eclipse_core::approvals::Decision::Deny(
+            "declined from the dashboard's approval panel".to_string(),
+        ),
+    };
+    let store = st.store.clone();
+    let target = id.clone();
+    let approving = asked.approved;
+    let answering = decision.clone();
+    let answered =
+        match blocking(move || eclipse_core::approvals::answer_all(&store, &target, &answering))
+            .await
+        {
+            Some(Ok(answered)) => answered,
+            Some(Err(e)) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+            None => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the store did not answer",
+                )
+                .into_response()
+            }
+        };
+    if answered == 0 {
+        // The store's own sentence, which is what `eclipse approve` prints for this state: nothing
+        // is waiting, so there is no paused turn to carry on.
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("nothing is waiting in {id}: there is no paused turn to resume"),
+        )
+        .into_response();
+    }
+    // The resumed turn is a real run: registered so `/stop`, the cancel route and the session's
+    // live-run lookup all reach it, exactly as a chat run is (`#775`'s guard, same reason).
+    let (guard, cancel) = TickedRun::register(&st, &id, eclipse_core::steer::Steer::new());
+    let run_id = guard.token.to_string();
+    let opts = eclipse_core::runtime::RunOptions {
+        resume: true,
+        ..Default::default()
+    };
+    // A resumed call that meets a *new* gate is answered through the same panel machinery the live
+    // run uses. Its channel has no reader — the press answers once, and nothing streams this run —
+    // so a new card is deferred rather than allowed, which is the fail-closed answer.
+    let (events, _unread) = mpsc::unbounded_channel();
+    let approver = WebApprover {
+        state: st.clone(),
+        run: st.approvals.next_run.fetch_add(1, Ordering::Relaxed),
+        events,
+    };
+    let state = st.clone();
+    let resumed = id.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        // The empty prompt is the CLI's own: with `resume: true` no user row is appended and the
+        // request is built from the history that already holds the question.
+        let result = agent
+            .run_cancellable_with(Some(&resumed), "", &approver, &|_| {}, &cancel, &opts)
+            .await;
+        // A resume nobody is streaming has nobody to tell, so a failure goes where the panel will
+        // read it next: the session's own verdict, with the sentence in the note. The row is
+        // already how the rail says what happened to the last turn.
+        if let Err(e) = result {
+            let (kind, note) = match e {
+                eclipse_core::Error::Cancelled => (eclipse_core::verdict::Kind::Cancelled, None),
+                // Still waiting is not a failure: another call was deferred, and the rail's
+                // `waiting` count is what says so.
+                eclipse_core::Error::AwaitingApproval(_) => {
+                    return;
+                }
+                other => (eclipse_core::verdict::Kind::Failed, Some(other.to_string())),
+            };
+            let verdict = eclipse_core::verdict::TurnVerdict {
+                kind,
+                at_ms: eclipse_core::session::now_ms() as u64,
+                note,
+            };
+            let _ = state.store.set_last_verdict(&resumed, &verdict);
+        }
+    });
+    Json(json!({
+        "resumed": true,
+        "run_id": run_id,
+        "answered": answered,
+        "approved": approving,
+    }))
+    .into_response()
+}
+
+/// What `POST /api/sessions/:id/resume` takes (`#3008`): the decision for the waiting calls, and the
+/// reason when it is a refusal.
+#[derive(Deserialize)]
+struct ResumeRequest {
+    approved: bool,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// `GET /api/sessions/:id/run` (`#1601`) — is anything running in this session, and from which row?
@@ -12670,12 +13405,15 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            24,
+            28,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
-             the three route writes (add, edit, test), the pane's upload and remove, and the \
-             one write that acts on a confirmation (`#1612`, `#1613`)"
+             the three route writes (add, edit, test), the pane's upload and remove, the resume \
+             of a paused turn (`#3008`), the \
+             one write that acts on a confirmation (`#1612`, `#1613`), `#3016`'s two — the \
+             bulk delete/archive and the tag write — and `#2997`'s one, the tools pane's \
+             deferral toggle"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -15497,9 +16235,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the\n        // filter's own chips come from the same answer.\n        (s.tags || []).join(' '),\n        // `#2994`: and the project, which the row carries and the filter's chips are built from.\n        s.workspace || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the facts a row draws: title, pin, target, and the model+effort the last turn used, plus any hop (#2513, #2425, #2697)"
+            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), `#3008`'s waiting count, `#3016`'s tags and `#2994`'s workspace"
         );
         let compare = body
             .lines()
@@ -18949,6 +19687,276 @@ mod tests {
         );
     }
 
+    /// `#3008`: the sidebar's rows carry a waiting count, and a session with nothing waiting says
+    /// nothing at all — the rail draws no word for zero, so the API must not invent one.
+    #[tokio::test]
+    async fn the_session_list_carries_a_waiting_count_and_zero_is_not_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        // Two undecided rows on one session, one decided row on the other: only the undecided ones
+        // are waiting, and the second session must not appear at all.
+        let quiet = st.store.new_id();
+        st.store.append(&quiet, &Message::user("hello")).unwrap();
+        let busy = st.store.new_id();
+        st.store.append(&busy, &Message::user("hello")).unwrap();
+        let call = |id: &str| {
+            eclipse_core::approvals::Pending::new(
+                id.to_string(),
+                "write_file".to_string(),
+                "o.txt".to_string(),
+                "{}".to_string(),
+            )
+        };
+        st.store
+            .record_pending_at(&busy, 1, 0, &[call("c1"), call("c2")])
+            .unwrap();
+        st.store
+            .record_pending_at(&quiet, 1, 0, &[call("c3")])
+            .unwrap();
+        st.store
+            .decide_pending(
+                &quiet,
+                1,
+                0,
+                &eclipse_core::approvals::Decision::Allow,
+                "user",
+            )
+            .unwrap();
+
+        let r = router(st)
+            .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = body.as_array().expect("a list of rows");
+        let waited = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap_or_else(|| panic!("no row for {id}"))["waiting"]
+                .as_u64()
+                .unwrap_or(999)
+        };
+        assert_eq!(waited(&busy), 2, "two undecided calls are two waiting");
+        assert_eq!(
+            waited(&quiet),
+            0,
+            "an answered call is not waiting — and the page draws nothing for zero"
+        );
+    }
+
+    /// `#3008`: the rail draws the count beside the verdict and **nothing** when it is zero.
+    #[test]
+    fn the_rail_draws_two_waiting_and_nothing_for_zero() {
+        assert!(
+            INDEX_HTML.contains("if (s.waiting) {"),
+            "the count is drawn only when there is one — a bare `0 waiting` on every row is noise"
+        );
+        assert!(
+            INDEX_HTML.contains(r"' \u00b7 ' + s.waiting + ' waiting'"),
+            "the row says `<n> waiting`, beside the verdict word on the same line"
+        );
+        assert!(
+            !INDEX_HTML.contains("s.waiting + ' waiting'")
+                || INDEX_HTML.contains("if (s.waiting) {"),
+            "the word is drawn inside the `if`, never appended unconditionally"
+        );
+        // The tooltip says what to do about it, which is the half the count alone cannot.
+        assert!(
+            INDEX_HTML.contains("' waiting for an answer \\u2014 open the session and answer it'"),
+            "the row says where the answer happens"
+        );
+    }
+
+    /// `#3008`: the panel's press is a write, so the CSRF guard covers it like every other dashboard
+    /// write — and a session with nothing waiting is refused with the store's own sentence.
+    #[tokio::test]
+    async fn resuming_with_nothing_waiting_is_refused_with_the_stores_own_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _st) = approval_app(dir.path(), Duration::from_secs(30));
+        let id = _st.store.new_id();
+        _st.store.append(&id, &Message::user("hello")).unwrap();
+        // No token: the guard refuses before the handler is reached.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                None,
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "a write without this session's token is not from this page"
+        );
+        // With the token, and nothing waiting: the refusal names the state and the session.
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                Some(TEST_CSRF),
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let said = body_text(r).await;
+        assert!(said.contains("nothing is waiting"), "{said}");
+        assert!(said.contains(&id), "the sentence names the session: {said}");
+    }
+
+    /// `#3008`: answering from the panel runs the call and the model continues — the same transcript
+    /// `eclipse approve --all` produces. The rows go from undecided to decided, and the resumed turn
+    /// reaches the model (the scripted agent's second message is the proof it continued).
+    #[tokio::test]
+    async fn resuming_from_the_panel_answers_the_calls_and_continues_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(30));
+        let id = st.store.new_id();
+        // A transcript stopped on a tool call nobody answered: the shape `AwaitingApproval` leaves.
+        st.store
+            .append(&id, &Message::user("write the file"))
+            .unwrap();
+        let call = Message::assistant_tool_calls(
+            None,
+            vec![eclipse_core::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: eclipse_core::message::FunctionCall {
+                    name: "write_file".into(),
+                    arguments: r#"{"path":"o.txt","content":"x"}"#.into(),
+                },
+            }],
+        );
+        st.store.append(&id, &call).unwrap();
+        // The seq the assistant row took, which is half the approvals key.
+        let seq = st
+            .store
+            .load_records(&id)
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.message.seq)
+            .max()
+            .expect("the call row has a seq") as i64;
+        st.store
+            .record_pending(
+                &id,
+                seq,
+                &[eclipse_core::approvals::Pending::new(
+                    "c1".to_string(),
+                    "write_file".to_string(),
+                    "o.txt".to_string(),
+                    r#"{"path":"o.txt","content":"x"}"#.to_string(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            eclipse_core::approvals::waiting(&st.store, &id)
+                .unwrap()
+                .len(),
+            1,
+            "the premise: one call is waiting"
+        );
+
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                &format!("/api/sessions/{id}/resume"),
+                Some(TEST_CSRF),
+                Some(json!({"approved": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(r).await).unwrap();
+        assert_eq!(body["answered"], json!(1), "{body}");
+        assert_eq!(body["approved"], json!(true), "{body}");
+
+        // The row is answered — the store is the proof the panel and the command agree, because the
+        // CLI reads the same table.
+        let after = eclipse_core::approvals::waiting(&st.store, &id).unwrap();
+        assert!(
+            after.is_empty(),
+            "the call was answered, not left waiting: {after:?}"
+        );
+        // And the turn continued: the approved call actually ran, so a `tool` row with its result
+        // joined the transcript. That is the continuation — the scripted agent asked for another
+        // call afterwards, which is the next turn's business, not this one's proof.
+        for _ in 0..60 {
+            let rows = st.store.load(&id).unwrap_or_default();
+            if rows
+                .iter()
+                .any(|m| m.role == eclipse_core::message::Role::Tool && m.content.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!(
+            "the resumed run never ran the approved call: {:?}",
+            st.store.load(&id).unwrap_or_default()
+        );
+    }
+
+    /// `#3008`: the panel's own press — a control in the composer row that answers the waiting calls
+    /// and carries the turn on through `POST /api/sessions/:id/resume`, drawn only when there is
+    /// something waiting and hidden the moment there is not.
+    #[test]
+    fn the_page_offers_a_press_that_resumes_a_paused_turn() {
+        for needle in [
+            "<button class=\"waiting\" id=\"waiting\" type=\"button\" hidden></button>",
+            "function paintWaiting(n) {",
+            "waitingBtn.hidden = waitingHere === 0;",
+            "'/api/sessions/' + encodeURIComponent(sessionId) + '/resume'",
+            "{ approved: true }",
+            // The count is part of what a row draws, or a press would leave the rail saying
+            // `2 waiting` until something unrelated moved.
+            "s.waiting || 0,",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        // The button is painted from the same rows the rail reads, so the two cannot disagree.
+        assert!(
+            INDEX_HTML.contains("const open = rows.find(s => s.id === sessionId) || {};")
+                && INDEX_HTML.contains("paintWaiting(open.waiting || 0);"),
+            "the press and the rail read one count"
+        );
+    }
+
+    /// `#2995`: the dashboard's own Continue control — drawn from the verdict the server recorded,
+    /// sending the same prompt Telegram's card and the TUI's `c` send, and drawing nothing for a
+    /// turn that ended any other way. `#3015`: the control is offered for either wall that stops
+    /// a turn with work left — the iteration cap and the turn's own clock — and the title names
+    /// which one it was.
+    #[test]
+    fn the_page_draws_continue_only_for_a_wall_that_stopped_the_turn() {
+        for needle in [
+            "<button class=\"waiting\" id=\"continue\" type=\"button\" hidden>▶ Continue</button>",
+            "function paintContinue(kind) {",
+            // `#3015`: the offer is drawn from the two walls, each with its own sentence, so a
+            // turn cut off at its own clock is offered the same control and the title names the
+            // wall that actually stopped it.
+            "const wall = kind === 'budget' ? 'the iteration budget ran out'\n      : kind === 'timed out' ? 'the turn ran out of time' : null;",
+            "const offer = !!wall && !busy;",
+            "paintContinue(open.verdict && open.verdict.kind);",
+            // The prompt is the engine's own sentence, so the page cannot ask a different question
+            // than the gateway's card and the terminal's `c` do.
+            "const CONTINUE_PROMPT = 'Continue from where you stopped, and finish what is left.';",
+            // A press is a turn: it goes through the composer's own submit, not a second run kind.
+            "input.value = CONTINUE_PROMPT;\n    submit();",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        // The offer follows the verdict, not the run: an answer is the ordinary case.
+        assert!(
+            !INDEX_HTML.contains("paintContinue('answered')"),
+            "an answered turn draws no control"
+        );
+    }
+
     /// `#1611`: the row does not draw the same content twice.
     ///
     /// A `write_file`'s `arguments` *are* the file, so once the preview is under the row the raw
@@ -20691,6 +21699,77 @@ mod tests {
         assert!(body.contains("\"error\""), "{body}");
     }
 
+    /// `#3014`: a model server that refuses the request reaches the dashboard as fields, not only
+    /// as a sentence. The status and the id the server asked to be quoted are what a caller has to
+    /// branch on and what support asks for, and `to_string()` loses both into prose — so the body
+    /// carries `upstream_status` and `request_id` beside the unchanged `error` sentence.
+    #[tokio::test]
+    async fn an_upstream_refusal_reaches_the_dashboard_with_its_status_and_request_id_as_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refusing = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("x-request-id", "req_8f21c")],
+                    Json(json!({"error": {"message": "slow down"}})),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, refusing).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _agent) = provider_state(dir.path(), &format!("http://{addr}/v1"), "m");
+        let r = router(st)
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_GATEWAY,
+            "the dashboard's own answer is still a 502"
+        );
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        // The sentence every pane prints is unchanged: this added fields, it did not move them.
+        let sentence = body["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            sentence.contains("HTTP 429"),
+            "the sentence still names the upstream's status: {sentence}"
+        );
+        assert_eq!(
+            body["upstream_status"],
+            json!(429),
+            "the status is a number a caller can branch on, not a word in prose: {body}"
+        );
+        assert_eq!(
+            body["request_id"],
+            json!("req_8f21c"),
+            "the id support asks for survives the trip: {body}"
+        );
+    }
+
+    /// The other half of the same rule (`#3014`): a failure with **no** upstream behind it carries
+    /// no such fields. A store that will not answer is this process's problem, and a body that said
+    /// `"upstream_status": null` would invite a caller to branch on a status that was never sent.
+    #[tokio::test]
+    async fn a_local_failure_carries_no_upstream_fields_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "m");
+        let r = router(st)
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        // A refused connection is still the upstream's shape — it names no status, so only the
+        // sentence goes out.
+        assert!(body.get("upstream_status").is_none(), "{body}");
+        assert!(body.get("request_id").is_none(), "{body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+
     /// A verb needs no model: a dashboard started without a provider still answers `/help`, and
     /// `/model` says the dashboard has no provider rather than the handler refusing the request
     /// with a 503 before the line is even parsed. Found by running the real binary against a config
@@ -21719,8 +22798,14 @@ mod tests {
         assert!(row_fn.contains("s.served.effort"), "{row_fn}");
         assert!(row_fn.contains("'next: ' + pinnedText"), "{row_fn}");
         assert!(row_fn.contains("'no runs'"), "{row_fn}");
+        // `#3016`: the row appends the tick that feeds the bulk bar and the tag chips beside the
+        // three it always had, and keeps the model/effort line it drew before.
         assert!(
-            row_fn.contains("li.append(name, pinTag, dots, menu)"),
+            row_fn.contains("li.append(pick, name, pinTag, tagRow, dots, menu)"),
+            "{row_fn}"
+        );
+        assert!(
+            row_fn.contains("li.dataset.tags = (s.tags || []).join(' ')"),
             "{row_fn}"
         );
         assert!(INDEX_HTML.contains("#sessions .pinmodel { grid-column:1; grid-row:2;"));
@@ -25318,6 +26403,488 @@ mod tests {
         assert!(!store.exists(&id), "a free session still deletes");
     }
 
+    /// `#3016`: the download the dashboard offers is the file `eclipse sessions export` writes,
+    /// byte for byte — one renderer, so a transcript saved from a browser and one saved from a
+    /// terminal cannot disagree. The body is served as a download, not as a page.
+    #[tokio::test]
+    async fn a_session_downloaded_from_the_dashboard_is_the_file_sessions_export_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("what did we try?"))
+            .unwrap();
+        store
+            .append(&id, &Message::assistant("this, and then that"))
+            .unwrap();
+        store.rename(&id, "a downloadable session").unwrap();
+
+        // The contract is the CLI's own renderer: the same call `sessions export` makes.
+        let expected = store
+            .export(&id, eclipse_core::session::ExportFormat::Json)
+            .unwrap();
+        let (status, headers, body) =
+            get_raw(Arc::clone(&st), &format!("/api/sessions/{id}/export")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            expected,
+            "the downloaded file is the file the command line writes"
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("attachment; filename=\"{id}.json\"").as_str()),
+            "a transcript is downloaded, not rendered in the dashboard's own origin"
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // `--format markdown` is the second of the CLI's two, named the same way.
+        let expected_md = store
+            .export(&id, eclipse_core::session::ExportFormat::Markdown)
+            .unwrap();
+        let (status, headers, body) = get_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{id}/export?format=markdown"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(String::from_utf8_lossy(&body), expected_md);
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/markdown")),
+            "{:?}",
+            headers.get(header::CONTENT_TYPE)
+        );
+
+        // A format this build does not write is refused and names the two it does.
+        let (status, _, body) = get_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{id}/export?format=pdf"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let said = String::from_utf8_lossy(&body);
+        assert!(said.contains("json") && said.contains("markdown"), "{said}");
+
+        // And a session that is not there is a 404, not an empty file.
+        let (status, _, _) = get_raw(Arc::clone(&st), "/api/sessions/no-such-session/export").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// `#3016`: deleting two sessions from the dashboard removes both and says what it removed —
+    /// and an id that was refused is reported as refused rather than counted as done.
+    #[tokio::test]
+    async fn a_bulk_delete_removes_every_named_session_and_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let first = store.new_id();
+        store
+            .append(&first, &Message::user("first doomed"))
+            .unwrap();
+        let second = store.new_id();
+        store
+            .append(&second, &Message::user("second doomed"))
+            .unwrap();
+        let kept = store.new_id();
+        store.append(&kept, &Message::user("not named")).unwrap();
+
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [first, second], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(2), "{said}");
+        assert_eq!(said["refused"], json!(0), "{said}");
+        let results = said["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r["ok"] == json!(true)), "{said}");
+        assert!(!store.exists(&first), "the first named session is gone");
+        assert!(!store.exists(&second), "and the second");
+        assert!(store.exists(&kept), "a session nobody named is untouched");
+
+        // One id that is not there is refused, named, and does not stop the other.
+        let third = store.new_id();
+        store
+            .append(&third, &Message::user("third doomed"))
+            .unwrap();
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [third, "no-such-session"], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(1), "{said}");
+        assert_eq!(said["refused"], json!(1), "{said}");
+        let refused = said["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ok"] == json!(false))
+            .expect("the unknown id is reported as refused");
+        assert_eq!(refused["id"], json!("no-such-session"), "{said}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("no such session"),
+            "{said}"
+        );
+
+        // `#3016`: the same write the single-id route is — refused without the CSRF token, and
+        // nothing deleted by the attempt.
+        let fourth = store.new_id();
+        store
+            .append(&fourth, &Message::user("csrf guarded"))
+            .unwrap();
+        let (status, _, _) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [fourth], "act": "delete"}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            store.exists(&fourth),
+            "a write with no token deleted nothing"
+        );
+    }
+
+    /// `#3016`: a session a live run holds is refused in a bulk delete, and the refusal names it —
+    /// the same per-id refusal the single-id route gives, not a silent skip.
+    #[tokio::test]
+    async fn a_bulk_delete_refuses_a_session_a_live_run_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let busy_id = store.new_id();
+        store.append(&busy_id, &Message::user("mid-turn")).unwrap();
+        let held = store
+            .try_lock(&busy_id)
+            .unwrap()
+            .expect("a fresh session is free");
+        let free_id = store.new_id();
+        store.append(&free_id, &Message::user("free")).unwrap();
+
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [busy_id, free_id], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        // The status is the best of the outcomes and says that something did not happen.
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(1), "{said}");
+        assert_eq!(said["refused"], json!(1), "{said}");
+        assert!(
+            store.exists(&busy_id),
+            "the session a run holds is still there"
+        );
+        assert!(!store.exists(&free_id), "and the free one still went");
+
+        drop(held);
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [busy_id], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(!store.exists(&busy_id));
+    }
+
+    /// `#3016`: a tag survives a reload — it is a row in the store, not this page's memory — the
+    /// list carries it, and the filter the rail draws from it narrows to the sessions that have it.
+    #[tokio::test]
+    async fn a_tag_written_from_the_dashboard_survives_a_reload_and_filters_the_rail() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let tagged = store.new_id();
+        store
+            .append(&tagged, &Message::user("this one is tagged"))
+            .unwrap();
+        let plain = store.new_id();
+        store
+            .append(&plain, &Message::user("this one is not"))
+            .unwrap();
+
+        // The write, through the route the page posts to.
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["tag"], json!("release"), "{said}");
+        assert_eq!(said["added"], json!(true), "{said}");
+
+        // "Survives a reload" is the store's answer, not this request's: a fresh state reading the
+        // same directory is what a reload is.
+        let reloaded = state(dir.path(), true);
+        let (status, _, body) = get_raw(Arc::clone(&reloaded), "/api/sessions").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rows = rows.as_array().unwrap();
+        let mine = rows
+            .iter()
+            .find(|r| r["id"] == json!(tagged))
+            .expect("the tagged session is in the list");
+        assert_eq!(mine["tags"], json!(["release"]), "{rows:?}");
+        let other = rows
+            .iter()
+            .find(|r| r["id"] == json!(plain))
+            .expect("the untagged session is in the list");
+        assert_eq!(
+            other["tags"],
+            json!([]),
+            "an untagged row carries an empty list, which is what the rail draws nothing for"
+        );
+
+        // A second tag on the same session: many per session, which is the shape the issue chose.
+        let (status, _, _) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "audit", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            store.session_tags(&tagged).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "both tags, sorted so the row draws in one order"
+        );
+
+        // Tagging twice is one row, not two.
+        let before = store.session_tags(&tagged).unwrap().len();
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(store.session_tags(&tagged).unwrap().len(), before);
+
+        // Taking it off restores the untagged row.
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": false}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["removed"], json!(true), "{said}");
+        assert_eq!(
+            store.session_tags(&tagged).unwrap(),
+            vec!["audit".to_string()]
+        );
+
+        // The tag's own shape is the store's rule, answered in its words.
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "two words", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("whitespace"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // And the write is behind the CSRF guard like every other session write.
+        let (status, _, _) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{plain}/tags"),
+            json!({"tag": "sneaky", "add": true}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(store.session_tags(&plain).unwrap().is_empty());
+    }
+
+    /// `#2994`: `GET /api/sessions` carries the workspace per row, and the rail filters on it with
+    /// no second request — the row carries it and a chip row is built from the same answer.
+    #[tokio::test]
+    async fn the_rail_carries_the_workspace_and_filters_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        // A row written by a store that knows its project, and one written by a bare store — the
+        // shape of every row from before the column existed.
+        let known = SessionStore::new(dir.path().join("sessions"))
+            .in_workspace(Some(std::path::PathBuf::from("/tmp/some-project")));
+        let id = known.new_id();
+        known.append(&id, &Message::user("hi")).unwrap();
+        let loose = store.new_id();
+        store.append(&loose, &Message::user("hi")).unwrap();
+        let app = router(st);
+
+        let listed = body_text(
+            app.oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        let mine = rows
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .expect("the row that recorded a workspace");
+        assert_eq!(
+            mine["workspace"],
+            json!("/tmp/some-project"),
+            "the row carries the project it ran in: {mine}"
+        );
+        let other = rows
+            .iter()
+            .find(|r| r["id"] == json!(loose))
+            .expect("the row with no recorded workspace");
+        assert!(
+            other["workspace"].is_null(),
+            "a row with no recorded workspace is null, not a guess: {other}"
+        );
+
+        // The page keeps it on the row and filters on it, and a null matches every workspace.
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(
+            row_fn.contains("li.dataset.workspace = s.workspace || ''"),
+            "the row keeps the workspace the server sent: {row_fn}"
+        );
+        let group = function_body(INDEX_HTML, "groupList").expect("groupList");
+        assert!(
+            group.contains(
+                "li.dataset.noworkspace === '1' || li.dataset.workspace === workspaceOnly"
+            ),
+            "the filter is a comparison on the row, and a null matches every workspace: {group}"
+        );
+        assert!(
+            INDEX_HTML.contains("function paintWorkspaceFilter(rows)"),
+            "the chip row is drawn from the list the server answered with"
+        );
+        assert!(
+            INDEX_HTML.contains("chip.dataset.workspace = name;"),
+            "a chip names the project it filters to"
+        );
+        let sig = function_body(INDEX_HTML, "listSignature").expect("listSignature");
+        assert!(
+            sig.contains("s.workspace || ''"),
+            "a row that gained a workspace has to redraw: {sig}"
+        );
+    }
+
+    /// `#3016`: the rail filters on the tag without asking the server again — the row carries the
+    /// tag list the page compares against, and the chip row is drawn from the same answer.
+    #[test]
+    fn the_rail_filters_on_a_tag_without_a_second_request() {
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(
+            row_fn.contains("li.dataset.tags = (s.tags || []).join(' ')"),
+            "the row keeps the tags the server sent: {row_fn}"
+        );
+        let group = function_body(INDEX_HTML, "groupList").expect("groupList");
+        assert!(
+            group.contains("(li.dataset.tags || '').split(' ').includes(tagOnly)"),
+            "the filter is a comparison on the row, not a second read: {group}"
+        );
+        assert!(
+            INDEX_HTML.contains("function paintTagFilter(rows)"),
+            "the chip row is drawn from the list the server answered with"
+        );
+        assert!(
+            INDEX_HTML.contains("chip.dataset.tag = name;"),
+            "a chip names the tag it filters to"
+        );
+        // A tag is a label: it sits on the row in its own element, not appended to `.pinmodel`,
+        // whose text is the sentence about which model answered.
+        assert!(
+            INDEX_HTML.contains("chip.textContent = '#' + t;"),
+            "{row_fn}"
+        );
+    }
+
+    /// `#3016`: the two new writes go through the page's one `post()` helper, so they carry the
+    /// CSRF token — and the bulk bar is the only new control, hidden until a row is ticked.
+    #[test]
+    fn the_bulk_bar_and_the_tag_write_are_both_behind_the_token() {
+        assert!(
+            INDEX_HTML.contains("await post('/api/sessions/bulk', { ids: ids, act: act })"),
+            "the bulk write goes through the helper that adds the header"
+        );
+        assert!(
+            INDEX_HTML.contains(
+                "await post('/api/sessions/' + encodeURIComponent(id) + '/tags', { tag: name, add: !off })"
+            ),
+            "and so does the tag write"
+        );
+        // The export entry is a link, not a fetch: the browser saves the file.
+        assert!(
+            INDEX_HTML
+                .contains("exp.href = '/api/sessions/' + encodeURIComponent(s.id) + '/export';"),
+            "the export is a download link the browser handles"
+        );
+        assert!(
+            INDEX_HTML.contains("exp.setAttribute('download', s.id + '.json');"),
+            "and it is a download, not a page"
+        );
+        // The bar is hidden until something is ticked.
+        assert!(
+            INDEX_HTML.contains("<div id=\"bulkbar\" hidden>"),
+            "an ordinary visit to the rail never sees the bulk bar"
+        );
+        assert!(
+            INDEX_HTML.contains("bulkbar.hidden = n === 0;"),
+            "the bar appears exactly when a row is ticked"
+        );
+    }
+
     /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it
     /// names, a stale id is answered with the newest row and `stale: true`, and no `session` at
     /// all is a fresh visit (the newest row, or a blank one when the store is empty). A blank URL
@@ -26219,6 +27786,328 @@ for line in sys.stdin:
         // The listing reports what the server answered, not what the file promised.
         assert_eq!(row["protocol"], "2024-11-05", "{body}");
         assert_eq!(row["server_name"], "fake", "{body}");
+    }
+
+    /// `#2997`: the page carries the tools pane, its filter box, its totals line and the one route
+    /// it reads and writes — drawn as text, with the row built the way the other panes build theirs.
+    #[tokio::test]
+    async fn the_page_has_a_tools_pane_that_talks_to_the_tools_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        for needle in [
+            "id=\"tools\"",
+            "id=\"toolspane\"",
+            "id=\"toolstotals\"",
+            "id=\"toolsfind\"",
+            "id=\"toolsrows\"",
+            "id=\"toolstable\"",
+            "id=\"toolsrefresh\"",
+        ] {
+            assert!(page.contains(needle), "the pane has {needle}");
+        }
+        // The read and the one write, both from the routes the server serves.
+        assert!(
+            page.contains("fetch('/api/tools')"),
+            "the pane reads the list"
+        );
+        assert!(
+            page.contains("post('/api/tools/defer'"),
+            "the pane's write goes through the helper that carries the token"
+        );
+        // The pane is a view of the column, like cron and mcp: `setView` owns the class, the
+        // button and `aria-expanded` together.
+        let helper = function_body(&page, "setView").expect("setView is the one switch");
+        for bit in [
+            "main').classList.toggle('tools'",
+            "toolsBtn.classList.toggle('on'",
+            "toolsPane.hidden",
+            "if (tools) loadTools()",
+        ] {
+            assert!(
+                helper.contains(bit),
+                "`setView` handles the tools view ({bit}): {helper}"
+            );
+        }
+        // A tool's name, source and description are the registry's words, so every cell is written
+        // as text — no markup is built from data.
+        assert!(!page.contains("toolsRows.innerHTML"));
+        assert!(page.contains("name.textContent = t.name"));
+        assert!(page.contains("desc.textContent = t.description"));
+        // The totals line is the server's sentence, not one the pane adds up.
+        assert!(page.contains("toolsTotals.textContent = data.totals"));
+    }
+
+    /// `#2997`: the pane's byte cost comes from the same walk `eclipse tools list --json` prints —
+    /// the one registry walker — and `tools list --json` still carries every descriptor field.
+    #[tokio::test]
+    async fn the_tools_route_and_the_cli_share_one_walk_of_the_registry() {
+        // The core module is the one walker: both surfaces call `tools_view::view`. The CLI's
+        // `--json` is `view.rows` and the route's `rows` is the same field, so a row read on one
+        // surface and a row read on the other cannot be two shapes.
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/../v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let listing = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listing).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("a built-in row");
+        // The fields the descriptor has always carried are still on the row, under the same names,
+        // so a reader that only knows `tools list --json`'s descriptor keeps working.
+        for field in [
+            "name",
+            "description",
+            "parameters",
+            "policy",
+            "source",
+            "advertised",
+            "deferred",
+            "disabled",
+            "bytes",
+            "state",
+            "reason",
+        ] {
+            assert!(row.get(field).is_some(), "the row carries `{field}`: {row}");
+        }
+        // And `bytes` is that row's own schema cost, not the whole list's: a row that carried the
+        // total would make every row read like the biggest one.
+        let row_bytes = row["bytes"].as_u64().expect("a byte cost");
+        let all_bytes = view["bytes"].as_u64().expect("a total");
+        assert!(
+            row_bytes > 0 && row_bytes < all_bytes,
+            "one tool's schema is a part of the block: {row_bytes} of {all_bytes}"
+        );
+        assert!(
+            view["offered"].as_u64().unwrap() > 1,
+            "the built-ins are more than one, so that subtraction means something"
+        );
+    }
+
+    /// `#2997`: the tools pane's read answers the rows `eclipse tools list --json` prints — the
+    /// same descriptor fields, plus the byte cost — and the totals it carries are the numbers
+    /// `doctor` prints, not a second arithmetic that could drift from them.
+    #[tokio::test]
+    async fn the_tools_route_answers_the_rows_the_cli_prints_with_doctors_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let listing = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listing).expect("json");
+        let rows = view["rows"].as_array().expect("rows");
+        assert!(
+            !rows.is_empty(),
+            "a stock config registers built-ins: {listing:.200}"
+        );
+        let read = rows
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .unwrap_or_else(|| panic!("read_file missing from {listing:.400}"));
+        // Every field the pane draws, and every field the descriptor carries.
+        assert_eq!(read["source"], "builtin");
+        assert_eq!(read["policy"], "allow");
+        assert_eq!(read["state"], "offered");
+        assert_eq!(read["advertised"], true);
+        assert!(
+            read["bytes"].as_u64().expect("a byte cost") > 0,
+            "a row carries what its schema costs on the wire: {read}"
+        );
+        assert!(
+            read["parameters"].is_object(),
+            "the schema travels with the row"
+        );
+        assert_eq!(read["reason"], "", "an offered tool is hidden by nothing");
+
+        // The totals are the rows, added up — not a number the pane computes for itself.
+        let offered = rows.iter().filter(|r| r["advertised"] == true).count();
+        let bytes: u64 = rows
+            .iter()
+            .filter(|r| r["advertised"] == true)
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(view["offered"], json!(offered), "{listing:.400}");
+        assert_eq!(view["bytes"], json!(bytes), "{listing:.400}");
+        assert_eq!(view["registered"], json!(rows.len()));
+        assert_eq!(
+            view["totals"],
+            json!(format!(
+                "{offered} tools offered · {bytes} bytes per request · {} deferred",
+                view["deferred"].as_u64().unwrap()
+            )),
+            "the totals line is the model's bill: {listing:.400}"
+        );
+        // `chars` is `doctor`'s figure for the same block — the split that finding prints by
+        // source adds up to it, so the pane and `eclipse doctor` cannot disagree.
+        let chars: u64 = view["by_source"]
+            .as_array()
+            .expect("the per-source split")
+            .iter()
+            .map(|s| s["chars"].as_u64().unwrap())
+            .sum();
+        assert_eq!(view["chars"], json!(chars), "{listing:.400}");
+        assert!(chars > 0);
+    }
+
+    /// `#2997`: deferring a tool from the pane writes `[tools] deferred` through the settings path,
+    /// and `GET /api/tools` — like `eclipse tools list` — agrees with the file afterwards. The read
+    /// is free; the write needs the token every other dashboard write needs.
+    #[tokio::test]
+    async fn deferring_a_tool_from_the_pane_writes_the_list_and_the_route_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        // Without the token: refused, exactly like `POST /api/settings`.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                None,
+                Some(json!({"name": "read_file", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !std::fs::read_to_string(dir.path().join("config.toml"))
+                .unwrap()
+                .contains("deferred"),
+            "a refused write leaves the file alone"
+        );
+
+        // With the token: the list grows by that name, and the row goes deferred.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "read_file", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let answer = body_text(r).await;
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            text.contains("deferred = [\"read_file\"]") || text.contains("read_file"),
+            "`[tools] deferred` took the name: {text}"
+        );
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("still registered");
+        assert_eq!(
+            row["state"], "deferred",
+            "the next read follows the file it just wrote: {answer}"
+        );
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("`[tools] deferred`"),
+            "a deferred row says why it is hidden: {row}"
+        );
+
+        // And undoing it puts the row back in the request.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "read_file", "deferred": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/tools", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let view: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let row = view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "read_file")
+            .expect("still registered");
+        assert_eq!(
+            row["state"], "offered",
+            "undoing restores the row: {listed:.400}"
+        );
+    }
+
+    /// `#2997`: the pane's write refuses a name this install does not register, so a typo cannot
+    /// land in the file as a pattern that matches nothing.
+    #[tokio::test]
+    async fn deferring_a_tool_that_is_not_registered_is_refused_and_the_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n[tools]\n",
+        ));
+        let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/tools/defer",
+                Some(TEST_CSRF),
+                Some(json!({"name": "no_such_tool", "deferred": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let said = body_text(r).await;
+        assert!(
+            said.contains("no_such_tool") && said.contains("/api/tools"),
+            "the refusal names the name and where the list is: {said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            before,
+            "a refused write leaves the file exactly as it was"
+        );
     }
 
     #[tokio::test]

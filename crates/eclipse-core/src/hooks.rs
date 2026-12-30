@@ -292,6 +292,10 @@ pub enum Ending<'a> {
     /// work done, where it stopped and what is left. Not an answer and not a failure: a hook that
     /// audits a run can tell it apart from both.
     BudgetReached,
+    /// `#3015`: the turn's own wall clock ran out and the reply is the model's summary of the work
+    /// done — the same shape as [`Self::BudgetReached`], and separate for the same reason it is
+    /// separate from an answer: a hook that audits a run is told which wall stopped it.
+    TurnTimedOut,
     /// A hook said stop, or the loop gave up. The run's history is on disk either way.
     Stopped(&'a str),
     Cancelled,
@@ -350,6 +354,14 @@ pub enum OutcomeAction {
 /// only what you need.
 #[async_trait]
 pub trait LoopHook: Send + Sync {
+    /// `#3011`: the redaction state this hook holds, when it holds one. The two seams a hook
+    /// surface cannot reach — the user's own prompt, before it is stored, and a tool's own
+    /// arguments, before the row lands — ask the loop for this instead of matching a pattern
+    /// twice; there is one `[hooks.redact-secrets]`, so there is one answer.
+    fn redaction(&self) -> Option<Redaction> {
+        None
+    }
+
     async fn on_run_start(&self, _ev: RunStart<'_>) -> RunStartAction {
         RunStartAction::Proceed
     }
@@ -401,6 +413,13 @@ impl LoopHooks {
 
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
+    }
+
+    /// `#3011`: the redaction state of the redact hook, when one of these hooks is it. `None`
+    /// when `[hooks] order` does not name `redact-secrets` — an install that turned the filter
+    /// off gets nothing redacted at any seam, which is what turning it off means.
+    pub fn redaction(&self) -> Option<Redaction> {
+        self.hooks.iter().find_map(|h| h.redaction())
     }
 
     /// `Some(reason)` when a hook stopped the run before it started.
@@ -566,6 +585,7 @@ fn ev_clone_settled<'a>(ev: &Settled<'a>) -> Settled<'a> {
         ending: match ev.ending {
             Ending::Answered => Ending::Answered,
             Ending::BudgetReached => Ending::BudgetReached,
+            Ending::TurnTimedOut => Ending::TurnTimedOut,
             Ending::Stopped(r) => Ending::Stopped(r),
             Ending::Cancelled => Ending::Cancelled,
             Ending::Failed(r) => Ending::Failed(r),
@@ -815,6 +835,26 @@ impl RecallSessions {
     }
 }
 
+/// `#3017`: how much a session's `origin` says it is the agent's own work rather than the
+/// person's — `0` for a session they wrote, `1` for one an automation started.
+///
+/// Read off the `origin` column the store already keeps (`session.rs`): `native` and `jsonl`
+/// (an imported session is still somebody's conversation) are the person's; `bot:*`, `flare:*`,
+/// `subagent:*` and `api` are the agent's own traffic. A value this build does not recognise
+/// ranks with the person's, because guessing an unfamiliar origin into the demoted bucket would
+/// hide work for a reason nothing states.
+fn automation_rank(origin: &str) -> u8 {
+    if origin == crate::session::SessionStore::API_ORIGIN
+        || origin.starts_with("bot:")
+        || origin.starts_with("flare:")
+        || origin.starts_with("subagent:")
+    {
+        1
+    } else {
+        0
+    }
+}
+
 /// The blocking recall: plain `list`/`search` calls that `on_completion_call` runs inside
 /// `tokio::task::spawn_blocking` rather than inline on the runtime thread.
 fn recall_with(
@@ -880,7 +920,26 @@ fn recall_with(
             .into_iter()
             .map(|(session, (score, at, hit))| (session, score, at, hit))
             .collect();
-        picks.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
+        // `#3017`: a session the person wrote outranks an automation one at the same term overlap.
+        // On an install with `native 333`, `bot:telegram 68`, `flare 54`, `subagent 41`, all of
+        // them ranked on term overlap alone, so a busy cron job could crowd out the conversation
+        // the person was actually thinking of. The `origin` column already says which is which.
+        //
+        // The demotion is a tie-break, not a multiplier: an automation session that matches the
+        // prompt *better* than a native one still wins, which is the honest answer — what is
+        // being fixed is a tie the user's own work used to lose.
+        picks.sort_by(|a, b| {
+            let rank = |s: &str| {
+                by_id
+                    .get(s)
+                    .map(|info| automation_rank(&info.origin))
+                    .unwrap_or(0)
+            };
+            b.1.cmp(&a.1)
+                .then(rank(a.0).cmp(&rank(b.0)))
+                .then(b.2.cmp(&a.2))
+                .then(a.0.cmp(b.0))
+        });
         picks.truncate(settings.results);
         if picks.is_empty() {
             return None;
@@ -915,11 +974,17 @@ fn recall_with(
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| format!(" \"{}\"", crate::compact::clean(t, 60)))
                 .unwrap_or_default();
+            // `#3017`: only the top hit carries the full bookend window; the rest carry the
+            // headline row. The block is capped either way, and the second and third entries are
+            // where the cap was spent — one hit read at length is a map, three at length is the
+            // budget spent on the least likely of them. The first hit keeps the pointer above it,
+            // so it is still the one to read around.
+            let room = if shown == 0 { 220 } else { 110 };
             let line = format!(
                 "- {age} · {who}{name} · #{seq} {role}: {snippet}\n",
                 seq = hit.seq,
                 role = crate::compact::clean(&hit.role, 12),
-                snippet = crate::compact::clean(&hit.snippet, 220),
+                snippet = crate::compact::clean(&hit.snippet, room),
             );
             if used + line.len() > settings.budget_chars {
                 break;
@@ -1222,28 +1287,53 @@ pub fn from_config_reporting(
     Ok(LoopHooks::new(built))
 }
 
-/// Replaces secrets in tool results before the model reads them, and before they are stored.
+/// `#3011`: the redaction state every seam shares.
 ///
-/// It sits at `on_outcome` because that is the one place a secret enters the conversation that
-/// a hook can still stop: the request patch cannot edit messages, and a dispatch hook cannot
-/// rewrite arguments, so what the user types and what the model writes in a call are not
-/// scanned.
-pub struct RedactSecrets {
-    allow: Vec<String>,
+/// One `[hooks.redact-secrets]` config is one pattern set, one `allow` list and — because the
+/// once-per-run line on stderr has to count what the run actually lost — one tally. So a secret
+/// found in the user's own prompt, in the model's tool arguments and in a tool result is counted
+/// into the same sentence, and an exemption the person wrote exempts all three.
+#[derive(Clone)]
+pub struct Redaction {
+    allow: std::sync::Arc<Vec<String>>,
     reporting: Reporting,
     /// Secrets replaced so far in each run that has not settled yet.
-    counts: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    announced: std::sync::atomic::AtomicBool,
+    counts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    announced: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl RedactSecrets {
+impl Redaction {
     pub fn new(allow: Vec<String>, reporting: Reporting) -> Self {
         Self {
-            allow,
+            allow: std::sync::Arc::new(allow),
             reporting,
             counts: Default::default(),
             announced: Default::default(),
         }
+    }
+
+    /// Redact `text` and count what was replaced. `None` when there was nothing to replace, so
+    /// a caller that has its own `String` keeps it instead of being handed an identical copy.
+    pub fn apply(&self, session: &str, text: &str) -> Option<String> {
+        let found = crate::redact::redact(text, &self.allow);
+        if found.count == 0 {
+            return None;
+        }
+        self.count(session, found.count);
+        Some(found.text)
+    }
+
+    /// `#2851`: in `once_per_process` there is no count to report after the one notice has gone
+    /// out — the tally exists only to be summed into that notice at [`Self::settled`], and a run
+    /// that never settles keeps its key forever. `RecallSessions` skips its per-session set under
+    /// the same condition.
+    fn count(&self, session: &str, n: usize) {
+        if self.reporting.once_per_process
+            && self.announced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        *self.counts().entry(session.to_string()).or_insert(0) += n;
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
@@ -1251,30 +1341,10 @@ impl RedactSecrets {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
 
-#[async_trait]
-impl LoopHook for RedactSecrets {
-    async fn on_outcome(&self, ev: Outcome<'_>) -> OutcomeAction {
-        let found = crate::redact::redact(ev.output, &self.allow);
-        if found.count == 0 {
-            return OutcomeAction::Proceed;
-        }
-        // `#2851`: in `once_per_process` there is no count to report after the one notice has gone
-        // out — the tally exists only to be summed into that notice at `on_run_settled`, and a run
-        // that never settles keeps its key forever. `RecallSessions::on_completion_call` skips its
-        // per-session set under the same condition; this does the same.
-        if self.reporting.once_per_process
-            && self.announced.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return OutcomeAction::ReplaceOutput(found.text);
-        }
-        *self.counts().entry(ev.session.to_string()).or_insert(0) += found.count;
-        OutcomeAction::ReplaceOutput(found.text)
-    }
-
-    async fn on_run_settled(&self, ev: Settled<'_>) {
-        let Some(count) = self.counts().remove(ev.session) else {
+    /// The run is over: one line for every replacement it made, whichever seam made it.
+    fn settled(&self, session: &str) {
+        let Some(count) = self.counts().remove(session) else {
             return;
         };
         if count == 0 {
@@ -1294,9 +1364,68 @@ impl LoopHook for RedactSecrets {
             ""
         };
         (self.reporting.sink)(&format!(
-            "note: redact-secrets replaced {count} {noun} in tool output; \
+            "note: redact-secrets replaced {count} {noun} in this run; \
              [hooks] order turns it off{tail}"
         ));
+    }
+}
+
+/// Replaces secrets on their way into the conversation, and before they are stored.
+///
+/// `#3011`: this used to sit at `on_outcome` alone — the tool result — because that was the one
+/// place a secret entered the prompt that a hook could still stop. Two seams it could not reach
+/// were left open, and both are the same redactor asked one question earlier: the user's own
+/// prompt (the append site, before any hook runs) and a `memory` write (a tool's own arguments,
+/// before the row lands). The runtime reaches both through [`Redaction`]; this hook is the
+/// `on_outcome` half, plus `on_dispatch` for a call that did not come from a fresh reply — a
+/// dangling call answered on resume, a deferred one, a `tool_call` re-dispatch.
+pub struct RedactSecrets {
+    inner: Redaction,
+}
+
+impl RedactSecrets {
+    pub fn new(allow: Vec<String>, reporting: Reporting) -> Self {
+        Self {
+            inner: Redaction::new(allow, reporting),
+        }
+    }
+
+    /// `#2851`'s proof reads the tally, and nothing outside the tests may: the tally is the
+    /// run's one line, and the `on_run_settled` half is what spends it.
+    #[cfg(test)]
+    fn counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.inner.counts()
+    }
+}
+
+#[async_trait]
+impl LoopHook for RedactSecrets {
+    fn redaction(&self) -> Option<Redaction> {
+        Some(self.inner.clone())
+    }
+
+    /// `#3011`: the model's own tool arguments — a model handed a secret some other way could
+    /// still write it into a `write_file` call. `Repair` is the hook surface that can say
+    /// anything about a call, and it changes what runs and what the rows around it store.
+    async fn on_dispatch(&self, ev: Dispatch<'_>) -> DispatchAction {
+        let Some(text) = self.inner.apply(ev.session, ev.arguments) else {
+            return DispatchAction::Proceed;
+        };
+        DispatchAction::Repair {
+            name: ev.tool.to_string(),
+            arguments: text,
+        }
+    }
+
+    async fn on_outcome(&self, ev: Outcome<'_>) -> OutcomeAction {
+        match self.inner.apply(ev.session, ev.output) {
+            Some(text) => OutcomeAction::ReplaceOutput(text),
+            None => OutcomeAction::Proceed,
+        }
+    }
+
+    async fn on_run_settled(&self, ev: Settled<'_>) {
+        self.inner.settled(ev.session);
     }
 }
 
@@ -1687,6 +1816,90 @@ mod tests {
         Reporting::to(Arc::new(|_| {}))
     }
 
+    /// `#3017`: at the same term overlap a session the person wrote outranks one an automation
+    /// started — on an install with 333 native sessions and 95 automation ones, all ranking on
+    /// term overlap alone, a busy bot conversation could crowd out the one they meant. And only
+    /// the top hit carries the full bookend window: the rest carry the headline row.
+    #[tokio::test]
+    async fn a_native_session_outranks_an_automation_one_at_the_same_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        // An automation session with the *same* words, appended *after* the person's so recency
+        // would favour it — the demotion is what has to decide this, not the clock. It is an
+        // `api` row: `search` already leaves `bot:` and `flare:` out (`#509`), so `api` (and a
+        // `subagent:` child) is the automation origin that actually reaches this ranking code.
+        // And a native one the person wrote.
+        store
+            .append(
+                "mine",
+                &Message::user("the docker bridge address for the host is 172.17.0.1"),
+            )
+            .unwrap();
+        let machine = "fromapi";
+        store.begin_api(machine).unwrap();
+        store
+            .append(
+                machine,
+                &Message::user("the docker bridge address for the host is 172.17.0.1"),
+            )
+            .unwrap();
+        store.append("current", &Message::user(PROMPT)).unwrap();
+
+        let settings = RecallSettings {
+            results: 2,
+            budget_chars: 4_000,
+            ..RecallSettings::default()
+        };
+        let hook = RecallSessions::new(store.clone(), settings, quiet());
+        let messages = vec![Message::user(PROMPT)];
+        let action = hook
+            .on_completion_call(call_event("current", &messages))
+            .await;
+        let CallAction::Patch(patch) = action else {
+            panic!("both sessions match, so the block is drawn");
+        };
+        let text = patch.documents[0].content.clone().unwrap_or_default();
+        let first = text
+            .lines()
+            .find(|l| l.starts_with("- "))
+            .unwrap_or_else(|| panic!("no hit line: {text}"));
+        assert!(
+            first.contains("session `mine`"),
+            "the person's own session ranks first at an equal overlap: {text}"
+        );
+        assert!(
+            text.contains("session `fromapi`"),
+            "the automation session is still offered, just second: {text}"
+        );
+        // `origin` is what decided it: the api row really is an automation one.
+        assert_eq!(store.origin("fromapi").unwrap().as_deref(), Some("api"));
+        assert_eq!(store.origin("mine").unwrap().as_deref(), Some("native"));
+
+        // A tie with no automation involved is still broken by recency, as it always was.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = crate::session::SessionStore::new(dir2.path().join("sessions"));
+        store2
+            .append("older", &Message::user("docker bridge address 172.17.0.1"))
+            .unwrap();
+        store2
+            .append("newer", &Message::user("docker bridge address 172.17.0.1"))
+            .unwrap();
+        store2.append("current", &Message::user(PROMPT)).unwrap();
+        let hook2 = RecallSessions::new(store2, settings, quiet());
+        let action2 = hook2
+            .on_completion_call(call_event("current", &messages))
+            .await;
+        let CallAction::Patch(patch2) = action2 else {
+            panic!("two native sessions match too");
+        };
+        let text2 = patch2.documents[0].content.clone().unwrap_or_default();
+        let first2 = text2.lines().find(|l| l.starts_with("- ")).unwrap_or("");
+        assert!(
+            first2.contains("session `newer`"),
+            "between two of the person's own, recency still decides: {text2}"
+        );
+    }
+
     #[tokio::test]
     async fn the_recall_hook_puts_an_earlier_session_in_front_of_the_model() {
         let hook = RecallSessions::new(memory_store(), RecallSettings::default(), quiet());
@@ -1741,6 +1954,61 @@ mod tests {
         assert!(
             text.contains("session `earlier`"),
             "and the earlier one is still there: {text}"
+        );
+    }
+
+    /// `#3017`: only the top hit carries the full bookend window; the second and third carry the
+    /// headline row. The block is capped either way, so the short form spends the same budget on
+    /// more sessions rather than one long snippet on each.
+    #[tokio::test]
+    async fn only_the_top_hit_carries_the_full_window_and_the_rest_the_headline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        // Two sessions with the same words, under names of the *same* length so the row length
+        // can only differ by the snippet. The filler is countable, which is what says which form
+        // each row got: the full window keeps more of it than the headline row does.
+        let long = format!(
+            "the docker bridge address for the host is 172.17.0.1 and then {}",
+            "x".repeat(400)
+        );
+        store.append("one", &Message::user(&long)).unwrap();
+        store.append("two", &Message::user(&long)).unwrap();
+        store.append("current", &Message::user(PROMPT)).unwrap();
+
+        let settings = RecallSettings {
+            results: 2,
+            budget_chars: 4_000,
+            ..RecallSettings::default()
+        };
+        let hook = RecallSessions::new(store, settings, quiet());
+        let messages = vec![Message::user(PROMPT)];
+        let CallAction::Patch(patch) = hook
+            .on_completion_call(call_event("current", &messages))
+            .await
+        else {
+            panic!("two sessions match");
+        };
+        let text = patch.documents[0].content.clone().unwrap_or_default();
+        let hits: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(hits.len(), 2, "both hits are offered: {text}");
+        // The filler survived in the first row at the full window and in the second at the
+        // headline's, which is the whole point: the cap is spent on the likeliest hit first.
+        let filler = |line: &str| line.chars().filter(|c| *c == 'x').count();
+        assert!(
+            filler(hits[0]) > filler(hits[1]),
+            "the second hit kept as much of the snippet as the first \
+             ({} vs {}):\n{}\n{}",
+            filler(hits[0]),
+            filler(hits[1]),
+            hits[0],
+            hits[1]
+        );
+        // And the whole block still fits its cap, pointer included.
+        assert!(
+            text.chars().count() <= settings.budget_chars,
+            "the block overran its own budget: {} > {}",
+            text.chars().count(),
+            settings.budget_chars
         );
     }
 
@@ -1968,6 +2236,34 @@ mod tests {
         assert!(lines.lock().unwrap().is_empty());
     }
 
+    /// `#3011`: the dispatch seam, at the hook level. A call whose arguments carry a secret is
+    /// rewritten before it runs — the same redactor, the same `allow` list, the same tally as an
+    /// outcome — and a call with nothing in it is left alone rather than repaired into an
+    /// identical string.
+    #[tokio::test]
+    async fn dispatch_redacts_a_secret_in_the_arguments_and_counts_it_with_the_results() {
+        let (reporting, lines) = collecting();
+        let hooks = from_config_reporting(&config(""), &scratch_store(), reporting).unwrap();
+        let args = format!("{{\"path\":\"out.txt\",\"content\":\"key: {KEY}\"}}");
+        let repaired = hooks.dispatch("s", "write_file", &args).await.unwrap();
+        let repair = repaired.expect("the arguments carried a secret");
+        assert_eq!(repair.name, "write_file");
+        assert!(!repair.arguments.contains(KEY), "{}", repair.arguments);
+        assert!(repair.arguments.contains("[redacted:api-key]"));
+        // A clean call is not rewritten at all.
+        assert!(hooks
+            .dispatch("s", "read_file", "{\"path\":\"a.txt\"}")
+            .await
+            .unwrap()
+            .is_none());
+        // And it is the same tally as the one a tool result feeds: one line, one count.
+        run_with_secret(&hooks, "s", &format!("result {KEY}")).await;
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["note: redact-secrets replaced 2 secrets in this run; [hooks] order turns it off"]
+        );
+    }
+
     #[tokio::test]
     async fn the_report_comes_once_per_run_and_counts_every_secret_in_it() {
         let (reporting, lines) = collecting();
@@ -1980,7 +2276,7 @@ mod tests {
         run_with_secret(&hooks, "s", &format!("b {KEY} and password=hunter2hunter2")).await;
         assert_eq!(
             lines.lock().unwrap().as_slice(),
-            ["note: redact-secrets replaced 3 secrets in tool output; [hooks] order turns it off"]
+            ["note: redact-secrets replaced 3 secrets in this run; [hooks] order turns it off"]
         );
         // A clean run says nothing; the next run with a secret says it again.
         run_with_secret(&hooks, "t", "nothing here").await;

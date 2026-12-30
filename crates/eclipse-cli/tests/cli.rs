@@ -69,7 +69,7 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
           "recommended": "1.2.0",
           "versions": [
             {"version": "1.1.0", "source": "PLACEHOLDER_A", "api": 2, "eclipse": ">=0.40"},
-            {"version": "1.2.0", "source": "PLACEHOLDER_B", "api": 2, "eclipse": "0.41.x"}
+            {"version": "1.2.0", "source": "PLACEHOLDER_B", "api": 2, "eclipse": "PLACEHOLDER_ECLIPSE.x"}
           ]
         }
       ]
@@ -79,7 +79,14 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
     // the install path exercised is a clone rather than a directory copy.
     let plugins = home.path().join("src-plugins");
     std::fs::create_dir_all(&plugins).unwrap();
+    // The claim tracks this build's own minor, so a version bump does not turn a compatible
+    // plugin into a refusal half-way through this test (`0.41.x` did, at 0.42.0).
+    let minor = env!("CARGO_PKG_VERSION")
+        .rsplit_once('.')
+        .map(|(minor, _)| minor)
+        .expect("a three-part version");
     let index_json = index_json
+        .replace("PLACEHOLDER_ECLIPSE.x", &format!("{minor}.x"))
         .replace(
             "PLACEHOLDER_A",
             &git_plugin_repo(&plugins, "pdf-tools", "1.1.0"),
@@ -770,11 +777,8 @@ fn sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach() {
     );
     assert!(pruned.status.success(), "{pruned:?}");
     let said = stdout(&pruned);
-    assert!(said.contains("pruned 0 session(s)"), "{said}");
-    assert!(
-        said.contains("1 pinned session(s) were out of reach"),
-        "{said}"
-    );
+    assert!(said.contains("pruned 0 sessions"), "{said}");
+    assert!(said.contains("1 pinned session was out of reach"), "{said}");
     assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("old"));
 
     // Unpinned, the same rule takes it.
@@ -839,9 +843,9 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
     );
     assert!(pruned.status.success(), "{pruned:?}");
     let said = stdout(&pruned);
-    assert!(said.contains("pruned 0 session(s)"), "{said}");
+    assert!(said.contains("pruned 0 sessions"), "{said}");
     assert!(
-        said.contains("1 archived session(s) were left alone") && said.contains("--archived"),
+        said.contains("1 archived session was left alone") && said.contains("--archived"),
         "{said}"
     );
 
@@ -858,7 +862,7 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
         ],
     );
     assert!(pruned.status.success(), "{pruned:?}");
-    assert!(stdout(&pruned).contains("pruned 1 session(s)"));
+    assert!(stdout(&pruned).contains("pruned 1 session"));
 
     // And unarchive puts a row back where the list can see it.
     assert!(run(home.path(), &["sessions", "archive", "new"])
@@ -872,6 +876,87 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
     // A word that is not there is the store's refusal, not a new row.
     let bad = run(home.path(), &["sessions", "archive", "nope"]);
     assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
+}
+
+/// `#3016`: a tag written on the command line survives into the listing, `--tag` filters the
+/// listing to the sessions that carry it, and taking it off puts the rail back.
+#[test]
+fn sessions_tag_marks_a_session_and_list_filters_on_it() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session_at(home.path(), "old", 1_700_000_000_000);
+    seed_session_at(home.path(), "new", 1_700_000_100_000);
+
+    // The write, twice over two tags on one session.
+    let out = run(home.path(), &["sessions", "tag", "old", "release"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("tagged"), "{}", stdout(&out));
+    assert!(run(home.path(), &["sessions", "tag", "old", "audit"])
+        .status
+        .success());
+
+    // The listing draws both tags beside the row, and an untagged row draws none.
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(
+        list.lines()
+            .any(|l| l.contains("old") && l.contains("#audit #release")),
+        "both tags on the row, sorted: {list}"
+    );
+    assert!(
+        list.lines().any(|l| l.contains("new") && !l.contains('#')),
+        "an untagged row is the row it always was: {list}"
+    );
+
+    // `--tag` filters the same listing to the sessions that carry it.
+    let only = stdout(&run(home.path(), &["sessions", "list", "--tag", "release"]));
+    assert!(only.contains("old"), "{only}");
+    assert!(
+        !only.contains("new"),
+        "a session without the tag is not in it: {only}"
+    );
+    // A tag nobody carries says so rather than printing a listing nobody asked for.
+    let none = stdout(&run(home.path(), &["sessions", "list", "--tag", "nobody"]));
+    assert!(none.contains("no sessions tagged `nobody`"), "{none}");
+
+    // Every tag and its count.
+    let all = stdout(&run(home.path(), &["sessions", "tags"]));
+    assert!(all.contains("audit") && all.contains("release"), "{all}");
+    assert!(all.contains("1 session"), "{all}");
+
+    // Taking one off leaves the other, and the filter follows.
+    let out = run(
+        home.path(),
+        &["sessions", "tag", "old", "release", "--remove"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("removed"), "{}", stdout(&out));
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(list.contains("#audit"), "{list}");
+    assert!(!list.contains("#release"), "{list}");
+    assert!(
+        stdout(&run(home.path(), &["sessions", "list", "--tag", "release"]))
+            .contains("no sessions tagged"),
+        "the filter no longer matches anything"
+    );
+
+    // Taking off a tag the session does not carry is not an error, and says which happened.
+    let out = run(
+        home.path(),
+        &["sessions", "tag", "old", "release", "--remove"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("does not carry"), "{}", stdout(&out));
+
+    // The tag's shape is the store's rule, so it is refused in the store's words.
+    let bad = run(home.path(), &["sessions", "tag", "old", "two words"]);
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("whitespace"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let bad = run(home.path(), &["sessions", "tag", "nope", "release"]);
+    assert!(!bad.status.success(), "{bad:?}");
     assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
 }
 
@@ -2120,6 +2205,66 @@ fn write_config(home: &std::path::Path, text: &str) {
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
+/// `#3048`: `SIGTERM` used to kill the process outright — `watch_for_interrupt` listened for
+/// `SIGINT` alone — so nothing unwound and `approve::Restore` never put the terminal back: the
+/// shell the run was started from was left in raw mode with the cursor hidden. It now cancels the
+/// same flag `^C` does, which the approval prompt polls, and the run ends as a cancellation with
+/// the terminal restored.
+#[cfg(unix)]
+#[test]
+fn a_sigterm_cancels_the_run_instead_of_killing_the_terminal() {
+    let (base, arrived, server, _listener) = hanging_provider();
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["run", "--session", "terminated", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure only calls async-signal-safe libc functions, in the forked child
+    // between fork and exec.
+    unsafe { cmd.pre_exec(unblock_ctrl_c) };
+    let mut child = cmd.spawn().unwrap();
+    arrived
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run never reached the provider");
+
+    let started = std::time::Instant::now();
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let deadline = started + Duration::from_secs(10);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "SIGTERM must cancel the run, not wait for the model call to finish"
+    );
+    // The default disposition of `SIGTERM` is a death with no code and no unwinding; a run that
+    // took this path says so and exits as a cancellation, which is what tells the two apart.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "SIGTERM should end as a cancellation, not a signal death: {out:?} {err}"
+    );
+    assert!(err.contains("[cancelled]"), "{err}");
+    let _ = server.join();
+}
+
 #[cfg(unix)]
 #[test]
 fn plugins_list_shows_what_is_installed_enabled_and_broken() {
@@ -2930,6 +3075,21 @@ fn the_run_command_documents_its_budget_flag() {
         stdout(&out).contains("--max-iterations"),
         "{}",
         stdout(&out)
+    );
+}
+
+/// `#3015`: `eclipse run --timeout N` is the per-run override of the turn's wall clock, and the
+/// help says what it does and that 0 is the way to say "no limit".
+#[test]
+fn the_run_command_documents_its_turn_timeout_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["run", "--help"]);
+    assert!(out.status.success(), "{out:?}");
+    let help = stdout(&out);
+    assert!(help.contains("--timeout"), "{help}");
+    assert!(
+        help.contains("wall clock"),
+        "the flag says which clock it bounds: {help}"
     );
 }
 
@@ -4644,6 +4804,59 @@ fn tools_list_says_what_each_schema_costs_and_what_the_block_adds_up_to() {
 
 #[cfg(unix)]
 #[test]
+fn tools_list_json_carries_the_row_the_dashboard_pane_draws() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [tools]\ndeferred = [\"shell\"]\n",
+    );
+    let out = run(home.path(), &["tools", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let rows = rows.as_array().expect("a list of rows");
+    let shell = rows
+        .iter()
+        .find(|d| d["name"] == "shell")
+        .unwrap_or_else(|| panic!("no shell row"));
+    // `#2997`: the row the pane draws is the row `--json` prints — the descriptor's own fields
+    // plus what it costs and why it is hidden — so the two surfaces cannot answer differently.
+    assert_eq!(shell["state"], "deferred", "{shell}");
+    assert_eq!(shell["advertised"], false, "{shell}");
+    assert!(
+        shell["matched_by"].as_str().unwrap().contains("shell"),
+        "the deferred row names the pattern that hides it: {shell}"
+    );
+    assert!(
+        shell["reason"]
+            .as_str()
+            .unwrap()
+            .contains("`[tools] deferred`"),
+        "the row says why it is hidden: {shell}"
+    );
+    assert!(
+        shell["bytes"].as_u64().expect("a byte cost") > 0,
+        "the row carries its wire cost: {shell}"
+    );
+    // An offered tool is hidden by nothing, and the field is empty rather than absent.
+    let read = rows.iter().find(|d| d["name"] == "read_file").unwrap();
+    assert_eq!(read["state"], "offered", "{read}");
+    assert_eq!(read["reason"], "", "{read}");
+    assert!(read["matched_by"].is_null(), "{read}");
+    // A name that is not in the deferred list is not marked deferred by a source pattern either.
+    let deferred_names: Vec<&str> = rows
+        .iter()
+        .filter(|d| d["state"] == "deferred")
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(
+        deferred_names.contains(&"shell"),
+        "the deferred set is `shell` and the bridge: {deferred_names:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() {
     let home = tempfile::tempdir().unwrap();
     write_config(
@@ -5146,8 +5359,13 @@ fn scripts_home() -> (tempfile::TempDir, std::path::PathBuf) {
 fn write_script(dir: &std::path::Path, name: &str, text: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join(name), text).unwrap();
-    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    let path = dir.join(name);
+    // `#3013`: a script may live in a subdirectory (`backup/run.sh`), so the parents are made.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[cfg(unix)]
@@ -5261,8 +5479,8 @@ fn scripts_run_refuses_what_the_tool_refuses_with_a_reason_and_its_own_exit_code
     let absolute = scripts.join("plain.sh").display().to_string();
     for (name, why) in [
         ("a..b", "`..`"),
-        ("../config.toml", "path separator"),
-        ("sub/x.sh", "path separator"),
+        ("../config.toml", "`..`"),
+        ("sub\\x.sh", "backslash"),
         (absolute.as_str(), "absolute path"),
         ("missing.sh", "no such file"),
         ("plain.sh", "chmod +x"),
@@ -5276,6 +5494,86 @@ fn scripts_run_refuses_what_the_tool_refuses_with_a_reason_and_its_own_exit_code
             "{name}: {err}"
         );
     }
+    // `#3013`: a forward slash is a subdirectory now, and one that is not there says so.
+    let out = run(home.path(), &["scripts", "run", "sub/x.sh"]);
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    assert!(stderr(&out).contains("no such file"), "{}", stderr(&out));
+}
+
+/// `#3013`: a script in a subdirectory runs by the name a person types, from the CLI as from the
+/// tool, and `scripts list` shows it under that same name.
+#[cfg(unix)]
+#[test]
+fn scripts_run_runs_a_script_in_a_subdirectory_by_its_path() {
+    let (home, scripts) = scripts_home();
+    write_script(
+        &scripts,
+        "backup/run.sh",
+        "#!/bin/sh\n# Back up the workspace\necho backed up\n",
+        0o755,
+    );
+    let out = run(home.path(), &["scripts", "run", "backup/run.sh"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out).trim(), "backed up");
+
+    let listed = stdout(&run(home.path(), &["scripts", "list"]));
+    assert!(
+        listed.contains("backup/run.sh"),
+        "the listing names it by the path inside the directory: {listed}"
+    );
+    assert!(
+        listed.contains("Back up the workspace"),
+        "and keeps its description: {listed}"
+    );
+}
+
+/// `#3013`: `eclipse scripts run` has a timeout, and it stops the script's **process group**.
+///
+/// A `sleep` that starts a second `sleep` is the shape a timeout has to be right about: killing
+/// only the pid leaves the grandchild holding the terminal's stdout, so the test asks the
+/// grandchild's own pid whether it is still alive.
+#[cfg(unix)]
+#[test]
+fn scripts_run_stops_a_script_and_its_children_when_the_timeout_runs_out() {
+    let (home, scripts) = scripts_home();
+    let pid_file = home.path().join("child.pid");
+    write_script(
+        &scripts,
+        "hang.sh",
+        &format!(
+            "#!/bin/sh\nsleep 120 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+        0o755,
+    );
+    let started = std::time::Instant::now();
+    let out = run(
+        home.path(),
+        &["scripts", "run", "hang.sh", "--timeout", "1"],
+    );
+    let elapsed = started.elapsed();
+    // 124 is what `timeout(1)` returns, and distinct from a script's own non-zero exit.
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the run must stop near the timeout, not at the script's own 120 s: {elapsed:?}"
+    );
+    assert!(
+        stderr(&out).contains("timed out"),
+        "and says so: {}",
+        stderr(&out)
+    );
+    // The grandchild is gone too: the group was stopped, not just the one pid.
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("the script recorded its child's pid")
+        .trim()
+        .parse::<i32>()
+        .expect("a pid");
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(
+        !alive,
+        "the grandchild {pid} outlived the timeout — the group was not stopped"
+    );
 }
 
 #[cfg(unix)]
@@ -6145,6 +6443,153 @@ fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed
     assert!(listed.contains("hi") || listed.contains("go"), "{listed}");
 }
 
+/// `#3019`: a malformed state file is named by `doctor`, `--fix` leaves it alone, and
+/// `doctor --repair <file>` is the one explicit path that moves it aside and writes a fresh one.
+#[test]
+fn doctor_repairs_a_malformed_state_file_only_when_asked() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let state = home.path().join(".eclipse/state");
+    std::fs::create_dir_all(&state).unwrap();
+    // An interrupted write: half a JSON object, the record is genuinely gone.
+    std::fs::write(state.join("cron.json"), "{\"jobs\": [").unwrap();
+
+    // `doctor` names it, says the transcripts are safe, and names the recovery.
+    let out = run(home.path(), &["doctor", "--offline"]);
+    let said = stdout(&out);
+    assert!(
+        said.contains("cron.json") && said.contains("malformed"),
+        "the malformed file is named: {said}"
+    );
+    assert!(
+        said.contains("--repair cron.json"),
+        "the fix names the command: {said}"
+    );
+    assert!(
+        said.contains("the transcripts are still on disk"),
+        "the safe-store sentence is kept: {said}"
+    );
+
+    // `--fix` must NOT touch it — a guessed fix to somebody's file is worse than a refusal.
+    let fixed = run(home.path(), &["doctor", "--offline", "--fix"]);
+    assert!(
+        !stdout(&fixed).contains("fixed: moved cron.json"),
+        "--fix rewrote a malformed state file: {}",
+        stdout(&fixed)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("cron.json")).unwrap(),
+        "{\"jobs\": [",
+        "`--fix` left the malformed file exactly as it was"
+    );
+
+    // The operator asks. The original is preserved beside the fresh one, timestamped.
+    let repaired = run(home.path(), &["doctor", "--repair", "cron.json"]);
+    assert!(repaired.status.success(), "{repaired:?}");
+    let said = stdout(&repaired);
+    assert!(
+        said.contains("repaired:") && said.contains("cron.json.bad-"),
+        "the repair says what it moved: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("cron.json")).unwrap(),
+        "{}",
+        "a fresh cron.json is written"
+    );
+    let backups: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("cron.json.bad-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one backup: {backups:?}");
+    assert_eq!(
+        std::fs::read_to_string(backups[0].path()).unwrap(),
+        "{\"jobs\": [",
+        "the original is preserved byte for byte"
+    );
+
+    // The next doctor run is clean about it.
+    let after = run(home.path(), &["doctor", "--offline"]);
+    assert!(
+        !stdout(&after).contains("cron.json is malformed"),
+        "the repair left a finding behind: {}",
+        stdout(&after)
+    );
+
+    // A name doctor does not repair says so, and changes nothing.
+    let other = run(home.path(), &["doctor", "--repair", "state.db"]);
+    assert!(other.status.success(), "{other:?}");
+    assert!(
+        stdout(&other).contains("nothing was changed"),
+        "{}",
+        stdout(&other)
+    );
+}
+
+/// `#3006`: `--repair <area>` is the other half of the one value — a name that is a doctor area
+/// re-probes that area instead of rewriting a state file. A stopped endpoint is the case the
+/// issue names: the probe is asked again and says whether it answers now, and nothing is written.
+#[test]
+fn doctor_repair_of_an_area_reprobes_the_endpoint_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    // A dead endpoint: port 9 refuses at once, the house fixture for a stopped server.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let before = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+
+    // `--offline` is ignored on this path: a repair that refused to look would do nothing at all.
+    let repaired = run(
+        home.path(),
+        &["doctor", "--repair", "provider", "--offline"],
+    );
+    assert!(repaired.status.success(), "a repair exits 0: {repaired:?}");
+    let said = stdout(&repaired);
+    assert!(
+        said.contains("a doctor area, not a state file"),
+        "the output says which kind of name it read: {said}"
+    );
+    assert!(
+        said.contains("cannot be reached"),
+        "the stopped endpoint is re-probed and named: {said}"
+    );
+    assert!(
+        said.contains("fix:") && said.contains("correct provider.base_url"),
+        "the finding's own fix is printed as the thing to do: {said}"
+    );
+    assert!(
+        !said.contains("repaired:") && !said.contains("cron.json"),
+        "an area repair rewrites no state file: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap(),
+        before,
+        "an area repair writes nothing — picking an endpoint is a person's decision"
+    );
+
+    // And when the endpoint does answer, the same command says so, with the model count.
+    let (base, server) = serve_models(&["m", "other"]);
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let answered = run(home.path(), &["doctor", "--repair", "provider"]);
+    assert!(answered.status.success(), "{answered:?}");
+    let said = stdout(&answered);
+    assert!(
+        said.contains("answers: 2 model(s) at"),
+        "the re-probe reports what it found: {said}"
+    );
+    assert!(said.contains("a doctor area, not a state file"), "{said}");
+    server.join().unwrap();
+}
+
 #[test]
 fn doctor_finds_what_is_wrong_fixes_what_is_safe_and_goes_quiet() {
     let home = tempfile::tempdir().unwrap();
@@ -6508,7 +6953,7 @@ fn a_run_redacts_what_a_tool_read_and_says_so_once_on_stderr() {
     assert!(bodies[1].contains("[redacted:token]") && bodies[1].contains("[redacted:api-key]"));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
-        err.matches("note: redact-secrets replaced 2 secrets in tool output")
+        err.matches("note: redact-secrets replaced 2 secrets in this run")
             .count(),
         1,
         "{err}"
@@ -11268,4 +11713,577 @@ fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
         text.contains("r\u{1b}["),
         "no scroll region was ever set, so insert_before took the fallback: {text:?}"
     );
+}
+
+/// `#3063`: a `SIGTERM` to the full-screen interface gave the terminal back cleanly — the `#410`
+/// handler — and then exited **0**, which reads as "finished" to the shell, the supervisor or the
+/// `systemctl stop` that asked it to stop. `note_termination` stored a `bool` and the number went
+/// with it; the run now leaves by re-raising the signal it was sent, so the status is the death of
+/// that signal and not a success.
+#[cfg(unix)]
+#[test]
+fn a_sigterm_to_the_interface_ends_it_as_a_sigterm_not_a_success() {
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [context]\nwindow_tokens = 327680\n",
+    );
+
+    let (master, slave) = pty();
+    // A pty has no window of its own, and ratatui draws nothing into a 0x0 area.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 45;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut answered = 0usize;
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let mut full = screen.lock().unwrap();
+                full.push_str(&chunk);
+                // ratatui asks where the cursor is at init (`ESC[6n`) and refuses to start
+                // without an answer. A pty is not a terminal, so this test has to be one.
+                let queries = full.matches("\u{1b}[6n").count();
+                let asking = queries > answered;
+                if asking {
+                    answered = queries;
+                }
+                drop(full);
+                if asking {
+                    let reply = "\u{1b}[1;1R";
+                    let reply = reply.as_bytes();
+                    // SAFETY: one write of a fixed buffer to a descriptor this thread owns.
+                    unsafe { libc::write(master, reply.as_ptr() as *const _, reply.len()) };
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    // The welcome pane first: nothing is meaningful before the interface drew it, and the signal
+    // has to land while the loop is up rather than during startup.
+    let drew = {
+        let began = std::time::Instant::now();
+        let mut drew = false;
+        while began.elapsed() < Duration::from_secs(30) {
+            let text = screen.lock().unwrap().clone();
+            if text.contains("/ commands") || text.contains("new session") {
+                drew = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drew
+    };
+    assert!(
+        drew,
+        "the welcome pane never drew: {:?}",
+        screen.lock().unwrap()
+    );
+
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+        }
+    };
+
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "a SIGTERM to the interface must end it as that signal; its code was {:?} — 0 is the \
+         status a shell reads as a clean finish",
+        status.code()
+    );
+}
+
+/// `#3063`: `Ctrl-Z` at a prompt that was hiding what was typed left the tty's echo **off** in the
+/// shell the job handed the terminal back to. `term.rs` armed handlers for `SIGINT`, `SIGTERM` and
+/// `SIGHUP` only, so a stop restored nothing: the reader typed at their own shell invisibly until
+/// the job was resumed or killed. The guard now restores on `SIGTSTP` and mutes again on `SIGCONT`.
+///
+/// Driven through a real prompt: `eclipse web passwd --user max` on a pty, which is the `EchoOff`
+/// guard over a read that blocks until somebody types.
+#[cfg(unix)]
+#[test]
+fn a_stopped_secret_prompt_gives_the_tty_its_echo_back_and_takes_it_again_on_resume() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(".env"),
+        "ECLIPSE_WEB_USER=max\nECLIPSE_WEB_AUTH_TOKEN=[redacted:token]\n",
+    )
+    .unwrap();
+
+    let (master, slave) = pty();
+    // The attribute reads below have to happen while the reader thread owns the master, so this is
+    // a duplicate of the same pty: the two ends share one `termios`, and `tcgetattr` on either
+    // answers what the shell would inherit.
+    // SAFETY: `dup` of a descriptor this test just opened.
+    let probe = unsafe { libc::dup(master) };
+    assert!(probe >= 0, "could not duplicate the pty master");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["web", "passwd", "max"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) });
+    // The child gets a process group of its own. Without this it inherits the test harness's, and
+    // on a runner whose harness is a session leader that group is **orphaned** — and the kernel
+    // discards a stop signal sent to an orphaned group (POSIX: there is nothing left to `SIGCONT`
+    // it), so `SIGTSTP` never arrives and this test fails with "the prompt did not stop" while
+    // passing in an ordinary shell. Measured both ways: with `setpgid(0, 0)` the child's parent is
+    // still in its session, so the group has a parent and the stop is delivered.
+    //
+    // The pty is deliberately *not* this child's controlling terminal, so the `tcsetattr` the
+    // guard does from a background group raises no `SIGTTOU`: that signal is only for the
+    // controlling terminal of the caller's session.
+    // SAFETY: `setpgid` is async-signal-safe and runs in the forked child before `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    // The echo bit the prompt is holding on the tty, read from the master end — the same tty, and
+    // the same attributes the shell would inherit while the job is stopped.
+    let echo_is_on = |fd: libc::c_int| -> bool {
+        // SAFETY: `tcgetattr` writes one `termios` for a descriptor this test owns.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(fd, &mut term),
+                0,
+                "could not read the pty's attributes: {}",
+                std::io::Error::last_os_error()
+            );
+            term.c_lflag & libc::ECHO != 0
+        }
+    };
+    // Wait for the prompt: the guard is armed before `read_line` blocks, and the prompt is printed
+    // in front of it.
+    let began = std::time::Instant::now();
+    let mut shown = false;
+    while began.elapsed() < Duration::from_secs(20) {
+        if screen.lock().unwrap().contains("Password:") {
+            shown = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        shown,
+        "the password prompt never appeared: {:?}",
+        screen.lock().unwrap()
+    );
+    assert!(
+        !echo_is_on(probe),
+        "the prompt should be hiding what is typed, and the tty is echoing"
+    );
+
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTSTP) }, 0);
+    let stopped = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            // SAFETY: `waitpid` with `WUNTRACED` reports the stop without reaping the child.
+            let rc = unsafe {
+                libc::waitpid(
+                    child.id() as i32,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED,
+                )
+            };
+            if rc == child.id() as i32 && libc::WIFSTOPPED(status) {
+                stopped = true;
+                break;
+            }
+            if rc == child.id() as i32 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stopped
+    };
+    assert!(stopped, "the prompt did not stop on SIGTSTP");
+    assert!(
+        echo_is_on(probe),
+        "the shell inherits this tty when the job stops, and it cannot echo:  `Ctrl-Z` at the \
+         password prompt left the terminal mute"
+    );
+
+    // SAFETY: the child is stopped, not gone.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGCONT) }, 0);
+    let remuted = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut remuted = false;
+        while std::time::Instant::now() < deadline {
+            if !echo_is_on(probe) {
+                remuted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        remuted
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        remuted,
+        "resuming the prompt left the tty echoing the password being typed"
+    );
+}
+
+/// `#3063`: `approve::menu` read the terminal width **once**, before its loop, and dropped
+/// `Event::Resize` on the floor. Shrinking the window while an approval prompt was up left the
+/// rows cut for the width they no longer had: they wrapped, `count_lines` then moved up fewer rows
+/// than the block it drew, and stale menu lines sat above the prompt — on the one screen that
+/// decides whether a dangerous call runs. The menu now cuts its rows again on every resize.
+///
+/// The observable is the re-cut itself: at 120 cells the session row reads `Allow shell for this
+/// session` whole, and only a re-cut for a 20-cell window can produce `Allow shell for…`.
+#[cfg(unix)]
+#[test]
+fn a_resize_re_cuts_the_approval_menu_it_cut_when_the_prompt_opened() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, _bodies, server) =
+        serve_tool_then_reply("shell", r#"{"command":"rm -rf build"}"#, "ok");
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\nshell = \"ask\"\n",
+            workspace.display()
+        ),
+    );
+
+    let (master, slave) = pty();
+    // The reader thread below takes ownership of `master`; this duplicate is what the resize below
+    // ioctls. Both refer to the same pty, so the window size is one fact.
+    // SAFETY: `dup` of a descriptor this test just opened.
+    let resize_fd = unsafe { libc::dup(master) };
+    assert!(resize_fd >= 0, "could not duplicate the pty master");
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 40;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(resize_fd, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["run", "go"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) });
+    // The pty has to be the child's *controlling terminal*, or the kernel sends no `SIGWINCH` when
+    // the master's window size changes and crossterm never hears about the resize. `stdin` is
+    // already the slave here: Rust applies the stdio redirections before the `pre_exec` hooks.
+    // SAFETY: `setsid` and `tcsetattr`-family ioctls are async-signal-safe, and `TIOCSCTTY` is a
+    // plain ioctl on the descriptor the child just inherited.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    let wait_for = |want: &str, secs: u64| -> bool {
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_secs(secs) {
+            if screen.lock().unwrap().contains(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+
+    // The menu is up, cut for the 120-cell window: the session row is whole.
+    assert!(
+        wait_for("Allow shell for this session", 20),
+        "the approval menu never drew at the wide size: {:?}",
+        screen.lock().unwrap()
+    );
+
+    // Shrink the window. The kernel sends `SIGWINCH` to the child's process group because the pty
+    // is its controlling terminal, crossterm reads the new size, and the menu has to cut again.
+    let mut narrow: libc::winsize = unsafe { std::mem::zeroed() };
+    narrow.ws_row = 40;
+    narrow.ws_col = 20;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for a descriptor we own.
+    let rc = unsafe { libc::ioctl(resize_fd, libc::TIOCSWINSZ, &narrow) };
+    assert_eq!(
+        rc,
+        0,
+        "could not shrink the pty: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let recut = wait_for("Allow shell for\u{2026}", 10);
+    let _ = child.kill();
+    let _ = child.wait();
+    // The run is killed at the prompt, so the provider's second turn never arrives: the server
+    // thread is left to time out on its own and must not be joined (its `accept_within` panics).
+    drop(server);
+    assert!(
+        recut,
+        "the menu kept the rows it cut at 120 cells after the window shrank to 20: {:?}",
+        screen.lock().unwrap()
+    );
+}
+
+/// `#2994`: a session records the project it ran in, so `-c` in one project reopens that project's
+/// newest session and never another's — the coin flip the issue names. A session written before
+/// the column existed has no workspace, and **that matches every workspace**, so an upgrade does
+/// not empty `-c`.
+#[test]
+fn continue_reopens_this_projects_newest_session_and_never_anothers() {
+    use eclipse_core::message::Message;
+    use eclipse_core::session::SessionStore;
+    let home = tempfile::tempdir().unwrap();
+    let project_a = home.path().join("project-a");
+    let project_b = home.path().join("project-b");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::create_dir_all(&project_b).unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let dir = home.path().join(".eclipse/state/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    // One session written in each project, through the store a run writes with: the canonical
+    // workspace root — no `[tools] workspace_root` here, so it is the process cwd.
+    let in_project = |cwd: &std::path::Path| {
+        SessionStore::new(dir.clone()).in_workspace(Some(cwd.to_path_buf()))
+    };
+    let a = in_project(&project_a);
+    let a_id = a.new_id();
+    a.append(&a_id, &Message::user("from project a")).unwrap();
+    // B's row is the newer one — it is written second, so it is newer or ties and wins the
+    // `rowid DESC` tiebreak — and a workspace-blind `-c` from A would reopen it.
+    let b = in_project(&project_b);
+    let b_id = b.new_id();
+    b.append(&b_id, &Message::user("from project b")).unwrap();
+
+    // A listing filtered to one project names only that project's session.
+    let only_a = stdout(&run(
+        home.path(),
+        &[
+            "sessions",
+            "list",
+            "--workspace",
+            project_a.to_str().unwrap(),
+        ],
+    ));
+    let only_b = stdout(&run(
+        home.path(),
+        &[
+            "sessions",
+            "list",
+            "--workspace",
+            project_b.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        only_a.lines().count(),
+        1,
+        "A's listing names A's session alone: {only_a}"
+    );
+    assert_eq!(
+        only_b.lines().count(),
+        1,
+        "B's listing names B's session alone: {only_b}"
+    );
+    assert!(only_a.contains(&a_id), "{only_a}");
+    assert!(only_b.contains(&b_id), "{only_b}");
+    // The listing draws the workspace as a column, so a row says which project it belongs to.
+    assert!(
+        only_a.contains("project-a"),
+        "the listing draws the workspace each row is in: {only_a}"
+    );
+    assert!(
+        !only_a.contains("project-b"),
+        "and never the other project's: {only_a}"
+    );
+    // `--workspace any` is the explicit opt-out: both projects.
+    let both = stdout(&run(
+        home.path(),
+        &["sessions", "list", "--workspace", "any"],
+    ));
+    assert!(
+        both.contains(&a_id) && both.contains(&b_id),
+        "`any` lists every project: {both}"
+    );
+
+    // `-c` from A reopens A's session, not B's — the newest match *in this workspace*, where B's
+    // is the newer row overall. The provider is unreachable, so the run fails after the session
+    // is chosen; what is asserted is which session it chose.
+    let from_a = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--continue", "run", "next"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .current_dir(&project_a)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&from_a.stderr).into_owned();
+    assert!(
+        !err.contains("no sessions to continue"),
+        "-c from A must find A's own session, though B's is the newer row: {err}"
+    );
+    let a_after = a.load(&a_id).unwrap();
+    assert!(
+        a_after.len() >= 2,
+        "the continued turn was appended to A's session: {a_after:?}"
+    );
+    assert_eq!(
+        b.load(&b_id).unwrap().len(),
+        1,
+        "B's session was left alone"
+    );
+
+    // A session with no recorded workspace — the shape of every row written before the column
+    // existed — is found in every workspace, so the upgrade empties nobody's `-c`. A bare store
+    // that was never told a project writes exactly that row.
+    let bare = SessionStore::new(dir.clone());
+    let legacy = bare.new_id();
+    bare.append(&legacy, &Message::user("from before")).unwrap();
+    for (cwd, what) in [(&project_a, "project-a"), (&project_b, "project-b")] {
+        let listed = stdout(&run(
+            home.path(),
+            &["sessions", "list", "--workspace", cwd.to_str().unwrap()],
+        ));
+        assert!(
+            listed.contains(&legacy),
+            "a NULL workspace matches {what} too: {listed}"
+        );
+    }
 }

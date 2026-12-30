@@ -226,7 +226,26 @@ impl Client {
         std_command.envs(&spec.env);
         let mut command = Command::from(std_command);
         command.kill_on_drop(true);
-        let mut child = command.spawn().map_err(|e| Failure::Spawn {
+        // `2ba26326`'s CI red: `ETXTBSY` on the spawn is not "the server is broken" — it means
+        // something still holds the file open for writing, and in a test (or an installer) that
+        // writes a script and runs it, the holder is a child forked by another thread a moment
+        // ago, its descriptor inherited until it execs. The window is microseconds, so a fresh
+        // attempt is the right answer here for the same reason `format.rs` and
+        // `tools::start_retrying` retry it. Under a loaded runner the window is wide enough to
+        // lose a run: CI failed on `a_handshake_failure_quotes_the_servers_own_last_words` with
+        // `Text file busy (os error 26)`, which reads as a server that would not start.
+        let mut attempt = 0u32;
+        let spawned = loop {
+            match command.spawn() {
+                Ok(child) => break Ok(child),
+                Err(e) if attempt < 4 && e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        let mut child = spawned.map_err(|e| Failure::Spawn {
             server: server.clone(),
             why: first_line(&e.to_string()),
         })?;

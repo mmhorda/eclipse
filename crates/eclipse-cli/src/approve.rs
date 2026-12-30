@@ -31,16 +31,22 @@ impl Approver for DeferAll {
 
 /// What the person chose. `Approver` carries only a bool, so `Deny` is `false` and the middle
 /// answer is remembered as a side effect on [`SessionAllows`].
+///
+/// `#2996`: the third yes — `Always` — is the one that is meant to outlive the process. The entry
+/// it records is not the tool's name for `shell`: see
+/// [`eclipse_core::tools_allowlist::always_entry`], which is the one rule for what may be
+/// remembered and what is refused with a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Once,
     Session,
+    Always,
     Deny,
 }
 
 impl Choice {
     /// In the order the menu shows them, with the safe one last so the cursor can rest there.
-    pub const ALL: [Choice; 3] = [Choice::Once, Choice::Session, Choice::Deny];
+    pub const ALL: [Choice; 4] = [Choice::Once, Choice::Session, Choice::Always, Choice::Deny];
 
     pub fn label(&self, tool: &str) -> String {
         match self {
@@ -49,6 +55,10 @@ impl Choice {
             // escaped like the question above it — a `\r` or an ANSI sequence here could make the
             // safe row read as the selected one, in the menu that decides a dangerous call.
             Choice::Session => format!("Allow {} for this session", ui::sanitize(tool, false)),
+            // `#2996`: no tool name on this row. It is the row that writes something down, so the
+            // word that matters is that it lasts — and a row that grew with a long MCP tool name
+            // would be the one that got cut.
+            Choice::Always => "Allow always".to_string(),
             Choice::Deny => "Deny".to_string(),
         }
     }
@@ -91,10 +101,97 @@ impl SessionAllows {
     }
 }
 
+/// The grants that outlive the process: what an `Always` answer wanted to record (`#2996`).
+///
+/// The entries are the shape [`eclipse_core::tools_allowlist::always_entry`] writes — a tool name,
+/// or `shell:<program>` — and [`SessionAllows`] they are not: they are read through
+/// [`eclipse_core::tools_allowlist::always_grants`], so a `shell` grant answers one program and
+/// never the shell.
+///
+/// **Where these are stored is the config key `[tools] always_allow`, and that key is owed to the
+/// release commit** (a new key moves `CONFIG_VERSION`, and `tests/docs_claims.rs` requires the
+/// newest versioned CHANGELOG section to name the shape a build ships, so the key, the bump, the
+/// `starter-vN.keys` fixture and the changelog section all land in that one commit together).
+/// This type is the seam it plugs into: the commit that adds the key calls
+/// [`AlwaysAllows::from_entries`] with what the file holds and writes through [`Self::record`],
+/// and nothing else here has to change.
+#[derive(Clone, Default)]
+pub struct AlwaysAllows(Arc<Mutex<Vec<String>>>);
+
+impl AlwaysAllows {
+    /// Nothing granted yet: what a config with no `[tools] always_allow` means.
+    pub fn new() -> Self {
+        Self::from_entries(Vec::new())
+    }
+
+    /// The grants a config file holds — the release commit's one new call site.
+    pub fn from_entries(entries: Vec<String>) -> Self {
+        Self(Arc::new(Mutex::new(entries)))
+    }
+
+    /// Every entry recorded so far, for the note that names the key it was written to.
+    pub fn entries(&self) -> Vec<String> {
+        self.0.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Whether a durable grant already answers this call — the read the two cards make before they
+    /// ask at all.
+    pub fn contains(&self, tool: &str, command: Option<&str>) -> bool {
+        self.0
+            .lock()
+            .map(|e| eclipse_core::tools_allowlist::always_grants(&e, tool, command))
+            .unwrap_or(false)
+    }
+
+    /// Record one `Always` answer, or say why it cannot be recorded (`#2996`).
+    ///
+    /// The refusal is the point: an `Always` on `shell python3 x.py` is not stored, and the person
+    /// is told why in the words `shell_allowlist`'s own validator uses. Nothing is written to
+    /// `shell_allowlist` by any of this — that key flips `shell` into deny-everything-else mode and
+    /// disables `script` and `execute_code`, so a card must never turn it on.
+    pub fn record(&self, tool: &str, command: Option<&str>) -> Result<String, String> {
+        let entry = eclipse_core::tools_allowlist::always_entry(tool, command)?;
+        if let Ok(mut entries) = self.0.lock() {
+            if !entries.contains(&entry) {
+                entries.push(entry.clone());
+            }
+        }
+        Ok(entry)
+    }
+}
+
+/// The command a `Pending` carries, when the tool is `shell` (`#2996`).
+///
+/// Read out of the args the call will run with, not out of the one-line summary: the summary is for
+/// a human to read, and a grant recorded from it would be a grant for whatever the summary's first
+/// word happened to be.
+pub fn shell_command(call: &Pending) -> Option<String> {
+    if call.tool != "shell" {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&call.args)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        })
+}
+
 /// Asks on the terminal, with a menu when there is a person to drive it.
 pub struct TtyApprover {
     style: Style,
     session: SessionAllows,
+    /// `#2996`: the durable grants an `Always` answer records. Empty until the release commit's
+    /// `[tools] always_allow` fills it ([`AlwaysAllows`]), so nothing about today's behaviour
+    /// changes and the wiring is already in place for the commit that adds the key.
+    always: AlwaysAllows,
+    /// `#3048`: the run's own stop flag, when the caller has one. `menu` and `secret_line` block
+    /// inside crossterm's reader with the terminal in raw mode — and the menu with the cursor
+    /// hidden — so nothing else can tell them the run was cancelled. Polling the flag between
+    /// short waits is what lets them leave through `Restore`'s drop instead of sitting there for
+    /// ever, and is why a `SIGTERM` no longer leaves the shell raw.
+    cancel: Option<eclipse_core::cancel::Cancel>,
 }
 
 /// `#2650`: how long a non-interactive approval read may wait for an answer before the call is
@@ -123,7 +220,33 @@ async fn bounded<T>(
 
 impl TtyApprover {
     pub fn new(style: Style, session: SessionAllows) -> Self {
-        Self { style, session }
+        Self {
+            style,
+            session,
+            always: AlwaysAllows::new(),
+            cancel: None,
+        }
+    }
+
+    /// `#2996`: hand the gate the durable grants, so an `Always` answer is remembered past this
+    /// process. The release commit's `[tools] always_allow` is what fills it.
+    pub fn with_always(mut self, always: AlwaysAllows) -> Self {
+        self.always = always;
+        self
+    }
+
+    /// `#3048`: hand the gate the run's stop flag, so a prompt that is blocking on the keyboard
+    /// can see it and unwind. Every caller that has a `Cancel` passes it: a `SIGTERM` that only
+    /// reached the flag used to leave the menu holding raw mode and a hidden cursor for the life
+    /// of the shell it returned to.
+    pub fn with_cancel(mut self, cancel: eclipse_core::cancel::Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Whether the run was asked to stop while this gate was waiting.
+    fn stopped(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 }
 
@@ -134,38 +257,70 @@ impl Approver for TtyApprover {
         if self.session.contains(tool) {
             return Decision::Allow;
         }
+        // `#2996`: a grant recorded by an earlier run answers here, before the card is drawn — it
+        // is the whole point of `Always`. `always_grants` is what reads it, so a `shell` grant
+        // answers one program and not the shell.
+        let command = shell_command(call);
+        if self.always.contains(tool, command.as_deref()) {
+            return Decision::Allow;
+        }
         let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         let tool_owned = tool.to_string();
         let summary_owned = summary.to_string();
         let style = self.style;
-        let read = tokio::task::spawn_blocking(move || {
-            if interactive {
-                menu(&style, &tool_owned, &summary_owned)
-                    // A terminal that cannot be put in raw mode is not a reason to refuse:
-                    // ask the plain question instead.
-                    .or_else(|| line_prompt(&style, &tool_owned, &summary_owned))
-            } else {
-                line_prompt(&style, &tool_owned, &summary_owned)
-            }
-        });
-        // `#2650`: an interactive prompt waits for the person as long as it takes — there *is*
-        // someone at the keyboard. A non-interactive read has nobody: a pipe that stays open and
-        // silent used to hang `eclipse run` forever instead of parking the call. The read itself
-        // cannot be interrupted (a blocking `read_line` in a pool thread), so the *await* is what
-        // is bounded — the run stops here and the call is recorded undecided, exit 3.
-        let choice = match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
-            Some(joined) => joined.ok().flatten(),
-            None => {
-                eprintln!(
-                    "{}",
-                    self.style.dim(&format!(
-                        "no approval answer in {} s — parking the call",
-                        APPROVAL_READ_TIMEOUT.as_secs()
-                    ))
-                );
-                return Decision::Defer;
+        // `#3048`: the flag the prompt polls while it waits for a key. Cloned rather than borrowed
+        // because the read happens on a blocking thread that outlives this future's poll.
+        let stopped: Option<eclipse_core::cancel::Cancel> = self.cancel.clone();
+        let answer = if self.stopped() {
+            // Cancelled before the card was even drawn: nothing to ask, nothing to block on.
+            None
+        } else {
+            let poll = stopped.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                if interactive {
+                    let asked = poll.clone();
+                    match menu(&style, &tool_owned, &summary_owned, &move || {
+                        asked.as_ref().is_some_and(|c| c.is_cancelled())
+                    }) {
+                        // `#3048`: a stop is not a broken terminal. Falling back to the line prompt
+                        // here would block in `read_line` with the run already cancelled.
+                        MenuOutcome::Chose(choice) => Some(choice),
+                        MenuOutcome::Stopped => None,
+                        // A terminal that cannot be put in raw mode is not a reason to refuse:
+                        // ask the plain question instead.
+                        MenuOutcome::Unreadable => line_prompt(&style, &tool_owned, &summary_owned),
+                    }
+                } else {
+                    line_prompt(&style, &tool_owned, &summary_owned)
+                }
+            });
+            // `#2650`: an interactive prompt waits for the person as long as it takes — there *is*
+            // someone at the keyboard. A non-interactive read has nobody: a pipe that stays open
+            // and silent used to hang `eclipse run` forever instead of parking the call. The read
+            // itself cannot be interrupted (a blocking `read_line` in a pool thread), so the *await*
+            // is what is bounded — the run stops here and the call is recorded undecided, exit 3.
+            match bounded(interactive, APPROVAL_READ_TIMEOUT, read).await {
+                Some(joined) => joined.ok().flatten(),
+                None => {
+                    eprintln!(
+                        "{}",
+                        self.style.dim(&format!(
+                            "no approval answer in {} s — parking the call",
+                            APPROVAL_READ_TIMEOUT.as_secs()
+                        ))
+                    );
+                    return Decision::Defer;
+                }
             }
         };
+        // `#3048`: the run was stopped while this gate was waiting — the answer it did not give is
+        // not a refusal and not a deferral, and the caller is unwinding. `Defer` is the decision
+        // that decides nothing, which is the only honest one here, and the loop's own check of the
+        // flag turns the cancellation into `Error::Cancelled` on the way out.
+        if self.stopped() {
+            return Decision::Defer;
+        }
+        let choice = answer;
 
         // `#869`: no answer at all — the input ended, or there was never a keyboard — is not a
         // refusal. The call is recorded undecided and the run stops (exit 3), the same shape a
@@ -176,6 +331,23 @@ impl Approver for TtyApprover {
 
         if choice == Choice::Session {
             self.session.insert(tool);
+        }
+        // `#2996`: `Always` records the durable entry — and says so, naming the key it was written
+        // to, because a grant the person cannot find is one they cannot take back. A refusal
+        // (an interpreter, a command with shell syntax, `script`/`execute_code`) is printed with
+        // the reason and **allows this call once**: the person did press the row, so the call they
+        // just approved runs, and what is refused is the remembering, not the yes.
+        if choice == Choice::Always {
+            match self.always.record(tool, command.as_deref()) {
+                Ok(entry) => eprintln!(
+                    "{}",
+                    self.style.dim(&format!(
+                        "remembered `{entry}` in [tools] always_allow — the approvals card will \
+                         not ask again"
+                    ))
+                ),
+                Err(why) => eprintln!("{} {}", self.style.yellow("note:"), why),
+            }
         }
         match choice {
             Choice::Deny => Decision::Deny("declined at the prompt".to_string()),
@@ -188,8 +360,14 @@ impl Approver for TtyApprover {
     /// `Allow shell for this session` used to stop the *card* and not the *ruling*: the judge
     /// wraps this gate, so it was consulted first and could deny a tool the person had already
     /// allowed. The session's answer now outranks it.
+    ///
+    /// `#2996`: a durable grant outranks it for the same reason — the person said "never ask me
+    /// again" and the judge is there for when nobody is.
     fn allowed(&self, tool: &str) -> bool {
         self.session.contains(tool)
+            || self.always.entries().iter().any(|e| {
+                eclipse_core::tools_allowlist::always_grants(std::slice::from_ref(e), tool, None)
+            })
     }
 
     /// `#714`: the question, asked the way this front asks everything — on the terminal, in the
@@ -236,24 +414,35 @@ impl Approver for TtyApprover {
     ) -> eclipse_core::question::SecretAnswer {
         let style = self.style;
         let asked = asked.clone();
-        tokio::task::spawn_blocking(move || secret_line(&style, &asked))
-            .await
-            .unwrap_or_else(|_| {
-                eclipse_core::question::SecretAnswer::Declined(
-                    "the password prompt could not be read in this run".to_string(),
-                )
+        // `#3048`: same flag as the menu — a secret prompt left open holds the echo off.
+        let poll = self.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            secret_line(&style, &asked, &move || {
+                poll.as_ref().is_some_and(|c| c.is_cancelled())
             })
+        })
+        .await
+        .unwrap_or_else(|_| {
+            eclipse_core::question::SecretAnswer::Declined(
+                "the password prompt could not be read in this run".to_string(),
+            )
+        })
     }
 }
 
 /// `#2407`: read one secret line with the echo off — dots for each character, nothing kept.
+///
+/// `#3048`: the read waits in slices while the terminal is raw and the echo is off, so a run that
+/// is cancelled mid-prompt — or a `SIGTERM` that reached the flag — leaves through `Restore` and
+/// gives the echo back, instead of holding it until somebody presses a key.
 fn secret_line(
     style: &Style,
     asked: &eclipse_core::question::SecretAsked,
+    stopped: &dyn Fn() -> bool,
 ) -> eclipse_core::question::SecretAnswer {
     use eclipse_core::question::SecretAnswer;
     use ratatui::crossterm::{
-        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        event::{KeyCode, KeyEventKind, KeyModifiers},
         terminal,
     };
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
@@ -279,56 +468,69 @@ fn secret_line(
     let _ = err.flush();
     let mut text = String::new();
     loop {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
-                KeyCode::Enter => {
-                    let _ = writeln!(err);
-                    let _ = err.flush();
-                    if text.is_empty() {
-                        return SecretAnswer::Declined(
-                            "nothing was typed at the password prompt".to_string(),
-                        );
-                    }
-                    // The password is taken exactly as typed — trimming would break one with
-                    // leading or trailing spaces.
-                    return SecretAnswer::Answered(text);
-                }
-                KeyCode::Esc => {
-                    let _ = writeln!(err);
-                    return SecretAnswer::Declined(
-                        "escape was pressed at the password prompt".to_string(),
-                    );
-                }
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let _ = writeln!(err);
-                    return SecretAnswer::Declined(
-                        "ctrl-c was pressed at the password prompt".to_string(),
-                    );
-                }
-                KeyCode::Backspace => {
-                    if text.pop().is_some() {
-                        let _ = write!(err, "\u{8} \u{8}");
-                        let _ = err.flush();
-                    }
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !c.is_control() =>
-                {
-                    text.push(c);
-                    let _ = write!(err, "\u{2022}");
-                    let _ = err.flush();
-                }
-                _ => {}
-            },
-            Ok(_) => {}
-            Err(_) => {
+        let key = match wait_for_key(stopped) {
+            Waited::Key(key) => key,
+            // `#3063`: a resize does not change what the password line is; the read goes on.
+            Waited::Resized(_) => continue,
+            // `#3048`: the run was stopped while the password was half typed. Nothing was taken,
+            // and the echo is already back via `Restore`'s drop.
+            Waited::Stopped => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "the run was cancelled while the password was being typed".to_string(),
+                );
+            }
+            Waited::Unreadable => {
                 return SecretAnswer::Declined(
                     "the terminal stopped answering the password prompt".to_string(),
                 )
             }
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                let _ = writeln!(err);
+                let _ = err.flush();
+                if text.is_empty() {
+                    return SecretAnswer::Declined(
+                        "nothing was typed at the password prompt".to_string(),
+                    );
+                }
+                // The password is taken exactly as typed — trimming would break one with
+                // leading or trailing spaces.
+                return SecretAnswer::Answered(text);
+            }
+            KeyCode::Esc => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "escape was pressed at the password prompt".to_string(),
+                );
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let _ = writeln!(err);
+                return SecretAnswer::Declined(
+                    "ctrl-c was pressed at the password prompt".to_string(),
+                );
+            }
+            KeyCode::Backspace => {
+                if text.pop().is_some() {
+                    let _ = write!(err, "\u{8} \u{8}");
+                    let _ = err.flush();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                text.push(c);
+                let _ = write!(err, "\u{2022}");
+                let _ = err.flush();
+            }
+            _ => {}
         }
     }
 }
@@ -498,6 +700,54 @@ fn line_prompt(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
 #[derive(Debug, Default)]
 struct Unreadable(u8);
 
+/// How long a prompt waits for a key before it looks at the run's stop flag again.
+///
+/// `#3048`: short enough that a cancelled run leaves the prompt at once, long enough that a person
+/// typing does not make the prompt spin.
+const KEY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What waiting for one key produced.
+///
+/// `#3048`: `event::read()` blocks until something arrives and cannot be interrupted, so a prompt
+/// held the terminal in raw mode — the menu with the cursor hidden — for as long as nobody typed,
+/// even after the run had been cancelled or a `SIGTERM` had arrived. Waiting in slices and looking
+/// at the flag in between is what lets both prompts leave through `Restore`'s drop.
+enum Waited {
+    Key(ratatui::crossterm::event::KeyEvent),
+    /// The window changed size under the prompt (`#3063`). The menu has to cut its rows again:
+    /// swallowed here, they kept the width they were cut at, wrapped in the new one, and the
+    /// `count_lines` redraw then moved up fewer rows than it drew. The width is all it cuts by.
+    Resized(u16),
+    /// The run was asked to stop: the prompt must unwind now, not wait for a keypress.
+    Stopped,
+    /// The terminal would not answer at all.
+    Unreadable,
+}
+
+/// One key from the terminal, or the reason there was none.
+///
+/// Split out from both prompts so the stop rule is one thing and can be asserted without a PTY.
+fn wait_for_key(stopped: impl Fn() -> bool) -> Waited {
+    use ratatui::crossterm::event::{self, Event};
+    loop {
+        if stopped() {
+            return Waited::Stopped;
+        }
+        match event::poll(KEY_POLL) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) => return Waited::Key(key),
+                // `#3063`: a resize is an answer of its own — the caller cuts its rows again.
+                Ok(Event::Resize(w, _)) => return Waited::Resized(w),
+                // A focus change, a paste: nothing to decide.
+                Ok(_) => continue,
+                Err(_) => return Waited::Unreadable,
+            },
+            Ok(false) => continue,
+            Err(_) => return Waited::Unreadable,
+        }
+    }
+}
+
 impl Unreadable {
     /// How many failures in a row before the menu stops and lets the caller fall back.
     const GIVE_UP: u8 = 3;
@@ -514,16 +764,68 @@ impl Unreadable {
     }
 }
 
-/// Draw the menu, read keys until one is confirmed. `None` means the terminal would not
-/// co-operate and the caller should fall back to the line prompt.
-fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
-    use ratatui::crossterm::{
-        cursor,
-        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-        terminal,
-    };
+/// What one key does to the menu: move the selection, settle on a choice, or nothing at all.
+///
+/// `#3047`: the answer arms matched the character alone, so `Ctrl-Y` (yank), `Alt-Y` (an Esc
+/// prefix) and `Alt-2` answered the card — the hole `#995` closed in the TUI's own approval card
+/// and this menu, the one a plain REPL run uses, was missed. A stray key must not be an answer and
+/// must not move the cursor off `Deny` either, so `j`/`k` are guarded too. `Shift` stays allowed,
+/// which is what makes the uppercase `Y`/`N` work; `Ctrl-C`/`Ctrl-D` keep meaning deny.
+///
+/// Extracted from the event loop so the keys can be asserted without a terminal: the loop itself
+/// cannot be unit-tested, because `event::read` needs a PTY.
+fn menu_key(key: &ratatui::crossterm::event::KeyEvent, selected: &mut usize) -> Option<Choice> {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
-    terminal::enable_raw_mode().ok()?;
+    let plain_char = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+    match key.code {
+        KeyCode::Up | KeyCode::BackTab => {
+            *selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
+            None
+        }
+        KeyCode::Char('k') if plain_char => {
+            *selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
+            None
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            *selected = (*selected + 1) % Choice::ALL.len();
+            None
+        }
+        KeyCode::Char('j') if plain_char => {
+            *selected = (*selected + 1) % Choice::ALL.len();
+            None
+        }
+        KeyCode::Enter => Some(Choice::ALL[*selected]),
+        KeyCode::Esc => Some(Choice::Deny),
+        KeyCode::Char('y') | KeyCode::Char('Y') if plain_char => Some(Choice::Once),
+        KeyCode::Char('n') | KeyCode::Char('N') if plain_char => Some(Choice::Deny),
+        KeyCode::Char('1') if plain_char => Some(Choice::Once),
+        KeyCode::Char('2') if plain_char => Some(Choice::Session),
+        // `#2996`: the digits name the rows, so `3` is the fourth answer now that there is one and
+        // `4` is the refusal. The letters are unchanged, so `y`/`n` still mean what they always did.
+        KeyCode::Char('3') if plain_char => Some(Choice::Always),
+        KeyCode::Char('4') if plain_char => Some(Choice::Deny),
+        KeyCode::Char('c') | KeyCode::Char('d')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            Some(Choice::Deny)
+        }
+        _ => None,
+    }
+}
+
+/// Draw the menu, read keys until one is confirmed. `None` means the terminal would not
+/// co-operate, or the run was stopped while the menu was up, and the caller should fall back to
+/// the line prompt — except after a stop, where it must not (`#3048`).
+fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) -> MenuOutcome {
+    use ratatui::crossterm::{cursor, event::KeyEventKind, terminal};
+
+    if terminal::enable_raw_mode().is_err() {
+        return MenuOutcome::Unreadable;
+    }
     let restore = Restore;
     let mut err = std::io::stderr();
     let _ = write!(err, "{}", cursor::Hide);
@@ -531,11 +833,11 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
 
     // A window that reports no size (a bare PTY, some multiplexer panes) still needs a width
     // to cut against: 80 is the conventional guess and beats drawing nothing.
-    let width = terminal::size()
+    let mut width = terminal::size()
         .map(|(w, _)| w as usize)
         .unwrap_or(80)
         .max(20);
-    let (header, summary, rows, hint) = menu_text(tool, summary, width);
+    let (mut header, mut summary_row, mut rows, mut hint) = menu_text(tool, summary, width);
     let mut selected = Choice::default_index();
     let mut drawn = 0usize;
     // A terminal that will not answer is not a terminal that said yes. `event::read` failing once is
@@ -551,7 +853,7 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
             style.yellow("?"),
             style.bold(&header)
         ));
-        block.push_str(&format!("  {}\r\n\r\n", style.dim(&summary)));
+        block.push_str(&format!("  {}\r\n\r\n", style.dim(&summary_row)));
         for (i, row) in rows.iter().enumerate() {
             if i == selected {
                 block.push_str(&format!("  {} {}\r\n", style.cyan("›"), style.bold(row)));
@@ -568,16 +870,30 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         let _ = err.flush();
         drawn = count_lines(&block);
 
-        let key = match event::read() {
-            Ok(Event::Key(key)) => {
+        let key = match wait_for_key(stopped) {
+            Waited::Key(key) => {
                 unreadable.readable();
                 key
             }
-            // Not a key event (a resize, focus, paste): nothing to decide, ask again.
-            Ok(_) => continue,
-            Err(_) => {
+            // `#3063`: the window changed size while the menu was up. The rows were cut once, before
+            // the loop, so a shrink wrapped them and `count_lines` then moved up fewer rows than it
+            // had drawn — stale menu lines left above the prompt, on the one screen that decides
+            // whether a dangerous call runs. Cut them again for the new width and draw.
+            Waited::Resized(w) => {
+                unreadable.readable();
+                width = (w as usize).max(20);
+                // `summary` here is the parameter, not the row: re-cutting from the row would cut
+                // an already-cut string and lose the tail for good.
+                (header, summary_row, rows, hint) = menu_text(tool, summary, width);
+                continue;
+            }
+            // `#3048`: the run was stopped while the menu was up. Leave through `Restore` — raw
+            // mode off, cursor back — and tell the caller so it does not fall back to a line
+            // prompt that would block in `read_line` with the shell still raw.
+            Waited::Stopped => return MenuOutcome::Stopped,
+            Waited::Unreadable => {
                 if unreadable.failed() {
-                    return None;
+                    return MenuOutcome::Unreadable;
                 }
                 continue;
             }
@@ -585,26 +901,9 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
-            }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                selected = (selected + 1) % Choice::ALL.len();
-            }
-            KeyCode::Enter => break Choice::ALL[selected],
-            KeyCode::Esc => break Choice::Deny,
-            KeyCode::Char('y') | KeyCode::Char('Y') => break Choice::Once,
-            KeyCode::Char('n') | KeyCode::Char('N') => break Choice::Deny,
-            KeyCode::Char('1') => break Choice::Once,
-            KeyCode::Char('2') => break Choice::Session,
-            KeyCode::Char('3') => break Choice::Deny,
-            KeyCode::Char('c') | KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                break Choice::Deny
-            }
-            _ => {}
+        match menu_key(&key, &mut selected) {
+            Some(choice) => break choice,
+            None => continue,
         }
     };
 
@@ -618,6 +917,8 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
             &format!("allowed {} for this session", ui::sanitize(tool, false)),
             width.saturating_sub(2),
         )),
+        // `#2996`: it says what it did, which is leave something behind.
+        Choice::Always => style.green("allowed always"),
         Choice::Deny => style.red("deny"),
     };
     let _ = write!(
@@ -630,7 +931,21 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     drop(restore);
     let _ = write!(err, "{}", cursor::Show);
     let _ = err.flush();
-    Some(choice)
+    MenuOutcome::Chose(choice)
+}
+
+/// What the menu produced (`#3048`).
+///
+/// A `Choice` is the answer; the other two are the ways out that are not one, and they are not the
+/// same thing: an unreadable terminal lets the caller fall back to the plain `[y/s/N]` line, while
+/// a stopped run must not — falling back would block in `read_line` after the run was cancelled and
+/// leave the shell it was typed in raw.
+enum MenuOutcome {
+    Chose(Choice),
+    /// The run was asked to stop while the menu was up.
+    Stopped,
+    /// Raw mode would not take, or the terminal gave up answering.
+    Unreadable,
 }
 
 /// Restores the terminal however the menu is left, panics included.
@@ -743,6 +1058,107 @@ mod tests {
         session.insert("shell");
         assert!(gate.allowed("shell"), "and then it is, for this session");
         assert!(!gate.allowed("patch"), "one tool at a time");
+    }
+
+    /// `#2996`: an `Always` answer records one narrow entry, and that entry is what the gate reads
+    /// — a `shell` grant answers one program and not the shell, and a widening is refused with the
+    /// reason rather than stored.
+    #[test]
+    fn the_always_answer_records_a_grant_that_answers_the_next_run() {
+        let always = AlwaysAllows::new();
+        let gate =
+            TtyApprover::new(Style::plain(), SessionAllows::new()).with_always(always.clone());
+        assert!(
+            !gate.allowed("web_search"),
+            "nothing is allowed before it is said"
+        );
+
+        assert_eq!(always.record("web_search", None).unwrap(), "web_search");
+        assert!(
+            gate.allowed("web_search"),
+            "the durable grant is the gate's answer to the judge too"
+        );
+        assert!(!gate.allowed("fetch"), "one tool at a time");
+
+        // A `shell` grant names the program.
+        assert_eq!(
+            always.record("shell", Some("date +%Y")).unwrap(),
+            "shell:date"
+        );
+        assert!(always.contains("shell", Some("date -u")));
+        assert!(
+            !always.contains("shell", Some("rm -rf build")),
+            "a grant for `date` is not a grant for the shell"
+        );
+
+        // The widening kinds are refused, and nothing is stored for them.
+        assert!(always.record("shell", Some("python3 x.py")).is_err());
+        assert!(!always.contains("shell", Some("python3 x.py")));
+        assert!(always.record("script", None).is_err());
+        assert!(always.record("execute_code", None).is_err());
+        assert_eq!(
+            always.entries(),
+            vec!["web_search".to_string(), "shell:date".to_string()],
+            "exactly what was granted, and nothing from the refusals"
+        );
+
+        // `shell_allowlist` is never what an `Always` writes: this type holds the entries and there
+        // is no config field behind it yet.
+        assert!(always.entries().iter().all(|e| e != "shell_allowlist"));
+    }
+
+    /// `#2996`'s key, `[tools] always_allow`, landed in the 0.42.0 release commit: what one run
+    /// wrote is what the next run's gate starts from, and a hand-edited widening in that key
+    /// grants nothing. Red with the call site left at `AlwaysAllows::new()`: the gate refused a
+    /// tool the config had already granted.
+    #[test]
+    fn a_grant_in_the_config_answers_the_next_run_and_a_widening_in_it_grants_nothing() {
+        let cfg = eclipse_core::config::Config::from_toml_str(
+            "[tools]\nalways_allow = [\"web_search\", \"shell:date\", \"shell\", \"script\"]\n",
+        )
+        .expect("a config naming the key");
+        let always = AlwaysAllows::from_entries(cfg.tools.always_allow.clone());
+        let gate =
+            TtyApprover::new(Style::plain(), SessionAllows::new()).with_always(always.clone());
+        assert!(
+            gate.allowed("web_search"),
+            "the grant the file carries answers this run"
+        );
+        assert!(!gate.allowed("fetch"), "one tool, not every tool");
+        // The two widenings a hand edit could write grant nothing: a bare `shell` and `script`.
+        assert!(
+            !always.contains("shell", Some("rm -rf x")),
+            "a bare `shell` entry in the file grants no program"
+        );
+        assert!(
+            always.contains("shell", Some("date -u")),
+            "the `shell:date` entry is the one that grants `date`"
+        );
+        assert!(
+            !always.contains("script", None),
+            "a `script` grant grants nothing"
+        );
+    }
+
+    /// `#2996`: the command a grant is recorded from is the one in the call's own arguments — not
+    /// the summary, which is a sentence for a person to read.
+    #[test]
+    fn the_command_is_read_out_of_the_calls_arguments() {
+        let call = Pending::new(
+            "c1",
+            "shell",
+            "run `date +%Y`".to_string(),
+            serde_json::json!({"command": "date +%Y"}).to_string(),
+        );
+        assert_eq!(shell_command(&call).as_deref(), Some("date +%Y"));
+        // The summary's own words would have made a grant for `run`.
+        let other = Pending::new(
+            "c2",
+            "web_search",
+            "search: rm -rf".to_string(),
+            serde_json::json!({"query": "rm -rf"}).to_string(),
+        );
+        assert_eq!(shell_command(&other), None, "only `shell` has a command");
     }
 
     /// `#1059`: an answer on a pipe is the answer, even when the process also has a terminal.
@@ -934,6 +1350,30 @@ mod tests {
         );
     }
 
+    /// `#3048`: a prompt that is waiting for a key has to see that the run was stopped, or the
+    /// terminal stays in raw mode — the menu with the cursor hidden — until somebody presses a key
+    /// after the process was told to go. `event::read()` cannot be interrupted, so the wait is in
+    /// slices with the flag read in between; this is that read.
+    #[test]
+    fn a_stopped_run_does_not_leave_the_prompt_waiting_for_a_key() {
+        assert!(
+            matches!(wait_for_key(|| true), Waited::Stopped),
+            "a cancelled run has to leave the prompt at once, not wait for a keypress"
+        );
+        // And a flag that is not set is not a stop: the wait is the ordinary one, which is what
+        // `event::poll` decides — asserted through the approver that carries the flag.
+        let gate = TtyApprover::new(Style::plain(), SessionAllows::new());
+        assert!(
+            !gate.stopped(),
+            "a gate with no cancel token, or an uncancelled one, is not stopped"
+        );
+        let cancel = eclipse_core::cancel::Cancel::new();
+        let gate = gate.with_cancel(cancel.clone());
+        assert!(!gate.stopped(), "nothing has cancelled it yet");
+        cancel.cancel();
+        assert!(gate.stopped(), "and now the run is stopped");
+    }
+
     /// A `multi` question takes several numbers and says so; a single one takes exactly one.
     #[test]
     fn only_a_multi_question_takes_more_than_one_number() {
@@ -957,6 +1397,103 @@ mod tests {
         assert_eq!(
             read_answer(&multi, "1, 2\n"),
             Answer::Answered(vec!["a".into(), "b".into()])
+        );
+    }
+
+    /// `#3047`: `Ctrl-Y` is yank and `Alt-Y` is an Esc prefix; neither is an answer to a card, and
+    /// neither is `Alt-2`. The TUI's own card was guarded by `#995` — this is the plain REPL's
+    /// menu, which was missed, and where the same stray key settled a dangerous call.
+    #[test]
+    fn a_modified_answer_key_does_not_answer_the_plain_menus_card() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let key = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+
+        // A modified answer key decides nothing, and leaves the selection where it was.
+        for (code, modifiers) in [
+            (KeyCode::Char('y'), ctrl),
+            (KeyCode::Char('y'), alt),
+            (KeyCode::Char('Y'), ctrl),
+            (KeyCode::Char('n'), ctrl),
+            (KeyCode::Char('n'), alt),
+            (KeyCode::Char('1'), ctrl),
+            (KeyCode::Char('1'), alt),
+            (KeyCode::Char('2'), alt),
+            (KeyCode::Char('3'), ctrl),
+            (KeyCode::Char('j'), ctrl),
+            (KeyCode::Char('k'), alt),
+        ] {
+            let mut selected = Choice::default_index();
+            assert_eq!(
+                menu_key(&key(code, modifiers), &mut selected),
+                None,
+                "{code:?} with {modifiers:?} answered the card"
+            );
+            assert_eq!(
+                selected,
+                Choice::default_index(),
+                "{code:?} with {modifiers:?} moved the selection off the default"
+            );
+        }
+
+        // The plain keys still do what the footer promises — and `Shift`, which is a `Y`/`N` and
+        // not a stray key, still answers.
+        let mut selected = Choice::default_index();
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('y'), none), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('Y'), KeyModifiers::SHIFT), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('n'), none), &mut selected),
+            Some(Choice::Deny)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('2'), none), &mut selected),
+            Some(Choice::Session)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('1'), none), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('3'), none), &mut selected),
+            Some(Choice::Always),
+            "`#2996`: the digits name the rows in the order the menu draws them"
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('4'), none), &mut selected),
+            Some(Choice::Deny)
+        );
+        // `Ctrl-C`/`Ctrl-D` still mean deny; the cursor keys and `j`/`k` still move.
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('c'), ctrl), &mut selected),
+            Some(Choice::Deny)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('d'), ctrl), &mut selected),
+            Some(Choice::Deny)
+        );
+        let before = selected;
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('j'), none), &mut selected),
+            None
+        );
+        assert_eq!(selected, (before + 1) % Choice::ALL.len());
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('k'), none), &mut selected),
+            None
+        );
+        assert_eq!(selected, before);
+        assert_eq!(
+            menu_key(&key(KeyCode::Enter, none), &mut selected),
+            Some(Choice::ALL[before])
         );
     }
 }

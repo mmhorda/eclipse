@@ -167,8 +167,9 @@ impl Reading {
         }
     }
 
-    /// The bar itself, `width` cells wide. Never empty: before the first turn it is the empty
-    /// bar with the tripwire on it, which is what the terminal has always drawn.
+    /// The bar itself, `width` cells wide. Callers that render a read-out go through
+    /// [`Self::pieces`], which drops the bar entirely before the first turn (`#3027`); this is the
+    /// raw drawing, and it still marks the tripwire on an empty fill for a surface that wants it.
     pub fn bar(&self, width: usize) -> String {
         bar_marked(
             self.share().unwrap_or(0.0),
@@ -181,6 +182,24 @@ impl Reading {
     /// with its tripwire, `4%`, and — when nobody stated a denominator — the reason there is no
     /// bar instead of a bar against a number the model was never told.
     pub fn pieces(&self, width: usize) -> Pieces {
+        // `#3027`: before the first turn nothing has been measured, so there is no gauge to draw
+        // and no tripwire to mark — an empty bar plus a red rail reads as `0% used` against a
+        // denominator nobody measured, which is the same lie the `--` in the numbers refuses. The
+        // window and the rail are facts about the process, not about a turn, and `/status` states
+        // them (`budget_line`); the one line reprinted under every prompt says `ctx --` and stops.
+        // The web has read `ctx --` before the first turn all along (`index.html`).
+        //
+        // The one case this does not swallow: **no denominator at all**, where there is nothing to
+        // be a share of and `no budget` is the answer to a different question (`#1304`). That
+        // stays, measured or not.
+        if self.used.is_none() && (self.denominator > 0 || self.rail.is_some()) {
+            return Pieces {
+                numbers: "--".to_string(),
+                bar: String::new(),
+                percent: None,
+                note: None,
+            };
+        }
         if self.denominator == 0 {
             // `#1304`: a pinned rail with no window is not a bar. `used` is the server's count of
             // the last prompt and the rail is `ceil(chars / 4)`, so the two may be written side by
@@ -224,8 +243,8 @@ impl Reading {
         }
     }
 
-    /// The whole read-out in words: `ctx 12.3K/328K ██░░░░░░│░░ 4%`, `ctx --/328K ░░░░░░░░│░`
-    /// before the first turn, or a plain token count when nobody stated a denominator.
+    /// The whole read-out in words: `ctx 12.3K/328K ██░░░░░░│░░ 4%`, `ctx --` before the first
+    /// turn (`#3027`), or a plain token count when nobody stated a denominator.
     ///
     /// The three surfaces read this, and the two that draw colour read [`Self::pieces`], so none
     /// of them can drift into a second opinion about a percentage.
@@ -237,7 +256,7 @@ impl Reading {
 /// One read-out, in the pieces a surface needs to colour it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pieces {
-    /// `12.3K/328K`, `--/328K`, or `12.3K tokens`.
+    /// `12.3K/328K`, `--` before the first turn (`#3027`), or `12.3K tokens`.
     pub numbers: String,
     /// The bar, tripwire included. Empty when there is no denominator.
     pub bar: String,
@@ -299,9 +318,27 @@ mod tests {
     #[test]
     fn no_turn_yet_is_not_zero_percent() {
         let r = Reading::new(None, 328_000, Some(0.85));
-        assert_eq!(r.text(10), "ctx --/328K ░░░░░░░░│░");
+        // `#3027`: nothing measured yet, so there is no gauge, no tripwire and no denominator on
+        // this one line — `ctx --`, exactly what the dashboard has always printed before turn 1.
+        assert_eq!(r.text(10), "ctx --");
+        let pieces = r.pieces(10);
+        assert!(pieces.bar.is_empty(), "no empty gauge: {:?}", pieces.bar);
+        assert!(
+            !r.text(10).contains(MARKER),
+            "no red tripwire against a number nobody measured: {}",
+            r.text(10)
+        );
+        assert!(pieces.percent.is_none() && pieces.note.is_none());
         assert_eq!(r.share(), None);
         assert!(!r.passed());
+        // And a measured turn still draws the gauge against the window.
+        let live = Reading::new(Some(12_300), 328_000, Some(0.85));
+        assert!(
+            live.text(10).starts_with("ctx 12.3K/328K "),
+            "{}",
+            live.text(10)
+        );
+        assert!(live.text(10).ends_with(" 4%"), "{}", live.text(10));
     }
 
     #[test]
@@ -436,10 +473,11 @@ mod tests {
             "counts over an estimate is not a share"
         );
         assert_eq!(r.text(10), "ctx 286K of 328K rail (estimated)");
-        // Before the first turn, still no zero: nothing has been measured.
+        // `#3027`: before the first turn there is still nothing measured, so the rail is not drawn
+        // against a `--` count either — the same quiet `ctx --` every other idle reading gives.
         assert_eq!(
             Reading::new(None, 0, None).with_rail(327_680).text(10),
-            "ctx -- of 328K rail (estimated)"
+            "ctx --"
         );
     }
 

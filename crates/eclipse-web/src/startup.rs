@@ -175,7 +175,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     let listener = bind_listener(addr).await?;
 
     let sessions_dir = cfg.sessions_dir(&process_env)?;
-    let store = SessionStore::new(sessions_dir.clone());
+    let store = SessionStore::new(sessions_dir.clone())
+        // `#2994`: the project this gateway serves, so its sessions record which one they belong
+        // to — the same canonical root the file tools are confined to.
+        .in_workspace(Some(cfg.workspace_root(&process_env)));
     // `#2408`: clear lock files whose holder died, once at startup — a restart or an upgrade
     // leaves the previous process's in-flight locks behind, and the count is reported back
     // (`#2409`) to the chat that asked for the maintenance.

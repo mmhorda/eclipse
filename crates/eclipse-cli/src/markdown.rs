@@ -47,18 +47,28 @@ fn rgb((r, g, b): (u8, u8, u8)) -> String {
 
 /// The SGR code for one span of a reply.
 ///
-/// The prose codes are the ones this renderer has always used, so a reader's terminal does not
-/// change under them; the token codes are truecolour, because a code block needs six colours that
-/// a 16-colour terminal does not have and the page has to agree with them exactly.
+/// The token codes are truecolour from [`palette`], because a code block needs six colours a
+/// 16-colour terminal does not have, and the page (`tui::view`) draws them from the same table —
+/// a token cannot be violet on the page and amber here.
+///
+/// `#3053`: the prose codes are the deliberate exception, and the only one. They are the ANSI
+/// 16-colour slots this renderer has always used, so a reader's terminal theme keeps deciding what
+/// `33`, `4;34` and `36` look like and no installed session changes colour under an upgrade. The
+/// pane (`view::span_style`) draws the same spans in palette RGB instead — it draws on whatever
+/// background the reader chose, so it cannot lean on the terminal's own palette. The two answer
+/// different questions and the mapping between them is pinned by
+/// `prose_colours_are_the_documented_16_colour_fallback` below, so it cannot drift silently.
 fn code_of(kind: Kind) -> String {
     match kind {
         Kind::Plain => String::new(),
+        // The prose fallback — 16-colour slots on purpose (see the doc comment above).
         Kind::Code => "33".into(),
         Kind::Link => "4;34".into(),
         Kind::Url => "2".into(),
         Kind::Image => "2".into(),
         Kind::Bullet => "36".into(),
         Kind::Bar => "2".into(),
+        // The tokens — the shared palette, truecolour, the same numbers the page gets.
         Kind::Keyword => rgb(palette::CODE_KEYWORD),
         Kind::Str => rgb(palette::CODE_STRING),
         Kind::Comment => rgb(palette::CODE_COMMENT),
@@ -657,5 +667,63 @@ mod tests {
             "日本語 éé — é (http://é)"
         );
         assert_eq!(strip(&render("```é\n日本\n```")), "┌ é\n│ 日本\n└");
+    }
+
+    /// `#3053`: the plain renderer paints prose in ANSI 16-colour slots while the pane paints the
+    /// same spans from `eclipse_core::palette` — two surfaces, two palettes, which the issue read
+    /// as a divergence. It is deliberate (documented on `code_of`) and this pins the mapping, so a
+    /// later edit cannot change one side and leave the other behind.
+    ///
+    /// The token colours are *not* a divergence: both read `palette::CODE_*`, and the assertion
+    /// below says so.
+    #[test]
+    fn prose_colours_are_the_documented_16_colour_fallback() {
+        // Prose: 16-colour slots, the terminal theme decides what they look like.
+        assert_eq!(code_of(Kind::Code), "33", "code in prose is ANSI yellow");
+        assert_eq!(code_of(Kind::Link), "4;34", "a link is underlined blue");
+        assert_eq!(code_of(Kind::Bullet), "36", "a bullet is cyan");
+        assert_eq!(code_of(Kind::Url), "2", "a bare url is dim");
+        assert_eq!(code_of(Kind::Image), "2", "an image reference is dim");
+        assert_eq!(code_of(Kind::Bar), "2", "the code-block bar is dim");
+
+        // Tokens: the shared palette, truecolour — the same numbers the pane is handed.
+        for (kind, want) in [
+            (Kind::Keyword, palette::CODE_KEYWORD),
+            (Kind::Str, palette::CODE_STRING),
+            (Kind::Comment, palette::CODE_COMMENT),
+            (Kind::Number, palette::CODE_NUMBER),
+            (Kind::Func, palette::CODE_FUNC),
+            (Kind::Type, palette::CODE_TYPE),
+        ] {
+            assert_eq!(
+                code_of(kind),
+                rgb(want),
+                "{kind:?} is not the shared palette's colour"
+            );
+        }
+        // No prose span may carry a truecolour code: that is the invariant the doc comment states.
+        for kind in [
+            Kind::Code,
+            Kind::Link,
+            Kind::Url,
+            Kind::Image,
+            Kind::Bullet,
+            Kind::Bar,
+        ] {
+            assert!(
+                !code_of(kind).starts_with("38;2;"),
+                "{kind:?} left the 16-colour fallback: {}",
+                code_of(kind)
+            );
+        }
+
+        // And the heading levels keep their own table, in the same spirit.
+        for level in 1..=4 {
+            let out = render(&format!("{} H", "#".repeat(level)));
+            assert!(
+                out.contains("\x1b["),
+                "a heading of level {level} lost its style: {out:?}"
+            );
+        }
     }
 }

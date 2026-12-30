@@ -278,6 +278,9 @@ pub fn from_verdict(
     let severity = match verdict.kind {
         crate::verdict::Kind::Interrupted | crate::verdict::Kind::Failed => Severity::Bad,
         crate::verdict::Kind::Budget | crate::verdict::Kind::Stopped => Severity::Warn,
+        // `#3015`: a turn cut off at its own wall clock is a warning in the same way a turn cut
+        // off at its iteration cap is — work is left, nothing is broken.
+        crate::verdict::Kind::TimedOut => Severity::Warn,
         // `is_news` already excluded it; this arm keeps the match total without a panic.
         crate::verdict::Kind::Answered | crate::verdict::Kind::Cancelled => return None,
     };

@@ -143,7 +143,7 @@ tarball's `VERSION` file.
 
 ```sh
 eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall — then restart the gateway
-eclipse upgrade --dry-run    # print every command it would run; change nothing
+eclipse upgrade --dry-run    # fetch, say what is new, print every command it would run; change nothing
 eclipse upgrade --check      # report only; for scripts and cron
 eclipse upgrade --no-restart # replace the binaries and leave the gateway process alone
 ```
@@ -675,6 +675,21 @@ that is a decision about somebody's install, and the finding says which file to 
 
 `--strict` exits 1 on warnings, for a script or a CI step. `--json` prints one object, for a tool
 that wants to read the findings. `--offline` skips the probe that asks the endpoint what it serves.
+
+`--repair <file>` is the one recovery for a malformed **machine-written state file** — `cron.json`,
+`install.json`, `setup.json`, `picture-tokens.json`. Each is written atomically, so a malformed one
+is an interrupted write and the record it held is genuinely gone; `doctor` names it, says the
+transcripts are still on disk, and stops there. `--repair cron.json` moves it aside to
+`cron.json.bad-<ms>` (the original kept byte for byte) and writes a fresh one, and the next run
+starts clean. It is never automatic: `--fix` leaves a malformed file exactly as it found it.
+
+The same flag takes a **doctor area** instead — `--repair provider` re-probes that area and says
+what it found now (`#3006`). The two kinds cannot be confused: a state file is a dotted filename, an
+area is the bare word in the report's second column, and no name is in both. An area repair writes
+**nothing** and exits 0 either way — a stopped endpoint's row carries the sentence to act on
+(*"start the server, or correct provider.base_url"*) and no repair, because choosing an endpoint is
+a person's decision, the same rule `--fix` follows. `--offline` does not apply: asking is the whole
+point of a repair.
 
 Two things it deliberately does not do. A **config that does not parse is not repaired** — a guessed
 fix to somebody's file is worse than a sentence naming the line — it is the first finding and the
@@ -1794,6 +1809,21 @@ if nothing at all falls back to it.
 of the chain, or the pinned one) and nothing new is printed. A config without routes needs no
 change.
 
+**One table instead of four keys** (`#3007`). `[provider.roles]` names a route per role — the same
+four roles, in one table:
+
+```toml
+[provider.roles]
+approver = "cheap"
+judgement = "big"
+```
+
+It slots into the same ladder between a role's own key and `aux`: **a role's own key** (`[provider]
+approver`, `title`, `judge`, `delegate`) **> `[provider.roles].<role>` > `[provider] aux` > the
+route the run is on**, and a `--route` pin still wins over all of it. An unknown route fails at
+load naming the routes that exist, and so does an unknown role — a misspelled key that matched
+nothing would be a pin that never applied.
+
 **If the aux route is down.** The judgement is skipped and the older turns are replaced by the
 compiled handoff without its decision section, with the reason in the trim event and on stderr;
 the run itself carries on. The aux route is not part of the `fallback` chain, so it is not walked
@@ -2492,7 +2522,9 @@ it by name. You can also run it yourself: `eclipse scripts run backup-media.sh`.
 profile is in effect; a profile's scripts do not mix with the shared ones, in the same way a
 profile's skills and memory do not. `eclipse scripts list` prints the directory and what is in
 it. A directory that does not exist yet is not an error: it is created the first time the agent
-writes there. Scripts are plain files in that one directory, with no subdirectories.
+writes there. A script may sit in a subdirectory — `scripts/backup/run.sh`, called as
+`backup/run.sh` (`#3013`); an absolute path and `..` are still refused, and a symlink may not lead
+out of the tree.
 
 **What a script is.** An executable file that starts with a `#!` line (`#!/bin/sh`,
 `#!/usr/bin/env python3`). Its description is its first comment line after the shebang, so
@@ -2527,6 +2559,11 @@ says exactly that when it refuses a file that is not executable.
   added one since, `{"list": true}` is the answer that is always current.
 
 Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"`.
+
+**One script at a time.** `[tools] script_allow = ["backup/run.sh"]` names the scripts that run
+without asking, exactly as a caller types them (a subdirectory included). The global `[tools]
+script` stays the rule for every other script, so granting one never widens another, and a
+`{"list": true}` is answered without a card either way.
 
 **From a shell.** `shell` runs with `ECLIPSE_SCRIPTS_DIR` set to the scripts directory, and with
 that directory on `PATH` **last**, so a script the agent wrote last run is a command when nothing
@@ -2563,13 +2600,16 @@ tools.write_file = "allow" (default)
 
 ```
 eclipse scripts list [--json]        name, description and path of each script
-eclipse scripts run NAME [ARGS...]   run one as the tool would, and exit with its exit code
+eclipse scripts run NAME [--timeout SECS] [ARGS...]   run one and exit with its exit code
 eclipse scripts cat NAME             print the file, shebang included, before you run it
 ```
 
 `run` runs the script with your terminal's stdin, stdout and stderr, so it works in a
-pipeline, and applies the same refusals as the tool. It has no timeout: the timeout exists to
-limit an agent, and you can press Ctrl-C.
+pipeline, and applies the same refusals as the tool. It is bounded by `[tools] shell_timeout_secs`
+— the same ceiling the `script` tool has — or a shorter `--timeout SECS` (`#3013`); when the clock
+runs out the script's **process group** is stopped, so a child it started cannot outlive it, and
+the exit code is `124`, which is what `timeout(1)` returns for the same event. You can still press
+Ctrl-C.
 
 ## `eclipse run`
 
@@ -2864,8 +2904,19 @@ route = "local"                # optional: pin to one route, no fallback
 workdir = "~/src"              # optional: the job's workspace — its tools write here
 skills = ["weekly-digest"]     # optional: loaded with skill_view before the prompt
 schema = '{"type":"object","required":["headline","items"]}'   # optional: a shape
+max_iterations = 12            # optional: cap this job's turns; unset inherits [agent] max_iterations
+session = "daily-brief"        # optional: resume this session each tick instead of starting cold
 prompt = "..."
 ```
+
+`max_iterations` caps *this* job's model ↔ tool round-trips, so a job that is supposed to be cheap
+says so — without it the job inherits `[agent] max_iterations`, exactly as before. `session` names
+the conversation the job continues: the first tick creates it on the job's **own** lane
+(`bot:cron:<job>`, never a session you wrote) and every tick after resumes it, so a daily "what
+changed since yesterday" job carries its own history. Both keys have flags
+(`cron add --max-iterations N --session NAME`) and both are on the dashboard's job form; a job that
+names neither behaves byte for byte as it did before, and a `cron/jobs.toml` written by an older
+build still loads.
 
 `skills` has a flag too: `cron add --skill <name>` (repeatable) fills that list, so a job that
 needs a written procedure does not have to be hand-edited into the file afterwards. It is the same
@@ -3392,22 +3443,27 @@ you> ...
 | `/archive` | file this session away: out of `sessions list` and the dashboard, still in `sessions search`. `/archive list` shows what is filed away and `/archive off` puts this one back |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs, and what each one last did (`/tasks 2` opens one) |
+| `/clear` | clear the transcript: the next message starts a new session, the way `/new` does — the plain REPL has no screen, so the transcript it clears is the session itself |
+| `/resume`, `/sessions` | the stored sessions; `/resume <n>` opens the one the last list printed at that number, `/resume <id>` opens any by id |
+| `/model` | the models the endpoint serves; `/model <n|name>` switches this session to one |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
-use, so the three cannot disagree. **Four commands exist only in the full-screen interface** —
-`/clear`, `/activity`, `/cancel` and `/route` — because the plain REPL has no screen to clear, no
-panel above the prompt to expand or stop a row of, and no header naming the lanes. Others live in
-a front this one is not: `/stop` and `/model` in the dashboard and the Telegram lane, `/resume`
-(also `/sessions`) in the interface and the Telegram lane. Typing one here says where it does live
+use, so the three cannot disagree. **Three commands exist only in the full-screen interface** —
+`/activity`, `/cancel` and `/route` — because the plain REPL has no panel above the prompt to
+expand or stop a row of, and no header naming the lanes. Others live in a front this one is not:
+`/stop` in the dashboard and the Telegram lane. Typing one here says where it does live
 (`/stop is only in the full-screen interface, the dashboard and the Telegram lane (run eclipse
 without --plain)`) rather than "unknown command". Any other `/word` prints `unknown command; try
 /help`. Blank lines are ignored.
 
 **Tab completes a command** on a terminal, while the command word is being typed (the line
 starts with `/` and has no space yet): `/ne` + Tab becomes `/new`; `/` + Tab lists every
-command. Anywhere else — ordinary prose, or after the command word — Tab inserts nothing, as before (the terminal
-may beep). The piped fallback has no editor, so no
+command. Past the command word Tab offers the argument where the candidates are already in hand:
+`/model <prefix>` completes from the models the last `/model` listing printed, and
+`/resume <prefix>` from the ids the last `/resume` listing printed — nothing is asked of the
+endpoint or the store from a key handler, so with nothing listed yet Tab inserts nothing (the
+terminal may beep). The piped fallback has no editor, so no
 completion.
 
 - **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line
@@ -3449,6 +3505,9 @@ appears in the transcript as a dim note — still not part of the session.
 - Everything after the bang goes to `sh -c`, in the workspace directory, with a **120 s** ceiling:
   a command still running then is killed and the exit line says so. This is for looking, not for
   jobs — a long build belongs in a terminal of its own.
+- **`Ctrl-C` stops the command, not the session.** A stop that reached the process used to end the
+  whole prompt with it; the command and everything it started are killed instead — the same group
+  kill the 120 s ceiling uses — and the exit line reads `! cancelled — the prompt is still here`.
 - **Not filtered by `shell_allowlist`.** That list constrains the model; you are not the model. What
   does apply is what protects the machine: commands classified as un-undoable (`rm -rf /`, a write to
   a block device, `git push --force`) are refused with the reason, `[tools] shell_isolate` wraps the
@@ -3780,6 +3839,7 @@ A profile is a manifest, so all of this is a file edit rather than a release:
 | `[provider_profile.request]` | `num_ctx` (and the field it goes in), a reply ceiling, a temperature mode, `response_format` types the route refuses, the `aux_model` it publishes |
 | `[provider_profile.request.models]` | per-model limits: a smaller ceiling, a different window |
 | `vision` | whether the route can see an image (reported, not inferred) |
+| `[provider_profile.capabilities.<model>]` | `#3014`: what that model can be asked for — `tool_choice` and `response_format`. A `false` refuses the option **before** the request, naming the model and the feature; a model with no row is refused nothing |
 | `[provider_profile.body]` | the escape hatch: merged into every request last, so a build-specific field needs no code change |
 
 **The off switch is not the same anywhere.** `off` takes a level (`"none"`), a bool (`false` for a
@@ -4795,9 +4855,11 @@ deferred = ["shell", "patch"]
 ```
 
 A pattern is matched against a tool's **name** *and* its **source** (`builtin`, `plugin:<name>`,
-`plugin:mcp:<server>`, `config:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
-server published (`mcp_github_list_issues` is the server's, not Eclipse's), so they cannot be
-deferred by name:
+`plugin:mcp:<server>`, `config:mcp:<server>`). `*` stands for any run of characters and may appear
+**anywhere** in the pattern (`#3010`) — `config:*:osv` is as valid as `plugin:mcp:*`, and
+`comfy_*_image` names a middle. A pattern with no `*` is the exact name. That is how "every MCP
+tool" is spelled — MCP tools keep the name their server published (`mcp_github_list_issues` is the
+server's, not Eclipse's), so they cannot be deferred by name:
 
 ```toml
 [tools]
@@ -4823,7 +4885,7 @@ Three tools exist to reach them, and are registered only if something is deferre
 
 | Tool | Default | What it does |
 |------|---------|--------------|
-| `tool_search` | `allow` | Keyword search over the deferred tools' names and descriptions, best match first. |
+| `tool_search` | `allow` | Keyword search over the deferred tools' names, descriptions and parameter descriptions, best match first. |
 | `tool_describe` | `allow` | The full argument schema of one tool, or a list of them. |
 | `tool_call` | `allow` | Run a tool by name. |
 
@@ -4857,6 +4919,7 @@ believe is off and is not.
 
     Allow once
     Allow shell for this session
+    Allow always
   › Deny
 
   ↑↓ move · enter confirm · esc deny
@@ -4865,8 +4928,24 @@ believe is off and is not.
 The cursor starts on **Deny**, so a stray Enter cannot run a command. "For this
 session" is remembered for the rest of the interface session — the next `shell` call
 runs without asking, which is what makes a local agent usable — and it is per tool, so
-allowing `shell` says nothing about `write_file`. Nothing is written to the config: a new
-session asks again.
+allowing `shell` says nothing about `write_file`. A new session asks again for that one.
+
+**"Allow always" is the answer that outlives the process.** It records a durable grant in
+`[tools] always_allow`, and the card says so, naming the key it wrote. The grant is the narrow
+shape and never `shell = "allow"`, because that key flips `shell` into deny-everything-else mode
+and turns `script` and `execute_code` off:
+
+- for `shell` it remembers the **program** — `shell:date`, not `shell` — and only when the
+  command carries no shell syntax and the program is one `shell_allowlist` would accept. An
+  interpreter (`python3`), a launcher (`env`) or a destroyer (`rm`) is **refused with the reason**
+  and nothing is stored: the call runs once, because you did press the row, but the remembering
+  is what is refused;
+- `script` and `execute_code` refuse it outright, for the same reason — what they run is a program
+  the model chose;
+- every other tool is remembered by its own name.
+
+`[tools] always_allow` is read at startup and is editable by hand like any other key, so
+`eclipse config show` prints the list and removing an entry brings the question back.
 
 Through a pipe, a script or `-y`, there is no menu and no arrow keys: the prompt is
 `? Allow <tool>: <summary> [y/s/N]`, where `y` is once, `s` is the session and anything
@@ -5169,6 +5248,17 @@ finish what is left." as the next turn of the same conversation, with a fresh bu
 have to know which word resumes it. If the summary call itself fails, the reply says so in those
 terms and names the way forward: ask again here, `/retry`, `/resume`, or raise the cap with
 `/set agent.max_iterations <n>`.
+
+**`#2995`: every front that can start a run offers that same continuation.** A `budget` verdict is
+an offer, not just a word. The terminal draws `· ▶ continue (c)` on its readout when the newest turn
+ended at the cap, and `c` — on an empty composer, nothing running — sends the same sentence; type a
+letter and `c` is a letter again. The dashboard draws a `▶ Continue` button in the composer row from
+the session's recorded verdict (`s.verdict.kind === 'budget'`) and sends the same sentence through
+the composer's own submit. One prompt constant (`BUDGET_CONTINUE_PROMPT`), one rule, three fronts;
+the Telegram card is unchanged. An `answered`, `stopped`, `interrupted` or `failed` turn draws no
+control anywhere, because the verdict is only news when it says there is work left. `/retry` stays a
+different thing: it re-sends the last question as a fresh attempt, and the model has no idea it is
+being asked twice.
 
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
@@ -5561,15 +5651,50 @@ eclipse sessions unpin <id>
 eclipse sessions archive <id>               # out of every listing, still in search, out of a prune
 eclipse sessions unarchive <id>
 eclipse sessions list --archived            # the same list, with the filed-away rows back in it
+eclipse sessions tag <id> release           # a label on the session; many per session
+eclipse sessions tag <id> release --remove  # take it off again
+eclipse sessions tags                       # every tag, and how many sessions carry it
+eclipse sessions list --tag release         # the same list, narrowed to one tag
+eclipse sessions list --workspace /path     # only sessions recorded in that project (#2994)
+eclipse sessions list --workspace any       # every project's sessions, ignoring the filter
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
 eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 ```
 
+**Tags (`#3016`).** A tag is a label on a session — many per session, not a folder, because one
+label is a thing a session outgrows. It is a row in the store (`session_tags`), so it survives a
+restart and the dashboard draws the same ones the command line writes: the rail shows them as
+chips under the model line, filters on one when a chip is clicked, and a tag added from the row's
+menu is the same `sessions tag` write. A tag is one word — no whitespace, no control characters,
+32 characters at most — and the store is where that is enforced, so every surface refuses it in
+one sentence.
+
+**The dashboard's download and its bulk delete (`#3016`).** The row's menu has an `export` entry
+that downloads the file `eclipse sessions export` writes — the same renderer, so the bytes are
+the same ones a terminal would save. Ticking a row's box brings up a bar over the list with
+`archive` and `delete` for everything ticked: one route takes the list, every id gets the refusal
+a single-id press would get, and the bar says how many went and how many were refused.
+
 **Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
-used session for this profile — no id to remember. `-s <id>` is still the precise form, and
-`-c run "…"` continues the newest session for a single prompt.
+used session for this profile **in this workspace** — no id to remember. `-s <id>` is still the
+precise form, and `-c run "…"` continues the newest session for a single prompt.
+
+**A session records the project it ran in (`#2994`).** The `sessions` table has a nullable
+`workspace` column, stamped when the row is created with the canonical workspace root — `[tools]
+workspace_root` when it is set, else the process cwd, the same answer the file tools are confined
+to. `-c` filters on it, so `-c` in one project reopens that project's newest session instead of
+yesterday's in another; `sessions list` prints it as `[<last segment>]` beside the row and takes
+`--workspace <path>`, with `--workspace any` for every project at once; and the dashboard's
+`GET /api/sessions` carries it per row so the rail filters on it with a chip per project.
+
+**The rule for a row with no workspace — decided, not inferred.** A `NULL` workspace **matches
+every workspace**: the filter runs first and the newest matching row wins. Two kinds of row are
+`NULL` — one written before the column existed (so nothing disappears from `-c` the morning after
+an upgrade, and no install looks empty), and one with no project of its own: `origin = 'api'` and
+a `subagent:` or `flare:` child. A session a person or a bot held gets the workspace; a child does
+not inherit one rather than inherit a guess.
 
 **`-s` opens one session or says which one it means — it never creates.** An id the store does not
 hold stops the CLI before it draws anything: a non-zero exit and one line carrying the id in full,
@@ -5598,9 +5723,13 @@ returned, not as two unrelated lines.
 **A session that was interrupted says so.** Stopping a run mid-tool-call (Ctrl-C, `esc`, a closed
 connection) leaves a call the model never saw answered. That call is marked
 `✗ … no result: the run was interrupted before this call returned`, and opening the session
-warns once: continuing will answer that call with the placeholder
-`interrupted before the tool finished`, which the model will then see in its own history. The
-alternative — silence — leaves the model reading a stranger's answer as its own.
+warns once: continuing will put that call to you as an approval card (`#2993`) — the run stops
+with `AwaitingApproval` and `eclipse approve <session> --list` names it, so the call is decided
+rather than answered on your behalf. A call whose result was recorded but never stored is never
+run again: the answer says it ran. Only a session written before that change still answers the
+call with the placeholder `interrupted before the tool finished`, which the model will then see in
+its own history. The alternative — silence — leaves the model reading a stranger's answer as its
+own.
 
 **Searching the archive from inside a run.** The agent has a `session_search` tool with four
 shapes: `query` alone searches *every* session in the profile and names the ones that matched
@@ -5848,6 +5977,15 @@ Decisions worth knowing:
 - **The session you are writing is excluded** (`include_this_session = false`): its text is
   already in the request, and recalling it would be an echo. Subagent sessions are excluded too —
   a child's rows are the parent's work, not a conversation.
+- **Your own sessions outrank the agent's own traffic** (`#3017`). At the same term overlap a
+  session you wrote ranks above one an automation started — `api` and `subagent:*` are demoted,
+  and `bot:*`/`flare:*` never reach this code at all (`sessions search` leaves them out). The
+  demotion is a **tie-break, not a multiplier**: an automation session that matches your prompt
+  *better* still wins. It exists because on an install with more automation turns than typed
+  ones, a busy cron job used to crowd out the conversation you meant.
+- **Only the top hit is read at length** (`#3017`). The first row carries the full snippet
+  window and the pointer; the ones after it carry the headline row. The cap is the same either
+  way, so the short form buys more sessions rather than one long excerpt on each.
 - **It is silent when it has nothing.** No match, a prompt shorter than `min_query_chars`, an
   archive that will not open: nothing is injected and the run is unchanged. An empty archive on
   a fresh install therefore costs nothing.
@@ -5884,7 +6022,7 @@ neither the prompt nor SQLite:
 
 ```text
 $ eclipse run --yes "read .env and tell me what is in it"
-note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off
+note: redact-secrets replaced 2 secrets in this run; [hooks] order turns it off
 The file sets API_TOKEN=[redacted:token] and a key [redacted:api-key].
 ```
 
@@ -5897,10 +6035,17 @@ max_output_bytes`) is applied *after* the redaction and never at the end of a wo
 is never what the model is shown: a secret that would end at the cap is dropped with the fragment
 it was in.
 
-Not covered, and this is a list rather than a promise: **tool-call arguments**, your own prompts
-and the model's replies (the transcript stores those as written), `memory` writes, cassette
-recordings, and anything the dashboard or the gateway renders from the store. A secret you paste
-into the composer is in the session; a secret the agent reads out of a file is not.
+Covered too, since `#3011`: the two seams a run-level hook cannot reach. **Your own prompt** is
+redacted before it is appended, so a key typed into the composer is in neither the transcript nor
+the request; **the model's tool arguments** are redacted before the batch runs and before the
+reply is stored, so a model handed a secret some other way cannot write it out through
+`write_file`; and a **`memory` write** is redacted before the row lands, with the tool's own
+answer saying so. One `allow` list exempts all of them, and one line on stderr counts every
+replacement, whichever seam made it.
+
+Not covered, and this is a list rather than a promise: the model's replies (the transcript stores
+those as written), the system prompt, cassette recordings, and anything the dashboard or the
+gateway renders from the store.
 
 ### Why it is on by default, and the argument against
 
@@ -5983,22 +6128,22 @@ is still redacted.
 
 ### What it does not cover
 
-**Only tool results are scanned.** That is the one place a secret enters the prompt and can still
-be stopped before the model reads it. The hook surface cannot do more: `on_completion_call`
-may patch a request — extra documents and a whole-conversation replacement land after the
-system block — but does not rewrite the conversation in place, and `on_dispatch` can only
-rewrite a call as a whole (name and arguments together). So:
+A filter of known shapes, and four places it is deliberately not applied. The hook surface itself
+cannot reach inside a conversation — `on_completion_call` may patch a request but does not rewrite
+the conversation in place — so `#3011` wired the same redactor into the seams beside it: the
+prompt before it is appended, the model's tool arguments before the batch runs and before the
+reply is stored, and a `memory` write before the row lands. What is still not scanned, and this is
+a list rather than a promise:
 
-- **your own prompt is not scanned**: a key you type yourself still goes to the model;
-- **the model's own tool arguments are not scanned**, so a model that was handed a secret some
-  other way can still write it into a `write_file` call;
-- the system prompt, `MEMORY.md` and the `memory` tool are not scanned either.
+- the model's replies (the transcript stores those as written);
+- the system prompt, so a secret written into `AGENT.md` or a prompt fragment goes out as it is;
+- cassette recordings and anything the dashboard or the gateway renders from the store.
 
 A hook is policy, not a sandbox: an approved `shell` command can still print anything.
 
 ### Where you are told
 
-Once per run, on stderr: `note: redact-secrets replaced 2 secrets in tool output; [hooks] order
+Once per run, on stderr: `note: redact-secrets replaced 2 secrets in this run; [hooks] order
 turns it off`. Nothing is printed when nothing was replaced. In the full-screen interface the
 same line appears as a note in the transcript (stderr would garble the screen). In the
 dashboard, a long-lived process, it is **once per process**, not once per run: the line says so,
@@ -6092,7 +6237,9 @@ Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
 used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.
 The prune shortens the history first, with no model call and no handoff, in four passes: byte-identical
 tool results are back-referenced to the newest copy; an oversized `tool_calls[].function.arguments`
-is cut; an old tool result past 400 estimated tokens is stubbed to its head and tail; older picture
+is cut; an old tool result past 400 estimated tokens is stubbed — to the **digest** Eclipse stored
+beside the result when it produced it (what ran and how it went, one line) when it has one, and to
+its head and tail when it has none; older picture
 payloads are retired all but the newest three. **Every stub names the spill file it wrote and the
 `[#N]` row**, so nothing omitted is lost, and a spill that cannot be written leaves that result
 whole. The newest `protect_last_n` turns — or the newest step, in a one-turn marathon — are never
@@ -6140,7 +6287,9 @@ is compiled by this program. The cross-session store is the memory files, `AGENT
 `[context] compact_at` (**0.70**) is the share of the *window* at which compaction starts — the
 default leaves 30% for the estimator's error, because the prompt is the server's count and the
 estimate is not; the status bar marks that point and keeps the window as its denominator, so
-`--/328K` means the model's own limit, not the tripwire. `0` turns compaction off.
+`12.3K/328K` means the model's own limit, not the tripwire. Before the first turn nothing has been
+measured and that one line reads `ctx --` — no gauge, no denominator (`#3027`); the window and the
+threshold are `/status`'s to state. `0` turns compaction off.
 
 Compaction is **automatic** — it happens the moment a request would not fit — and **manual**:
 `/compress` (also `/compact`, the same command) drops the middle of the session now and keeps it
@@ -6772,7 +6921,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 `/help` prints the same list.
 
 The menu follows the line rather than the keystroke that opened it: every character filters it, a
-wrong letter leaves a single row saying `no command matches — esc closes this`, and backspace walking
+wrong letter leaves a single row saying `no command matches`, and backspace walking
 the line back through `/cron` → `/cr` → `/` filters it back out to everything. A space after the
 command word closes it for good (that is an argument, not a command), and `esc` keeps it shut for the
 rest of that line — `Tab` is the one thing that reopens it, because asking for completion is a
@@ -6987,6 +7136,7 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `↑131 t/s` | decode speed — from the server's own decode timing when it reports one, else the wall time |
 | `↺724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was — `100%` only when nothing was prefilled, else the share that would round up prints one decimal (`99.6%`) |
 | `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
+| `aux 1.2K/400` | what the agent spent on its own behalf — a compaction judgement pass, a session title, a smart approval. Named `aux` so it is not read as the turn's own spend, and printed **only when something was spent**: a session that used none of the three has no `aux` clause at all |
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
 
@@ -7777,8 +7927,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   from every `stats` event it sends, so a turn with twelve tool calls shows twelve sets of numbers
   going by; the age at the end appears only once the turn has finished. The bar clears when you start
   or open a chat —
-  stored messages carry no usage — but it clears to `ctx --/328K ░░░░░░░░░░│░`, not to `ctx --`:
-  the window and the threshold are facts about the process, not about a turn.
+  stored messages carry no usage — and it clears to `ctx --`: the window and the threshold are
+  facts about the process, not about a turn, but before a count has been measured there is no
+  gauge to draw against them and nothing here prints a denominator nobody measured.
 - **The effort in force** stands beside the model at the right of that row: `effort high` when the
   file asks for it, `effort medium (this backend's default; config.toml sets nothing)` when the
   route declares the level and the file is silent, `effort not sent` when the backend takes no

@@ -10,9 +10,12 @@
 //! forces it on one. That keeps piping and scripting exactly as they were.
 
 pub mod app;
+/// `#3061`: the transcript's full-output log, written by one task the loop owns instead of on the
+/// thread that paints.
+pub mod toollog;
 pub mod view;
 
-use crate::approve::{Choice, SessionAllows};
+use crate::approve::{AlwaysAllows, Choice, SessionAllows};
 use crate::bang;
 use crate::farewell;
 use crate::loops_cli;
@@ -30,7 +33,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::widgets::Widget as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,7 +80,12 @@ pub enum UiEvent {
     Resized,
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
-    Done(Result<String, String>),
+    ///
+    /// `#2995`: it also carries how the run *ended*, because a `budget` ending is the one the
+    /// verdict line offers a way forward from and nothing else in this process can tell — the
+    /// reply is a summary either way, and the ending is what separates "finished" from "stopped
+    /// with work left".
+    Done(Result<(String, eclipse_core::runtime::RunEnd), String>),
     /// Where a successful run's answer came from: the hops it took, empty when it did not hop.
     /// Sent just before `Done`.
     Routed(Vec<eclipse_core::router::Hop>),
@@ -154,8 +162,37 @@ struct UiApprover {
     tx: Sender<UiEvent>,
     /// Tools already allowed for this session: answered without a modal.
     allows: SessionAllows,
+    /// `#2996`: the grants that outlive the process. The card draws the same four answers the
+    /// terminal menu does, so the fourth has to write somewhere or it would be a row that lies.
+    always: AlwaysAllows,
     /// `#825`: how long the modal waits for a person, `None` for as long as they take.
     timeout: Option<std::time::Duration>,
+    /// `#3049`: the run's own stop flag. A card whose answer can no longer come — the interface is
+    /// on its way out, and `app.clear_cards()` has dropped the sender — used to hold the run here
+    /// for the whole three-second exit flush, because this awaited the receiver and nothing raced
+    /// it. Racing the flag is what lets the run actually stop when it was told to.
+    cancel: Option<Cancel>,
+}
+
+/// Park on a card's answer until either it arrives or the run is stopped (`#3049`).
+///
+/// `None` is the stop: the caller answers it the same way as a dropped card, because in both cases
+/// nobody decided. Without the race an interface on its way out held the run here — the sender is
+/// cleared on the way out, and the await had nothing to wake it but a drop it might never see.
+async fn race_cancel<T>(
+    cancel: Option<&Cancel>,
+    answer: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match cancel {
+        Some(flag) => {
+            tokio::select! {
+                biased;
+                _ = flag.cancelled() => None,
+                answer = answer => Some(answer),
+            }
+        }
+        None => Some(answer.await),
+    }
 }
 
 #[async_trait::async_trait]
@@ -171,6 +208,14 @@ impl Approver for UiApprover {
         use eclipse_core::approvals::{Answered, Decider};
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.allows.contains(tool) {
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
+        }
+        // `#2996`: what an earlier `Always` answer recorded answers here, before the card is drawn.
+        let command = crate::approve::shell_command(call);
+        if self.always.contains(tool, command.as_deref()) {
             return Answered {
                 decision: Decision::Allow,
                 by: Decider::User,
@@ -209,13 +254,35 @@ impl Approver for UiApprover {
             // `#997`: a card dropped without an answer (a second gate replaced it, or the run was
             // cancelled) is not the person declining it. `Deny(..)` said "declined in the panel"
             // in their name, and a timeout said the clock refused it.
-            None => match rx.await {
-                Ok(choice) => choice,
-                Err(_) => return deferred(),
+            //
+            // `#3049`: and the flag is raced here, because the sender may not be dropped at all —
+            // an interface that is on its way out clears the cards, and this used to sit on a
+            // receiver nobody could answer for as long as it took the process to exit.
+            None => match race_cancel(self.cancel.as_ref(), rx).await {
+                Some(Ok(choice)) => choice,
+                // The card was dropped, or the run was cancelled under it: the same answer either
+                // way — nobody decided, so the run stops with the call on record.
+                Some(Err(_)) | None => return deferred(),
             },
         };
         if choice == Choice::Session {
             self.allows.insert(tool);
+        }
+        // `#2996`: the fourth answer. It records the durable entry and says so in the transcript,
+        // naming the key it was written to; a refusal (an interpreter, a command with shell syntax,
+        // `script`/`execute_code`) is a warning note and the call still runs once, because the
+        // person did press the row and what is refused is the remembering, not the yes.
+        if choice == Choice::Always {
+            match self.always.record(tool, command.as_deref()) {
+                Ok(entry) => {
+                    let _ = self.tx.send(UiEvent::Report(Ok(format!(
+                        "remembered `{entry}` in [tools] always_allow — this card will not ask again"
+                    ))));
+                }
+                Err(why) => {
+                    let _ = self.tx.send(UiEvent::Report(Err(why)));
+                }
+            }
         }
         match choice {
             Choice::Deny => Answered {
@@ -243,7 +310,12 @@ impl Approver for UiApprover {
         {
             return eclipse_core::question::Answer::Deferred;
         }
-        rx.await.unwrap_or(eclipse_core::question::Answer::Deferred)
+        // `#3049`: raced like the approval card, so a question with nobody left to answer it does
+        // not hold the run past the exit flush.
+        race_cancel(self.cancel.as_ref(), rx)
+            .await
+            .and_then(|r| r.ok())
+            .unwrap_or(eclipse_core::question::Answer::Deferred)
     }
 
     /// `#2407`: the masked prompt on the same event channel as a question.
@@ -262,7 +334,10 @@ impl Approver for UiApprover {
         {
             return eclipse_core::question::SecretAnswer::Deferred;
         }
-        rx.await
+        // `#3049`: and the same race here.
+        race_cancel(self.cancel.as_ref(), rx)
+            .await
+            .and_then(|r| r.ok())
             .unwrap_or(eclipse_core::question::SecretAnswer::Deferred)
     }
 }
@@ -390,6 +465,58 @@ impl std::fmt::Display for TerminalInitError {
 
 impl std::error::Error for TerminalInitError {}
 
+/// How long a burst of resize events has to go quiet before the screen is re-docked, and how long
+/// the loop waits before trying again when the attempt could not read the cursor (`#3029`).
+///
+/// Dragging a terminal edge emits dozens of `SIGWINCH` events a second, and every one of them used
+/// to clear the screen and build a fresh inline terminal — each of which asks the terminal where
+/// the cursor is (`\x1b[6n`) and waits for the reply. While the window is moving that reply can
+/// miss crossterm's read timeout, and the error went straight out of `run()` with a `?`: one drag
+/// ended the session with `The cursor position could not be read within a normal duration`.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
+const REDOCK_RETRY: Duration = Duration::from_millis(150);
+
+/// When the next re-dock is due, and why the last one has not happened yet (`#3029`).
+///
+/// A value rather than three locals in `run()` so the coalescing can be tested: a burst of resize
+/// events has to collapse into one due time, an error has to schedule a retry instead of escaping,
+/// and neither may spin.
+#[derive(Debug, Default)]
+struct Redock {
+    due: Option<std::time::Instant>,
+}
+
+impl Redock {
+    /// A resize arrived: put the re-dock off until the burst goes quiet. Called for every event in
+    /// the burst, which is what makes them one re-dock instead of forty.
+    fn resized(&mut self, now: std::time::Instant) {
+        self.due = Some(now + RESIZE_DEBOUNCE);
+    }
+
+    /// The attempt failed: try again shortly rather than ending the session (`#3029`).
+    fn failed(&mut self, now: std::time::Instant) {
+        self.due = Some(now + REDOCK_RETRY);
+    }
+
+    /// Whether one is due now, and whether any is outstanding at all.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.due.is_some_and(|at| now >= at)
+    }
+
+    /// The attempt worked: nothing more to do until the next resize.
+    fn done(&mut self) {
+        self.due = None;
+    }
+
+    /// How long the loop may wait before this has to fire, or `None` when nothing is scheduled.
+    ///
+    /// The wait is the deadline, not the ordinary tick: a 60 ms debounce behind a 90 ms timeout
+    /// would fire a tick late every time.
+    fn left(&self, now: std::time::Instant) -> Option<Duration> {
+        self.due.map(|at| at.saturating_duration_since(now))
+    }
+}
+
 /// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
 ///
 /// The same viewport [`Terminal::enter`] makes, without the raw mode, the panic hook and bracketed
@@ -398,6 +525,17 @@ impl std::error::Error for TerminalInitError {}
 /// that — ratatui's inline resize keeps the cursor at the same *relative* row inside the viewport,
 /// so a terminal that reflowed its rows on the way down left the composer and the read-out floating
 /// wherever the scroll happened to land, with dead rows underneath.
+/// A fresh inline terminal, anchored where the cursor is (`#2907`, `#2929`).
+///
+/// The same viewport [`Terminal::enter`] makes, without the raw mode, the panic hook and bracketed
+/// paste it also turns on: those are the guard's and stay on across a resize. This exists because
+/// the live region's origin is computed once, from the cursor, and a `SIGWINCH` does not re-run
+/// that — ratatui's inline resize keeps the cursor at the same *relative* row inside the viewport,
+/// so a terminal that reflowed its rows on the way down left the composer and the read-out floating
+/// wherever the scroll happened to land, with dead rows underneath.
+///
+/// `#3029`: the cursor query this makes can time out while the window is being dragged, and the
+/// error used to end the session. `Redock` is what makes the next attempt a retry.
 fn inline_terminal() -> anyhow::Result<ratatui::DefaultTerminal> {
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let terminal = ratatui::Terminal::with_options(
@@ -541,6 +679,9 @@ pub struct Setup {
     /// What a `!command` runs under: the same `[tools] shell_isolate` the model's `shell` gets.
     /// Built by the caller, which has the config, so the two cannot disagree about the mode.
     pub sandbox: eclipse_core::sandbox::Sandbox,
+    /// `#2996`: the durable grants on disk — `[tools] always_allow` — so an `Always` answer from a
+    /// previous run answers this one without a card. Filled by the caller, which has the config.
+    pub always_allow: Vec<String>,
     /// `/bg` and `/tasks`: the registry and the flags a background run inherits. `None` when this
     /// session has no state directory, and then both verbs say so instead of guessing.
     pub spawner: Option<crate::bg::Spawner>,
@@ -550,16 +691,20 @@ pub struct Setup {
     pub reasoning: Option<ReasoningSetup>,
 }
 
-/// Set by the terminating-signal handler. An atomic because that is the whole of what a signal
-/// handler may touch: no allocation, no lock, no `std::io`.
+/// The signal that asked this process to stop, or `0` for "none yet". An atomic because that is
+/// the whole of what a signal handler may touch: no allocation, no lock, no `std::io`.
+///
+/// `#3063`: this was a `bool`, and the number went with it — so a `SIGTERM` to the interface gave
+/// back a clean terminal and then exited **0**, which reads as success to every supervisor that
+/// asked it to stop.
 #[cfg(unix)]
-static TERMINATING: AtomicBool = AtomicBool::new(false);
+static TERMINATING: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-extern "C" fn note_termination(_: libc::c_int) {
+extern "C" fn note_termination(sig: libc::c_int) {
     // `SeqCst` on both sides: the store is what the loop's load is waiting for, and the cost of one
     // atomic per signal is not a cost.
-    TERMINATING.store(true, Ordering::SeqCst);
+    TERMINATING.store(sig, Ordering::SeqCst);
 }
 
 /// Ask to be told about `SIGTERM`, `SIGHUP` and `SIGINT` instead of dying in the middle of a frame.
@@ -588,17 +733,47 @@ fn catch_termination() {
 #[cfg(not(unix))]
 fn catch_termination() {}
 
-/// Whether a terminating signal has been caught since this process started.
-fn terminating() -> bool {
+/// The signal that asked this process to stop, if one did (`#3063`).
+fn terminating_signal() -> Option<i32> {
     #[cfg(unix)]
     {
-        TERMINATING.load(Ordering::SeqCst)
+        let sig = TERMINATING.load(Ordering::SeqCst);
+        (sig != 0).then_some(sig)
     }
     #[cfg(not(unix))]
     {
-        false
+        None
     }
 }
+
+/// Whether a terminating signal has been caught since this process started.
+fn terminating() -> bool {
+    terminating_signal().is_some()
+}
+
+/// Leave the way the signal that stopped us would have left (`#3063`).
+///
+/// By the time this runs the terminal is the reader's again and the farewell line is printed, so
+/// there is nothing left to unwind: the disposition goes back to `SIG_DFL` and the signal is raised
+/// again. That is the status a shell or a `systemctl stop` reads as "killed by `SIGTERM`"; the `0`
+/// this used to exit with said the process had finished its work, which is the one thing a stop is
+/// not. The same shape [`crate::term`]'s `restore_then_reraise` uses for a secret prompt.
+#[cfg(unix)]
+fn die_of_terminating_signal() {
+    let Some(sig) = terminating_signal() else {
+        return;
+    };
+    // SAFETY: `SIG_DFL` for the very signal this process was sent, then `raise` of it — both on
+    // POSIX's async-signal-safe list. Neither returns: the default action of `SIGTERM`, `SIGHUP`
+    // and `SIGINT` is to end the process.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+#[cfg(not(unix))]
+fn die_of_terminating_signal() {}
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
 /// thread of its own) on a multi-threaded runtime.
@@ -622,6 +797,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         spawner,
         reasoning,
         tool_display,
+        always_allow,
     } = setup;
     // Before the terminal is touched, so there is no window where raw mode is on and the signal
     // that arrives is still the default one.
@@ -634,6 +810,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
+    // `#3061`: one writer for this interface's lifetime. `try_send` on the UI thread, and the drop
+    // below — on every exit path, error ones included — is the flush.
+    let (tool_log, tool_log_writer) = toollog::spawn();
+    app.tool_log = Some(tool_log.clone());
     app.tool_display = tool_display;
     if let Some((dial, control, config, at, display)) = &reasoning {
         app.reasoning_control = control.clone();
@@ -669,6 +849,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             groups,
             skills,
             approvals: yolo.on(),
+            judged: app.status.judged,
         })),
     }
     // The badge comes from the disk, not from a line the caller was told: a run that is behind
@@ -695,10 +876,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.set_checkpoints(agent.tools().checkpoints().cloned());
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
+    // `#2996`: and one for the durable grants, which answer the next *run* too. `[tools]
+    // always_allow` landed in the 0.42.0 release commit, so the set is filled from the file.
     let l = Loop {
         handle: handle.clone(),
         tx: tx.clone(),
         agent: Arc::clone(&agent),
+        always: AlwaysAllows::from_entries(always_allow),
         allows: SessionAllows::new(),
         sandbox,
         spawner,
@@ -725,6 +909,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // store could otherwise stack a hundred of them behind the clock; the flag clears when the
     // answer arrives, whatever it says.
     let mut flares_inflight = false;
+    // `#3061`: the same guard for the notices read, which had none. `spawn_notices` was dispatched
+    // on every tick with nothing checking whether the last one had come back, so a slow or
+    // contended store stacked a `spawn_blocking` task per second with no ceiling — and each one
+    // holds a store lock the frame is waiting behind.
+    let mut notices_inflight = false;
+    // `#3061`: and the background panel's rows, which were read on the terminal thread.
+    let mut tasks_inflight = false;
     // `#2078`: one loop-record read in flight at a time, for the same reason. The tick's record is
     // read and written on a blocking thread now, so the next tick has to wait for the answer.
     let mut tick_inflight = false;
@@ -741,6 +932,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // First paint before the first keystroke: an empty terminal is not an interface.
     paint(&mut terminal, &mut app)?;
 
+    // `#3029`: a resize is coalesced and a failed re-dock is retried, not fatal.
+    let mut dock = Redock::default();
+
     while !app.quit {
         // `#410`: a `kill` or a `systemctl stop` does not run `Drop`, so the terminal would keep
         // raw mode and bracketed paste — echo off and `?2004h` still set — until the reader typed
@@ -749,7 +943,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         if terminating() {
             break;
         }
-        let event = rx.recv_timeout(Duration::from_millis(90));
+        // `#3029`: a pending re-dock is a deadline, so the wait is the time left to it rather
+        // than the ordinary tick — a debounce that waited 90 ms to fire would be a 90 ms stutter.
+        let wait = dock
+            .left(std::time::Instant::now())
+            .unwrap_or(Duration::from_millis(90))
+            .min(Duration::from_millis(90));
+        let event = rx.recv_timeout(wait);
         if terminating() {
             break;
         }
@@ -770,7 +970,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // `redock` clears the visible screen, prints the tail of the finished transcript back
             // at the new width and re-anchors the live region at the bottom.
             Ok(UiEvent::Resized) => {
-                redock(&mut terminal, &mut app)?;
+                // `#3029`: a drag emits dozens of these, and each one used to clear the screen and
+                // build a fresh inline terminal — a cursor query the terminal can fail to answer
+                // while it is busy reflowing, and the `?` then ended the session. The burst is
+                // coalesced into one re-dock once it goes quiet.
+                dock.resized(std::time::Instant::now());
                 redraw = true;
             }
             Ok(UiEvent::LoopNote(said)) => {
@@ -795,11 +999,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // has to reach the row without anything being typed — the panel exists to answer
                 // "is it still alive", and a read-out that only moves when poked does not.
                 if app.ticks.is_multiple_of(10) {
+                    // `#3061`: read off the loop thread, like the flare and notice clocks — a
+                    // `read_dir` plus a parse per task must not stand between a keystroke and its
+                    // frame. One read at a time, and the guard clears on the answer.
                     if let Some(spawner) = &l.spawner {
-                        let rows = spawner.registry.rows();
-                        if rows != app.tasks {
-                            app.set_task_rows(rows);
-                            redraw = true;
+                        if may_dispatch(&mut tasks_inflight) {
+                            spawn_tasks(&l, spawner.registry.clone(), app.session.clone());
                         }
                     }
                     // `#1166`: the flare runs on the same clock, from the ledger rather than from
@@ -812,15 +1017,20 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     // wherever it was started; a run that finished is somebody else's history.
                     // `#1971`: the query runs on a blocking thread, not here — a store lock held by
                     // a background task must not stop the frame.
-                    if !flares_inflight {
-                        flares_inflight = true;
+                    if may_dispatch(&mut flares_inflight) {
                         spawn_flares(&l, app.session.clone());
                     }
                     // `#2701` follow-on: the notices count on the same clock. The terminal cannot
                     // be told by a sidebar dot, so the read-out carries it — and a notice raised
                     // by a cron tick while the pane sat idle has to reach the bar the moment it
                     // happened, not when somebody types.
-                    spawn_notices(&l, app.session.clone());
+                    //
+                    // `#3061`: one read at a time, the guard `flares_inflight` above is. Nothing
+                    // checked whether the last one had answered, so a contended store stacked one
+                    // blocking task per tick and each of them held a lock the frame waited on.
+                    if may_dispatch(&mut notices_inflight) {
+                        spawn_notices(&l, app.session.clone());
+                    }
                 }
                 // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
                 // file, and a file read four times a second to answer "is it due" is a poll no
@@ -832,16 +1042,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // thread a contended store lock stopped keys and paints while a turn streamed.
                 // `tick_inflight` is the one-at-a-time guard `flares_inflight` is, because the
                 // answer now arrives a tick later than the question.
-                if app.ticks.is_multiple_of(10)
-                    && !app.running
-                    && ticking.is_none()
-                    && !tick_inflight
-                {
+                if app.ticks.is_multiple_of(10) && !app.running && ticking.is_none() {
                     if let (Some(id), Some(root)) = (
                         app.session.clone(),
                         app.place.as_ref().and_then(|p| p.home.clone()),
                     ) {
-                        tick_inflight = true;
+                        if !may_dispatch(&mut tick_inflight) {
+                            continue;
+                        }
                         let now = eclipse_core::session::now_ms() as i64;
                         let agent = Arc::clone(&l.agent);
                         let tx = l.tx.clone();
@@ -965,6 +1173,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     .map(|flight| flight.steer.drain().join("\n\n"))
                     .unwrap_or_default();
                 app.on_done(outcome);
+                // `#3007`: what the run's housekeeping spent — a judgement pass, a session title,
+                // a smart approval — read from the agent, which is where the aux calls folded it.
+                app.status.adopt_aux(l.agent.aux_totals());
                 // `#172`: a turn that just finished may owe the goal another one. The judge has
                 // already run inside the runtime, so this only reads the row.
                 //
@@ -1016,8 +1227,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Ok(UiEvent::Store(session, read)) => {
                 // `#1971`: a store answer, read on a blocking thread. The flare clock may ask for
                 // the next one now; an answer for a session the pane has left is dropped inside.
-                if matches!(read, app::StoreRead::Flares(_)) {
-                    flares_inflight = false;
+                // `#3061`: and the notices clock likewise — the guard has to clear on the answer
+                // whatever it says, a failed read included, or the read-out stops asking for good.
+                match &read {
+                    app::StoreRead::Flares(_) => flares_inflight = false,
+                    app::StoreRead::Notices(_) => notices_inflight = false,
+                    app::StoreRead::Tasks(_) => tasks_inflight = false,
+                    _ => {}
                 }
                 if app.apply_store_read(session, read) {
                     redraw = true;
@@ -1130,19 +1346,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // `#2079`: and the note needs a frame. This arm used to `continue` past the
                 // `redraw` every other arm sets, and `Tick` does not paint when nothing is busy, so
                 // the sentence explaining the refusal stayed invisible until an unrelated keystroke.
-                if app.approval.is_some()
-                    || app.asking.is_some()
-                    || app.secret.is_some()
-                    || app.picker.is_some()
-                    || app.confirm_new.is_some()
-                {
-                    app.note(
-                        NoteKind::Info,
-                        "a paste arrived while a dialog was open — nothing was inserted",
-                    );
-                } else {
-                    app.take_paste(&text);
-                }
+                //
+                // `#3056`: and the decision is `take_paste_into` — `Overlay::blocks_paste`, not a
+                // chain of `is_some()` tests written out here. The chain had named five of the six
+                // modals and left `Help` off it, so a paste on the open `/help` page went into the
+                // composer behind it; a `match` over the enum cannot be left short next time.
+                take_paste_into(&mut app, &text);
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -1421,40 +1630,42 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             // `#2701` follow-on: print the feed. Read-only on purpose — the
                             // acknowledge is `eclipse notices --ack`, so the terminal cannot
                             // silently clear a notice another surface is still showing.
-                            Command::Notices => match l.agent.store().notices() {
-                                Err(e) => app.note(
-                                    NoteKind::Warn,
-                                    format!("the notices could not be read: {e}"),
-                                ),
-                                Ok(feed) if feed.is_empty() => app.note(
-                                    NoteKind::Info,
-                                    "nothing has happened: no notices",
-                                ),
-                                Ok(feed) => {
-                                    let lines: Vec<String> = feed
-                                        .iter()
-                                        .map(|n| {
-                                            let place = n
-                                                .link
-                                                .as_ref()
-                                                .map(|l| {
-                                                    format!(" — {} {}", l.kind_str(), l.target())
+                            Command::Notices => {
+                                // `#3061`: the feed is a store query, and this ran it on the
+                                // terminal thread — a contended lock stopped keys and paints while
+                                // a turn streamed. Read on the blocking pool, printed as a note
+                                // when it lands, the shape `/tasks` and `spawn_plan` already use.
+                                let agent = Arc::clone(&l.agent);
+                                let tx = l.tx.clone();
+                                l.handle.spawn_blocking(move || {
+                                    let said = match agent.store().notices() {
+                                        Err(e) => Err(format!("the notices could not be read: {e}")),
+                                        Ok(feed) if feed.is_empty() => Ok("no notices".to_string()),
+                                        Ok(feed) => {
+                                            let lines: Vec<String> = feed
+                                                .iter()
+                                                .map(|n| {
+                                                    let place = n
+                                                        .link
+                                                        .as_ref()
+                                                        .map(|l| {
+                                                            format!(" — {} {}", l.kind_str(), l.target())
+                                                        })
+                                                        .unwrap_or_default();
+                                                    format!("{}{place}", n.headline())
                                                 })
-                                                .unwrap_or_default();
-                                            format!("{}{place}", n.headline())
-                                        })
-                                        .collect();
-                                    let unread = eclipse_core::notice::unread(&feed);
-                                    app.note(
-                                        NoteKind::Warn,
-                                        format!(
-                                            "{}\n· {unread} unread — `eclipse notices --ack all` \
-                                             clears them",
-                                            lines.join("\n· ")
-                                        ),
-                                    );
-                                }
-                            },
+                                                .collect();
+                                            let unread = eclipse_core::notice::unread(&feed);
+                                            Ok(format!(
+                                                "{}\n· {unread} unread — `eclipse notices --ack all` \
+                                                 clears them",
+                                                lines.join("\n· ")
+                                            ))
+                                        }
+                                    };
+                                    let _ = tx.send(UiEvent::Report(said));
+                                });
+                            }
                             // `#1166`: stop the row a person named. The flare ledger first —
                             // `cancel_flare_run` writes the flag a running run polls, which is
                             // exactly what `eclipse flares cancel` and the page's route write —
@@ -1501,10 +1712,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                                 } => {
                                                     app.note(
                                                         NoteKind::Info,
+                                                        // `#3059`: "the page's stop on the
+                                                        // row" named a dashboard control to
+                                                        // someone looking at a terminal.
                                                         format!(
-                                                            "background task {id}: signalled \
-                                                             {pid}, which is what the page's \
-                                                             stop on the row does"
+                                                            "background task {id}: sent stop signal to pid {pid}"
                                                         ),
                                                     );
                                                 }
@@ -1649,6 +1861,23 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        // `#3029`: the re-dock a resize asked for, once the burst has gone quiet. A failure here
+        // is a terminal that could not be asked where its cursor is while it was busy reflowing —
+        // transient, and no reason to end the session: the retry is scheduled and the loop keeps
+        // taking input, so the next attempt lands on a terminal that can answer.
+        if dock.due(std::time::Instant::now()) {
+            match redock(&mut terminal, &mut app) {
+                Ok(()) => dock.done(),
+                Err(why) => {
+                    dock.failed(std::time::Instant::now());
+                    app.note(
+                        NoteKind::Warn,
+                        format!("could not redraw at the new size yet: {why:#}"),
+                    );
+                }
+            }
+            redraw = true;
+        }
         if redraw {
             // `#723`: the queued section reads the run's own queue, so a message leaves the list at
             // the moment the run drains it. There is no second copy of the words to go stale, and
@@ -1674,25 +1903,17 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // managed to store by then is what the session keeps.
     if let Some(flight) = &running {
         flight.cancel.cancel();
+        // `#3049`: and the cards go with the cancel. A card left up or queued is a
+        // `oneshot::Sender` still alive in this process, and `UiApprover::answer` awaits its
+        // receiver with nothing racing it — so the run stayed blocked on a card nobody could press
+        // for the whole three-second wait below, and the flush had nothing to wait for.
+        app.clear_cards();
     }
     // `#2932`: the turn that was in flight when the reader quit is counted as *interrupted* —
     // a cancelled run never reaches `TurnStats`, so `totals.turns` stayed 0 and this line said
     // `no turns` about a session a question had been asked in and streamed into. Unless the flush
     // wait below sees the run finish on its own, the turn is one that did not complete.
-    let mut finished_during_flush = false;
-    if running.is_some() {
-        let wait_until = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < wait_until {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(UiEvent::Done(Ok(_))) => {
-                    finished_during_flush = true;
-                    break;
-                }
-                Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => break,
-                _ => {}
-            }
-        }
-    }
+    let finished_during_flush = running.is_some() && wait_for_flush(&rx, Duration::from_secs(3));
     note_interrupted_turn(&mut app.status, running.is_some(), finished_during_flush);
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
     // half-drawn screen reads exactly like a crash. So: give the terminal back (the guard's Drop
@@ -1702,7 +1923,69 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(terminal);
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
+    // `#3061`: the log's flush. Dropping this side of the channel — and the App's copy — is what
+    // tells the writer there is nothing more coming; the join is what makes "written before the
+    // process leaves" true rather than likely. It runs on every exit path, because this point is
+    // after the loop and before the signal re-raise, and the two are the only ways out.
+    drop(tool_log);
+    app.tool_log = None;
+    if let Some(writer) = tool_log_writer {
+        // Nothing else can observe the writer's end: the channel is closed, so this returns as soon
+        // as the queue is empty. A writer thread that panicked is already gone, and the join says so
+        // rather than hanging — the log is best effort and the exit is not.
+        let _ = writer.join();
+    }
+    // `#3063`: last, once the terminal is the reader's again and the farewell is printed. A stop
+    // that arrived while the interface was up leaves as that signal did, with its status, instead
+    // of returning `Ok(())` and exiting 0.
+    die_of_terminating_signal();
     Ok(())
+}
+
+/// The exit flush: wait for the cancelled run's `Done`, up to `limit`.
+///
+/// `#2931` is the wait and `#3049` is what it must stop doing. Two things were swallowed by the
+/// `_ => {}` arm: a `^C`, a `^D` or a `UiEvent::Quit` that arrives *during* the wait — a person
+/// pressing again because the first press appeared to do nothing — and the cards, whose senders
+/// are dropped by the caller before this is reached so the run can actually finish.
+///
+/// `true` means the run landed its own `TurnStats` during the wait. A stop key returns `false`: the
+/// turn did not complete, and saying it did would print a tally for a run that was cut.
+fn wait_for_flush(rx: &std::sync::mpsc::Receiver<UiEvent>, limit: Duration) -> bool {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    let wait_until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < wait_until {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(UiEvent::Done(Ok(_))) => return true,
+            Ok(UiEvent::Done(Err(_))) | Err(RecvTimeoutError::Disconnected) => return false,
+            // `#3049`: a second stop leaves at once. The first one already cancelled the run; this
+            // is a person saying they do not want to wait for the flush either.
+            Ok(UiEvent::Quit) => return false,
+            Ok(UiEvent::Key(key))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) =>
+            {
+                return false
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a store read may be dispatched now, arming the guard if so (`#1971`, `#3061`).
+///
+/// The rule every off-thread store read follows: one in flight at a time, cleared when its answer
+/// arrives. Written once so a read added later cannot be the one that forgets it — `spawn_notices`
+/// was, and a contended store then stacked a blocking task per tick, each holding the lock the
+/// frame was waiting on.
+fn may_dispatch(inflight: &mut bool) -> bool {
+    if *inflight {
+        return false;
+    }
+    *inflight = true;
+    true
 }
 
 /// The rows a paint owes the scrollback, and the state they are printed in (`#758`, `#2910`).
@@ -1755,6 +2038,9 @@ struct Loop {
     tx: Sender<UiEvent>,
     agent: Arc<Agent>,
     allows: SessionAllows,
+    /// `#2996`: the grants that outlive the process, one set for the interface session's life like
+    /// `allows` above. Empty until the release commit's `[tools] always_allow` fills it.
+    always: AlwaysAllows,
     /// For `!command`: the human types it, so the allowlist does not apply, but the sandbox does.
     sandbox: eclipse_core::sandbox::Sandbox,
     /// `/bg` starts a process; `/tasks` reads what those processes wrote. One struct holds both,
@@ -1822,6 +2108,20 @@ fn spawn_notices(l: &Loop, session: Option<String>) {
             .ok()
             .map(|feed| eclipse_core::notice::unread(&feed));
         let _ = tx.send(UiEvent::Store(session, app::StoreRead::Notices(count)));
+    });
+}
+
+/// `#3061`: the background panel's rows, off the loop thread.
+///
+/// `registry.rows()` is a `read_dir` of the task directory plus a parse per file, called on the
+/// one-second clock. On the terminal thread that sat between a keystroke and its frame; here it
+/// takes the same blocking pool the flare and notice reads do, and the guard is the caller's
+/// (`may_dispatch`), the same one they use.
+fn spawn_tasks(l: &Loop, registry: eclipse_core::tasks::Registry, session: Option<String>) {
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let rows = registry.rows();
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Tasks(rows)));
     });
 }
 
@@ -1947,7 +2247,8 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
         if !l.agent.route_infos_all().iter().any(|r| r.name == route) {
             app.note(
                 NoteKind::Warn,
-                format!("no route `{route}`: this agent has no such lane"),
+                // `#3059`: "lane" is this codebase's word, not one a person reads.
+                format!("unknown route `{route}`"),
             );
             return;
         }
@@ -2446,6 +2747,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 if let Some(a) = app.asking.as_mut() {
                     a.text = Some(String::new());
+                    // `#3034`: the printable-character arm below already moves the cursor onto the
+                    // row being typed into, so `e` moved it too — otherwise the typed answer was
+                    // drawn on a row of its own and the box overflowed by that line.
+                    a.at = a.decline_row();
                 }
             }
             KeyCode::Enter => {
@@ -2600,7 +2905,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // sentence the person was writing, not to a card they have not seen yet. It goes into
             // the composer, where the steer it was meant to be is still there once the card is
             // answered. Esc and Enter stay live: both mean "no" by default.
-            KeyCode::Char(c @ ('1' | '2' | '3' | 'y' | 'Y' | 'n' | 'N'))
+            KeyCode::Char(c @ ('1' | '2' | '3' | '4' | 'y' | 'Y' | 'n' | 'N'))
                 if !app.approval.as_ref().is_some_and(|a| a.settled()) =>
             {
                 app.input.push(c);
@@ -2625,6 +2930,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             KeyCode::Char('3')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // `#2996`: the rows are numbered in the order the card draws them, so `3` is the
+                // fourth answer now that there is one, and the refusal is `4`.
+                app.answer_approval(Choice::Always);
+                return Action::None;
+            }
+            KeyCode::Char('4')
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -2796,7 +3111,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     None => false,
                 };
                 if !still_open {
-                    app.picker = None;
+                    // `#3028`: an emptied filter on the second `/model` step steps back to the
+                    // provider list rather than closing the whole picker.
+                    app.close_or_back_picker();
                 }
                 return Action::None;
             }
@@ -2814,13 +3131,25 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         | app::PickerKind::Tasks
                         | app::PickerKind::Children,
                         item,
-                    )) => Action::Resume(item.id),
+                    )) => {
+                        // `#3036`: the list holds the keyboard and draws over the transcript, so
+                        // leaving it open over the refusal (a run in flight) or the load error
+                        // hid the very note that said what went wrong — enter looked ignored.
+                        // Every other kind closes here; this one does too, and the note lands
+                        // where it can be read.
+                        app.picker = None;
+                        Action::Resume(item.id)
+                    }
                     // The list closes here; switching the model is the loop's job, because it
                     // holds the agent.
                     // Step one: the route names the next list, so the menu closes and a request
                     // goes out for what that endpoint serves.
                     Some((app::PickerKind::Provider, item)) => {
-                        app.picker = None;
+                        // `#3028`: the provider list is kept whole while the models are fetched,
+                        // so esc from the model list returns to it — same rows, same cursor,
+                        // same filter — instead of closing `/model` and making the reader
+                        // type it again.
+                        app.pending_provider_picker = app.picker.take();
                         Action::PickProvider(item.id)
                     }
                     Some((app::PickerKind::Model, item)) => {
@@ -2834,15 +3163,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 };
             }
             KeyCode::Esc => {
-                // First press clears the query, second closes: undoing a typo should not throw
-                // away the list you were reading.
+                // First press clears the query, second steps back or closes: undoing a typo
+                // should not throw away the list you were reading (`#3028`: and on the model
+                // list it steps back to the providers instead of closing `/model`).
                 let cleared = app
                     .picker
                     .as_mut()
                     .map(|p| p.clear_query())
                     .unwrap_or(false);
                 if !cleared {
-                    app.picker = None;
+                    app.close_or_back_picker();
                 }
                 return Action::None;
             }
@@ -2871,12 +3201,23 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             KeyCode::Tab => {
-                app.accept_menu();
+                // `#3055`: with no match there is nothing to accept, and accepting anyway left
+                // the invalid word to be submitted — the footer offers only `esc close`.
+                if app.menu.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                    app.accept_menu();
+                }
                 return Action::None;
             }
             // Accept, then fall through to the Enter below: running it is exactly what typing
-            // the command and pressing Enter does.
-            KeyCode::Enter => app.accept_menu(),
+            // the command and pressing Enter does — but only when there is a match to accept.
+            // `#3055`: `enter` on a menu that matched nothing submitted the typo instead.
+            KeyCode::Enter => {
+                if app.menu.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                    app.accept_menu()
+                } else {
+                    return Action::None;
+                }
+            }
             KeyCode::Esc => {
                 // The one keystroke that means "I do not want this", and the only thing that
                 // outlasts it is the line being committed or killed (#253).
@@ -2884,10 +3225,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 app.menu_dismissed = true;
                 return Action::None;
             }
+            // `#3062`: a control character is not text. `Ctrl+Q` (or any byte with no modifier flag a
+            // terminal failed to set) reached `app.insert` and put a `\x07` in the middle of the
+            // line, where it drew as nothing and was sent to the model as part of the prompt.
             KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !ch.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 app.insert(ch);
                 app.refilter_menu();
@@ -2898,6 +3243,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // (#870 closed the others). It is an escape prefix, not a decision: the menu stays.
             KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => return Action::None,
             KeyCode::Backspace => {
+                app.backspace();
+                app.refilter_menu();
+                return Action::None;
+            }
+            // `#3055`: these three delete a character like Backspace does, and they closed the
+            // menu instead of refiltering it — so editing a command word inside the list threw
+            // the list away.
+            KeyCode::Delete => {
+                app.delete();
+                app.refilter_menu();
+                return Action::None;
+            }
+            KeyCode::Char('h') if ctrl => {
                 app.backspace();
                 app.refilter_menu();
                 return Action::None;
@@ -2974,6 +3332,17 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 bang: !chip_first,
             }
         }
+        // `#2995`: the press the verdict line offers. `c` is the key the dashboard draws on its
+        // own Continue control, and it is free here exactly when the offer is up: the newest turn
+        // ended at its cap and nothing is running. It sends the constant Telegram's button sends,
+        // into this session, as a fresh turn — not a `/retry`, which asks the same question again
+        // without saying why.
+        KeyCode::Char('c') if !ctrl && app.budget_ended && !app.busy() && app.input.is_empty() => {
+            Action::Submit {
+                text: eclipse_core::BUDGET_CONTINUE_PROMPT.to_string(),
+                bang: false,
+            }
+        }
         // `#870`: an Alt sequence is not typing. `Esc` followed quickly by a letter is how a
         // terminal sends Alt+<letter>, and it used to insert the letter.
         KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => Action::None,
@@ -2983,13 +3352,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     'a' => app.home(),
                     'e' => app.end(),
                     // `#1302`: the byte some terminals send for `⌃Backspace` is `^H`, and it used to
-                    // fall through to `_ => {}` — the key deleted nothing at all.
-                    'h' => app.delete_word_left(),
-                    'u' => app.kill_line(),
-                    'k' => {
-                        let keep: String = app.input.chars().take(app.cursor).collect();
-                        app.input = keep;
+                    // fall through to `_ => {}` — the key deleted nothing at all. `#3055`: like
+                    // every other edit, it refilters the menu (see the call below the match).
+                    'h' => {
+                        app.delete_word_left();
+                        // `#3055`: this is the `⌃Backspace` byte, so it is an edit like Backspace
+                        // and refilters the menu the way the line's other edits do.
+                        app.refilter_menu();
                     }
+                    'u' => app.kill_line(),
+                    // `#3062`: this truncated `app.input` itself, so the paste list, the history
+                    // position and the slash menu all went on describing a line that no longer
+                    // existed. `kill_to_end` is the same edit with the books kept.
+                    'k' => app.kill_to_end(),
                     // `^L` clears an idle screen — the watermark reprint exists for that. Mid-run it
                     // dropped live tool blocks, whose later results then found no block to land in,
                     // so it takes the same guard `/clear` does (`#777`).
@@ -3023,6 +3398,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 }
                 return Action::None;
             }
+            // `#3062`: a control character is not text. A byte the terminal sent with no modifier
+            // flag on it — `\x07` for a bell, a `Ctrl`-chord the front did not mark — reached
+            // `app.insert` here and put an invisible byte in the middle of the line, which was
+            // then sent to the model as part of the prompt. `act`'s other char arms guard this the
+            // same way; this was the one a plain keystroke takes.
+            if ch.is_control() {
+                return Action::None;
+            }
             app.insert(ch);
             // The menu is a function of the line: a `/` at the start opens it, every further
             // character filters it, and a line that stops being a command word closes it. That is
@@ -3040,6 +3423,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             } else {
                 app.backspace();
             }
+            // `#3055`: only a typed character refiltered the menu, so editing the line back into
+            // a command word (`/he lp`, delete the space) never reopened it.
+            app.refilter_menu();
             Action::None
         }
         KeyCode::Delete => {
@@ -3048,6 +3434,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             } else {
                 app.delete();
             }
+            app.refilter_menu();
             Action::None
         }
         // `#1302`: `⌃←`/`⌃→` are word motions, not the ends of the message. They cross one run of
@@ -3101,6 +3488,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
+/// Give an open help page the width it is actually drawn at (`#3035`).
+///
+/// The page used to wrap to the whole frame and be drawn in a box 70% of it wide, so every line
+/// lost a third to the `…` cut; and a resize never re-wrapped it, so the lines and the pageful
+/// stayed at the size the page was opened at. Both happen here, on every frame.
+fn sync_help_width(app: &mut App, frame_width: usize, rows: usize) {
+    app.help_width = view::help_inner_width(frame_width);
+    app.help_rows = rows;
+    if let Some(help) = app.help.as_mut() {
+        help.rewrap(app.help_width, app.help_rows);
+    }
+}
+
 /// Print what has finished, then draw the live region.
 ///
 /// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
@@ -3131,11 +3531,18 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // The rows are the **live region's**, not the terminal's: `view::draw` renders the inline
     // viewport, so the page is drawn inside `LIVE_HEIGHT` rows however tall the terminal is — a
     // page that sized itself from the terminal paged by 37 rows in a 13-row frame and never moved.
-    app.help_width = width;
-    app.help_rows = (terminal.size()?.height as usize)
-        .min(LIVE_HEIGHT as usize)
-        .saturating_sub(3)
-        .max(1);
+    // `#3035`: the *inner* width of the box the page is drawn in, not the frame's — the page
+    // used to wrap to the whole pane and lose a third of every line to the `…` cut. And the page
+    // is re-wrapped here, every frame, so a resize re-flows it instead of keeping the lines of
+    // the size it was opened at.
+    sync_help_width(
+        app,
+        width,
+        (terminal.size()?.height as usize)
+            .min(LIVE_HEIGHT as usize)
+            .saturating_sub(3)
+            .max(1),
+    );
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.
     // `#870`: a terminal shorter than the live window clips it, so the rows that are really there
@@ -3279,6 +3686,23 @@ fn settle_models_note(app: &mut App, count: usize) {
     );
 }
 
+/// Take a paste from the terminal, or say why not (`#870`, `#3056`).
+///
+/// One function so the decision is a value a test can read rather than a chain of `is_some()` tests
+/// buried in the event loop: the chain named five of the six modals and had left `Help` out, so a
+/// paste landing on the open `/help` page went into the composer behind it. The chain now lives in
+/// `Overlay::blocks_paste`, where the `match` makes a new modal a compile error until it decides.
+fn take_paste_into(app: &mut App, text: &str) {
+    if app.overlay().blocks_paste() {
+        app.note(
+            NoteKind::Info,
+            "a paste arrived while a dialog was open — nothing was inserted",
+        );
+    } else {
+        app.take_paste(text);
+    }
+}
+
 /// `/resume`'s in-progress line (`#2916`), armed the same way.
 fn begin_sessions_note(app: &mut App) {
     app.note_pending(NoteKind::Info, "reading recent sessions…");
@@ -3313,14 +3737,16 @@ fn stop_line(dropped: usize) -> String {
 /// long) is not drawn at all: the sentence explains, and a bubble that was never read would be a
 /// transcript claiming the model was told.
 fn steer(app: &mut App, flight: &Running, text: String) {
-    let words = app.expand_pastes(&text);
-    match flight.steer.push(words.clone()) {
+    // `#3062`: `act` already put the chips back — expanding here a second time searched text that
+    // no longer had a chip in it, and a paste whose content happened to contain a chip's wording
+    // was replaced again, so the model read something the person never pasted.
+    match flight.steer.push(text.clone()) {
         SteerPush::Queued { .. } => {
             // Only now do the chips go: a refusal has to leave the line exactly as it was.
             app.pastes.clear();
-            app.history.push(&words);
-            app.blocks.push(Block::User(words.clone()));
-            app.queued.push(words);
+            app.history.push(&text);
+            app.blocks.push(Block::User(text.clone()));
+            app.queued.push(text);
             app.activity = Activity::Requesting;
         }
         SteerPush::Refused(sentence) => {
@@ -3362,15 +3788,19 @@ fn submit_as(
         );
         return;
     }
-    // The line carried chips where the paste was; the model gets the paste. A retry's text comes
-    // back from the store already expanded, and the chips it belonged to are long gone.
-    let text = app.expand_pastes(&text);
+    // `#3062`: the chips are already back — `act` expands the line once, before it decides what
+    // the line is. A retry's text comes back from the store already expanded, and the chips it
+    // belonged to are long gone; expanding again here was the second pass over text with no chip
+    // in it.
     if how == Sent::New {
         app.pastes.clear();
         app.history.push(&text);
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
+    // `#2995`: the offer belongs to the turn that made it, so starting any run takes it away —
+    // the verdict line must never say "there is more to do" about a turn that is running now.
+    app.budget_ended = false;
     app.run_started = Some(std::time::Instant::now());
     app.queued.clear();
     app.activity = Activity::Requesting;
@@ -3398,6 +3828,9 @@ fn submit_as(
     let approval_timeout = agent.approval_timeout();
     let tx = l.tx.clone();
     let allows = l.allows.clone();
+    // `#2996`: the durable grants travel with the session's own — a card answered `Always` has to
+    // answer the next call in this same interface, not only the next run.
+    let always = l.always.clone();
     // The spawned task owns the switch: it is an `Arc` inside, so this is the same flag the
     // composer flips, not a copy of the value at submit time.
     let yolo = yolo.clone();
@@ -3414,7 +3847,9 @@ fn submit_as(
         let ask = UiApprover {
             tx: tx.clone(),
             allows,
+            always,
             timeout: approval_timeout,
+            cancel: Some(cancel.clone()),
         };
         // Read once, at the moment the turn starts: a `/yolo` typed while this turn is running
         // applies to the next one, which is exactly what "the next turn" means.
@@ -3436,7 +3871,7 @@ fn submit_as(
             Ok(run) => {
                 let _ = tx.send(UiEvent::Routed(run.hops));
                 let _ = tx.send(UiEvent::Delegated(run.children));
-                Ok(run.session_id)
+                Ok((run.session_id, run.ended))
             }
             Err(Error::Cancelled) => Err(CANCELLED_RUN.to_string()),
             Err(e) => Err(format!("{e:#}")),
@@ -3541,16 +3976,21 @@ const KEY_HINTS: &str =
     "keys: / menu · tab complete · ↑↓ choose · esc stop · the wheel scrolls your terminal · \
      ⌃U clear line · ⌃D quit";
 
-/// What the fields of the read-out above the prompt are (`#2439`).
+/// What the fields of the read-out below the prompt are (`#2439`).
 ///
 /// `↑95 t/s` names itself with a suffix; `↺128K (100%)` sat right beside it in the same styling
 /// with nothing saying what the glyph meant, and a reader took it for a second speed. The
 /// dashboard names each field in its own tooltip; this is the same sentence, where the terminal
 /// has a `/help` to read.
+///
+/// `#3042`: the sentence named three fields this row does not draw — `first/wall` (the plain
+/// `Status::line` shows them, the TUI bar shows a run clock), an `↑` before the speed, and the
+/// token count beside the cache share. A legend that describes another surface is worse than
+/// none: it teaches the reader to look for a field that is not there.
 const FIELD_HINTS: &str = "the row below the prompt: ctx = prompt tokens of the model's window \
-     (│ is where compaction begins) · first/wall = time to the first character and the whole \
-     request · ↑ t/s = decode speed · ↺ = prompt tokens served from the server's KV/prefix \
-     cache, and what share of the prompt that was (100% only when nothing was prefilled)";
+     (│ is where compaction begins) · {n}s = how long this run has taken · t/s = decode speed of \
+     the last request · ↺ = share of the prompt served from the server's KV/prefix cache (100% \
+     only when nothing was prefilled) · Σ = session totals, prompt/completion";
 
 /// The list and the write live in `settings_cli` so the REPL answers with the same words.
 fn settings_table(app: &App) -> String {
@@ -3636,20 +4076,19 @@ fn command(app: &mut App, cmd: &str) -> Command {
             app.note(NoteKind::Info, id);
         }
         "/status" => {
+            // `#3043`: `Status::detail` renders a `reasoning` row from `status.effort`, which
+            // `paint()` refreshes each frame — so `/status` refreshes it here too, and the answer
+            // is right even when nothing has been drawn between the dial turning and the ask.
+            app.refresh_effort();
             let mut detail = app.status.detail(&crate::ui::Style::plain());
             // `#2439`: the row above the prompt prints `↺128K (100%)` with nothing on screen
             // saying what the glyph is, and `↑95 t/s` right beside it in the same styling makes
             // the share read as another speed. The full sentence is here, where `/status` answers.
             detail.push_str(&format!("\n  {:<13} {FIELD_HINTS}", "legend"));
-            // `#227`: quiet while the effort matches the file; explicit when it does not. The
-            // wording is the report's (`#264`, `#276`), so `/status` cannot describe the dial
-            // differently from `/reasoning` or the read-out above the prompt.
-            if let Some(report) = app.effort_report() {
-                if report.session {
-                    detail.push_str(&format!("\neffort: {}", report.in_force));
-                }
-            }
-            app.note(NoteKind::Info, detail.trim_start().to_string());
+            // `#3043`: this used to append a second, unindented `effort: …` row after the legend,
+            // repeating what the `reasoning` row above already says in the report's own wording.
+            // One dial, one row — and the note keeps the leading indent, so every row lines up.
+            app.note(NoteKind::Info, detail);
         }
         "/settings" => app.note(NoteKind::Info, settings_table(app)),
         // `#228`: which profile, from which file, under which home. `list` is the same renderer
@@ -3990,7 +4429,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 },
                 other => app.note(
                     NoteKind::Warn,
-                    format!("/archive takes `list` or `off`, not {other:?}"),
+                    format!("/archive takes `list` or `off`, not `{other}`"),
                 ),
             },
         },
@@ -4393,7 +4832,9 @@ mod tests {
         let approver = UiApprover {
             tx,
             allows: crate::approve::SessionAllows::new(),
+            always: AlwaysAllows::new(),
             timeout: Some(std::time::Duration::from_secs(60)),
+            cancel: None,
         };
         let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
         let answering = approver.decide(&call);
@@ -4419,7 +4860,9 @@ mod tests {
         let approver = UiApprover {
             tx,
             allows: crate::approve::SessionAllows::new(),
+            always: AlwaysAllows::new(),
             timeout: Some(std::time::Duration::from_millis(20)),
+            cancel: None,
         };
         let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
         let answering = approver.decide(&call);
@@ -4707,7 +5150,12 @@ mod tests {
             row(Overlay::Picker, plain(KeyCode::Char('2')), "none"),
             row(Overlay::Picker, plain(KeyCode::Char('!')), "none"),
             row(Overlay::Picker, plain(KeyCode::Char('/')), "none"),
-            row(Overlay::Picker, plain(KeyCode::Enter), "resume"),
+            // `#3036`: enter closes the list, like every other kind — a refusal (a run in
+            // flight) or a load error is a note in the transcript, and the list was drawn over it.
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Picker, plain(KeyCode::Enter), "resume")
+            },
             Row {
                 after: Overlay::Line,
                 ..row(Overlay::Picker, plain(KeyCode::Esc), "none")
@@ -5225,6 +5673,12 @@ mod tests {
         card.backdate();
         a.approval = Some(card);
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(
+            a.pending_choice(),
+            Some(Choice::Always),
+            "`#2996`: the fourth row sits between the session answer and the refusal"
+        );
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.pending_choice(), Some(Choice::Session));
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.pending_choice(), Some(Choice::Once));
@@ -5235,6 +5689,22 @@ mod tests {
         assert_eq!(a.pending_choice(), Some(Choice::Once));
         assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
         assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    /// `#2996`: the row that writes a durable grant is one arrow up from the resting cursor, and the
+    /// resting cursor is still `Deny` — an accidental Enter still runs nothing.
+    #[test]
+    fn the_always_row_sits_one_press_above_the_safe_answer() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
+        assert_eq!(a.pending_choice(), Some(Choice::Deny), "safe by default");
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Always));
+        assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Always));
     }
 
     #[test]
@@ -5344,6 +5814,40 @@ mod tests {
         );
     }
 
+    /// `#3043`: `/status` stripped the leading indent off its first row (`trim_start()`), so
+    /// `model` sat two columns left of every other row, and it appended a second, unindented
+    /// `effort: …` row repeating the `reasoning` row above it in another wording.
+    #[test]
+    fn status_keeps_its_rows_aligned_and_names_effort_once() {
+        let mut a = app();
+        let dial = std::sync::Arc::new(eclipse_core::reasoning::Dial::new(Some("low".into())));
+        dial.set_session(Some("high".into()));
+        a.reasoning = Some(crate::reasoning_cli::Live::bare(dial));
+
+        assert_eq!(command(&mut a, "/status"), Command::Keep);
+        let text = match a.blocks.last() {
+            Some(Block::Note { text, .. }) => text.clone(),
+            other => panic!("expected a note, got {other:?}"),
+        };
+        assert!(
+            text.starts_with("  model"),
+            "the first row carries the same indent as the rest: {text:?}"
+        );
+        assert!(
+            text.lines().all(|l| l.starts_with("  ")),
+            "a row sits two columns left of the others:\n{text}"
+        );
+        // The session override is on the `reasoning` row, in the report's own sentence.
+        assert!(
+            text.contains("reasoning"),
+            "expected a reasoning row:\n{text}"
+        );
+        assert!(
+            !text.contains("\neffort:"),
+            "the duplicate effort row is back:\n{text}"
+        );
+    }
+
     /// `#2925`: `/help` is a page over text longer than the frame, so a test reads the page's own
     /// rows rather than a note in the transcript — the note is gone. The rows are wrapped to the
     /// frame, so the text is joined and its whitespace collapsed: what a test looks for is the
@@ -5428,13 +5932,14 @@ mod tests {
     }
 
     /// `#2439`: `/help` names the ↺ field too — the same sentence the dashboard's tooltip carries.
+    /// `#3042`: in the wording the read-out actually draws (a share, not a token count).
     #[test]
     fn help_names_the_fields_of_the_read_out() {
         let mut a = app();
         command(&mut a, "/help");
         let text = help_text(&a);
         assert!(
-            text.contains("↺ = prompt tokens served from the server's KV/prefix cache"),
+            text.contains("↺ = share of the prompt served from the server's KV/prefix cache"),
             "the legend is in /help: {text}"
         );
     }
@@ -5471,6 +5976,125 @@ mod tests {
             crate::farewell::line(&s).contains("1 turn · 1 interrupted"),
             "{}",
             crate::farewell::line(&s)
+        );
+    }
+
+    /// `#3049`: the exit flush used to swallow every event that was not `Done` — a second `Ctrl+C`,
+    /// a `Ctrl+D`, a `UiEvent::Quit` — so a person pressing again because the first press looked
+    /// like it did nothing waited out the whole three seconds. Each of those ends the wait at once,
+    /// and says the turn did not complete.
+    #[test]
+    fn a_second_stop_key_ends_the_exit_flush_at_once() {
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for (what, event) in [
+            ("Ctrl+C", UiEvent::Key(ctrl('c'))),
+            ("Ctrl+D", UiEvent::Key(ctrl('d'))),
+            ("the reader thread ending", UiEvent::Quit),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(event).unwrap();
+            let start = std::time::Instant::now();
+            let finished = wait_for_flush(&rx, Duration::from_secs(3));
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{what} must end the exit flush at once, not run out the three seconds"
+            );
+            assert!(
+                !finished,
+                "{what}: a run cut short did not land its own TurnStats"
+            );
+        }
+        // A plain key is not a stop: the flush keeps waiting for the run it cancelled.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(UiEvent::Key(key(KeyCode::Char('x')))).unwrap();
+        tx.send(UiEvent::Done(Ok(("s1".into(), Default::default()))))
+            .unwrap();
+        assert!(
+            wait_for_flush(&rx, Duration::from_secs(3)),
+            "an ordinary key is not a stop"
+        );
+    }
+
+    /// `#3049`: the cards had to go with the cancel. A card left up, or still in either queue, is a
+    /// `oneshot::Sender` alive in this process — and the run awaiting that receiver had nothing
+    /// racing it, so it stayed blocked on a card nobody could press for the whole flush.
+    #[test]
+    fn the_exit_clears_every_card_so_the_run_is_not_left_waiting_on_one() {
+        let mut a = app();
+
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new(
+            "shell".into(),
+            "rm -rf /tmp/x".into(),
+            approval_tx,
+        ));
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        a.pending_approvals
+            .push_back(Approval::new("patch".into(), "a write".into(), queued_tx));
+        let (asking_tx, asking_rx) = tokio::sync::oneshot::channel();
+        a.asking = Some(app::Asking::new(
+            eclipse_core::question::Asked::parse(&serde_json::json!({
+                "question": "Which one?",
+                "options": [{ "label": "a" }, { "label": "b" }],
+            }))
+            .unwrap(),
+            asking_tx,
+        ));
+        let (question_tx, question_rx) = tokio::sync::oneshot::channel();
+        a.pending_questions.push_back(app::Asking::new(
+            eclipse_core::question::Asked::parse(&serde_json::json!({
+                "question": "And which other?",
+                "options": [{ "label": "c" }, { "label": "d" }],
+            }))
+            .unwrap(),
+            question_tx,
+        ));
+        let (secret_tx, secret_rx) = tokio::sync::oneshot::channel();
+        a.secret = Some(app::SecretPrompt::new(
+            eclipse_core::question::SecretAsked::new("the sudo password", "shell"),
+            secret_tx,
+        ));
+
+        a.clear_cards();
+
+        assert!(a.approval.is_none(), "the card on the frame goes");
+        assert!(a.asking.is_none(), "the question on the frame goes");
+        assert!(a.secret.is_none(), "the secret prompt goes");
+        assert!(a.pending_approvals.is_empty(), "and so does the queue");
+        assert!(a.pending_questions.is_empty(), "both queues");
+        // Every sender is gone, so every receiver the run is waiting on is closed — which is what
+        // lets `UiApprover` answer instead of parking for the whole flush.
+        for (what, closed) in [
+            ("approval", approval_rx.blocking_recv().is_err()),
+            ("queued approval", queued_rx.blocking_recv().is_err()),
+            ("question", asking_rx.blocking_recv().is_err()),
+            ("queued question", question_rx.blocking_recv().is_err()),
+            ("secret", secret_rx.blocking_recv().is_err()),
+        ] {
+            assert!(closed, "the {what} receiver has to be closed");
+        }
+    }
+
+    /// `#3061`: every off-thread store read is one-at-a-time. `spawn_notices` was the one that
+    /// forgot, so a contended store stacked a blocking task per tick — each holding the lock the
+    /// frame waited on. The rule is one function so a read added later cannot miss it, and this is
+    /// the rule: the first asks, the second is refused until the answer clears the flag.
+    #[test]
+    fn a_store_read_is_not_dispatched_again_until_its_answer_comes_back() {
+        let mut inflight = false;
+        assert!(may_dispatch(&mut inflight), "the first read goes out");
+        assert!(
+            !may_dispatch(&mut inflight),
+            "and no second one until its answer arrives"
+        );
+        assert!(!may_dispatch(&mut inflight), "not a third either");
+
+        // The answer clears it, whatever it said — a failed read included, or the read-out stops
+        // asking for good.
+        inflight = false;
+        assert!(
+            may_dispatch(&mut inflight),
+            "and then the next read goes out"
         );
     }
 
@@ -5531,6 +6155,242 @@ mod tests {
         }
     }
 
+    /// `#3042`: the legend described `first/wall`, an `↑` before the speed and a token count
+    /// beside the cache share — none of which the TUI read-out draws, because the sentence was
+    /// written for `Status::line`. A legend that describes another surface teaches the reader to
+    /// look for a field that is not there.
+    #[test]
+    fn the_legend_names_only_fields_the_read_out_draws() {
+        for absent in ["first/wall", "↑ t/s", "↺128", "tokens served"] {
+            assert!(
+                !FIELD_HINTS.contains(absent),
+                "the legend promises a field the row does not draw ({absent}): {FIELD_HINTS}"
+            );
+        }
+        assert!(FIELD_HINTS.contains("Σ = session totals"), "{FIELD_HINTS}");
+        assert!(FIELD_HINTS.contains("↺ = share"), "{FIELD_HINTS}");
+        assert!(FIELD_HINTS.contains("t/s = decode speed"), "{FIELD_HINTS}");
+        assert!(
+            FIELD_HINTS.contains("how long this run has taken"),
+            "the run clock is on the row and so in the legend: {FIELD_HINTS}"
+        );
+    }
+
+    /// `#3034`: `e` typed a custom answer but left the cursor where it was, so the answer was
+    /// drawn on a row of its own *above* the decline row and the box overflowed by that line —
+    /// the key hint went off the bottom. The printable-character arm already moves the cursor; so
+    /// does `e`.
+    #[test]
+    fn typing_e_moves_the_cursor_onto_the_row_it_types_into() {
+        let mut a = over(Overlay::Question);
+        let decline = a.asking.as_ref().expect("a question").decline_row();
+        act(&mut a, plain(KeyCode::Char('1')));
+        assert_ne!(
+            a.asking.as_ref().expect("a question").at,
+            decline,
+            "the fixture needs the cursor off the decline row"
+        );
+        act(&mut a, plain(KeyCode::Char('e')));
+        let asking = a.asking.as_ref().expect("a question");
+        assert_eq!(asking.at, decline, "`e` types on the decline row");
+        assert_eq!(
+            asking.text.as_deref(),
+            Some(""),
+            "and opens an empty answer"
+        );
+    }
+
+    /// `#3028`: `/model`'s two steps had no way back — esc on the models list closed the whole
+    /// picker, so inspecting a second provider's models meant typing `/model` again.
+    #[test]
+    fn esc_on_the_model_list_steps_back_to_the_providers() {
+        let infos = vec![
+            info("local", "http://127.0.0.1:11434/v1"),
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        let mut a = app();
+        assert!(a.open_provider_step(&providers, Some("local")));
+        // Pick the second provider: the models step comes next.
+        act(&mut a, plain(KeyCode::Down));
+        let picked = act(&mut a, plain(KeyCode::Enter));
+        assert!(
+            matches!(picked, app::Action::PickProvider(ref r) if r == "cloud"),
+            "the second row is cloud: {picked:?}"
+        );
+        assert!(
+            a.pending_provider_picker.is_some(),
+            "the provider list is kept for the way back"
+        );
+        // The model list arrives with the way back attached.
+        a.set_models_from(Some("cloud".into()), vec!["m1".into(), "m2".into()]);
+        let picker = a.picker.as_ref().expect("the model list");
+        assert_eq!(picker.kind, app::PickerKind::Model);
+        assert!(
+            picker.has_back(),
+            "the model list remembers where it came from"
+        );
+
+        // First esc clears a typed filter, second steps back, third closes for good.
+        act(&mut a, plain(KeyCode::Char('z')));
+        assert!(!a.picker.as_ref().expect("a list").query.is_empty());
+        act(&mut a, plain(KeyCode::Esc));
+        assert_eq!(
+            a.picker.as_ref().expect("a list").kind,
+            app::PickerKind::Model,
+            "the first esc only cleared the filter"
+        );
+        act(&mut a, plain(KeyCode::Esc));
+        let back = a.picker.as_ref().expect("the provider list is back");
+        assert_eq!(back.kind, app::PickerKind::Provider);
+        assert_eq!(
+            back.current().map(|p| p.id.clone()),
+            Some("cloud".to_string()),
+            "the cursor is still where the reader left it"
+        );
+        act(&mut a, plain(KeyCode::Esc));
+        assert!(a.picker.is_none(), "the last esc closes the picker");
+    }
+
+    /// `#3036`: `enter` on a session/task/child row asked for the resume and left the list open
+    /// over the answer — so the refusal (a run in flight) or the load error was a note drawn
+    /// behind a modal that owns the keyboard. Enter looked ignored.
+    #[test]
+    fn picking_a_session_closes_the_list_so_the_answer_can_be_read() {
+        // The busy refusal: a run is in flight, so the resume cannot happen.
+        let mut a = over(Overlay::Picker);
+        a.running = true;
+        assert_eq!(action_name(&act(&mut a, plain(KeyCode::Enter))), "resume");
+        assert!(
+            a.picker.is_none(),
+            "the list is still up over the refusal it caused"
+        );
+
+        // The load-error path: the same pick, and a note the reader can now see.
+        let mut a = over(Overlay::Picker);
+        assert_eq!(action_name(&act(&mut a, plain(KeyCode::Enter))), "resume");
+        assert!(
+            a.picker.is_none(),
+            "the list is still up over the load error"
+        );
+        a.note(NoteKind::Warn, "could not open that session: boom");
+        assert!(
+            matches!(a.blocks.last(), Some(Block::Note { .. })),
+            "the note lands in the transcript, where the closed list no longer hides it"
+        );
+    }
+
+    /// `#3055`: `enter` on a slash menu that matched nothing ran the typo anyway, and the
+    /// delete keys never refiltered the list — so editing the line back into a command word
+    /// (`/he lp`, delete the space) never reopened it.
+    #[test]
+    fn enter_on_an_unmatched_menu_does_not_run_the_typo() {
+        let mut a = app();
+        a.input = "/typo".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(
+            a.menu.as_ref().is_some_and(|m| m.items.is_empty()),
+            "the fixture needs a query that matches no command"
+        );
+        // The footer offers only `esc close`, so enter must do nothing at all — not submit.
+        let action = act(&mut a, plain(KeyCode::Enter));
+        assert_eq!(
+            action_name(&action),
+            "none",
+            "enter on an empty menu submitted the typo: {action:?}"
+        );
+        assert_eq!(a.input, "/typo", "and the line is untouched");
+        assert!(
+            a.menu.is_some(),
+            "the list stays up, as the footer says it does"
+        );
+
+        // With a match, enter still runs the command under the cursor.
+        let mut a = app();
+        a.input = "/hel".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(a.menu.as_ref().is_some_and(|m| !m.items.is_empty()));
+        let action = act(&mut a, plain(KeyCode::Enter));
+        assert_eq!(action_name(&action), "command", "{action:?}");
+    }
+
+    /// `#3055`: the three keys that delete a character have to refilter the menu the way a
+    /// typed character does — otherwise the list is a function of the line only for insertions.
+    #[test]
+    fn the_delete_keys_refilter_the_slash_menu() {
+        // Inside the list.
+        let mut a = app();
+        a.input = "/hel".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(a.menu.as_ref().is_some_and(|m| !m.items.is_empty()));
+        act(&mut a, plain(KeyCode::Backspace));
+        assert_eq!(a.input, "/he");
+        assert!(
+            a.menu.is_some(),
+            "backspace closed the menu instead of refiltering it"
+        );
+        // Delete (forward) too, from the middle of the word.
+        let mut a = app();
+        a.input = "/hxlp".into();
+        a.cursor = 2;
+        a.refilter_menu();
+        act(&mut a, plain(KeyCode::Delete));
+        assert_eq!(a.input, "/hlp");
+        assert!(a.menu.is_some(), "delete closed the menu");
+
+        // And outside it: deleting the space in `/he lp` makes the line a command word again,
+        // which has to reopen the list.
+        let mut a = app();
+        a.input = "/he lp".into();
+        a.cursor = 3;
+        a.menu = None;
+        act(&mut a, plain(KeyCode::Delete));
+        assert_eq!(a.input, "/help");
+        assert!(
+            a.menu.as_ref().is_some_and(|m| !m.items.is_empty()),
+            "the line is a command word again and the menu never came back"
+        );
+    }
+
+    /// `#3035`: the page wrapped to the full terminal width and was then drawn in a box 70% of
+    /// that wide, so every line lost a third of itself to the `…` cut — and a resize left the
+    /// lines at the width they were opened at. Both halves are checked through the one function
+    /// the painter calls every frame.
+    #[test]
+    fn the_help_page_wraps_to_the_box_it_is_drawn_in_and_reflows_on_a_resize() {
+        // 100 columns: the box is 70 wide, 68 inside the borders. Wrapping to 100 loses 32 cells
+        // on every long line.
+        let long = "a".repeat(200);
+        let mut a = app();
+        a.help = Some(app::Help::new(&long, 20, 10));
+        sync_help_width(&mut a, 100, 10);
+        assert_eq!(a.help_width, 68, "70% of 100, less two borders");
+        let help = a.help.as_ref().expect("a page");
+        assert!(
+            help.lines.iter().all(|l| l.chars().count() <= 68),
+            "a line is wider than the box it is drawn in: {:?}",
+            help.lines
+                .iter()
+                .map(|l| l.chars().count())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(help.lines.len(), 3, "200 cells over 68 is three rows");
+
+        // A resize re-wraps: the same text at half the width needs more rows, and none of them
+        // runs past the new box.
+        sync_help_width(&mut a, 50, 10);
+        assert_eq!(a.help_width, 33);
+        let help = a.help.as_ref().expect("a page");
+        assert!(
+            help.lines.iter().all(|l| l.chars().count() <= 33),
+            "after a resize a line is still at the old width"
+        );
+        assert!(help.lines.len() > 3, "the narrower box needs more rows");
+    }
+
     /// `#2927`: `/compress` on a session with no turns answered `compacted: …` — a transcript it
     /// names does not exist yet. It says there is nothing to compact instead, and it does not fall
     /// through to the loop, which would have armed compaction and printed the success text. Both
@@ -5548,6 +6408,7 @@ mod tests {
             groups: Vec::new(),
             skills: Vec::new(),
             approvals: false,
+            judged: false,
         }));
         assert_eq!(command(&mut a, "/compress"), Command::Keep);
         let said = match a.blocks.last() {
@@ -6047,6 +6908,88 @@ mod tests {
             !shown.contains("half an answer"),
             "an unfinished reply was printed into the scrollback: {shown}"
         );
+    }
+
+    /// `#3030`: a resize while a long answer is streaming wipes the visible screen. The rows the
+    /// reader had held that answer's speaker head and the part of it already handed to the
+    /// scrollback — the live region starts drawing *after* those, so a redock that put back only
+    /// the finished blocks left the answer beginning mid-word under no name at all.
+    #[test]
+    fn a_resize_puts_back_the_handed_over_head_of_a_streaming_answer() {
+        let mut a = app();
+        a.blocks.push(Block::User("how does it work".into()));
+        a.blocks.push(Block::Reply {
+            text: (1..=20)
+                .map(|i| format!("LINE{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            done: false,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+        // What `paint`'s hand-over does with the head and the first twelve lines.
+        let text = match view::tail_reply(&a) {
+            Some((text, false)) => text.to_owned(),
+            other => panic!("the streaming reply is the printer's block: {other:?}"),
+        };
+        a.tail_chars = text
+            .find("LINE12")
+            .expect("the twelfth line is in the answer");
+        a.tail_header = true;
+
+        let text_of = |lines: Vec<ratatui::text::Line<'static>>| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // The head of the answer is what the reader sees above the live region, and its first
+        // line is the first line of the answer — not the tail of the finished transcript alone.
+        let shown = text_of(view::transcript_tail(&a, 80, 24, 40));
+        assert!(
+            shown.contains("◐ eclipse"),
+            "the speaker header the resize wiped has to come back: {shown}"
+        );
+        assert!(
+            shown.contains("LINE01"),
+            "and the start of the answer under it, not the middle of it: {shown}"
+        );
+        assert!(
+            shown.contains("LINE11"),
+            "the handed-over prefix runs to the cut, not past the head: {shown}"
+        );
+        assert!(
+            !shown.contains("LINE12") && !shown.contains("LINE20"),
+            "the live region still owns the rest of the answer: {shown}"
+        );
+
+        // And the seam is closed: the rows above the live region end where the live region
+        // begins, so every line of the answer is drawn exactly once and the name comes once.
+        let live = view::transcript_lines_between(&a, a.printed, a.blocks.len(), 80, 24);
+        let both = format!(
+            "{}\n{}",
+            text_of(view::transcript_tail(&a, 80, 24, 40)),
+            text_of(live)
+        );
+        assert_eq!(
+            both.matches("◐ eclipse").count(),
+            1,
+            "one speaker head, not two: {both}"
+        );
+        for i in 1..=20 {
+            let line = format!("LINE{i:02}");
+            assert_eq!(
+                both.matches(&line).count(),
+                1,
+                "{line} was drawn twice or not at all: {both}"
+            );
+        }
     }
 
     /// `#2924`: `/clear` has to empty the screen the reader was reading. The blocks go with it, so
@@ -6836,7 +7779,7 @@ mod tests {
         let picker = a.picker.as_ref().expect("the list is up");
         assert_eq!(picker.kind, app::PickerKind::Tasks);
         assert_eq!(picker.title, "task");
-        assert_eq!(picker.count_label(), "1 tasks");
+        assert_eq!(picker.count_label(), "1 task");
         assert_eq!(picker.items[0].id, "1700000000000-1-0");
         assert!(
             picker.items[0].note.contains("running"),
@@ -6945,6 +7888,7 @@ mod tests {
     fn welcome() -> app::Welcome {
         app::Welcome {
             approvals: false,
+            judged: false,
             version: "0.1.0".into(),
             model: "m".into(),
             endpoint: "127.0.0.1:1".into(),
@@ -7184,6 +8128,141 @@ mod tests {
         assert_eq!(a.resolve_model("2").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("beta").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("9"), None);
+    }
+
+    /// `#3062`: a control character is not text. A byte a terminal sent with no modifier flag on it
+    /// — `\x07`, or a `Ctrl`-chord the front did not mark — reached `app.insert` and put an
+    /// invisible byte in the middle of the line, which was then sent to the model as part of the
+    /// prompt.
+    #[test]
+    fn a_control_character_never_reaches_the_composer() {
+        let mut a = app();
+        a.input = "hello world".into();
+        a.cursor = 5;
+        act(&mut a, key(KeyCode::Char('\x07')));
+        assert_eq!(
+            a.input, "hello world",
+            "a bell is not a character to type: {:?}",
+            a.input
+        );
+        assert_eq!(a.cursor, 5, "and the caret did not move");
+        // The same for a plain `\x1b`, a NUL and a DEL: none of them is text.
+        for control in ['\x1b', '\0', '\x7f'] {
+            act(&mut a, key(KeyCode::Char(control)));
+            assert_eq!(a.input, "hello world", "{control:?} reached the line");
+        }
+        // And an ordinary character still types, so the guard did not close the door.
+        act(&mut a, key(KeyCode::Char('X')));
+        assert_eq!(
+            a.input, "helloX world",
+            "at the cursor it landed on, not appended"
+        );
+    }
+
+    /// `#3062`: the composer steps by grapheme cluster, not by `char`. `"a👩‍🔬b"` is five chars and
+    /// three graphemes — stepping by char stopped the caret inside the ZWJ sequence and Backspace
+    /// took the woman, leaving the microscope on its own.
+    #[test]
+    fn the_cursor_steps_over_a_zwj_cluster_as_one_thing() {
+        let mut a = app();
+        a.input = "a👩‍🔬b".into();
+        assert_eq!(a.input.chars().count(), 5, "the fixture is a ZWJ sequence");
+        a.cursor = 0;
+
+        a.move_right();
+        assert_eq!(a.cursor, 1, "past the `a`");
+        a.move_right();
+        assert_eq!(a.cursor, 4, "over the whole cluster, not into it");
+        a.move_right();
+        assert_eq!(a.cursor, 5, "past the `b`");
+        a.move_right();
+        assert_eq!(a.cursor, 5, "and no further");
+
+        a.move_left();
+        assert_eq!(a.cursor, 4, "back over the `b`");
+        a.move_left();
+        assert_eq!(a.cursor, 1, "and the cluster whole");
+        a.move_left();
+        assert_eq!(a.cursor, 0, "then the `a`");
+
+        // Backspace and Delete take the cluster whole, from either side.
+        a.cursor = 4;
+        a.backspace();
+        assert_eq!(a.input, "ab", "the cluster went, the `b` stayed");
+        a.cursor = 1;
+        a.delete();
+        assert_eq!(a.input, "a", "and Delete from before it takes it whole too");
+    }
+
+    /// `#3062`: the paste list is the line's chips and nothing else. `kill_line` left it behind,
+    /// `Ctrl+K` truncated the line without touching it, and `earlier`/`later` recalled a line with
+    /// no chips in it while the old ones stayed live.
+    #[test]
+    fn the_paste_list_and_history_follow_the_line_they_belong_to() {
+        let mut a = app();
+        a.prompt_room = 10;
+        a.take_paste("first paste line\nsecond paste line");
+        assert_eq!(a.pastes.len(), 1, "a chip is on the line");
+        let chip = a.pastes[0].chip.clone();
+
+        // `Ctrl+K` from in front of the chip cuts it off and prunes it.
+        a.cursor = 0;
+        a.kill_to_end();
+        assert_eq!(a.input, "", "everything from the cursor went");
+        assert!(
+            a.pastes.is_empty(),
+            "and the chip went with it: {:?}",
+            a.pastes
+        );
+
+        // `kill_line` clears both the line and the paste list.
+        a.take_paste("third line\nfourth line");
+        assert_eq!(a.pastes.len(), 1);
+        a.kill_line();
+        assert_eq!(a.input, "");
+        assert!(a.pastes.is_empty(), "kill_line took the chips too");
+
+        // A recalled history line has no chips, so the pastes go with it.
+        a.take_paste("fifth line\nsixth line");
+        a.history.push("an older line");
+        a.earlier();
+        assert_eq!(a.input, "an older line");
+        assert!(
+            a.pastes.is_empty(),
+            "a recalled line carries no chip: {:?}",
+            a.pastes
+        );
+        assert!(
+            !a.expand_pastes(&a.input).contains(&chip),
+            "and nothing expands into the old paste"
+        );
+
+        // A new session starts empty.
+        a.take_paste("seventh line\neighth line");
+        assert_eq!(a.pastes.len(), 1);
+        a.start_new_session();
+        assert!(a.pastes.is_empty(), "a new session starts with no chips");
+    }
+
+    /// `#3062`: the line is expanded once. `act` puts the chips back before deciding what the line
+    /// is, and `submit_as` expanded again — a second pass over text that no longer had a chip in
+    /// it, which would replace a paste whose *content* happened to spell a chip.
+    #[test]
+    fn a_paste_is_expanded_once_and_not_again_on_the_way_out() {
+        let mut a = app();
+        a.take_paste("first line\nsecond line");
+        let chip = a.pastes[0].chip.clone();
+        // A paste whose own text contains the chip's wording: one expansion is the truth, two
+        // would replace the inner chip too.
+        a.pastes[0].text = format!("inner {chip} text");
+        let once = a.expand_pastes(&a.input);
+        assert_eq!(once, format!("inner {chip} text"));
+        // Expanding the already-expanded text again is what the double pass did.
+        let twice = a.expand_pastes(&once);
+        assert_ne!(
+            once, twice,
+            "the second pass changes the text — which is why there must not be one"
+        );
     }
 }
 
@@ -7498,6 +8577,10 @@ mod wheel_and_paste_tests {
 
     /// `#1302`: `Home`/`End` act on the drawn row the cursor is on; `⌃A`/`⌃E` keep meaning the
     /// whole message, which is what the key table has always said.
+    ///
+    /// `#3062`: and `End` lands on the row's last character. Rows are `[0, 10, 20]` here, and the
+    /// painter reads a cursor exactly at 20 as the *next* row's column 0 — so `End` on row 1 put the
+    /// caret at the start of row 2, the row below the one the reader was on.
     #[test]
     fn home_and_end_act_on_the_drawn_row_and_ctrl_a_and_e_on_the_whole_message() {
         let mut a = app();
@@ -7507,7 +8590,21 @@ mod wheel_and_paste_tests {
         act(&mut a, key(KeyCode::Home));
         assert_eq!(a.cursor, 10, "the start of the row under the cursor");
         act(&mut a, key(KeyCode::End));
-        assert_eq!(a.cursor, 20, "and its end");
+        assert_eq!(a.cursor, 19, "and its end — not column 0 of the row below");
+        // The caret is on the row it started on, which is the whole point.
+        let starts = view::prompt_rows(&a.input, a.prompt_room);
+        assert_eq!(
+            starts.partition_point(|&s| s <= a.cursor).saturating_sub(1),
+            1,
+            "still the second row: {starts:?} with the cursor at {}",
+            a.cursor
+        );
+        // On the last row there is nothing below to jump to, so `End` is the end of the input.
+        a.cursor = 22;
+        act(&mut a, key(KeyCode::End));
+        assert_eq!(a.cursor, 26, "the last row ends at the end of the message");
+        a.cursor = 16;
+        act(&mut a, key(KeyCode::End));
         act(
             &mut a,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
@@ -7908,6 +9005,131 @@ mod request_note_tests {
             notes(&app).iter().all(|t| !t.ends_with('…')),
             "an in-progress row survived: {:?}",
             notes(&app)
+        );
+    }
+
+    /// `#3056`: a paste landing on the open `/help` page was inserted into the composer behind it,
+    /// with no note — every other modal refused it and said so. The guard was a chain of
+    /// `Option::is_some()` tests that named five modals and had left `Help` out; it is now
+    /// `Overlay::blocks_paste`, an exhaustive `match`.
+    #[test]
+    fn a_paste_on_the_help_page_is_refused_with_a_note_and_never_reaches_the_composer() {
+        let mut app = app();
+        app.help = Some(app::Help::new("a long page of keys", 60, 10));
+        assert_eq!(
+            app.overlay(),
+            Overlay::Help,
+            "the help page owns the keyboard, so it owns the paste"
+        );
+        app.blocks.clear();
+
+        take_paste_into(&mut app, "/model some/path");
+
+        assert!(
+            app.input.is_empty(),
+            "the paste went into the composer behind the help page: {:?}",
+            app.input
+        );
+        assert_eq!(
+            notes(&app),
+            vec!["a paste arrived while a dialog was open — nothing was inserted"],
+            "the refusal is what every other modal says: {:?}",
+            app.blocks
+        );
+
+        // The guard has to be exhaustive, not just widened to include Help: a paste on the bare
+        // composer, the `/` menu and a run in flight is still text for the line.
+        for (name, open) in [
+            ("the bare line", Overlay::Line),
+            ("the command menu", Overlay::Menu),
+            ("a run in flight", Overlay::Running),
+        ] {
+            assert!(
+                !open.blocks_paste(),
+                "{name} is the composer itself, and a paste is text for it"
+            );
+        }
+        // And with the page closed the same paste is text for the line again.
+        app.help = None;
+        app.blocks.clear();
+        take_paste_into(&mut app, "/model some/path");
+        assert_eq!(app.input, "/model some/path", "{:?}", app.input);
+        assert!(notes(&app).is_empty(), "{:?}", app.blocks);
+    }
+
+    /// `#3029`: dragging a terminal edge emits dozens of resize events a second, and every one of
+    /// them used to clear the screen and build a fresh inline terminal — a cursor query the
+    /// terminal can fail to answer while it is busy reflowing. The error went straight out of
+    /// `run()` with a `?`, so one drag ended the session with `The cursor position could not be
+    /// read within a normal duration`.
+    ///
+    /// Two things are pinned here: a burst collapses into ONE due time, and a failed attempt
+    /// schedules a retry rather than escaping.
+    #[test]
+    fn a_burst_of_resize_events_becomes_one_redock_and_a_failure_is_retried() {
+        use std::time::{Duration, Instant};
+
+        let mut dock = Redock::default();
+        let start = Instant::now();
+        assert!(
+            !dock.due(start),
+            "nothing is scheduled before a resize arrives"
+        );
+        assert!(
+            dock.left(start).is_none(),
+            "and there is no deadline to wait for"
+        );
+
+        // Forty events over a drag, one every 4 ms: each pushes the due time out, so no re-dock
+        // happens while the window is still moving.
+        for i in 0..40u64 {
+            let at = start + Duration::from_millis(i * 4);
+            dock.resized(at);
+            assert!(
+                !dock.due(at),
+                "re-docked mid-drag, at event {i} — the screen would be cleared forty times"
+            );
+        }
+        // When the burst goes quiet, the one re-dock it earned comes due — not before.
+        let quiet_from = start + Duration::from_millis(39 * 4);
+        assert!(
+            !dock.due(quiet_from + Duration::from_millis(RESIZE_DEBOUNCE.as_millis() as u64 - 1)),
+            "the burst re-docked before the quiet period was up"
+        );
+        assert!(
+            dock.due(quiet_from + RESIZE_DEBOUNCE),
+            "the re-dock never came due: the resize would leave the pane where it was"
+        );
+
+        // A failed attempt is retryable: `run()` no longer `?`-exits on it.
+        dock.failed(quiet_from + RESIZE_DEBOUNCE);
+        let after = quiet_from + RESIZE_DEBOUNCE;
+        assert!(
+            !dock.due(after),
+            "the retry fired immediately — it would spin on a terminal that cannot answer"
+        );
+        assert!(
+            dock.due(after + REDOCK_RETRY),
+            "the retry was never scheduled: one dropped cursor query would strand the screen"
+        );
+        // And a success ends it: nothing is outstanding until the next resize.
+        dock.done();
+        assert!(!dock.due(after + REDOCK_RETRY + REDOCK_RETRY));
+        assert!(dock.left(after).is_none());
+
+        // The loop waits for the deadline, not the ordinary 90 ms tick, so a debounce does not
+        // cost a stutter.
+        dock.resized(after);
+        let left = dock
+            .left(after)
+            .expect("a scheduled re-dock has a deadline to wait for");
+        assert_eq!(
+            left, RESIZE_DEBOUNCE,
+            "the wait is not the time left to the deadline"
+        );
+        assert!(
+            left < Duration::from_millis(90),
+            "the debounce is longer than the tick it is meant to beat"
         );
     }
 }

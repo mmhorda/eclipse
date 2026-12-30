@@ -159,6 +159,24 @@ pub struct ProfileDef {
     /// answer belongs beside the profile rather than in somebody's memory.
     #[serde(default)]
     pub vision: Option<bool>,
+    /// `#3014`: what each of this route's models can be asked for, by model id. A row that says a
+    /// feature is `false` refuses that option before the request goes out, naming the model and the
+    /// feature; a model with no row is not described and is refused nothing.
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, CapabilitiesDef>,
+}
+
+/// `#3014`: one model's declared capabilities in a manifest, beside `vision` in the profile that
+/// serves it. Both fields are optional so that "not declared" and "declared false" stay apart.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesDef {
+    /// Can this model be sent `tool_choice`? Omit it and nothing is refused.
+    #[serde(default)]
+    pub tool_choice: Option<bool>,
+    /// Can this model be sent `response_format`? Omit it and nothing is refused.
+    #[serde(default)]
+    pub response_format: Option<bool>,
 }
 
 /// `[provider_profile.request]`: what this backend wants on every request, whatever the turn asks.
@@ -1212,6 +1230,21 @@ pub fn profile_from_def(def: &ProfileDef) -> ProviderProfile {
             .map(crate::provider::RequestPolicy::from)
             .unwrap_or_default(),
         vision: def.vision,
+        // `#3014`: the per-model table, declared in the manifest beside `vision` and carried into
+        // the resolved profile so the request path can consult it without knowing about plugins.
+        capabilities: def
+            .capabilities
+            .iter()
+            .map(|(model, caps)| {
+                (
+                    model.clone(),
+                    crate::provider::ModelCapabilities {
+                        tool_choice: caps.tool_choice,
+                        response_format: caps.response_format,
+                    },
+                )
+            })
+            .collect(),
         models: def
             .models
             .iter()

@@ -542,25 +542,37 @@ pub fn for_config(
     env: crate::config::EnvFn,
     plugins: &crate::plugins::Plugins,
 ) -> Context {
-    for_config_with(cfg, env, plugins, None)
+    for_config_with(cfg, env, plugins, None, None)
 }
 
 /// [`for_config`], with the skills index narrowed to `only` when it is set (`#509`).
 ///
 /// The index is what a bot *sees it can ask for*; the `skill_*` tools read the same filter, so a
 /// skill that is absent from the index is also refused by name. `None` is every root's skill.
+///
+/// `#3012`: `available` is the registry's own tool names, and a skill whose `requires:` names a
+/// tool that is not in it is dropped from the index with a note — a skill that tells the model to
+/// call `browser_navigate` on an install with `[tools] browser = "deny"` cannot run.
+///
+/// `None` is "this caller has no registry to ask", which is the honest answer for the CLI
+/// commands that read the context without building one — and it enforces nothing, rather than
+/// dropping every skill that declares a `requires:`.
 pub fn for_config_with(
     cfg: &crate::config::Config,
     env: crate::config::EnvFn,
     plugins: &crate::plugins::Plugins,
     only: Option<&[String]>,
+    available: Option<&[String]>,
 ) -> Context {
     let workspace = cfg.workspace_root(env);
     let ctx = gather_for(cfg, env);
-    let report = crate::skills::discover_only(
+    let mut report = crate::skills::discover_only(
         &crate::skills::roots_for(cfg, env, plugins, &workspace),
         only,
     );
+    if let Some(available) = available {
+        report.drop_unsatisfied(available);
+    }
     ctx.with_skills(&report, cfg.skills.index_budget_chars)
 }
 

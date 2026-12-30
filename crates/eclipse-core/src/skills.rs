@@ -66,16 +66,19 @@ pub enum Source {
     Workspace,
     /// `skills/` inside a loaded plugin's directory.
     Plugin(String),
+    /// `#3012`: a directory named in `[skills] dirs`.
+    Config,
 }
 
 impl Source {
-    /// `shared`, `profile:<p>`, `workspace` or `plugin:<name>`.
+    /// `shared`, `profile:<p>`, `workspace`, `config` or `plugin:<name>`.
     pub fn label(&self) -> String {
         match self {
             Source::Shared => "shared".into(),
             Source::Profile(p) => format!("profile:{p}"),
             Source::Workspace => "workspace".into(),
             Source::Plugin(n) => format!("plugin:{n}"),
+            Source::Config => "config".into(),
         }
     }
 
@@ -85,8 +88,9 @@ impl Source {
         match self {
             Source::Workspace => 0,
             Source::Profile(_) => 1,
-            Source::Plugin(_) => 2,
-            Source::Shared => 3,
+            Source::Config => 2,
+            Source::Plugin(_) => 3,
+            Source::Shared => 4,
         }
     }
 }
@@ -122,6 +126,20 @@ pub fn roots_for(cfg: &Config, env: EnvFn, plugins: &Plugins, workspace: &Path) 
         source: Source::Workspace,
         dir: workspace.join(".eclipse").join("skills"),
     });
+    // `#3012`: `[skills] dirs` — extra roots a person named, in the order they wrote them. They
+    // sit after the workspace's and before any plugin's, so the precedence order is the one the
+    // `keep_rank` table already states: a plugin's skill shadows one here, and one here shadows
+    // the shared directory. A directory that is not there is skipped, not reported: a list of
+    // places to look promises nothing about any one of them existing.
+    for dir in &cfg.skills.dirs {
+        let dir = crate::config::expand_dir(dir, env);
+        if dir.is_dir() {
+            roots.push(Root {
+                source: Source::Config,
+                dir,
+            });
+        }
+    }
     // `#419`: only a *enabled* plugin's skills are roots. A plugin loaded for nothing but its
     // provider profiles is not enabled, and a `skills/` directory it happens to ship must not
     // become visible just because the manifest was parsed for its wire settings.
@@ -494,6 +512,47 @@ impl Report {
 
     pub fn broken(&self) -> impl Iterator<Item = &Found> {
         self.found.iter().filter(|f| f.state.is_err())
+    }
+
+    /// `#3012`: drop every skill whose `requires:` names a tool this build does not have.
+    ///
+    /// `available` is the registry's own names — `ToolRegistry::names()` — so a tool the config
+    /// disabled through `[tools] disabled`, or one a plugin did not register, is simply absent.
+    /// The field is not decoration: a skill that tells the model to call `browser_navigate` on an
+    /// install with `[tools] browser = "deny"` is a procedure that cannot run, and offering it in
+    /// the index is a promise the install cannot keep.
+    ///
+    /// Each dropped skill becomes a `broken` one with the sentence that says which tool is
+    /// missing — the same shape a skill with bad frontmatter gets, so `skill_view`, `skills list`
+    /// and the index note all report it the way they already report a broken skill.
+    ///
+    /// Returns the names it dropped, in discovery order, so the caller can say what went.
+    pub fn drop_unsatisfied(&mut self, available: &[String]) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for found in &mut self.found {
+            let Some(skill) = found.skill() else { continue };
+            let missing: Vec<&String> = skill
+                .meta
+                .requires
+                .iter()
+                .filter(|need| !available.iter().any(|have| have == *need))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let why = format!(
+                "it requires {}, which {} not available here",
+                missing
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+                if missing.len() == 1 { "is" } else { "are" }
+            );
+            dropped.push(found.name.clone());
+            found.state = Err(why);
+        }
+        dropped
     }
 
     /// The skill called `name`: the one that won it, or a broken one of that name when no
@@ -880,6 +939,46 @@ mod tests {
         }
     }
 
+    /// `#3012`: `[skills] dirs` adds extra roots after the workspace's and before any plugin's,
+    /// and a directory that is not there is skipped rather than reported. Red with the loop
+    /// removed: no `config` root at all.
+    #[test]
+    fn a_dir_named_in_the_config_is_a_skill_root_after_the_workspace_and_before_a_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("my-skills");
+        std::fs::create_dir_all(&extra).unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let env = |k: &str| (k == "HOME").then(|| dir.path().display().to_string());
+        let cfg = Config::from_toml_str(&format!(
+            "[skills]\ndirs = [\"{}\", \"{}\"]\n",
+            extra.display(),
+            dir.path().join("not-there").display()
+        ))
+        .expect("a config naming dirs");
+        let roots = roots_for(&cfg, &env, &Plugins::default(), &workspace);
+        let labels: Vec<String> = roots.iter().map(|r| r.source.label()).collect();
+        assert!(
+            labels.contains(&"config".to_string()),
+            "the named directory is a root: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|l| *l == "config").count(),
+            1,
+            "a directory that is not there is skipped: {labels:?}"
+        );
+        let ws_at = labels.iter().position(|l| l == "workspace").unwrap();
+        let cfg_at = labels.iter().position(|l| l == "config").unwrap();
+        assert!(
+            ws_at < cfg_at,
+            "config roots come after the workspace: {labels:?}"
+        );
+        assert_eq!(
+            roots[cfg_at].dir, extra,
+            "the root is the directory the config named"
+        );
+    }
+
     #[test]
     fn plain_and_quoted_scalars_and_flow_sequences_are_read() {
         let skill = parse(
@@ -1144,6 +1243,81 @@ mod tests {
             1,
             "and the broken copy is still reported"
         );
+    }
+
+    /// `#3012`: a skill whose `requires:` names a tool this build does not have is dropped from
+    /// the index — with a note saying which tool — because a procedure that tells the model to
+    /// call a tool the install does not offer cannot run. A skill whose tools are all present
+    /// loads exactly as it does today, and a skill that declares nothing is never touched.
+    #[test]
+    fn a_skill_needing_a_tool_this_build_lacks_is_dropped_with_a_note_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(
+            &dir.join("deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: d\nrequires: [shell, browser_navigate]\n---\nbody\n",
+        );
+        write(
+            &dir.join("notes/SKILL.md"),
+            "---\nname: notes\ndescription: d\nrequires: [shell]\n---\nbody\n",
+        );
+        write(
+            &dir.join("plain/SKILL.md"),
+            "---\nname: plain\ndescription: d\n---\nbody\n",
+        );
+
+        // `shell` is registered, `browser_navigate` is not.
+        let available = vec!["shell".to_string(), "read_file".to_string()];
+        let mut report = discover(&[root(Source::Shared, dir)]);
+        assert_eq!(
+            report.active().count(),
+            3,
+            "all three load before the filter"
+        );
+
+        let dropped = report.drop_unsatisfied(&available);
+        assert_eq!(dropped, ["deploy"], "only the unsatisfied one went");
+
+        // The satisfied and the silent skills are untouched.
+        let active: Vec<&str> = report.active().map(|(f, _)| f.name.as_str()).collect();
+        assert!(
+            active.contains(&"notes") && active.contains(&"plain"),
+            "{active:?}"
+        );
+        assert!(!active.contains(&"deploy"), "{active:?}");
+
+        // It is reported the way a broken skill is, naming the tool.
+        let why = report
+            .get("deploy")
+            .and_then(|f| f.broken_reason())
+            .expect("the dropped skill carries a reason");
+        assert!(
+            why.contains("browser_navigate") && why.contains("not available here"),
+            "{why}"
+        );
+        assert!(
+            report.broken().any(|f| f.name == "deploy"),
+            "the index note path picks it up"
+        );
+
+        // And the index itself says so rather than listing a skill that cannot run.
+        let (index, notes) = index(&report, 0);
+        let body = index.map(|i| i.body).unwrap_or_default();
+        assert!(body.contains("notes") && body.contains("plain"), "{body}");
+        assert!(!body.contains("deploy"), "the index still lists it: {body}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("deploy") && n.contains("browser_navigate")),
+            "the note names the skill and the missing tool: {notes:?}"
+        );
+
+        // With the tool present, nothing is dropped and the skill loads as it always did.
+        let mut all = discover(&[root(Source::Shared, dir)]);
+        assert!(all
+            .drop_unsatisfied(&["shell".to_string(), "browser_navigate".to_string()])
+            .is_empty());
+        assert_eq!(all.active().count(), 3, "nothing was dropped");
     }
 
     #[test]

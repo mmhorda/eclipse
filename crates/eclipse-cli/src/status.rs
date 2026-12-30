@@ -37,6 +37,10 @@ pub struct Status {
     /// the server reports no usage; the server's own count always wins.
     pub context_tokens: Option<usize>,
     pub totals: UsageTotals,
+    /// `#3007`: what the agent's own housekeeping spent — judgement passes, session titles, smart
+    /// approvals. Separate from `totals` because it is not the turn's own spend: a session that
+    /// used none of them leaves this at zero, and the row prints nothing at all.
+    pub aux: UsageTotals,
     /// `#2932`: turns that were submitted and then interrupted before the server reported any
     /// usage — a Ctrl+D mid-stream, or a Ctrl+C on a run that had not answered yet. The shutdown
     /// summary read only `totals.turns`, which a cancelled run never increments: the goodbye said
@@ -112,6 +116,7 @@ impl Status {
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
+            aux: UsageTotals::default(),
             interrupted: 0,
             started: Instant::now(),
             approvals: false,
@@ -154,6 +159,14 @@ impl Status {
     pub fn record(&mut self, usage: TurnUsage) {
         self.totals.add(&usage);
         self.last = Some(usage);
+    }
+
+    /// `#3007`: adopt what the agent's housekeeping has spent so far.
+    ///
+    /// Assigns rather than adds: the agent's own totals are cumulative for the life of the run, so
+    /// adding them on every turn would count the first judgement pass once per turn afterwards.
+    pub fn adopt_aux(&mut self, totals: UsageTotals) {
+        self.aux = totals;
     }
 
     /// Fold in one request, adopting the runtime's own view of the prompt size and budget —
@@ -280,11 +293,13 @@ fn budget_line_with(budget: usize, window: usize, keep: usize, pinned: bool) -> 
         (0, 0) => "no budget set".to_string(),
         (0, w) => format!("window {} · compaction off", short_tokens(w as u64)),
         (b, 0) if pinned => format!(
-            "rail {} from `provider.context_budget_tokens` · window unknown — no percentage              can be drawn from a window nobody stated{tail}",
+            "rail {} from provider.context_budget_tokens · window unknown — no percentage \
+             can be drawn from a window nobody stated{tail}",
             short_tokens(b as u64)
         ),
         (b, w) if pinned => format!(
-            "rail {} of {} window from `provider.context_budget_tokens` · compacts at {:.0}%              of the window; `compact_at` is not in force{tail}",
+            "rail {} of {} window from provider.context_budget_tokens · compacts at {:.0}% \
+             of the window; compact_at is not in force{tail}",
             short_tokens(b as u64),
             short_tokens(w as u64),
             b as f64 / w as f64 * 100.0
@@ -312,14 +327,25 @@ pub use eclipse_core::contextbar::{bar_marked, short_tokens, MARKER};
 
 /// The marked bar with the tripwire painted apart from the fill. `status` returns text, so the
 /// caller owns colour — here and in the TUI, so both surfaces colour it the same way.
-fn marked_bar(style: &Style, share: f64, marker: f64, width: usize) -> String {
+/// The context bar with its compaction tripwire marked: the fill, the marker, the rest.
+///
+/// `#3053`: the fill was amber on every row, whatever the reading, while the pane's own readout
+/// (`view::readout`) draws it dim until the prompt has actually gone past the tripwire and only
+/// then turns it warm — two surfaces of one release disagreeing about what the same number looks
+/// like. `passed` is the same `Reading::passed()` the pane reads, so the two bars now warm at the
+/// same moment. The marker stays red either way: it is where compaction starts, not a warning.
+fn marked_bar(style: &Style, share: f64, marker: f64, width: usize, passed: bool) -> String {
     let bar = bar_marked(share, marker, width);
     let mut out = String::new();
     for (i, piece) in bar.split(MARKER).enumerate() {
         if i > 0 {
             out.push_str(&style.red(&MARKER.to_string()));
         }
-        out.push_str(&style.amber(piece));
+        out.push_str(&if passed {
+            style.amber(piece)
+        } else {
+            style.dim(piece)
+        });
     }
     out
 }
@@ -363,6 +389,7 @@ impl Status {
                 reading.share().unwrap_or(0.0),
                 reading.marker.unwrap_or(0.0),
                 12,
+                reading.passed(),
             ));
         }
         if let Some(percent) = &piece.percent {
@@ -411,7 +438,9 @@ impl Status {
             }
             parts.push(style.dim(&short_duration(last.latency_ms)));
             if let Some(tps) = last.tokens_per_sec() {
-                parts.push(style.dim(&format!("↑{:.0} t/s", tps)));
+                // `#3046`: no arrow — `↑` a few fields later meant prompt tokens, so one glyph
+                // read as two unrelated quantities on one line. The TUI readout dropped it first.
+                parts.push(style.dim(&format!("{tps:.0} t/s")));
             }
             // Cache: the tokens the server did not have to prefill.
             match (last.cached_tokens, last.prompt_tokens) {
@@ -427,12 +456,25 @@ impl Status {
             }
         }
 
-        if self.totals.turns > 1 {
+        // `#3046`: a provider that sends no `usage` object used to print `Σ ↑0 · ↓0` here, which
+        // says nothing was consumed rather than nothing was reported. The TUI chip (`#2903`)
+        // already guards it, and the totals are `prompt/completion` there, so the two rows cannot
+        // read one glyph as two quantities.
+        if self.totals.turns > 1
+            && (self.totals.prompt_tokens > 0 || self.totals.completion_tokens > 0)
+        {
             parts.push(style.dim(&format!(
-                "Σ ↑{} · ↓{}",
+                "Σ {}/{}",
                 short_tokens(self.totals.prompt_tokens),
                 short_tokens(self.totals.completion_tokens)
             )));
+        }
+        // `#3007`: a judgement pass, a session title and a smart approval are provider requests
+        // with a model behind them, and a session's totals could not see them. Named `aux` so it
+        // is not mistaken for the turn's own spend, and printed only when something was spent —
+        // a session that used none of the three reads exactly as it did before.
+        if let Some(aux) = self.aux.aux_text() {
+            parts.push(style.dim(&aux));
         }
         parts.push(style.dim(&short_duration(self.started.elapsed().as_millis() as u64)));
         // Only while it is on: the readout's job is to say what is unusual about this session,
@@ -556,11 +598,14 @@ impl Status {
                         .map(short_duration)
                         .unwrap_or_else(|| "--".into()),
                     short_duration(last.latency_ms),
+                    // `#3060`: this row printed `25.0 t/s` while the line above the prompt printed
+                    // `25 t/s` — one measurement, two roundings. Both now round the same way, and
+                    // the TUI bar (`tokens_per_sec_text`) already did.
                     match (last.tokens_per_sec(), last.ttft_ms) {
                         (Some(tps), Some(ttft)) => {
-                            format!(" · {tps:.1} t/s · first token {}", short_duration(ttft))
+                            format!(" · {tps:.0} t/s · first token {}", short_duration(ttft))
                         }
-                        (Some(tps), None) => format!(" · {tps:.1} t/s"),
+                        (Some(tps), None) => format!(" · {tps:.0} t/s"),
                         _ => String::new(),
                     }
                 ),
@@ -581,9 +626,16 @@ fn endpoint_host(url: &str) -> String {
         .to_string()
 }
 
-/// Break `text` on commas into lines of at most `width` characters, so a long tool list
-/// stays readable instead of running off the edge of the terminal.
+/// The width the panel's rule is drawn at, and the cells its label column spends (`#3052`).
+///
+/// One number for both, so a value cannot be wrapped to more cells than the row it is printed on.
+const PANEL_WIDTH: usize = 72;
+const PANEL_LABEL: usize = 13;
+
 /// One row of the panel: a label column plus a value.
+///
+/// The prefix `emit` prints is `  ` + the ten-cell label + one space, which is [`PANEL_LABEL`] — the
+/// same number the tools wrap gives up, so the two cannot drift apart (`#3052`).
 fn emit(out: &mut String, style: &Style, label: &str, value: &str) {
     out.push_str(&format!(
         "  {} {value}\n",
@@ -591,6 +643,12 @@ fn emit(out: &mut String, style: &Style, label: &str, value: &str) {
     ));
 }
 
+/// Break `text` on commas into lines of at most `width` characters, so a long tool list
+/// stays readable instead of running off the edge of the terminal.
+///
+/// `#3052`: a single piece longer than `width` was pushed whole, so one over-long name put its
+/// line past the edge anyway — the wrap only ever broke *between* pieces. A piece that will not
+/// fit on a line of its own is cut here rather than left to run.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -600,6 +658,24 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         if !line.is_empty() {
             line.push_str(", ");
+        }
+        if piece.chars().count() > width {
+            // Too long for a row of its own: the head fills this one and the rest continues on the
+            // next, so nothing is dropped and nothing runs past the edge.
+            let mut rest: Vec<char> = piece.chars().collect();
+            while rest.len() > width {
+                let head: String = rest.drain(..width).collect();
+                if line.is_empty() {
+                    lines.push(head);
+                } else {
+                    line.push_str(&head);
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            if !rest.is_empty() {
+                line = rest.iter().collect();
+            }
+            continue;
         }
         line.push_str(piece);
     }
@@ -702,11 +778,15 @@ impl Panel {
         }
         if !self.tools.is_empty() {
             let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
-            let mut lines = wrap(&body, 76);
+            // `#3052`: the list was wrapped to 76 cells and drawn behind a 13-cell prefix (`  `, the
+            // ten-cell label column and its space), so a long tool list ran 17 cells past the
+            // seventy-two-cell rule above it. The wrap is what is left of the rule, not a number
+            // picked beside it.
+            let mut lines = wrap(&body, PANEL_WIDTH - PANEL_LABEL);
             let head = lines.remove(0);
             emit(&mut out, style, "tools", &head);
             for extra in lines {
-                out.push_str(&format!("  {}{extra}\n", " ".repeat(11)));
+                out.push_str(&format!("  {}{extra}\n", " ".repeat(PANEL_LABEL - 2)));
             }
         }
         if !self.plugins.is_empty() {
@@ -772,6 +852,52 @@ mod tests {
 
     fn plain() -> Style {
         Style::plain()
+    }
+
+    /// `#3053`: the plain-CLI context bar painted its fill amber on every reading while the pane's
+    /// own readout draws it dim until the prompt has gone past the tripwire and only then turns it
+    /// warm — the same number, two surfaces of one release, disagreeing about what it looks like.
+    /// `passed` is now the same `Reading::passed()` the pane reads.
+    #[test]
+    fn the_context_bar_warms_only_once_the_prompt_is_past_the_tripwire() {
+        let style = Style::coloured();
+        // A quiet reading: the fill is dim, the tripwire marker is still red — it is where
+        // compaction starts, not a warning.
+        let cool = marked_bar(&style, 0.1, 0.8, 20, false);
+        assert!(
+            cool.contains("\x1b[2m"),
+            "the fill below the tripwire is not dim: {cool:?}"
+        );
+        assert!(
+            !cool.contains("38;5;214"),
+            "the fill below the tripwire is amber: {cool:?}"
+        );
+        assert!(
+            cool.contains("\x1b[31m"),
+            "the tripwire marker is gone: {cool:?}"
+        );
+
+        // Past it: the fill is amber, exactly as before.
+        let warm = marked_bar(&style, 0.95, 0.8, 20, true);
+        assert!(
+            warm.contains("38;5;214"),
+            "the fill past the tripwire is not amber: {warm:?}"
+        );
+        assert!(
+            warm.contains("\x1b[31m"),
+            "the tripwire marker is gone: {warm:?}"
+        );
+
+        // With no colour at all both are the bare bar: the marker is not lost, it is a character.
+        let no_colour = marked_bar(&plain(), 0.95, 0.8, 20, true);
+        assert!(
+            !no_colour.contains('\x1b'),
+            "a plain style emitted escapes: {no_colour:?}"
+        );
+        assert!(
+            no_colour.contains(MARKER),
+            "the tripwire marker is not in the plain bar: {no_colour:?}"
+        );
     }
 
     /// Labels are padded to a column, so assertions about `label value` pairs collapse runs
@@ -1154,7 +1280,12 @@ mod tests {
     fn a_fresh_status_admits_it_knows_nothing() {
         let s = Status::new("m", "h/v1", 1000, "/w".into());
         let line = s.line(&plain());
-        assert!(line.contains("ctx --/1.0K"), "{line}");
+        // `#3027`: nothing measured, so no gauge and no denominator — just `ctx --`.
+        assert!(line.contains("ctx --"), "{line}");
+        assert!(
+            !line.contains("--/1.0K"),
+            "no denominator against a count nobody measured: {line}"
+        );
         assert!(!line.contains("t/s"), "no speed before a turn: {line}");
         assert!(!line.contains("↺"), "no cache claim before a turn: {line}");
     }
@@ -1180,7 +1311,8 @@ mod tests {
         );
         assert!(line.contains(&percent), "expected {percent} in {line}");
         assert!(line.contains("8.4s"), "{line}");
-        assert!(line.contains("↑15 t/s"), "120 tokens in 8 s: {line}");
+        assert!(line.contains("15 t/s"), "120 tokens in 8 s: {line}");
+        assert!(!line.contains('↑'), "`↑` means one thing per line: {line}");
         assert!(line.contains("↺19.0K (82%)"), "{line}");
         assert!(line.contains("first 0.9s"), "{line}");
     }
@@ -1248,7 +1380,95 @@ mod tests {
         assert!(!s.line(&plain()).contains("Σ"));
         s.record(u);
         let line = s.line(&plain());
-        assert!(line.contains("Σ ↑200 · ↓20"), "{line}");
+        assert!(line.contains("Σ 200/20"), "{line}");
+    }
+
+    /// `#3007`: a judgement pass, a session title and a smart approval are provider requests with
+    /// a model behind them. Their tokens were spent and reported nowhere — the aux provider's
+    /// usage slot was never drained. Now they reach the same readout, named so they are not
+    /// mistaken for the turn's own spend, and a session that spent nothing on its own behalf is
+    /// byte-identical to before.
+    #[test]
+    fn the_housekeeping_spend_is_named_separately_and_only_when_there_is_some() {
+        let mut s = Status::new("m", "h", 1000, "/w".into());
+        // Nothing on the agent's own behalf: no clause at all.
+        let before = s.line(&plain());
+        assert!(
+            !before.contains("aux"),
+            "no aux clause with no spend: {before}"
+        );
+
+        // A run that spent a judgement pass and a title: both are reported, named `aux`.
+        let mut aux = eclipse_core::usage::UsageTotals::default();
+        aux.add(&TurnUsage {
+            prompt_tokens: Some(1_200),
+            completion_tokens: Some(400),
+            ..Default::default()
+        });
+        aux.add(&TurnUsage {
+            prompt_tokens: Some(300),
+            completion_tokens: Some(20),
+            ..Default::default()
+        });
+        s.adopt_aux(aux);
+        let line = s.line(&plain());
+        assert!(line.contains("aux 1.5K/420"), "{line}");
+        assert!(
+            s.totals.turns == 0,
+            "the housekeeping spend is not the turn's own: {}",
+            s.totals.turns
+        );
+
+        // An aux route that measured nothing adds no clause and no zero.
+        let mut silent = eclipse_core::usage::UsageTotals::default();
+        silent.add(&TurnUsage::default());
+        s.adopt_aux(silent);
+        let line = s.line(&plain());
+        assert!(
+            !line.contains("aux"),
+            "a silent aux route prints nothing: {line}"
+        );
+    }
+
+    /// `#3046`: a server that reports an explicit zero usage left `Σ ↑0 · ↓0` on the line, which
+    /// says nothing was consumed rather than nothing was reported — the TUI chip guards this
+    /// since `#2903`, and the plain line did not.
+    #[test]
+    fn a_zero_reported_usage_prints_no_totals() {
+        let mut s = Status::new("m", "h", 1000, "/w".into());
+        let zeros = TurnUsage {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(0),
+            latency_ms: 800,
+            ..Default::default()
+        };
+        s.record(zeros.clone());
+        s.record(zeros);
+        assert_eq!(s.totals.turns, 2, "two turns were counted");
+        let line = s.line(&plain());
+        assert!(
+            line.contains("0.8s"),
+            "the turn is still on the line: {line}"
+        );
+        assert!(
+            !line.contains('Σ'),
+            "no zero totals from a server that counted nothing: {line}"
+        );
+    }
+
+    /// `#3039`: the pinned-rail sentences carried the source indentation of the literal they were
+    /// written in, so `/status` printed a 14-space hole mid-sentence.
+    #[test]
+    fn a_pinned_rail_sentence_has_no_embedded_gap() {
+        for line in [
+            budget_line_pinned(131_072, 0, 1),
+            budget_line_pinned(131_072, 131_072, 1),
+            budget_line_pinned(100_000, 200_000, 3),
+        ] {
+            assert!(!line.contains("  "), "unexpected gap in: {line:?}");
+            // `#3050`: the key name was wrapped in markdown backticks on a plain-text row.
+            assert!(!line.contains('`'), "no markdown on a status row: {line:?}");
+        }
     }
 
     #[test]
@@ -1287,6 +1507,63 @@ mod tests {
         );
         assert!(flat(&text).contains("budget 328K"), "{text}");
         assert!(flat(&text).contains("session new"), "{text}");
+    }
+
+    /// `#3052`: the tools list was wrapped to 76 cells and then drawn behind a 13-cell prefix, so a
+    /// long list ran past the seventy-two-cell rule above it — and a single name longer than the
+    /// wrap was pushed whole, so one over-long tool put its row past the edge on its own.
+    #[test]
+    fn no_line_of_the_panel_runs_past_its_rule() {
+        let panel = Panel {
+            version: "0.41.21".into(),
+            model: "m".into(),
+            endpoint: "h".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 131_072,
+            window: 0,
+            keep: 0,
+            rail_pinned: false,
+            max_iterations: 0,
+            concurrency: 1,
+            stream: true,
+            approvals: false,
+            judged: false,
+            routes: vec![],
+            roles: vec![],
+            pinned: false,
+            // Twenty-five long names, one of them longer than a whole row on its own.
+            tools: (0..25)
+                .map(|i| format!("a_tool_with_a_rather_long_name_{i:02}"))
+                .chain(std::iter::once(
+                    "an_unreasonably_long_tool_name_that_cannot_fit_any_row_at_all_no_matter_what"
+                        .to_string(),
+                ))
+                .collect(),
+            plugins: vec![],
+            plugin_problems: vec![],
+        };
+        let text = panel.render(&plain());
+        // The rule itself is the measure: every other row has to fit inside it.
+        let rule = text
+            .lines()
+            .find(|l| l.trim().chars().all(|c| c == '─') && !l.trim().is_empty())
+            .expect("the panel draws its rule");
+        let width = rule.trim().chars().count();
+        assert_eq!(width, PANEL_WIDTH, "the rule's own width");
+        for line in text.lines() {
+            let cells = line.trim_end().chars().count();
+            assert!(
+                cells <= width,
+                "{cells} cells past a {width}-cell rule: {line:?}"
+            );
+        }
+        // Nothing is dropped either: the long name is still there, just cut across two rows.
+        assert!(
+            flat(&text).contains("an_unreasonably_long_tool_name"),
+            "{text}"
+        );
     }
 
     /// `#2280`/`#1304`: one run, one sentence. A budget pinned in `provider.context_budget_tokens`
@@ -1382,7 +1659,10 @@ mod tests {
         let text = s.detail(&plain());
         assert!(text.contains("prompt 1000 (900 cached)"), "{text}");
         assert!(text.contains("cache 90%"), "session cache ratio: {text}");
-        assert!(text.contains("25.0 t/s"), "{text}");
+        assert!(
+            text.contains("25 t/s"),
+            "one rounding for one measurement: {text}"
+        );
         assert!(text.contains("first token 0.3s"), "{text}");
     }
 

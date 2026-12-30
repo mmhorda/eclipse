@@ -35,7 +35,7 @@ mod web_cmd;
 use eclipse_core::yolo;
 
 use anyhow::{bail, Context, Result};
-use approve::{DeferAll, SessionAllows, TtyApprover};
+use approve::{AlwaysAllows, DeferAll, SessionAllows, TtyApprover};
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
@@ -57,6 +57,21 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use ui::{cells, clip, format_utc, pad, sanitize, EventPrinter, Style};
+
+/// `#3044`: the miss warning used to send the reader to `eclipse notices --all`, which clap
+/// refuses — bare `eclipse notices` already lists everything; `--ack all` marks them all read.
+const NOTICES_MISS: &str = "no notice with that id — `eclipse notices` lists them";
+
+/// How a server's credential variable is named in a sentence (`#3059`).
+///
+/// The two sites that print it wrote `token_env = {:?}`, so an unset one read `token_env = ""`
+/// — Rust's debug formatting leaked into prose, and an empty pair of quotes says nothing.
+fn token_env_text(var: Option<&str>) -> String {
+    match var {
+        Some(var) if !var.is_empty() => format!("`token_env = \"{var}\"`"),
+        _ => "an unset `token_env`".to_string(),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
@@ -111,6 +126,10 @@ enum Cmd {
         /// 1 is the minimum: a run allowed no request is not a run.
         #[arg(long, value_name = "N")]
         max_iterations: Option<usize>,
+        /// Stop the turn, wall clock, after this many seconds (0 for no limit). Overrides
+        /// `[agent] turn_timeout_secs` for this run. The turn ends with a summary of what it did.
+        #[arg(long, value_name = "N")]
+        timeout: Option<u64>,
         /// Record this run's provider traffic to a cassette file under <state>/cassettes/
         #[arg(long, value_name = "NAME", conflicts_with = "replay_cassette")]
         cassette: Option<String>,
@@ -198,6 +217,11 @@ enum Cmd {
         /// Put a plugin back into [plugins] enabled
         #[arg(long, value_name = "PLUGIN")]
         enable: Option<String>,
+        /// Recover one malformed state file, or re-probe one doctor area: a state file moves aside
+        /// to `<name>.bad-<ms>` and a fresh one is written (`#3019`), an area is asked again and
+        /// nothing is written (`#3006`). Never automatic — `--fix` does neither
+        #[arg(long, value_name = "FILE|AREA")]
+        repair: Option<String>,
     },
     /// Inspect stored sessions
     Sessions {
@@ -534,6 +558,9 @@ enum ScriptsCmd {
     /// Run a script, with this terminal's stdio, and exit with its exit code
     Run {
         name: String,
+        /// Seconds this run may take before it is stopped (capped by `[tools] shell_timeout_secs`)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
         /// Arguments for the script (everything after the name, flags included)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -803,6 +830,13 @@ enum CronCmd {
         /// and a job whose answer misses it counts as failed
         #[arg(long)]
         schema: Option<String>,
+        /// Cap this job's turns (`#3004`); without it the job inherits `[agent] max_iterations`
+        #[arg(long, value_name = "N")]
+        max_iterations: Option<usize>,
+        /// Resume this session between ticks instead of starting cold each time (`#3004`); a
+        /// session that does not exist yet is created on the job's own lane
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
     },
     /// Remove a job, leaving every other one as it was
     Remove { name: String },
@@ -953,6 +987,14 @@ enum SessionsCmd {
         /// Include the archived ones, marked; out of the list otherwise
         #[arg(long)]
         archived: bool,
+        /// Show only sessions carrying this tag (`#3016`)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Show only sessions recorded in this project (`#2994`). Defaults to the workspace this
+        /// command runs in; `any` lists every project's sessions, and a row with no recorded
+        /// workspace matches every project.
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Print a session transcript
     Show {
@@ -982,6 +1024,17 @@ enum SessionsCmd {
     Archive { id: String },
     /// Undo `archive`: back in the list, and a prune may take it again
     Unarchive { id: String },
+    /// Put a tag on a session, or take one off with `--remove` (`#3016`)
+    Tag {
+        id: String,
+        /// The tag: one word, no whitespace
+        tag: String,
+        /// Take the tag off instead of putting it on
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Every tag any session carries, and how many sessions have it
+    Tags,
     /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
@@ -1191,6 +1244,38 @@ fn owes_another_go_turn(outcome: &Result<PromptOutcome>) -> bool {
     matches!(outcome, Ok(PromptOutcome::Replied { .. }))
 }
 
+/// Record what a loop tick's reply cost (`#3064`).
+///
+/// A tick is a turn like any other — the same samples, the same route hops, the same session — and
+/// the tick arm used to discard all of it: the readout never saw a tick's tokens, and
+/// `status.session` stayed on whatever the previous turn had left there. Extracted so the rule is
+/// one thing a test can hold rather than a match arm it has to reach through a running REPL.
+fn record_turn_stats(
+    status: &mut status::Status,
+    session: &str,
+    samples: Vec<TurnSample>,
+    hops: Vec<eclipse_core::router::Hop>,
+    aux: eclipse_core::usage::UsageTotals,
+) {
+    status.record_hops(hops);
+    for s in samples {
+        status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+    }
+    // `#3007`: the housekeeping spend this run has accumulated — the goal turn and the loop tick
+    // go through this same helper, so all three surfaces report it the same way.
+    status.adopt_aux(aux);
+    status.session = Some(session.to_string());
+}
+
+/// Count a turn the reader gave up on (`#2932`, `#3064`).
+///
+/// The goal turn and the loop tick both cancel the same way the main turn does, and both are turns
+/// the reader asked for: `totals.turns` stayed 0 without this, and the goodbye line said `no turns`
+/// about a session somebody had typed in.
+fn count_interrupted_turn(status: &mut status::Status) {
+    status.interrupted = status.interrupted.saturating_add(1);
+}
+
 /// Whether a reply is painted as markdown.
 ///
 /// `[cli] markdown` can turn rendering *off*; it cannot turn a terminal on, and it cannot turn
@@ -1207,15 +1292,56 @@ fn markdown_on(pref: Option<bool>, out: Style) -> bool {
     }
 }
 
-/// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
-/// ignores cancellation must never trap the terminal).
+/// Cancel the current run on Ctrl-C — or on `SIGTERM` — and a second signal exits immediately
+/// (a run whose tool ignores cancellation must never trap the terminal).
+///
+/// `#3048`: only `SIGINT` was listened for, so a `SIGTERM` killed the process outright with no
+/// unwinding: `approve::Restore` never ran and the shell it returned to was left in raw mode with
+/// the cursor hidden. The first `SIGTERM` now cancels the same flag `^C` does — which is what the
+/// approval prompts poll — and the second leaves at once, putting the terminal back first.
 fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
+        // `#432`: register the `SIGTERM` handler here, before the wait is spawned. `signal()`
+        // installs it before returning, so a `SIGTERM` that lands in the gap before this future is
+        // first polled is caught rather than taking the default action.
+        #[cfg(unix)]
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+        let fired = {
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            #[cfg(unix)]
+            match term.as_mut() {
+                Some(term) => tokio::select! {
+                    r = &mut ctrl_c => r.is_ok(),
+                    r = term.recv() => r.is_some(),
+                },
+                None => (&mut ctrl_c).await.is_ok(),
+            }
+            #[cfg(not(unix))]
+            (&mut ctrl_c).await.is_ok()
+        };
+        if !fired {
             return;
         }
         cancel.cancel();
-        if tokio::signal::ctrl_c().await.is_ok() {
+
+        let again = {
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            #[cfg(unix)]
+            match term.as_mut() {
+                Some(term) => tokio::select! {
+                    r = &mut ctrl_c => r.is_ok(),
+                    r = term.recv() => r.is_some(),
+                },
+                None => (&mut ctrl_c).await.is_ok(),
+            }
+            #[cfg(not(unix))]
+            (&mut ctrl_c).await.is_ok()
+        };
+        if again {
             leave_now();
         }
     })
@@ -1312,8 +1438,9 @@ pub enum Gate {
     Everything,
     /// Nobody can answer (a script, a cron job): record the calls and stop.
     Nobody,
-    /// Somebody is at the terminal, and may have already allowed a tool for this session.
-    Terminal(SessionAllows),
+    /// Somebody is at the terminal, and may have already allowed a tool for this session — or, for
+    /// good (`#2996`), with an `Always` answer.
+    Terminal(SessionAllows, AlwaysAllows),
 }
 
 /// What this run must reply with, when it must: the schema that shapes the request and the check
@@ -1472,8 +1599,14 @@ async fn run_prompt(
         // Nobody is going to answer here, and denying would be a decision nobody made: record the
         // calls and stop. `--yes` still wins, because it is the user saying they answered already.
         Gate::Nobody => &defer_everything,
-        Gate::Terminal(allows) => {
-            tty = TtyApprover::new(err_style, allows);
+        Gate::Terminal(allows, always) => {
+            // `#3048`: the prompt polls this flag, so a `^C` or a `SIGTERM` that reached it is
+            // something the menu can see instead of a terminal held raw until a keypress.
+            // `#2996`: and it carries the durable grants, so the fourth answer on the card has
+            // somewhere to write.
+            tty = TtyApprover::new(err_style, allows)
+                .with_always(always)
+                .with_cancel(cancel.clone());
             &tty
         }
     };
@@ -1515,6 +1648,7 @@ enum Turn {
 }
 
 /// What one line of the plain REPL asked for, when it was a slash command.
+#[derive(Debug, PartialEq, Eq)]
 enum ReplStep {
     Quit,
     /// Print this and prompt again.
@@ -1529,6 +1663,12 @@ enum ReplStep {
     Loop(String),
     /// `/goal …` (`#172`): the words, and the session whose row they change.
     Goal(String),
+    /// `/resume …` (`#3009`): the words, and the store the loop already holds. The REPL's list is
+    /// drawn by the loop, the same way the lane's is — `repl_command` reads no store.
+    Resume(String),
+    /// `/model …` (`#3009`): the words, and the agent the loop already holds — listing asks the
+    /// endpoint, and a key handler must not.
+    Model(String),
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -1610,6 +1750,141 @@ pub(crate) fn maintenance_check() -> anyhow::Result<String> {
     Ok(eclipse_core::maintenance::check(&bin)?)
 }
 
+/// `#3009`: `/resume` for the plain REPL — the lane's grammar on the store this process holds.
+/// An empty argument lists the stored sessions (the ones with messages in them, newest first,
+/// the same shape `sessions list` draws); `<n>` opens the row the last list printed at that
+/// number; `<id>` opens the row by id. Opening un-archives it and points this session at it,
+/// so the next question continues it. The answer is the whole print, and the refusal is the
+/// store's own sentence, not a second copy of one.
+fn resume_in_repl(
+    store: &SessionStore,
+    session: &mut Option<String>,
+    last: &mut Vec<String>,
+    arg: &str,
+    out: &Style,
+) -> Result<String, String> {
+    let rows = store
+        .list_all()
+        .map_err(|e| format!("could not read the store: {e:#}"))?
+        .into_iter()
+        .filter(|r| r.messages > 0)
+        .collect::<Vec<_>>();
+    let arg = arg.trim();
+    if arg.is_empty() {
+        if rows.is_empty() {
+            return Ok("nothing stored yet — the next message starts one".to_string());
+        }
+        *last = rows.iter().map(|r| r.id.clone()).collect();
+        let mut text = format!("{} stored — `/resume <n>` opens one\n", rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let name = row
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&row.id);
+            text.push_str(&format!(
+                "{}. {} · {} messages · {}\n",
+                i + 1,
+                out.dim(name),
+                row.messages,
+                eclipse_core::session::ago_words(row.updated_ms)
+            ));
+        }
+        return Ok(text.trim_end().to_string());
+    }
+    let id = match arg.parse::<usize>() {
+        Ok(n) => match last.get(n.wrapping_sub(1)) {
+            Some(id) => id.clone(),
+            None => {
+                return Err(format!(
+                    "no session at `{n}` — `/resume` with no argument lists them"
+                ))
+            }
+        },
+        Err(_) => {
+            if !store.exists(arg) {
+                return Err(format!(
+                    "no session `{arg}` — `/resume` with no argument lists them"
+                ));
+            }
+            arg.to_string()
+        }
+    };
+    store
+        .set_archived(&id, false)
+        .map_err(|e| format!("could not resume `{id}`: {e}"))?;
+    *session = Some(id.clone());
+    Ok(format!(
+        "opened {id} — the next question continues it; `/new` starts another"
+    ))
+}
+
+/// `#3009`: `/model` for the plain REPL — what the endpoint serves, then a pick by number or
+/// name. An empty argument lists the models (keeping the list in `last` for Tab and for the
+/// number that follows); `<n>` picks the row the last list printed; a name is proved by the
+/// agent before it is taken, the way every other front proves it. A session already open gets
+/// the pick as its pin (`#2426`); before the first turn the pick is the process default.
+async fn model_in_repl(
+    agent: &Agent,
+    session: &Option<String>,
+    last: &mut Vec<String>,
+    arg: &str,
+    status: &mut status::Status,
+) -> Result<String, String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let models = agent
+            .list_models()
+            .await
+            .map_err(|e| format!("could not ask what the endpoint serves: {e:#}"))?;
+        if models.is_empty() {
+            return Ok("the endpoint lists no models".to_string());
+        }
+        *last = models.clone();
+        let mut text = String::new();
+        for (i, name) in models.iter().enumerate() {
+            text.push_str(&format!("{}. {name}\n", i + 1));
+        }
+        text.push_str(&format!(
+            "the current one is {} — `/model <n|name>` picks another",
+            agent.model().unwrap_or_else(|| "(none)".to_string())
+        ));
+        return Ok(text.trim_end().to_string());
+    }
+    let name = match arg.parse::<usize>() {
+        Ok(n) => match last.get(n.wrapping_sub(1)) {
+            Some(name) => name.clone(),
+            None => {
+                return Err(format!(
+                    "no model at `{n}` — `/model` with no argument lists them"
+                ))
+            }
+        },
+        Err(_) => arg.to_string(),
+    };
+    match session {
+        Some(id) => {
+            agent
+                .pin_session_from("repl", id, None, Some(&name))
+                .map_err(|e| format!("could not switch: {e}"))?;
+        }
+        None => {
+            agent
+                .set_model(Some(name.clone()))
+                .map_err(|e| format!("could not switch: {e}"))?;
+        }
+    };
+    // The read-out names the model the next turn will use, so it follows the pick.
+    status.model = name.clone();
+    Ok(match session {
+        Some(_) => format!(
+            "model: {name} — this session uses it from the next turn, and keeps it across a \
+             restart; a new session starts on the configured default. config.toml is not touched"
+        ),
+        None => format!("model: {name} — the next turn uses it; config.toml is not touched"),
+    })
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1673,6 +1948,15 @@ fn repl_command(
             *session = None;
             ReplStep::Say(out.dim("new session"))
         }
+        // `#3009`: the REPL has no screen to clear, and what `/clear` means here is what it
+        // means for the session — the transcript the next question continues goes, exactly as
+        // `/new` does. The TUI keeps its own meaning (the blocks on screen), unchanged.
+        "/clear" => {
+            *session = None;
+            ReplStep::Say(out.dim("cleared — the next message starts a new session"))
+        }
+        "/resume" | "/sessions" => ReplStep::Resume(arg.to_string()),
+        "/model" => ReplStep::Model(arg.to_string()),
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
         "/settings" => ReplStep::Say(match place.map(|p| (p, p.config.as_deref())) {
             Some((at, Some(path))) => settings_cli::table(path, at.profile.as_deref()),
@@ -1767,7 +2051,7 @@ fn repl_command(
                 "--all" => true,
                 other => {
                     return Some(ReplStep::Refused(format!(
-                        "/plan takes `--all` or nothing, not {other:?}"
+                        "/plan takes `--all` or nothing, not `{other}`"
                     )))
                 }
             };
@@ -1855,7 +2139,7 @@ fn repl_command(
                     },
                 },
                 other => {
-                    ReplStep::Refused(format!("/archive takes `list` or `off`, not {other:?}"))
+                    ReplStep::Refused(format!("/archive takes `list` or `off`, not `{other}`"))
                 }
             }
         }
@@ -1883,7 +2167,7 @@ fn repl_command(
                 }
                 match bg::choose(&spawner.registry.list(), arg) {
                     None => {
-                        ReplStep::Refused(format!("no task matches {arg:?}; `/tasks` lists them"))
+                        ReplStep::Refused(format!("no task matches `{arg}`; `/tasks` lists them"))
                     }
                     // Still running: its transcript is being written and it holds the session,
                     // so adopting it here would wait on a lock for as long as the task takes.
@@ -1924,6 +2208,12 @@ async fn repl(
     // One set for the whole session: "allow shell for this session" has to survive the turn
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
+    // `#2996`: the grants that outlive the process — "Allow always" on the card. ONE set for the
+    // whole session, like the one above, so a grant answers the *next* call too and not only the
+    // next run. `#2996`'s key `[tools] always_allow` landed in the 0.42.0 release commit, so the
+    // set is now filled from the file: what a previous run's `Always` answer recorded is what this
+    // run starts with.
+    let already_allows = AlwaysAllows::from_entries(cfg.tools.always_allow.clone());
     // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
     // the line that made it. The file's own default is what the process starts with: the key
     // outlives the process, a keypress does not.
@@ -1947,6 +2237,11 @@ async fn repl(
     );
     let _ = std::io::stdout().flush();
     let mut reader = repl::LineReader::detect(repl::history_path(history), cfg.cli.history_size);
+    // `#3009`: the last `/resume` and `/model` listings. A number in the next argument means the
+    // row it was when the list went out, and Tab completes from these, so a key handler never
+    // calls the store or the endpoint.
+    let mut last_resume: Vec<String> = Vec::new();
+    let mut last_models: Vec<String> = Vec::new();
     // The badge, once at startup: the plain REPL has no fixed region to repaint, so a line above
     // the first prompt is the whole of the honest behaviour here. `/status` asks the same files
     // again, which is how it clears after an upgrade without restarting the session.
@@ -1975,7 +2270,7 @@ async fn repl(
                 let gate = if yolo.on() {
                     Gate::Everything
                 } else {
-                    Gate::Terminal(session_allows.clone())
+                    Gate::Terminal(session_allows.clone(), already_allows.clone())
                 };
                 let spec = TurnSpec {
                     gate,
@@ -1996,12 +2291,16 @@ async fn repl(
                         if let Some(line) = describe_hops(&hops) {
                             eprintln!("{}", out.dim(&line));
                         }
-                        for s in samples {
-                            status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
-                        }
+                        // `#3064`: through the same helper the loop tick uses, so the two cannot
+                        // drift — this arm recorded the samples but not the hops.
+                        record_turn_stats(&mut status, &id, samples, hops, agent.aux_totals());
                         true
                     }
                     Ok(PromptOutcome::Cancelled) => {
+                        // `#3064`: a cancelled goal turn is still a turn the reader asked for and
+                        // gave up on — the main and the loop turns count it the same way, and this
+                        // one was the only arm that did not.
+                        count_interrupted_turn(&mut status);
                         println!("{}", out.dim("[cancelled] — the goal keeps its turn count"));
                         false
                     }
@@ -2047,7 +2346,7 @@ async fn repl(
                         let gate = if yolo.on() {
                             Gate::Everything
                         } else {
-                            Gate::Terminal(session_allows.clone())
+                            Gate::Terminal(session_allows.clone(), already_allows.clone())
                         };
                         // Not a titled turn: a tick is not the session's first message, and the
                         // name a session gets should come from the person who opened it.
@@ -2062,11 +2361,27 @@ async fn repl(
                         // `#865`: what ended the turn decides how it is recorded. A cancel and a
                         // parked approval are not failures, so neither counts towards the three
                         // that end a loop.
+                        //
+                        // `#3064`: and it is a turn like any other, so it is counted like one —
+                        // the samples and the hops went nowhere, a cancelled tick was not counted
+                        // as interrupted, and the timestamp was the one read before the run
+                        // instead of when it finished.
                         let tick = match outcome {
-                            Ok(PromptOutcome::Replied { .. }) => {
+                            Ok(PromptOutcome::Replied { samples, hops, .. }) => {
+                                if let Some(line) = describe_hops(&hops) {
+                                    eprintln!("{}", out.dim(&line));
+                                }
+                                record_turn_stats(
+                                    &mut status,
+                                    &id,
+                                    samples,
+                                    hops,
+                                    agent.aux_totals(),
+                                );
                                 loops::Tick::Ran(loops_cli::last_reply(&agent, &id))
                             }
                             Ok(PromptOutcome::Cancelled) => {
+                                count_interrupted_turn(&mut status);
                                 loops::Tick::Stopped("the tick was cancelled".into())
                             }
                             Ok(PromptOutcome::Waiting(_)) => loops::Tick::Stopped(
@@ -2074,7 +2389,11 @@ async fn repl(
                             ),
                             Err(e) => loops::Tick::Failed(format!("{e:#}")),
                         };
-                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
+                        let finished_at = eclipse_core::session::now_ms() as i64;
+                        if let Err(why) = agent
+                            .loop_tick_end(&root, &mut state, finished_at, tick)
+                            .await
+                        {
                             println!(
                                 "{}",
                                 out.yellow(&format!("could not record the loop tick: {why:#}"))
@@ -2131,7 +2450,24 @@ async fn repl(
                 &workspace,
                 cfg.scripts_dir(&process_env).as_deref(),
             );
-            let ran = bang::run(&b.script, &workspace, &sandbox).await;
+            let ran = {
+                // `#3064`: with nothing racing it, a `Ctrl-C` at a running `!command` ended the
+                // *process* — the session, its history and the turn in progress went with it. The
+                // signal is turned into a flag and the flag stops the command, which is the only
+                // thing the person asked to stop.
+                let cancel = eclipse_core::cancel::Cancel::new();
+                let stopper = {
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            cancel.cancel();
+                        }
+                    })
+                };
+                let ran = bang::run_cancellable(&b.script, &workspace, &sandbox, &cancel).await;
+                stopper.abort();
+                ran
+            };
             if !ran.output.is_empty() {
                 println!("{}", ran.output);
             }
@@ -2159,6 +2495,11 @@ async fn repl(
         // `/new` clears the session; `status` is otherwise only refreshed after a turn, so a
         // `/status` or the farewell line right after `/new` would name the session just left.
         clear_status_for_new(&mut status, &session);
+        // `#3064`: and the other way round. `/tasks <id>` opens a different session, so a `/status`
+        // or the farewell line right after it named the session just left — the readout saying one
+        // thing while the next question went to another. Refreshed here, before the line is
+        // answered.
+        sync_status_session(&mut status, &session);
         match step {
             None => {}
             Some(ReplStep::Quit) => break,
@@ -2251,6 +2592,31 @@ async fn repl(
                 }
                 continue;
             }
+            Some(ReplStep::Resume(arg)) => {
+                // `#3009`: the lane's grammar, on the store this process already holds —
+                // `/resume` lists the stored sessions, `/resume <n|id>` opens one. A number
+                // means the row it was when the list went out, so the list is kept beside the
+                // prompt (in `last_resume`), not re-read when the number arrives.
+                match resume_in_repl(agent.store(), &mut session, &mut last_resume, &arg, &out) {
+                    Ok(said) => println!("{said}"),
+                    Err(why) => println!("{}", out.yellow(&why)),
+                }
+                sync_status_session(&mut status, &session);
+                // `#3009`: Tab now completes `/resume <prefix>` from the list just printed.
+                reader.teach(&last_models, &last_resume);
+                continue;
+            }
+            Some(ReplStep::Model(arg)) => {
+                // `#3009`: `/model` lists what the endpoint serves, `/model <n|name>` picks one.
+                // A number means the row it was when the list went out, so the list is kept in
+                // `last_models` — Tab completes from it, and never calls the endpoint itself.
+                match model_in_repl(&agent, &session, &mut last_models, &arg, &mut status).await {
+                    Ok(said) => println!("{said}"),
+                    Err(why) => println!("{}", out.yellow(&why)),
+                }
+                reader.teach(&last_models, &last_resume);
+                continue;
+            }
             Some(ReplStep::Refused(text)) => {
                 println!("{}", out.yellow(&text));
                 continue;
@@ -2274,7 +2640,7 @@ async fn repl(
         let gate = if yolo.on() {
             Gate::Everything
         } else {
-            Gate::Terminal(session_allows.clone())
+            Gate::Terminal(session_allows.clone(), already_allows.clone())
         };
         let spec = TurnSpec {
             gate,
@@ -2300,6 +2666,9 @@ async fn repl(
                 for s in samples {
                     status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
                 }
+                // `#3007`: what this run's housekeeping spent, on the same readout the turn's own
+                // numbers are drawn on.
+                status.adopt_aux(agent.aux_totals());
                 status.session = session.clone();
             }
             // Ctrl-C: the prompt stays in the session (it is not deleted), so the next
@@ -2348,6 +2717,18 @@ fn open_page(path: &std::path::Path) {
 fn clear_status_for_new(status: &mut status::Status, session: &Option<String>) {
     if session.is_none() {
         status.session = None;
+    }
+}
+
+/// The readout's session is the REPL's session (`#3064`).
+///
+/// [`clear_status_for_new`] only ever cleared, so a slash command that *opened* a session —
+/// `/tasks <id>` adopting a finished task's transcript — left `status.session` on the old id until
+/// the next turn finished. `/status` and the farewell line then named a session the next question
+/// would not go to.
+fn sync_status_session(status: &mut status::Status, session: &Option<String>) {
+    if status.session != *session {
+        status.session = session.clone();
     }
 }
 
@@ -2803,15 +3184,14 @@ fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<Strin
 fn tool_schemas_total(cfg: &Config) -> String {
     let (registry, _problems) = build_registry(cfg);
     let described = registry.descriptors();
-    let advertised: Vec<_> = described.iter().filter(|d| d.advertised).collect();
-    let bytes: usize = advertised
-        .iter()
-        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
-        .sum();
-    let deferred = described.iter().filter(|d| d.deferred).count();
+    // `#2997`: the number comes from the one walk in core, so `context show` is the same figure
+    // the pane's totals line and `tools list`'s BYTES column carry.
+    let view = eclipse_core::tools_view::view(cfg, &described);
+    let deferred = view.deferred;
     format!(
-        "{bytes} bytes across {} advertised tool(s){}",
-        advertised.len(),
+        "{} bytes across {} advertised tool(s){}",
+        view.bytes,
+        view.offered,
         if deferred > 0 {
             format!(", {deferred} deferred")
         } else {
@@ -2820,35 +3200,21 @@ fn tool_schemas_total(cfg: &Config) -> String {
     )
 }
 
-/// `#2714`: what one tool's schema costs on the wire, in bytes.
-///
-/// The same shape [`ToolSpec`](eclipse_core::tools::ToolSpec) serialises to — `type`, `function`
-/// with the name, the description and the parameters — so the column adds up to the block a
-/// request carries. `json!` and `to_string` are the wire's own encoding; an estimate in characters
-/// would be a different number from the one the model is charged.
-fn tool_schema_bytes(name: &str, description: &str, parameters: &serde_json::Value) -> usize {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": parameters,
-        }
-    })
-    .to_string()
-    .len()
-}
-
 fn print_tools(cfg: &Config, style: &Style, json: bool) {
     let (registry, problems) = build_registry(cfg);
     let described = registry.descriptors();
     for problem in &problems {
         eprintln!("{} {problem}", style.yellow("warning:"));
     }
+    // `#2997`: the rows `GET /api/tools` answers with, from the one walk in
+    // `eclipse_core::tools_view` — the descriptor, plus what it costs and why it is hidden. The
+    // JSON is that array; every field the old descriptor carried is still here, so a reader that
+    // only knows the descriptor keeps working.
+    let view = eclipse_core::tools_view::view(cfg, &described);
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&described).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string_pretty(&view.rows).unwrap_or_else(|_| "[]".into())
         );
         return;
     }
@@ -2861,16 +3227,8 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
     // prompt on a stock install — so the listing says what each one costs. The number is the
     // schema as it goes on the wire: the name, the description and the parameters, `json!`-ed and
     // counted in bytes, so "defer this one" is a decision and not a guess.
-    let costs: Vec<usize> = described
-        .iter()
-        .map(|d| tool_schema_bytes(&d.name, &d.description, &d.parameters))
-        .collect();
-    let advertised_bytes: usize = described
-        .iter()
-        .zip(&costs)
-        .filter(|(d, _)| d.advertised)
-        .map(|(_, bytes)| *bytes)
-        .sum();
+    let costs: Vec<usize> = view.rows.iter().map(|r| r.bytes).collect();
+    let advertised_bytes: usize = view.bytes;
     println!(
         "{} {} tools, {} offered to the model, {} bytes of schema advertised",
         style.dim("registry:"),
@@ -3196,9 +3554,9 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
             // `#517`: a token that does not resolve is said in the listing, not only when somebody
             // runs `test` — the row may read `off` for a disabled entry and never be tried at all.
             println!(
-                "{} its `token_env = {:?}` does not resolve — this server cannot authenticate",
+                "{} {} — this server cannot authenticate",
                 style.dim("          "),
-                s.token_env.as_deref().unwrap_or("")
+                token_env_text(s.token_env.as_deref())
             );
         }
     }
@@ -3381,8 +3739,8 @@ fn mcp_auth(cli: &Cli, style: &Style, name: &str, no_browser: bool, timeout: u64
     };
     if entry.auth != eclipse_core::mcp::AuthMode::OAuth {
         bail!(
-            "`{name}` does not ask for OAuth: its credential comes from `token_env = {:?}`. Declare `auth = \"oauth\"` (or `mcp add --oauth`) first",
-            entry.token_env.as_deref().unwrap_or("")
+            "`{name}` does not ask for OAuth: its credential comes from {}. Declare `auth = \"oauth\"` (or `mcp add --oauth`) first",
+            token_env_text(entry.token_env.as_deref())
         );
     }
     if entry.transport != eclipse_core::mcp::Transport::Http {
@@ -3583,6 +3941,155 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
     })
 }
 
+/// `#3006`: the online probes, one function per area, so `doctor` and `doctor --repair <area>`
+/// ask the same question of the same endpoint.
+///
+/// `doctor::check` opens no socket by design (`#2283`), so everything that reaches an endpoint is
+/// built here and closes the pass. `--repair <area>` re-runs the very same probe rather than a
+/// second copy of it — a repair that asked a different question could report a healthy install
+/// while the run still fails.
+fn probe_provider(cfg: &Config) -> eclipse_core::doctor::Finding {
+    use eclipse_core::doctor::{Finding, Level};
+    if let Ok(chain) = cfg.chain() {
+        let route = &chain.routes[0];
+        let key = route.config.api_key.clone();
+        let asked = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
+                &route.config.base_url,
+                key.as_deref(),
+                std::time::Duration::from_secs(3),
+            ))
+        });
+        match asked {
+            Ok(models) => Finding::ok(
+                "provider",
+                format!(
+                    "{} answers: {} model(s) at {}",
+                    route.config.model,
+                    models.len(),
+                    route.config.base_url
+                ),
+            ),
+            Err(e) => Finding::new(
+                Level::Problem,
+                "provider",
+                format!(
+                    "{} cannot be reached: {}",
+                    route.config.base_url,
+                    first_line(&e.to_string())
+                ),
+            )
+            .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
+        }
+    } else {
+        Finding::new(
+            Level::Problem,
+            "provider",
+            "no provider route is configured",
+        )
+        .fix("`eclipse setup` asks for the endpoint and the model")
+    }
+}
+
+/// `#644`: an instance that moved or stopped answering is found here rather than mid-task, where
+/// the model would have to explain a tool that failed. One query, the same one `setup` probes with.
+fn probe_search(cfg: &Config) -> Option<eclipse_core::doctor::Finding> {
+    use eclipse_core::doctor::{Finding, Level};
+    if cfg.search.url.trim().is_empty() {
+        return None;
+    }
+    let asked = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(eclipse_core::tools_web_search::probe(
+            &cfg.search.url,
+            std::time::Duration::from_secs(3),
+        ))
+    });
+    Some(match asked {
+        Ok(n) => Finding::ok(
+            "search",
+            format!(
+                "{} answers: {} result(s) for a test query",
+                cfg.search.url, n
+            ),
+        ),
+        Err(why) => Finding::new(Level::Warn, "search", why)
+            .fix("correct `[search] url`, or empty it to remove `web_search`"),
+    })
+}
+
+/// `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or mispointed
+/// transcription endpoint is reported here rather than mid-turn.
+fn probe_audio(cfg: &Config) -> Option<eclipse_core::doctor::Finding> {
+    use eclipse_core::doctor::{Finding, Level};
+    let route = eclipse_core::audio::AudioRoute::transcribe_from(cfg)?;
+    let asked = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(eclipse_core::audio::probe_transcribe(
+            &route.base_url,
+            &route.model,
+            route.api_key.as_deref(),
+            std::time::Duration::from_secs(5),
+        ))
+    });
+    Some(match asked {
+        Ok(_) => Finding::ok(
+            "audio",
+            format!(
+                "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
+                // `#1898`: the probe line is printed by `doctor`, and a base URL can carry a
+                // userinfo.
+                eclipse_core::config::redact_url(&route.base_url)
+                    .unwrap_or_else(|| route.base_url.clone()),
+                route.route_name
+            ),
+        ),
+        Err(why) => Finding::new(Level::Warn, "audio", why).fix(
+            "check `[audio] transcribe` and that the transcription server is up, or empty it to \
+             disable audio input",
+        ),
+    })
+}
+
+/// Every row `doctor --repair <area>` reports: the local checks for that area, plus its online
+/// probe when it has one (`#3006`).
+///
+/// The probe is what makes the repair real for a stopped endpoint: it writes nothing and says
+/// whether the thing answers now. Picking a different endpoint is a person's decision, which is
+/// why the finding carries a `fix` sentence and no `Repair` variant — `--fix` never touches
+/// `base_url` either.
+fn area_findings(cfg: &Config, area: &str) -> Vec<eclipse_core::doctor::Finding> {
+    let mut rows: Vec<eclipse_core::doctor::Finding> =
+        eclipse_core::doctor::check(cfg, &process_env)
+            .into_iter()
+            .filter(|f| f.area == area)
+            .collect();
+    match area {
+        "provider" => rows.push(probe_provider(cfg)),
+        "search" => rows.extend(probe_search(cfg)),
+        "audio" => rows.extend(probe_audio(cfg)),
+        // An area with no probe still gets re-checked; what it has to say is local by nature.
+        _ => {}
+    }
+    rows
+}
+
+/// One row, in the columns the report prints: `ok`/`note`/`warn`/`problem`, the area, the detail,
+/// and the fix sentence under a warning or a problem.
+fn say_finding(style: &Style, f: &eclipse_core::doctor::Finding) {
+    use eclipse_core::doctor::Level;
+    let label = match f.level {
+        Level::Ok => style.green("ok"),
+        Level::Note => style.dim("note"),
+        Level::Warn => style.yellow("warn"),
+        Level::Problem => style.red("problem"),
+    };
+    println!("{label:<7} {:<11} {}", f.area, f.detail);
+    if let Some(fix) = &f.fix {
+        if f.level >= Level::Warn {
+            println!("        {}{fix}", style.dim("fix: "));
+        }
+    }
+}
+
 /// The config file's text, for a command that edits one key in place.
 ///
 /// A missing file is not created here: `config set` on an install with no config would write one
@@ -3601,11 +4108,80 @@ fn doctor_command(
     json: bool,
     offline: bool,
     enable: Option<&str>,
+    repair: Option<&str>,
 ) -> Result<i32> {
     use eclipse_core::doctor::{Finding, Level, Repair, Tally};
 
     let style = Style::for_stdout();
     let path = config_target(cli)?;
+
+    // `#3019`: the one explicit recovery for a malformed machine-written state file. It is a
+    // separate arm on purpose: it never runs from `--fix`, because a guessed fix to somebody's
+    // file is worse than a refusal, and it says what it moved.
+    //
+    // `#3006`: the same value may name a doctor *area* instead — `--repair provider` re-probes a
+    // stopped endpoint rather than rewriting a file. The two sets cannot collide: a state file is
+    // a dotted filename (`cron.json`), an area is a bare word (`provider`), so the state-file
+    // reader is tried first and an area is what a `None` from it means. `--repair` still takes
+    // one value and the output says which kind it read.
+    if let Some(name) = repair {
+        let cfg = load_config(cli)?;
+        let dir = cfg.state_dir(&process_env)?;
+        if let Some(moved) = eclipse_core::doctor::repair_state_file(&dir, name)? {
+            println!(
+                "{} {}",
+                style.green("repaired:"),
+                eclipse_core::doctor::repair_state_sentence(name, &moved)
+            );
+            return Ok(0);
+        }
+        // `--repair` is the online path by definition: `--offline` says what the *report* may
+        // ask, and a repair that refused to look would be a repair that did nothing.
+        if eclipse_core::doctor::is_area(name) {
+            let rows = area_findings(&cfg, name);
+            if rows.is_empty() {
+                println!(
+                    "{} nothing is wrong in `{name}` now — nothing was changed",
+                    style.dim("note:")
+                );
+                return Ok(0);
+            }
+            println!(
+                "{} re-checked `{name}` (a doctor area, not a state file) — nothing was written",
+                style.dim("note:")
+            );
+            for f in &rows {
+                say_finding(&style, f);
+            }
+            // The useful half of a repair for a stopped endpoint: the probe itself, asked again.
+            // It writes nothing — picking an endpoint is a person's decision, the same line
+            // `check_route_reach` holds — so a row that still refuses prints the sentence to act
+            // on and the exit code stays 0: a repair that found nothing to do is not an error.
+            if rows
+                .iter()
+                .any(|f| f.level >= eclipse_core::doctor::Level::Warn)
+            {
+                println!(
+                    "{} the row above says what to do — `--repair` rewrites no file for it",
+                    style.dim("note:")
+                );
+            }
+            return Ok(0);
+        }
+        println!(
+            "{} `{name}` is neither a malformed state file in {} nor one of doctor's areas \
+             — nothing was changed (state files: {}; areas: {})",
+            style.dim("note:"),
+            dir.display(),
+            eclipse_core::doctor::STATE_FILES
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", "),
+            eclipse_core::doctor::AREAS.join(", ")
+        );
+        return Ok(0);
+    }
 
     if let Some(name) = enable {
         let text = read_config_text(&path)?;
@@ -3680,102 +4256,9 @@ fn doctor_command(
             // `#2283`: the bank row is a network probe, so it lives here with the other probes —
             // `doctor::check` above promises to open no socket, and `--offline` must mean it.
             eclipse_core::doctor::check_memory_bank(cfg, &mut findings);
-            if let Ok(chain) = cfg.chain() {
-                let route = &chain.routes[0];
-                let key = route.config.api_key.clone();
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
-                        &route.config.base_url,
-                        key.as_deref(),
-                        std::time::Duration::from_secs(3),
-                    ))
-                });
-                findings.push(match asked {
-                    Ok(models) => Finding::ok(
-                        "provider",
-                        format!(
-                            "{} answers: {} model(s) at {}",
-                            route.config.model,
-                            models.len(),
-                            route.config.base_url
-                        ),
-                    ),
-                    Err(e) => Finding::new(
-                        Level::Problem,
-                        "provider",
-                        format!(
-                            "{} cannot be reached: {}",
-                            route.config.base_url,
-                            first_line(&e.to_string())
-                        ),
-                    )
-                    .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
-                });
-            } else {
-                findings.push(
-                    Finding::new(
-                        Level::Problem,
-                        "provider",
-                        "no provider route is configured",
-                    )
-                    .fix("`eclipse setup` asks for the endpoint and the model"),
-                );
-            }
-            // `#644`: an instance that moved or stopped answering is found here rather than
-            // mid-task, where the model would have to explain a tool that failed. One query, the
-            // same one `setup` probes with.
-            if !cfg.search.url.trim().is_empty() {
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        eclipse_core::tools_web_search::probe(
-                            &cfg.search.url,
-                            std::time::Duration::from_secs(3),
-                        ),
-                    )
-                });
-                findings.push(match asked {
-                    Ok(n) => Finding::ok(
-                        "search",
-                        format!(
-                            "{} answers: {} result(s) for a test query",
-                            cfg.search.url, n
-                        ),
-                    ),
-                    Err(why) => Finding::new(Level::Warn, "search", why)
-                        .fix("correct `[search] url`, or empty it to remove `web_search`"),
-                });
-            }
-            // `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or
-            // mispointed transcription endpoint is reported here rather than mid-turn.
-            if let Some(route) = eclipse_core::audio::AudioRoute::transcribe_from(cfg) {
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        eclipse_core::audio::probe_transcribe(
-                            &route.base_url,
-                            &route.model,
-                            route.api_key.as_deref(),
-                            std::time::Duration::from_secs(5),
-                        ),
-                    )
-                });
-                findings.push(match asked {
-                    Ok(_) => Finding::ok(
-                        "audio",
-                        format!(
-                            "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
-                            // `#1898`: the probe line is printed by `doctor`, and a base URL can
-                            // carry a userinfo.
-                            eclipse_core::config::redact_url(&route.base_url)
-                                .unwrap_or_else(|| route.base_url.clone()),
-                            route.route_name
-                        ),
-                    ),
-                    Err(why) => Finding::new(Level::Warn, "audio", why).fix(
-                        "check `[audio] transcribe` and that the transcription server is up, or \
-                         empty it to disable audio input",
-                    ),
-                });
-            }
+            findings.push(probe_provider(cfg));
+            findings.extend(probe_search(cfg));
+            findings.extend(probe_audio(cfg));
         }
     }
 
@@ -3824,6 +4307,20 @@ fn doctor_command(
                         None => Ok(said_now),
                         Some(e) => Err(e),
                     }
+                }
+                Repair::ResetStateFile { ref path, .. } => {
+                    // `#3019`: `--fix` must never rewrite a malformed state file — a guessed fix
+                    // to somebody's file is worse than a refusal, and that is today's rule. The
+                    // finding carries no `repair` for it, so this arm is unreachable; it exists
+                    // so the match is exhaustive, and it refuses out loud rather than quietly.
+                    Err(format!(
+                        "{} is malformed and --fix will not rewrite it; run `eclipse doctor \
+                         --repair {}` instead",
+                        path.display(),
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ))
                 }
                 Repair::DisablePlugin(ref name) => {
                     // A broken config must not abort the rest of the repairs: the plugin it is
@@ -3918,18 +4415,7 @@ fn doctor_command(
             println!("{}", style.cyan("eclipse doctor"));
         }
         for f in &findings {
-            let label = match f.level {
-                Level::Ok => style.green("ok"),
-                Level::Note => style.dim("note"),
-                Level::Warn => style.yellow("warn"),
-                Level::Problem => style.red("problem"),
-            };
-            println!("{label:<7} {:<11} {}", f.area, f.detail);
-            if let Some(fix) = &f.fix {
-                if f.level >= Level::Warn {
-                    println!("        {}{fix}", style.dim("fix: "));
-                }
-            }
+            say_finding(&style, f);
         }
         println!();
         if tally.repairable > 0 && !fix {
@@ -4214,7 +4700,13 @@ async fn check_config(
                 "kind": "unreachable-route",
                 "route": name,
                 "file": null,
-                "reaches": format!("--route {name}"),
+                "reaches": match cfg.role_key_named(name) {
+                    // `#2998`: a route named after an unset role key is not reachable only by
+                    // `--route` — it is one setting away from being that role's route.
+                    Some(key) => format!("{key} = \"{name}\""),
+                    None => format!("--route {name}"),
+                },
+                "detail": cfg.unreached_route_detail(name),
             }));
         }
         for dropped in &compose_dropped {
@@ -4319,9 +4811,9 @@ async fn check_config(
         }
         for name in &unreachable {
             println!(
-                "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \
-                 reachable only with `--route {name}`",
-                style.dim("note:")
+                "{} {}",
+                style.dim("note:"),
+                cfg.unreached_route_detail(name)
             );
         }
         // `#799`: a key that changes nothing. `aux` is the fallback for the three jobs that can
@@ -4382,16 +4874,20 @@ async fn check_config(
     )
 }
 
-/// The session `--continue` should reopen: the most recently touched one for this profile.
+/// The session `--continue` should reopen: the most recently touched one **in this workspace**.
 ///
 /// A subagent's session is never it: the child of the last run is newer than the conversation
 /// that started it, and continuing it would put the user inside a job they never typed.
 ///
-/// Deliberately *not* workspace-scoped: the store does not record which workspace a session was
-/// used in, and guessing from the preview would be worse than saying so. One workspace, one
-/// history — until a `workspace` column exists.
+/// `#2994`: since the store records the project a session ran in, this is scoped to it — the
+/// column exists so that `-c` in project A reopens A's newest session instead of yesterday's in
+/// project B. **A row with no recorded workspace matches every workspace** (`SessionInfo::
+/// in_workspace`): one written before the column existed, and one with no project of its own, so
+/// nothing disappears from `-c` after the upgrade. The filter runs first and the newest match
+/// wins, which is the simpler of the two rules the issue offers.
 fn newest_session(cfg: &Config) -> Result<String> {
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let workspace = cfg.workspace_root(&process_env).display().to_string();
     let mut sessions = store.list()?;
     // A subagent is a child of a conversation, and an `api` session is a headless call: neither is
     // something a person typed, so `--continue` must not open one. Without the second filter a
@@ -4401,9 +4897,12 @@ fn newest_session(cfg: &Config) -> Result<String> {
             && !s.is_flare()
             && !s.is_bot()
             && s.origin != SessionStore::API_ORIGIN
+            && s.in_workspace(&workspace)
     });
     if sessions.is_empty() {
-        anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
+        anyhow::bail!(
+            "no sessions to continue in {workspace} yet — send a message first, or drop --continue"
+        );
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
     Ok(sessions.remove(0).id)
@@ -5009,8 +5508,12 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             match action {
                 ScriptsCmd::List { json } => scripts_cli::list(&cfg, &style, *json)?,
-                ScriptsCmd::Run { name, args } => {
-                    let code = scripts_cli::run(&cfg, name, args)?;
+                ScriptsCmd::Run {
+                    name,
+                    args,
+                    timeout,
+                } => {
+                    let code = scripts_cli::run(&cfg, name, args, *timeout)?;
                     if code != 0 {
                         std::process::exit(code);
                     }
@@ -5046,6 +5549,8 @@ async fn real_main() -> Result<()> {
                     workdir,
                     skills,
                     schema,
+                    max_iterations,
+                    session,
                 } => cron_cli::add(
                     &root,
                     name,
@@ -5069,6 +5574,8 @@ async fn real_main() -> Result<()> {
                     workdir.as_deref(),
                     skills.clone(),
                     schema.as_deref(),
+                    *max_iterations,
+                    session.as_deref(),
                     &style,
                 )?,
                 CronCmd::Remove { name } => cron_cli::remove(&root, name, &style)?,
@@ -5149,8 +5656,17 @@ async fn real_main() -> Result<()> {
             json,
             offline,
             enable,
+            repair,
         }) => {
-            let code = doctor_command(&cli, *fix, *strict, *json, *offline, enable.as_deref())?;
+            let code = doctor_command(
+                &cli,
+                *fix,
+                *strict,
+                *json,
+                *offline,
+                enable.as_deref(),
+                repair.as_deref(),
+            )?;
             if code != 0 {
                 std::process::exit(code);
             }
@@ -5788,7 +6304,8 @@ async fn real_main() -> Result<()> {
                             }
                         ),
                         (w, _, _) => format!(
-                            "{w} ({origin}; `provider.context_budget_tokens` is the rail                              — a mark on this window, not its axis)"
+                            "{w} ({origin}; provider.context_budget_tokens is the rail \
+                             — a mark on this window, not its axis)"
                         ),
                     }
                 );
@@ -5810,14 +6327,14 @@ async fn real_main() -> Result<()> {
                         (0, _) => "none: a request is never shortened".to_string(),
                         (b, 0) => format!("{b} estimated tokens"),
                         (b, _) if window > 0 => format!(
-                            "{b} estimated tokens from `provider.context_budget_tokens` — compacts \
-                             at {:.0}% of the window; `context.compact_at` {} is not in force",
+                            "{b} estimated tokens from provider.context_budget_tokens — compacts \
+                             at {:.0}% of the window; context.compact_at {} is not in force",
                             b as f64 / window as f64 * 100.0,
                             cfg.context.compact_at
                         ),
                         (b, _) => format!(
-                            "{b} estimated tokens from `provider.context_budget_tokens`; \
-                             `context.compact_at` {} is not in force",
+                            "{b} estimated tokens from provider.context_budget_tokens; \
+                             context.compact_at {} is not in force",
                             cfg.context.compact_at
                         ),
                     },
@@ -6007,7 +6524,9 @@ async fn real_main() -> Result<()> {
                         } else {
                             memory.replace(kept.clone())?;
                             println!(
-                                "pruned {dropped} entr(y/ies); {} left, {used} of {budget} chars",
+                                "pruned {dropped} {}; {} left, {used} of {budget} chars",
+                                // `#3060`: `1 entr(y/ies)` was the last `(y/ies)` suffix left.
+                                if dropped == 1 { "entry" } else { "entries" },
                                 kept.len()
                             );
                             for entry in &entries[..dropped] {
@@ -6040,7 +6559,7 @@ async fn real_main() -> Result<()> {
                                 eclipse_core::flares::Merge::Concat => "concat".to_string(),
                                 eclipse_core::flares::Merge::Lead => "lead".to_string(),
                             },
-                            None => bail!("`--merge` is `concat` or `lead`, not {m:?}"),
+                            None => bail!("`--merge` is `concat` or `lead`, not `{m}`"),
                         },
                     };
                     let n = count.unwrap_or(cfg.flares.count).max(1);
@@ -6104,7 +6623,7 @@ async fn real_main() -> Result<()> {
                     } else if allow_all(cli.yes, &cfg) {
                         Gate::Everything
                     } else {
-                        Gate::Terminal(SessionAllows::new())
+                        Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
                     };
                     run_prompt(
                         &agent,
@@ -6155,7 +6674,7 @@ async fn real_main() -> Result<()> {
                 }
                 FlaresCmd::Show { run } => {
                     let Some((row, jobs)) = store.flare_run(run)? else {
-                        bail!("no flare run {run:?}");
+                        bail!("no flare run `{run}`");
                     };
                     println!("{}  {}", row.id, row.state);
                     println!("task: {}", row.task);
@@ -6206,7 +6725,7 @@ async fn real_main() -> Result<()> {
                         "flare run {run:?} has already finished — `eclipse flares list` says how \
                          it ended"
                     ),
-                    CancelRun::Unknown => bail!("no flare run {run:?}"),
+                    CancelRun::Unknown => bail!("no flare run `{run}`"),
                 },
             }
         }
@@ -6217,7 +6736,11 @@ async fn real_main() -> Result<()> {
                 // store has to be told where those live.
                 .with_attachments_root(cfg.attachments_dir(&process_env));
             match action {
-                SessionsCmd::List { archived } => {
+                SessionsCmd::List {
+                    archived,
+                    tag,
+                    workspace,
+                } => {
                     // `--archived` is the same listing with the filed-away rows back in it, marked:
                     // a second method would be a second ordering rule (`#240`). `#1494`: a lane's
                     // conversation is one of these rows, badged rather than filtered out.
@@ -6226,8 +6749,43 @@ async fn real_main() -> Result<()> {
                     } else {
                         store.list_all()?
                     };
+                    // `#2994`: the project filter. Only an explicit `--workspace` filters: the bare
+                    // listing has always shown every session in the store, and a listing that
+                    // quietly hid another project's rows would be a listing that lies about what
+                    // is on disk. `--workspace <path>` asks for one project's history, and a row
+                    // with no recorded workspace matches every one of them.
+                    let want = match workspace.as_deref() {
+                        Some("any") | None => None,
+                        Some(other) => Some(other.to_string()),
+                    };
+                    let list: Vec<_> = match want.as_deref() {
+                        Some(w) => list.into_iter().filter(|s| s.in_workspace(w)).collect(),
+                        None => list,
+                    };
+                    // `#3016`: `--tag` filters the same listing rather than asking the store for a
+                    // second one — the order stays the one ordering rule, and a tag nobody carries
+                    // names itself as empty rather than printing a listing nobody asked for.
+                    let tags = store.all_session_tags().unwrap_or_default();
+                    let list: Vec<_> = match tag.as_deref() {
+                        Some(want) => list
+                            .into_iter()
+                            .filter(|s| {
+                                tags.get(&s.id).is_some_and(|t| t.iter().any(|t| t == want))
+                            })
+                            .collect(),
+                        None => list,
+                    };
                     if list.is_empty() {
-                        println!("no sessions in {}", store.dir().display());
+                        match (tag.as_deref(), &want) {
+                            (Some(want), _) => {
+                                println!("no sessions tagged `{want}` in {}", store.dir().display())
+                            }
+                            (None, Some(w)) => println!(
+                                "no sessions in workspace `{w}` in {}",
+                                store.dir().display()
+                            ),
+                            (None, None) => println!("no sessions in {}", store.dir().display()),
+                        }
                     }
                     for s in list {
                         // A child is listed, and says whose it is: it is not a conversation. Neither
@@ -6271,12 +6829,74 @@ async fn real_main() -> Result<()> {
                             }
                             _ => String::new(),
                         };
+                        // `#3016`: the tags come last, where a row already carries badges, and only
+                        // when there are some — a listing of untagged sessions is the listing it
+                        // always was.
+                        let tagged = match tags.get(&s.id) {
+                            Some(names) if !names.is_empty() => format!(
+                                "  {}",
+                                style.dim(
+                                    &names
+                                        .iter()
+                                        .map(|t| format!("#{t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                )
+                            ),
+                            _ => String::new(),
+                        };
+                        // `#2994`: the project the session ran in, drawn as its last path segment —
+                        // a whole root is longer than a rail row can carry, and the tail is the
+                        // part that names it. Absent for a row with no recorded workspace (`-`
+                        // would read as "none", which is not what NULL means: it means *every*).
+                        let workspace = match s.workspace.as_deref() {
+                            Some(w) => {
+                                let tail = w.trim_end_matches('/').rsplit('/').next().unwrap_or(w);
+                                format!("  {}", style.dim(&format!("[{tail}]")))
+                            }
+                            None => String::new(),
+                        };
                         println!(
-                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}{workspace}{tagged}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
                             sanitize(s.label(), false)
+                        );
+                    }
+                }
+                SessionsCmd::Tag { id, tag, remove } => {
+                    if *remove {
+                        // `#3016`: taking off a tag the session does not carry is not an error —
+                        // "not there" after "take it off" is what was asked for — but the message
+                        // says which of the two happened, because a silent success reads as a
+                        // failed write.
+                        let gone = store.remove_tag(id, tag)?;
+                        if gone {
+                            println!("{} `{}` from {id}", style.green("removed"), tag);
+                        } else {
+                            println!("{id} does not carry `{tag}`");
+                        }
+                    } else {
+                        store.add_tag(id, tag)?;
+                        println!("{} `{}` on {id}", style.green("tagged"), tag.trim());
+                    }
+                }
+                SessionsCmd::Tags => {
+                    let names = store.all_tag_names()?;
+                    if names.is_empty() {
+                        println!("no session is tagged");
+                    }
+                    let counts = store.all_session_tags().unwrap_or_default();
+                    for name in names {
+                        let n = counts
+                            .values()
+                            .filter(|tags| tags.iter().any(|t| t == &name))
+                            .count();
+                        println!(
+                            "{}  {}",
+                            style.cyan(&name),
+                            style.dim(&format!("{n} session{}", if n == 1 { "" } else { "s" }))
                         );
                     }
                 }
@@ -6322,20 +6942,34 @@ async fn real_main() -> Result<()> {
                             Err(e) => eprintln!("{} {id}: {e}", style.yellow("skipped")),
                         }
                     }
-                    println!("{} {removed} session(s)", style.green("pruned"));
+                    println!(
+                        "{} {removed} {}",
+                        style.green("pruned"),
+                        if removed == 1 { "session" } else { "sessions" }
+                    );
                     if plan.pinned_kept > 0 {
                         println!(
-                            "{} pinned session(s) were out of reach (unpin to let a prune take one)",
-                            plan.pinned_kept
+                            "{} pinned {} out of reach (unpin to let a prune take one)",
+                            plan.pinned_kept,
+                            if plan.pinned_kept == 1 {
+                                "session was"
+                            } else {
+                                "sessions were"
+                            }
                         );
                     }
                     // Archived rows are kept by default, and the sentence names the flag that
                     // would have taken them — a count with no way to act on it is noise (`#240`).
                     if plan.archived_kept > 0 {
                         println!(
-                            "{} archived session(s) were left alone (pass --archived to let a \
-                             prune take them)",
-                            plan.archived_kept
+                            "{} archived {} left alone (pass --archived to let a prune \
+                             take them)",
+                            plan.archived_kept,
+                            if plan.archived_kept == 1 {
+                                "session was"
+                            } else {
+                                "sessions were"
+                            }
                         );
                     }
                 }
@@ -6386,7 +7020,7 @@ async fn real_main() -> Result<()> {
                     let q = query.join(" ");
                     let hits = store.search(&q, *limit)?;
                     if hits.is_empty() {
-                        println!("no session mentions {q:?}");
+                        println!("no session mentions `{q}`");
                     }
                     for hit in hits {
                         println!(
@@ -6480,10 +7114,7 @@ async fn real_main() -> Result<()> {
                 Some(id) => {
                     // A miss is a stale view, not a failure: the feed below says what is there.
                     if !store.ack_notice(id)? {
-                        eprintln!(
-                            "{} no notice with that id — `eclipse notices --all` lists them",
-                            style.yellow("warning:")
-                        );
+                        eprintln!("{} {}", style.yellow("warning:"), NOTICES_MISS);
                     }
                 }
                 None => {}
@@ -6498,7 +7129,7 @@ async fn real_main() -> Result<()> {
                     }))?
                 );
             } else if feed.is_empty() {
-                println!("{}", style.dim("nothing has happened: no notices"));
+                println!("{}", style.dim("no notices"));
             } else {
                 // One row per notice: severity, when, the headline, and where it points. Unread
                 // rows say so — that is the whole reason for reading a feed of this kind in a
@@ -6637,7 +7268,9 @@ async fn real_main() -> Result<()> {
             let approver: Box<dyn Approver> = if allow_all(cli.yes, &cfg) {
                 Box::new(AllowAll)
             } else {
-                Box::new(TtyApprover::new(err_style, SessionAllows::new()))
+                Box::new(
+                    TtyApprover::new(err_style, SessionAllows::new()).with_cancel(cancel.clone()),
+                )
             };
             let opts = eclipse_core::runtime::RunOptions {
                 resume: true,
@@ -6667,6 +7300,7 @@ async fn real_main() -> Result<()> {
             prompt,
             session,
             max_iterations,
+            timeout,
             cassette,
             replay_cassette,
             approvals_out,
@@ -6748,6 +7382,13 @@ async fn real_main() -> Result<()> {
                 Some(n) => agent.with_max_iterations(n),
                 None => agent,
             };
+            // `#3015`: the same shape for the turn's wall clock — on the agent, so `RunOptions`
+            // falls back to it and the readout and the loop cannot disagree. 0 is no limit, which
+            // is also the shipped default, so `--timeout 0` turns off whatever the config sets.
+            let agent = match *timeout {
+                Some(seconds) => agent.with_turn_timeout(std::time::Duration::from_secs(seconds)),
+                None => agent,
+            };
             if let Some(model) = cli.model.clone() {
                 failed_task(&task_run, agent.set_model(Some(model)))?;
             }
@@ -6774,7 +7415,7 @@ async fn real_main() -> Result<()> {
                 // (`the_plain_prompt_still_answers_on_a_pipe`). What was wrong is the two ends:
                 // EOF is already answered as undecided rather than "declined", and a pipe that
                 // never closes is a wait with no ceiling — which wants a timeout, not a demotion.
-                Gate::Terminal(SessionAllows::new())
+                Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
             };
             let prompt_result = run_prompt(
                 &agent,
@@ -6992,7 +7633,10 @@ async fn real_main() -> Result<()> {
                                 counted_servers.fetch_add(1, Ordering::Relaxed);
                                 counted_tools.fetch_add(count, Ordering::Relaxed);
                                 if startup == McpStartup::Lines {
-                                    println!("  mcp `{name}`: {count} tools");
+                                    println!(
+                                        "  mcp `{name}`: {count} {}",
+                                        if count == 1 { "tool" } else { "tools" }
+                                    );
                                 }
                             }
                             _ => {}
@@ -7012,9 +7656,14 @@ async fn real_main() -> Result<()> {
                 if startup == McpStartup::Summary {
                     let servers = servers.load(std::sync::atomic::Ordering::Relaxed);
                     if servers > 0 {
+                        // `#3060`: `1 servers` and `1 tools` read as a typo, and the space
+                        // before `s` made the duration a different shape from every other one
+                        // (`2.3s`).
+                        let tools = tools.load(std::sync::atomic::Ordering::Relaxed);
                         println!(
-                            "  mcp: {servers} servers, {} tools in {:.1} s",
-                            tools.load(std::sync::atomic::Ordering::Relaxed),
+                            "  mcp: {servers} {}, {tools} {} in {:.1}s",
+                            if servers == 1 { "server" } else { "servers" },
+                            if tools == 1 { "tool" } else { "tools" },
                             clock.elapsed().as_secs_f64()
                         );
                     }
@@ -7140,6 +7789,9 @@ async fn real_main() -> Result<()> {
                     tool_display: cfg.cli.tool_display,
                     hook_notes,
                     spawner: spawner.clone(),
+                    // `#2996`: the durable grants, so an `Always` answer from a previous run
+                    // answers this one without a card.
+                    always_allow: cfg.tools.always_allow.clone(),
                     // The same sandbox the model's `shell` gets: a bang command is the human's,
                     // but `[tools] shell_isolate` is about the machine, not about who typed it.
                     sandbox: {
@@ -7710,6 +8362,110 @@ mod tests {
         assert_eq!(status.session, Some("s1".to_string()));
     }
 
+    /// `#3064`: the same rule in the other direction. `/tasks <id>` adopts a finished task's
+    /// session and the readout kept the old id until a turn finished, so `/status` and the farewell
+    /// line named a session the next question would not go to.
+    #[test]
+    fn opening_another_session_moves_the_readout_with_it() {
+        let mut status = repl_status();
+        status.session = Some("old".to_string());
+        // A slash command that opened another session.
+        sync_status_session(&mut status, &Some("task-1".to_string()));
+        assert_eq!(
+            status.session,
+            Some("task-1".to_string()),
+            "the readout has to name the session the next question goes to"
+        );
+        // And the ordinary case is still the ordinary case: the id that was already there stays.
+        sync_status_session(&mut status, &Some("task-1".to_string()));
+        assert_eq!(status.session, Some("task-1".to_string()));
+        // `/new` still clears, and neither helper undoes the other.
+        let none = None;
+        sync_status_session(&mut status, &none);
+        clear_status_for_new(&mut status, &none);
+        assert_eq!(status.session, None);
+    }
+
+    /// `#3064`: a loop tick's reply is a turn like any other, and the tick arm threw its cost away —
+    /// no hops, no samples, and `status.session` left on whatever the previous turn had put there.
+    /// The goal arm recorded the samples and not the hops. Both now go through one helper.
+    #[test]
+    fn a_tick_and_a_goal_turn_count_what_they_cost() {
+        use eclipse_core::router::Hop;
+
+        let mut status = repl_status();
+        status.session = Some("previous".to_string());
+        let hop = Hop {
+            from: "local".to_string(),
+            to: "big".to_string(),
+            reason: "HTTP 503".to_string(),
+        };
+        let sample = TurnSample {
+            usage: eclipse_core::usage::TurnUsage {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(50),
+                ..Default::default()
+            },
+            context_tokens: 200,
+            budget_tokens: 1000,
+        };
+        record_turn_stats(
+            &mut status,
+            "tick-1",
+            vec![sample],
+            vec![hop],
+            Default::default(),
+        );
+
+        assert_eq!(
+            status.session,
+            Some("tick-1".to_string()),
+            "a tick's reply is the session's turn too"
+        );
+        assert_eq!(
+            status.last_hops.len(),
+            1,
+            "the route hop was recorded, not discarded"
+        );
+        assert_eq!(
+            status.context_tokens,
+            Some(200),
+            "the sample's context was recorded"
+        );
+        assert_eq!(
+            status.totals.prompt_tokens, 100,
+            "the sample's usage was recorded"
+        );
+        assert_eq!(
+            status.totals.turns, 1,
+            "and it counts as a turn, like any other"
+        );
+
+        // And no hops is still no hops — the helper is not allowed to invent one.
+        let mut plain = repl_status();
+        record_turn_stats(&mut plain, "s2", Vec::new(), Vec::new(), Default::default());
+        assert!(plain.last_hops.is_empty(), "no hop was invented");
+        assert_eq!(plain.session, Some("s2".to_string()));
+    }
+
+    /// `#3064`: a cancelled goal turn and a cancelled tick are both turns the reader asked for and
+    /// gave up on. The main turn always counted one; these two did not.
+    #[test]
+    fn a_cancelled_tick_and_a_cancelled_goal_turn_are_counted_as_interrupted() {
+        let mut status = repl_status();
+        assert_eq!(status.interrupted, 0, "nothing has been interrupted yet");
+        count_interrupted_turn(&mut status);
+        assert_eq!(status.interrupted, 1);
+        // Called per cancel, so two cancels are two interrupted turns and not one.
+        count_interrupted_turn(&mut status);
+        assert_eq!(status.interrupted, 2);
+        // And it saturates rather than wrapping, like every other counter here.
+        let mut full = repl_status();
+        full.interrupted = u32::MAX;
+        count_interrupted_turn(&mut full);
+        assert_eq!(full.interrupted, u32::MAX);
+    }
+
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
@@ -7854,6 +8610,8 @@ mod tests {
                                 | ReplStep::Retry
                                 | ReplStep::Loop(_)
                                 | ReplStep::Goal(_)
+                                | ReplStep::Resume(_)
+                                | ReplStep::Model(_)
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:")
@@ -7957,12 +8715,96 @@ mod tests {
         ) else {
             panic!("/help did not print");
         };
-        for name in ["/new", "/id", "/status", "/help", "/exit"] {
+        for name in [
+            "/new", "/id", "/status", "/help", "/exit", "/clear", "/resume", "/model",
+        ] {
             assert!(help.contains(name), "{name} missing from\n{help}");
         }
-        for name in ["/clear", "/resume", "/model"] {
+        for name in ["/cancel", "/notices"] {
             assert!(!help.contains(name), "{name} is full-screen only:\n{help}");
         }
+    }
+
+    /// `#3009`: the three plain-text commands the REPL gained — `/clear` drops the open session,
+    /// `/resume` and `/model` hand their argument to the loop, which holds the store and the
+    /// agent. The fronts are the table's now; this is the match that serves them.
+    #[test]
+    fn clear_resume_and_model_reach_the_repl_loop() {
+        let status = repl_status();
+        let call = |line: &str, session: &mut Option<String>| {
+            repl_command(
+                line,
+                session,
+                &status,
+                &Style::plain(),
+                &yolo::Yolo::new(false),
+                None,
+                None,
+                None,
+                &mut reasoning_for_tests(),
+                &no_backend,
+                &no_effort,
+            )
+        };
+        let mut session = Some("s1".to_string());
+        assert!(matches!(
+            call("/clear", &mut session),
+            Some(ReplStep::Say(_))
+        ));
+        assert_eq!(session, None, "/clear drops the open session");
+        assert_eq!(
+            call("/resume 2", &mut session),
+            Some(ReplStep::Resume("2".to_string()))
+        );
+        assert_eq!(
+            call("/sessions", &mut session),
+            Some(ReplStep::Resume(String::new()))
+        );
+        assert_eq!(
+            call("/model", &mut session),
+            Some(ReplStep::Model(String::new()))
+        );
+        assert_eq!(
+            call("/model gemma", &mut session),
+            Some(ReplStep::Model("gemma".to_string()))
+        );
+    }
+
+    /// `#3009`: `/resume` lists what the store holds, a number opens the row the list printed,
+    /// an unknown id is refused in the store's words — and nothing here mints a session.
+    #[test]
+    fn resume_in_repl_lists_then_opens_the_number_it_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let one = store.new_id();
+        let two = store.new_id();
+        store
+            .append(&one, &eclipse_core::message::Message::user("first"))
+            .unwrap();
+        store
+            .append(&two, &eclipse_core::message::Message::user("second"))
+            .unwrap();
+        let out = Style::plain();
+        let mut session = None;
+        let mut last = Vec::new();
+        let listed = resume_in_repl(&store, &mut session, &mut last, "", &out).unwrap();
+        assert!(listed.contains("1."), "{listed}");
+        assert!(listed.contains("2."), "{listed}");
+        assert_eq!(last.len(), 2);
+        let opened = resume_in_repl(&store, &mut session, &mut last, "1", &out).unwrap();
+        assert_eq!(session.as_deref(), Some(last[0].as_str()));
+        assert!(opened.contains(&last[0]), "{opened}");
+        assert_eq!(
+            resume_in_repl(&store, &mut session, &mut last, "9", &out).unwrap_err(),
+            "no session at `9` — `/resume` with no argument lists them"
+        );
+        assert_eq!(
+            resume_in_repl(&store, &mut session, &mut last, "gone", &out).unwrap_err(),
+            "no session `gone` — `/resume` with no argument lists them"
+        );
+        let by_id = resume_in_repl(&store, &mut session, &mut last, &two, &out).unwrap();
+        assert_eq!(session.as_deref(), Some(two.as_str()));
+        assert!(by_id.contains(&two), "{by_id}");
     }
 
     /// `#228`: `/profile` answers with the struct the loader filled, `list` is the same renderer
@@ -8416,5 +9258,85 @@ mod tests {
             !learned.contains("900"),
             "the cold-start constant must not be printed over a learned price: {learned}"
         );
+    }
+
+    /// `#3044`: the miss warning sent the reader to `eclipse notices --all`, which clap refuses.
+    /// Bare `eclipse notices` lists the feed, and `--ack all` is the acknowledging form.
+    #[test]
+    fn the_notices_miss_warning_names_a_flag_that_exists() {
+        assert!(NOTICES_MISS.contains("`eclipse notices`"), "{NOTICES_MISS}");
+        assert!(!NOTICES_MISS.contains("--all"), "{NOTICES_MISS}");
+        assert!(
+            Cli::try_parse_from(["eclipse", "notices", "--all"]).is_err(),
+            "the flag the warning used to name is not one this parser accepts"
+        );
+        assert!(
+            Cli::try_parse_from(["eclipse", "notices", "--ack", "all"]).is_ok(),
+            "and the form it should have named does parse"
+        );
+    }
+
+    /// `#3059`: an invalid argument was reported with Rust's `{:?}`, so a word the person typed
+    /// came back wrapped in debug quotes — `not "lst"` instead of ``not `lst` ``. The refusal is
+    /// read as the text a person sees, so a debug quote anywhere in it fails.
+    #[test]
+    fn a_refusal_names_the_word_that_was_typed_in_backticks_not_debug_quotes() {
+        let status = repl_status();
+        // Both verbs check for an open session before they read their argument, so the refusal
+        // this test is about is the one after that.
+        let mut session: Option<String> = Some("s1".to_string());
+        let mut reasoning = reasoning_for_tests();
+        // `/archive` answers "no state directory" before it reads its argument, so it needs a
+        // place with a store behind it — the refusal this test is about is the one after that.
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let place = eclipse_core::config::Where {
+            profile: None,
+            config: None,
+            overlay: None,
+            home: Some(home.path().to_path_buf()),
+            sessions: Some(sessions),
+        };
+        for cmd in ["/archive lst", "/plan x"] {
+            let got = repl_command(
+                cmd,
+                &mut session,
+                &status,
+                &Style::plain(),
+                &yolo::Yolo::new(false),
+                Some(&place),
+                None,
+                None,
+                &mut reasoning,
+                &no_backend,
+                &no_effort,
+            );
+            let text = match got {
+                Some(ReplStep::Refused(why)) => why,
+                _ => panic!("{cmd} should be refused"),
+            };
+            assert!(
+                !text.contains('"'),
+                "{cmd} answered with Rust's debug quotes: {text}"
+            );
+            assert!(
+                text.contains('`'),
+                "{cmd} names the word it refused in backticks: {text}"
+            );
+        }
+    }
+
+    /// `#3059`: the two sites that name a server's credential variable wrote
+    /// `token_env = {:?}`, so an unset one read `token_env = ""` — debug formatting leaked into
+    /// a sentence, and an empty pair of quotes says nothing.
+    #[test]
+    fn a_credential_variable_is_named_in_a_sentence_not_debug_formatting() {
+        assert_eq!(
+            token_env_text(Some("GITHUB_TOKEN")),
+            "`token_env = \"GITHUB_TOKEN\"`"
+        );
+        assert_eq!(token_env_text(Some("")), "an unset `token_env`");
+        assert_eq!(token_env_text(None), "an unset `token_env`");
     }
 }

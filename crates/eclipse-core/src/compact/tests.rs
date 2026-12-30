@@ -1724,6 +1724,41 @@ fn the_budget_nudge_is_scaffolding_and_the_summary_is_not() {
     );
 }
 
+/// `#3015`: the same pin for the other wall — the nudge a turn cut off at its own clock is given
+/// before its summary call is machinery too, so the prefix it is matched on must be the sentence's
+/// own head and a projection must drop the row rather than show it as the person's newest message.
+#[test]
+fn the_turn_timeout_nudge_is_scaffolding_and_the_summary_is_not() {
+    let nudge = crate::runtime::TURN_TIMEOUT_NUDGE;
+    assert!(
+        nudge
+            .to_ascii_lowercase()
+            .starts_with(crate::runtime::TURN_TIMEOUT_NUDGE_PREFIX),
+        "the matched prefix is the sentence's own head: {}",
+        crate::runtime::TURN_TIMEOUT_NUDGE_PREFIX
+    );
+    assert!(is_scaffolding(nudge), "the nudge is not a user turn");
+    assert!(
+        !is_scaffolding("I read notes.md; next is the patch."),
+        "the summary it asked for is the answer, and it is kept"
+    );
+
+    let mut history = transcript();
+    history.push(Message::user(nudge));
+    history.push(Message::assistant(
+        "The fix is half done; next is the patch.",
+    ));
+    let digest = compile_digest(&history, &Limits::default(), 4_000);
+    assert!(
+        digest.contains("half done"),
+        "the summary it asked for is in the digest: {digest}"
+    );
+    assert!(
+        !digest.contains(crate::runtime::TURN_TIMEOUT_NUDGE_PREFIX),
+        "the nudge was projected as a user row: {digest}"
+    );
+}
+
 /// `#2595`: a `shell` result's own contract is the line the tool writes first — `exit code: N` —
 /// not the words in its stdout. `sed` and `grep` readings of source quote `error:` and
 /// `no such file or directory` all the time, and those quotes were read as the call's verdict.

@@ -165,6 +165,12 @@ pub struct SessionInfo {
     /// session that has never settled a turn, or one written before this was recorded — which
     /// every surface draws as no marker, never as a problem.
     pub verdict: Option<crate::verdict::TurnVerdict>,
+    /// `#2994`: the project this session ran in — `[tools] workspace_root` when set, else the
+    /// process cwd, the same rule the file tools use. `None` for a row written before this column
+    /// existed, and for a session that has no workspace of its own (`api`, a subagent/flare
+    /// child). A `NULL` row **matches every workspace**: the filter asks "is this session's
+    /// workspace either mine or unrecorded", so nothing disappears after an upgrade.
+    pub workspace: Option<String>,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -297,6 +303,21 @@ impl SessionInfo {
         self.flare().is_some()
     }
 
+    /// Whether this row was written in `workspace` (`#2994`).
+    ///
+    /// **The rule for `NULL`:** a row that recorded no workspace — one written before the column
+    /// existed, or one with no project of its own — **matches every workspace**. The upgrade
+    /// therefore empties nobody's `--continue` and no install reads as empty the morning after the
+    /// new build. Pass the canonical root (`Config::workspace_root`: `[tools] workspace_root` when
+    /// set, else the process cwd), the same answer the column was stamped from, or two spellings
+    /// of one directory would not match.
+    pub fn in_workspace(&self, workspace: &str) -> bool {
+        match self.workspace.as_deref() {
+            Some(recorded) => recorded == workspace,
+            None => true,
+        }
+    }
+
     /// [`label`](Self::label), with `[subagent · route]` in front of a child's, `[bot · name]` in
     /// front of a bot's and `[flare · run/n]` in front of a flare's — the places that list
     /// sessions beside conversations and have no room for the parent's id.
@@ -353,6 +374,9 @@ pub enum ExportFormat {
 }
 
 const MAX_TITLE_CHARS: usize = 200;
+
+/// A tag is a label on a rail row, not a title: short enough to sit beside one (`#3016`).
+pub const MAX_TAG_CHARS: usize = 32;
 
 /// Pruning more sessions than this at once needs an explicit `--force` (manual prune) and
 /// is refused outright by [`SessionStore::auto_prune`].
@@ -607,6 +631,13 @@ pub struct SessionStore {
     /// [`SessionStore::with_attachments_root`]; without it `delete` falls back to the legacy
     /// sibling guess, which is all a bare store can honestly do.
     attachments_root: Option<PathBuf>,
+    /// The project a session written through this store belongs to (`#2994`).
+    ///
+    /// Set with [`SessionStore::in_workspace`] by a caller that has a `Config`; a bare store has
+    /// none, so its sessions record no workspace — the honest answer for a store that was never
+    /// told which project it is writing for. `None` here and an unrecorded `NULL` column are the
+    /// same thing on purpose: `NULL` matches every workspace.
+    workspace: Option<String>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -644,6 +675,77 @@ impl SessionLock {
     pub fn id(&self) -> &str {
         &self.id
     }
+}
+
+/// The file an upgrade holds for the length of its swap (`#3018`).
+///
+/// Not a `<id>.lock`, so [`held_locks`] never mistakes it for a run and a run never mistakes it for
+/// another session: it is `.upgrade.lock`, one per sessions directory, and the dot-name is what
+/// `validate_id` already refuses to read.
+pub const UPGRADE_LOCK: &str = ".upgrade.lock";
+
+/// The guard an upgrade holds while it replaces the binaries (`#3018`).
+///
+/// `no_run_in_progress` is a *snapshot*: it asks at one instant and a run that starts a moment
+/// later is not stopped — the binary it is running from is replaced underneath it. Holding this
+/// lock for the whole swap closes that window from both ends: the upgrade holds it, and
+/// [`upgrade_in_progress`] is what a run about to start asks. Dropping it releases the `flock`; the
+/// OS does that too if the upgrade dies, so a crashed upgrade cannot leave runs permanently
+/// refused.
+#[derive(Debug)]
+pub struct UpgradeLock {
+    /// The locked file: closing it drops the `flock`.
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl UpgradeLock {
+    /// Take the swap lock in `dir`, or say which run is in the way (`#3018`).
+    ///
+    /// `Ok(None)` means a run holds it right now — the caller refuses the upgrade with the
+    /// sentence [`no_run_in_progress`](crate) already gives, which is the same decision at a
+    /// different instant.
+    pub fn take(dir: &Path) -> Result<Option<Self>> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
+        let path = dir.join(UPGRADE_LOCK);
+        let file = open_lock_file(&path)?;
+        if !try_lock_exclusive(&file).map_err(|e| Error::io_write(&path, e))? {
+            return Ok(None);
+        }
+        Ok(Some(Self { _file: file, path }))
+    }
+
+    /// The path, for a sentence that names what the upgrade is holding.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UpgradeLock {
+    fn drop(&mut self) {
+        // Unlink while holding the lock, the way a `SessionLock` does (`#2408`): a file left on
+        // disk is litter, and `held_locks` reads the directory it sits in.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A run's half of `#3018`: whether an upgrade is swapping the binaries right now.
+///
+/// A run takes this for the length of its turn — the same window the upgrade holds
+/// [`UpgradeLock`] through — so a swap cannot start under it. `Ok(true)` means the swap is in
+/// progress and the caller must refuse; the sentence is the same one the upgrade gives.
+///
+/// `Ok(false)` is the ordinary answer: no upgrade is running, carry on. The lock is released by
+/// the `UpgradeLock`'s drop (or by the OS when the upgrade process dies), never by the run.
+pub fn upgrade_in_progress(dir: &Path) -> Result<bool> {
+    let path = dir.join(UPGRADE_LOCK);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        // No file, no swap: not an error, and not a reason to create one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io_write(&path, e)),
+    };
+    Ok(is_locked_by_another(&file))
 }
 
 /// `#2408`: the kernel releases the `flock` when the process dies but leaves the file on disk, so
@@ -1012,6 +1114,32 @@ pub fn validate_id(id: &str) -> Result<()> {
     }
 }
 
+/// A tag's own shape (`#3016`): one word, no whitespace, no control characters, and short enough
+/// to draw on a rail row.
+///
+/// The store's rule, the way [`validate_id`] and `rename`'s title are — so the command line, the
+/// dashboard and the test all refuse the same strings with the same sentence. Whitespace is
+/// refused rather than trimmed away: `two words` is either a typo or two tags, and guessing which
+/// is worse than saying so.
+pub fn validate_tag(tag: &str) -> Result<String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err(Error::Session("tag is empty".into()));
+    }
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(Error::Session(format!(
+            "tag is longer than {MAX_TAG_CHARS} characters"
+        )));
+    }
+    if tag.chars().any(char::is_control) {
+        return Err(Error::Session("tag contains control characters".into()));
+    }
+    if tag.chars().any(char::is_whitespace) {
+        return Err(Error::Session("tag contains whitespace".into()));
+    }
+    Ok(tag.to_string())
+}
+
 /// One row of the `sessions` table, read the way every listing reads it: the column order is the
 /// one the `SELECT` in `list_rows` and `nearest` share, so the two cannot describe a row
 /// differently.
@@ -1036,6 +1164,8 @@ fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
         // Same rule as the cost above, for the same reason: a verdict nobody can read is not one.
         verdict: verdict.and_then(|s| serde_json::from_str(&s).ok()),
+        // `#2994`: the project row, as written. `NULL` reads as "unrecorded" — never as a guess.
+        workspace: r.get(10)?,
     })
 }
 
@@ -1072,6 +1202,7 @@ impl SessionStore {
                 std::sync::Mutex::new(std::collections::HashMap::new()),
             ),
             attachments_root: None,
+            workspace: None,
         }
     }
 
@@ -1095,6 +1226,33 @@ impl SessionStore {
         self
     }
 
+    /// Tell the store which project its sessions belong to (`#2994`).
+    ///
+    /// Takes the canonical workspace root — `Config::workspace_root`, the same answer the file
+    /// tools are confined to, so a session's column and the files it wrote name one directory.
+    /// A caller that has no `Config`, and every test that builds a bare store, leaves it unset and
+    /// records no workspace, which is a `NULL` row: one that matches every workspace.
+    pub fn in_workspace(mut self, root: Option<PathBuf>) -> Self {
+        self.workspace = root.map(|p| p.to_string_lossy().into_owned());
+        self
+    }
+
+    /// The workspace to stamp on a row of this `origin`, or `None` for one that has none of its
+    /// own (`#2994`).
+    ///
+    /// A session a person or a bot held belongs to the project this store was told about. A
+    /// subagent or flare child (`subagent:…`, `flare:…`) and an API call (`api`) have no project
+    /// of their own — the issue's own rule — so they stay `NULL` rather than inherit a guess.
+    fn workspace_for_origin(&self, origin: &str) -> Option<&str> {
+        if origin == Self::API_ORIGIN
+            || origin.starts_with(SUBAGENT_ORIGIN)
+            || origin.starts_with(FLARE_ORIGIN)
+        {
+            return None;
+        }
+        self.workspace.as_deref()
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -1108,6 +1266,15 @@ impl SessionStore {
     fn lock_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.lock")))
+    }
+
+    /// The sessions directory, for a caller outside this module that has to ask about it (`#3018`).
+    ///
+    /// `upgrade_in_progress` reads `.upgrade.lock` from here, and the upgrade's own `Setup` builds
+    /// the same list from `session_dirs`. `None` when the directory is empty — a store with no
+    /// directory on disk has nothing an upgrade would swap under.
+    pub fn dir_for_upgrade_check(&self) -> Option<PathBuf> {
+        (!self.dir.as_os_str().is_empty()).then(|| self.dir.clone())
     }
 
     /// Run `f` against the database, opening (and migrating, and importing any legacy
@@ -1208,10 +1375,14 @@ impl SessionStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                 VALUES (?1, ?2, ?2, 0, 'native')
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![goal.session, goal.created_ms],
+                params![
+                    goal.session,
+                    goal.created_ms,
+                    self.workspace_for_origin("native")
+                ],
             )
             .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             tx.execute(
@@ -1259,10 +1430,10 @@ impl SessionStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                 VALUES (?1, ?2, ?2, 0, 'native')
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![session, now as i64],
+                params![session, now as i64, self.workspace_for_origin("native")],
             )
             .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             tx.execute(
@@ -1539,10 +1710,10 @@ impl SessionStore {
         self.with_db(|db| {
             db.conn
                 .execute(
-                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                     VALUES (?1, ?2, ?2, 0, 'native')
+                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                     VALUES (?1, ?2, ?2, 0, 'native', ?3)
                      ON CONFLICT(id) DO NOTHING",
-                    params![id, now],
+                    params![id, now, self.workspace_for_origin("native")],
                 )
                 .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             Ok(())
@@ -1886,6 +2057,56 @@ impl SessionStore {
         })
     }
 
+    /// The digest one call's result was reduced to (`#3005`).
+    ///
+    /// Kept beside the message and the verdict for the same reason [`set_tool_change`] is: the
+    /// digest is a fact about the call, decided where the result is produced, and the reader (the
+    /// prune) has only the transcript row to go on. The call id is the join key the other two
+    /// tables already use, so a replayed row, an outcome mark and a digest agree on one name.
+    pub fn set_tool_digest(&self, id: &str, call_id: &str, digest: &str) -> Result<()> {
+        validate_id(id)?;
+        let session = id.to_string();
+        let call = call_id.to_string();
+        let digest = digest.to_string();
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO tool_digests (session_id, call_id, digest) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET digest = excluded.digest",
+                    rusqlite::params![session, call, digest],
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded digest for a session, by call id — one query for the whole transcript, like
+    /// [`tool_changes`](Self::tool_changes) and [`tool_outcomes`](Self::tool_outcomes).
+    ///
+    /// Empty for a session recorded before this build, and the prune then shortens a result the
+    /// way it always did: a digest is what makes a stub lossless, not what makes it possible.
+    pub fn tool_digests(&self, id: &str) -> Result<std::collections::HashMap<String, String>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT call_id, digest FROM tool_digests WHERE session_id = ?1")
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (call, text) = row.map_err(|e| Error::Session(e.to_string()))?;
+                out.insert(call, text);
+            }
+            Ok(out)
+        })
+    }
+
     /// Every recorded verdict for a session, by call id. An empty map is a session recorded before
     /// this table existed, and the reader falls back to reading the text.
     pub fn tool_outcomes(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
@@ -1941,12 +2162,16 @@ impl SessionStore {
         let seq = self.with_db(|db| {
             let tx = db.conn.transaction()?;
             // The session row first: the foreign key on `messages` is immediate, and a
-            // message cannot be inserted before the thing it belongs to exists.
+            // message cannot be inserted before the thing it belongs to exists. The row written
+            // here is a person's session, so it records the project it was typed in (`#2994`) —
+            // the same stamp `begin_row` puts on the row `append` creates.
+            let workspace = self.workspace_for_origin("native");
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, 'native')
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, now],
+                params![id, now, workspace],
             )?;
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE session_id = ?1",
@@ -1996,8 +2221,17 @@ impl SessionStore {
         self.begin_row(id, &format!("{SUBAGENT_ORIGIN}{parent}:{route}"))
     }
 
-    /// Create the row for one flare of a run (`#171`), before it has a message.
+    /// `#3004`: open the row a cron job continues across its ticks, on the job's own lane.
     ///
+    /// `bot:cron:<job>` is the origin, so the session is neither `native` (the person's) nor
+    /// another bot's — and the archive's existing `bot:` rule keeps it out of `sessions search`
+    /// and the recall ranking without a new one. `begin_row` is `ON CONFLICT DO NOTHING`, so a
+    /// second tick against a row that already exists leaves it alone.
+    pub fn begin_job_session(&self, id: &str, origin: &str) -> Result<()> {
+        self.begin_row(id, origin)
+    }
+
+    /// Create the row for one flare of a run (`#171`), before it has a message.    ///
     /// A flare is a child like a subagent's, and the run id is not a session id — it names the
     /// ledger row, not a conversation — so it is only checked for shape here.
     pub fn begin_flare(&self, id: &str, run: &str, n: usize) -> Result<()> {
@@ -2423,11 +2657,13 @@ impl SessionStore {
             if let Some(id) = found {
                 return Ok(id);
             }
+            let workspace = self.workspace_for_origin(&origin);
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                  ON CONFLICT(id) DO NOTHING",
-                params![candidate, now_ms() as i64, origin],
+                params![candidate, now_ms() as i64, origin, workspace],
             )?;
             tx.commit()?;
             Ok(candidate.clone())
@@ -2548,10 +2784,16 @@ impl SessionStore {
                 Some(id) => id,
                 None => {
                     tx.execute(
-                        "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                         VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                        "INSERT INTO sessions
+                             (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                         VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                          ON CONFLICT(id) DO NOTHING",
-                        params![candidate, now_ms() as i64, origin],
+                        params![
+                            candidate,
+                            now_ms() as i64,
+                            origin,
+                            self.workspace_for_origin(&origin)
+                        ],
                     )?;
                     candidate.clone()
                 }
@@ -2587,12 +2829,14 @@ impl SessionStore {
     fn begin_row(&self, id: &str, origin: &str) -> Result<()> {
         validate_id(id)?;
         let now = now_ms() as i64;
+        let workspace = self.workspace_for_origin(origin);
         self.with_db(|db| {
             db.conn.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, now, origin],
+                params![id, now, origin, workspace],
             )?;
             Ok(())
         })
@@ -3583,8 +3827,121 @@ impl SessionStore {
         })
     }
 
-    /// Every session that has a pin, and what it pinned (`#2426`).
+    /// How many calls each session has waiting for an answer (`#3008`).
     ///
+    /// One query for the whole sidebar, like the pins beside it: the count is a property of the
+    /// list, and asking once per row would be a read of the approvals table for every session the
+    /// reader can see. Only undecided rows are counted — a call somebody answered is not waiting,
+    /// which is the same question [`pending_calls`](Self::pending_calls) answers per session and
+    /// [`crate::approvals::waiting`] answers with the rows themselves.
+    ///
+    /// A session with nothing waiting is **absent** from the map rather than present with `0`: the
+    /// rail draws nothing for it, and an entry reading zero would make every row say something.
+    pub fn waiting_counts(&self) -> Result<std::collections::BTreeMap<String, usize>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, count(*) FROM approvals WHERE decision IS NULL \
+                 GROUP BY session_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+                })?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Every tag on every session (`#3016`), one query for the whole rail.
+    ///
+    /// The same shape as [`waiting_counts`](Self::waiting_counts) and [`all_session_pins`](Self::all_session_pins)
+    /// beside it: the tags are a property of the *list* the reader is looking at, so asking once
+    /// per row would be a read of `session_tags` for every session on screen. Sorted, so a row's
+    /// tags draw in one order on every load.
+    pub fn all_session_tags(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT session_id, tag FROM session_tags ORDER BY session_id, tag")?;
+            let mut out: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, String>(0)?)
+                    .or_default()
+                    .push(r.get::<_, String>(1)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The tags one session carries, sorted (`#3016`).
+    pub fn session_tags(&self, id: &str) -> Result<Vec<String>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT tag FROM session_tags WHERE session_id = ?1 ORDER BY tag")?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Put a tag on a session (`#3016`). Idempotent: the primary key is the pair, so tagging
+    /// twice is one row and a second call is not an error.
+    ///
+    /// The tag's own shape is the store's rule, the way `rename`'s title is — the same words on
+    /// the command line, in the dashboard and in any test, rather than a rule each surface keeps.
+    pub fn add_tag(&self, id: &str, tag: &str) -> Result<()> {
+        validate_id(id)?;
+        let tag = validate_tag(tag)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO session_tags (session_id, tag, at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, tag) DO NOTHING",
+                params![id, &tag, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Take a tag off a session (`#3016`). A tag the session does not carry is not an error —
+    /// removing a thing that is not there leaves it not there — but an unknown *session* is.
+    pub fn remove_tag(&self, id: &str, tag: &str) -> Result<bool> {
+        validate_id(id)?;
+        let tag = validate_tag(tag)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "DELETE FROM session_tags WHERE session_id = ?1 AND tag = ?2",
+                params![id, &tag],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Every distinct tag any session carries (`#3016`), sorted — the list the rail's filter and
+    /// `sessions list --tag` can name.
+    pub fn all_tag_names(&self) -> Result<Vec<String>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT DISTINCT tag FROM session_tags ORDER BY tag")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Every session that has a pin, and what it pinned (`#2426`).    ///
     /// The read-out side of the same row: "which sessions are pinned and to what" is a question a
     /// list of sessions can answer in one query, rather than one `session_pin` per row. A session
     /// with no entry here answers on the lane default — the distinction the issue asks the
@@ -4134,7 +4491,7 @@ impl SessionStore {
             // which conversation is actually the later one.
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost,
-                        last_verdict
+                        last_verdict, workspace
                    FROM sessions
                   WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
                   ORDER BY pinned DESC, updated_ms DESC, rowid DESC",
@@ -4182,7 +4539,7 @@ impl SessionStore {
                 .query_row(
                     &format!(
                         "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived,
-                                last_cost, last_verdict
+                                last_cost, last_verdict, workspace
                            FROM sessions
                           WHERE {structural} OR COALESCE(title, '') LIKE ?3 ESCAPE '\\'
                           ORDER BY CASE WHEN {structural} THEN 0 ELSE 1 END,
@@ -4762,6 +5119,13 @@ impl Db {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN last_verdict TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#2994`: which project a session belongs to. Additive and nullable — an old row
+            // keeps `NULL`, and `NULL` matches every workspace (see `SessionStore::workspace_of`),
+            // so no install looks empty after the upgrade and no row is rewritten to guess.
+            if !has_column(&tx, "sessions", "workspace").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN workspace TEXT")
+                    .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -4937,7 +5301,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   title_source TEXT,
   title_note  TEXT,
   last_cost   TEXT,
-  last_verdict TEXT
+  last_verdict TEXT,
+  workspace   TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -5004,6 +5369,19 @@ CREATE TABLE IF NOT EXISTS tool_changes (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   call_id    TEXT NOT NULL,
   rows       TEXT NOT NULL,
+  PRIMARY KEY (session_id, call_id)
+);
+-- `#3005`: a compact digest of a tool result, kept beside the message, the verdict and the change
+-- rows. The prune (`crate::prune`) shortens old results, and a shortened result used to be only a
+-- head-and-tail cut of the text; with a digest stored where the result was produced, the stub can
+-- say what ran and how it went — the facts a later reader needs — rather than merely quoting the
+-- first and last of it. A new table rather than a column, so an older `sessions.db` opens without
+-- a migration step, and a session recorded before this build has no row and prunes exactly as it
+-- did before.
+CREATE TABLE IF NOT EXISTS tool_digests (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  call_id    TEXT NOT NULL,
+  digest     TEXT NOT NULL,
   PRIMARY KEY (session_id, call_id)
 );
 -- `#172`: one standing goal per session, and every judgement made about it. A new table rather
@@ -5176,6 +5554,18 @@ CREATE TABLE IF NOT EXISTS route_health (
   last_error    TEXT,
   last_at_ms    INTEGER NOT NULL DEFAULT 0
 );
+
+-- `#3016`: the tags a session carries. Many per session, so its own table rather than a column
+-- beside `session_pins`: a folder would have been one, and one label is a thing a session
+-- outgrows. The primary key is the pair, so a tag added twice is one row and nothing has to
+-- deduplicate on the way in. Rows are per session, so the cascade on `sessions` takes them.
+CREATE TABLE IF NOT EXISTS session_tags (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tag        TEXT NOT NULL,
+  at_ms      INTEGER NOT NULL,
+  PRIMARY KEY (session_id, tag)
+);
+CREATE INDEX IF NOT EXISTS session_tags_by_tag ON session_tags(tag);
 
 -- Notices: the one feed where this install says something went wrong, or finished, without
 -- being asked. A row is a fact made visible — a cron job that failed, a turn that died mid-tool —
@@ -5584,6 +5974,37 @@ mod tests {
         );
         assert_eq!(marks.get("c1"), Some(&true));
         assert_eq!(marks.get("c2"), Some(&false));
+    }
+
+    /// `#3005`: a digest written beside a call is read back, keyed by the same call id the verdict
+    /// uses, and a second write for one call is that same write. A session with none answers an
+    /// empty map rather than an error, which is what lets a session from before this build prune
+    /// the way it always did.
+    #[test]
+    fn a_tool_digest_is_recorded_beside_the_call_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        store.append(&id, &Message::user("read it")).unwrap();
+        assert!(
+            store.tool_digests(&id).unwrap().is_empty(),
+            "nothing recorded is an empty map, not an error"
+        );
+
+        store
+            .set_tool_digest(&id, "c1", "Read notes.md — 120 lines")
+            .unwrap();
+        store
+            .set_tool_digest(&id, "c1", "Read notes.md — 121 lines")
+            .unwrap();
+
+        let digests = store.tool_digests(&id).unwrap();
+        assert_eq!(digests.len(), 1, "the second write is the same write");
+        assert_eq!(
+            digests.get("c1").map(String::as_str),
+            Some("Read notes.md — 121 lines"),
+            "{digests:?}"
+        );
     }
 
     /// Insert a session directly, so age-based pruning can be tested without waiting.
@@ -8460,6 +8881,7 @@ mod tests {
             archived: false,
             cost: None,
             verdict: None,
+            workspace: None,
         };
         assert_eq!(info.bot(), Some("nox"));
         assert!(info.is_bot());
@@ -9584,5 +10006,219 @@ mod tests {
         assert_eq!(row_a.effort, None);
         assert!(row_a.effort_at_ms.is_some());
         assert!(row_a.model_cleared_at_ms.is_some());
+    }
+
+    /// `#3016`: a tag is a row per session, many per session, and it outlives the process that
+    /// wrote it — the three facts the rail's filter is built on. Adding one twice is one row; the
+    /// tag's shape is the store's rule, not each surface's.
+    #[test]
+    fn a_session_carries_many_tags_that_outlive_the_store_that_wrote_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let a = "1796939987426-1677740-6";
+        let b = "1796939987427-1677740-7";
+        transcript(&s, a);
+        transcript(&s, b);
+
+        assert!(s.session_tags(a).unwrap().is_empty());
+        s.add_tag(a, "release").unwrap();
+        s.add_tag(a, "audit").unwrap();
+        assert_eq!(
+            s.session_tags(a).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "both tags, sorted so a row draws in one order"
+        );
+        // Adding one twice is one row, not an error and not a duplicate.
+        s.add_tag(a, "release").unwrap();
+        assert_eq!(s.session_tags(a).unwrap().len(), 2);
+        // Another session is untouched.
+        assert!(s.session_tags(b).unwrap().is_empty());
+
+        // The list read the rail draws from: one query, and a session with no tags is absent
+        // rather than present with an empty list.
+        let all = s.all_session_tags().unwrap();
+        assert_eq!(all.get(a).map(Vec::len), Some(2));
+        assert!(!all.contains_key(b));
+        assert_eq!(s.all_tag_names().unwrap(), vec!["audit", "release"]);
+
+        // A fresh store on the same directory is what a reload is.
+        let reloaded = store(dir.path());
+        assert_eq!(
+            reloaded.session_tags(a).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "the tag is a row in the store, not memory in a process"
+        );
+
+        // Taking one off leaves the other, and says whether it was there.
+        assert!(s.remove_tag(a, "release").unwrap());
+        assert!(!s.remove_tag(a, "release").unwrap(), "already gone");
+        assert_eq!(s.session_tags(a).unwrap(), vec!["audit".to_string()]);
+
+        // The shape is the store's rule.
+        assert!(s.add_tag(a, "").is_err());
+        assert!(s.add_tag(a, "two words").is_err());
+        assert!(s.add_tag(a, &"x".repeat(MAX_TAG_CHARS + 1)).is_err());
+        assert!(s.add_tag("no-such-session", "release").is_err());
+        // And a tag that was fine is unchanged by the refusals above.
+        assert_eq!(s.session_tags(a).unwrap(), vec!["audit".to_string()]);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#2994`: a session records the project it ran in, so `-c` and the rail are not a coin flip
+    // across projects.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_session_records_the_workspace_it_was_created_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_a = "/tmp/one-project";
+        let s = store(dir.path()).in_workspace(Some(PathBuf::from(project_a)));
+
+        // Both create paths, because a session reaches its row through two of them: `append`
+        // writes a `native` row itself, and `begin_bot`/`begin_subagent` go through `begin_row`.
+        let typed = s.new_id();
+        s.append(&typed, &Message::user("hello")).unwrap();
+        let bot = s.bot_session("nox").unwrap();
+        s.append(&bot, &Message::user("hello")).unwrap();
+
+        let rows = s.list_all().unwrap();
+        let typed_row = rows.iter().find(|r| r.id == typed).expect("the typed row");
+        assert_eq!(
+            typed_row.workspace.as_deref(),
+            Some(project_a),
+            "a session a person typed records the project it was typed in"
+        );
+        let bot_row = rows.iter().find(|r| r.id == bot).expect("the bot row");
+        assert_eq!(bot_row.workspace.as_deref(), Some(project_a));
+
+        // `origin = 'api'`, a subagent child and a flare child have no project of their own, and
+        // the issue's rule is that they stay NULL rather than inherit a guess.
+        let api = s.new_id();
+        s.begin_api(&api).unwrap();
+        let child = s.new_id();
+        s.begin_subagent(&child, &typed, "fast").unwrap();
+        let flare = s.new_id();
+        s.begin_flare(&flare, "f-1", 1).unwrap();
+        let rows = s.list_all().unwrap();
+        for (id, what) in [
+            (&api, "an api call"),
+            (&child, "a subagent"),
+            (&flare, "a flare"),
+        ] {
+            let row = rows.iter().find(|r| r.id == *id).expect(what);
+            assert_eq!(
+                row.workspace, None,
+                "{what} has no workspace of its own — it stays NULL"
+            );
+        }
+
+        // A store never told which project it writes for records none: that is a NULL row, and
+        // NULL matches every workspace (`SessionInfo::in_workspace`) — which is what keeps a bare
+        // store's sessions, and every session written before this column existed, in `-c`.
+        let bare = store(dir.path());
+        let loose = bare.new_id();
+        bare.append(&loose, &Message::user("hello")).unwrap();
+        let found = s
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == loose)
+            .expect("the row the bare store wrote");
+        assert_eq!(found.workspace, None);
+        assert!(
+            found.in_workspace(project_a),
+            "an unrecorded workspace matches every workspace"
+        );
+
+        // And the rule itself: a row that recorded one matches only that one, and a row that
+        // recorded none matches every one.
+        assert!(typed_row.in_workspace(project_a));
+        assert!(!typed_row.in_workspace("/tmp/another-project"));
+    }
+
+    #[test]
+    fn the_migration_adds_the_workspace_column_and_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions");
+        let (a, b) = {
+            let store = SessionStore::new(path.clone()).in_workspace(Some(PathBuf::from("/tmp/a")));
+            let a = store.new_id();
+            store.append(&a, &Message::user("one")).unwrap();
+            let b = store.new_id();
+            store.append(&b, &Message::user("two")).unwrap();
+            store.rename(&a, "named before the migration").unwrap();
+            store.add_tag(&b, "kept").unwrap();
+            (a, b)
+        };
+        let db = path.join("sessions.db");
+        // Every column the migration must leave exactly as it found them — everything but the one
+        // it adds. A tuple alias rather than a struct: this is a comparison, not a shape the store
+        // hands out, and the read sits beside it.
+        type Snapshot = (String, Option<String>, i64, Option<String>, i64);
+        // The database an older build left behind: no `workspace` column at all, so both rows
+        // are what this install's 496 rows are.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN workspace")
+                .unwrap();
+        }
+        let before: Vec<Snapshot> = {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, messages, preview, updated_ms FROM sessions ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        // Opening the store is what runs the migration.
+        let store = SessionStore::new(path.clone());
+        let rows = store.list_all().unwrap();
+        assert_eq!(rows.len(), 2, "the rows are all still there");
+        for row in &rows {
+            assert_eq!(
+                row.workspace, None,
+                "a row written before the column existed keeps NULL, which matches every workspace"
+            );
+        }
+        assert_eq!(
+            rows.iter().find(|r| r.id == a).map(|r| r.title.clone()),
+            Some(Some("named before the migration".to_string())),
+            "the title survived"
+        );
+        assert_eq!(
+            store.session_tags(&b).unwrap(),
+            vec!["kept".to_string()],
+            "the tags survived"
+        );
+        let after: Vec<Snapshot> = {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, messages, preview, updated_ms FROM sessions ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            before, after,
+            "the migration adds one column and rewrites nothing else"
+        );
+        // Additive: the old rows are still findable by the filter the upgrade must not empty.
+        assert!(store
+            .list_all()
+            .unwrap()
+            .iter()
+            .all(|r| r.in_workspace("/tmp/a")));
     }
 }

@@ -156,6 +156,89 @@ pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 /// more with half the digest when the endpoint refused the first as over its context window.
 const JUDGE_ATTEMPTS: usize = 2;
 
+/// `#3015`: which wall stopped a turn. The iteration cap and the turn's own wall clock end a run
+/// the same way — one final tool-less call, then the summary of the work done as the reply — and
+/// they differ in the sentence that asks for it, the sentence that stands in when that call
+/// produced nothing, and the ending the run reports. One enum, so the two cannot drift apart and
+/// have a surface call a slow turn a long one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// `#2431`: the iteration budget ran out.
+    Iterations(usize),
+    /// `#3015`: the turn's wall clock ran out.
+    Time(std::time::Duration),
+}
+
+impl Cap {
+    /// What the model is told before the summary call. A separate sentence for each wall, because
+    /// naming the iteration cap to a run that ran out of *time* is a lie about what it hit.
+    fn nudge(self) -> &'static str {
+        match self {
+            Cap::Iterations(_) => BUDGET_SUMMARY_NUDGE,
+            Cap::Time(_) => TURN_TIMEOUT_NUDGE,
+        }
+    }
+
+    /// The ending the run reports.
+    fn ending(self) -> RunEnd {
+        match self {
+            Cap::Iterations(_) => RunEnd::BudgetReached,
+            Cap::Time(_) => RunEnd::TimedOut,
+        }
+    }
+
+    /// What the turn says when the summary call itself produced nothing.
+    fn fallback(self, why: Option<&str>) -> String {
+        match self {
+            Cap::Iterations(n) => budget_fallback(n, why),
+            Cap::Time(limit) => turn_timeout_fallback(limit, why),
+        }
+    }
+}
+
+/// `#3015`: resolves when a turn's own wall clock runs out, and never when there is no limit.
+///
+/// A free function rather than a `select!` arm written twice: the deadline has to be raced at
+/// every await a turn can hang in, and a second copy of the rule is how the two drift apart. The
+/// future is cheap to recreate, so each race makes its own.
+async fn past_the_deadline(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        // No bound: a future that never resolves, which is what makes the `select!` arm below
+        // exactly the behaviour before `#3015` for every run with no limit.
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// `#3015`: what a timed-out turn says when the summary call itself produced nothing — the twin of
+/// [`budget_fallback`], naming the wall that actually stopped it and the way to give it more room.
+pub fn turn_timeout_fallback(limit: std::time::Duration, why: Option<&str>) -> String {
+    let seconds = limit.as_secs().max(1);
+    let mut out = format!(
+        "I ran out of time this turn after {seconds} {} without finishing, and the summary call \
+did not answer",
+        if seconds == 1 { "second" } else { "seconds" }
+    );
+    match why {
+        Some(why) if !why.trim().is_empty() => out.push_str(&format!(" ({why})")),
+        _ => out.push_str(" (it came back empty)"),
+    }
+    out.push_str(
+        ". The work so far is in this session — nothing is lost. To carry on: ask again here \
+(fresh turn, same conversation)",
+    );
+    for word in ["/retry", "/resume"] {
+        if let Some(command) = crate::commands::lookup(word) {
+            out.push_str(&format!(", `{word}` in {}", places(command)));
+        }
+    }
+    out.push_str(
+        ", or give the turn more room: `eclipse run --timeout <seconds>` (0 for no limit), or \
+`[agent] turn_timeout_secs` in config.toml.",
+    );
+    out
+}
+
 /// `#2431`: what a run that spent its whole iteration budget is told, in one final tool-less call.
 ///
 /// The run stops at the cap with the work half done, and ending on a bare count threw away
@@ -171,6 +254,17 @@ far, where you stopped, and what remains — without calling any more tools.";
 /// beside the constant and pinned to it by a test, because the two drifting apart is exactly how a
 /// machinery row turns into a user turn in the digest.
 pub const BUDGET_NUDGE_PREFIX: &str = "you've reached the maximum number of too";
+
+/// `#3015`: the same request as [`BUDGET_SUMMARY_NUDGE`], for the other wall — one turn's wall
+/// clock rather than its iteration count. A separate sentence because naming the iteration cap
+/// would be a lie about what the run actually hit, and the summary is the same shape either way.
+pub const TURN_TIMEOUT_NUDGE: &str = "Your time for this turn has run out. Provide a final \
+response summarizing what you've found and accomplished so far, where you stopped, and what \
+remains — without calling any more tools.";
+
+/// `#3015`: the lowercase head [`crate::compact::is_scaffolding`] matches
+/// [`TURN_TIMEOUT_NUDGE`] on, for the same reason [`BUDGET_NUDGE_PREFIX`] exists.
+pub const TURN_TIMEOUT_NUDGE_PREFIX: &str = "your time for this turn has run out";
 
 /// `#2431`: what a press on the Continue button of a budget-exhausted reply sends as the next
 /// turn's prompt. A fresh turn with a fresh budget in the same conversation: the summary it
@@ -250,12 +344,32 @@ pub enum RunEnd {
     /// The iteration budget ran out; `RunResult.reply` is the summary of what was done, where it
     /// stopped, and what is left (`#2431`).
     BudgetReached,
+    /// `#2999`: the model called a tool the *caller* owns. Nothing of Eclipse's ran for it, the
+    /// call is held in [`RunResult::caller_calls`], and the caller answers it (by sending the
+    /// result back) — the OpenAI `finish_reason: "tool_calls"` shape.
+    CallerTools,
+    /// `#3015`: one turn's wall clock ran out. The same shape as [`Self::BudgetReached`] — the
+    /// reply is the summary of the work done, nothing already committed is dropped — and a
+    /// separate variant because the count and the clock are two different walls, and a surface
+    /// that says "the iteration budget ran out" about a turn that ran out of *time* is a lie.
+    TimedOut,
 }
 
 impl RunEnd {
     /// Whether this run ended at the iteration cap rather than on a final answer.
     pub fn budget_reached(self) -> bool {
         matches!(self, RunEnd::BudgetReached)
+    }
+
+    /// `#3015`: whether the run ended at its own wall clock rather than on a final answer.
+    pub fn timed_out(self) -> bool {
+        matches!(self, RunEnd::TimedOut)
+    }
+
+    /// Whether the reply is a summary of unfinished work rather than an answer — either wall
+    /// stops a turn with work left, and a surface offering to carry on offers it for both.
+    pub fn stopped_short(self) -> bool {
+        matches!(self, RunEnd::BudgetReached | RunEnd::TimedOut)
     }
 }
 
@@ -283,6 +397,10 @@ pub struct RunResult {
     /// `#2431`: how the run ended — on a final answer, or on the iteration cap with a summary of
     /// the work done rather than a dead turn.
     pub ended: RunEnd,
+    /// `#2999`: the calls the model made to the *caller's* own tools, in the order it made them.
+    /// Non-empty only when `ended` is `RunEnd::CallerTools`: Eclipse ran none of them, and the
+    /// caller answers them.
+    pub caller_calls: Vec<crate::message::ToolCall>,
 }
 
 /// One route as the agent holds it: the name it answers to, the settings it was built from and
@@ -399,12 +517,33 @@ pub struct RunOptions {
     /// after the run returned — the backgrounded retain's finish. `None` means the run reports
     /// through `on_event` alone, which is what every front that waits for its retain wants.
     pub retain_events: Option<RetainSink>,
+    /// `#2999`: the caller's own tool definitions, offered in this run's request alongside
+    /// Eclipse's — the OpenAI `/v1` door passes them through. A call naming one of these is not
+    /// Eclipse's to run: the loop ends the turn holding it (`RunEnd::CallerTools`) so the caller
+    /// can answer it. Empty for every front that is not that door.
+    pub caller_tools: Vec<crate::tools::ToolSpec>,
+    /// `#2999`: the caller's `tool_choice`, as the request spelled it. Applied as this turn's
+    /// patch — and `none` also withholds Eclipse's own tools, or the constraint would be a lie.
+    pub tool_choice: Option<crate::hooks::ToolChoice>,
+    /// `#3015`: how long this whole turn may run, wall clock, before it is cut off with a summary
+    /// of the work done. `None` uses the agent's own limit (`[agent] turn_timeout_secs`, itself
+    /// `0` — no bound — by default). `Some(ZERO)` is an explicit "no bound" for this run, which is
+    /// how `eclipse run --timeout 0` turns off a limit the config sets.
+    pub turn_timeout: Option<std::time::Duration>,
 }
 
 impl RunOptions {
     /// The budget a run actually gets.
     fn budget(&self, configured: usize) -> usize {
         self.max_iterations.unwrap_or(configured).max(1)
+    }
+
+    /// `#3015`: the wall clock a run actually gets. `None` means no bound at all — a zero from
+    /// either source is "off", so a config that sets no limit and a run that asks for none are
+    /// the same thing and the pre-existing behaviour is what both give.
+    fn deadline(&self, configured: std::time::Duration) -> Option<std::time::Duration> {
+        let limit = self.turn_timeout.unwrap_or(configured);
+        (!limit.is_zero()).then_some(limit)
     }
 }
 
@@ -419,6 +558,9 @@ impl Default for RunOptions {
             steer: crate::steer::Steer::new(),
             retain_in_background: false,
             retain_events: None,
+            caller_tools: Vec::new(),
+            tool_choice: None,
+            turn_timeout: None,
         }
     }
 }
@@ -590,6 +732,11 @@ pub struct Agent {
     title_name: Option<String>,
     judge_aux: Option<Arc<dyn ChatProvider>>,
     judge_name: Option<String>,
+    /// `#3007`: what the agent's own housekeeping spent — a judgement pass, a session title, a
+    /// smart approval. Those are provider requests with a model behind them, and their tokens
+    /// lived in a slot on the aux provider that nothing drained, so a session's totals could not
+    /// see them. Every aux call folds what it cost in here; `aux_totals` is what a surface reads.
+    aux_totals: Arc<Mutex<crate::usage::UsageTotals>>,
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
@@ -727,6 +874,12 @@ pub struct Agent {
     /// the manifest's, as it has always been.
     advertised_visions: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     lock_wait: std::time::Duration,
+    /// `#3015`: how long one turn may run, wall clock, before it is cut off with a summary of the
+    /// work done (`[agent] turn_timeout_secs`). Zero — the default — is no bound, which is the
+    /// behaviour before the key existed. A `provider.timeout_secs` bounds one *request*; nothing
+    /// bounded a *turn*, and a model that calls a slow tool three times in a row could spend
+    /// twenty minutes inside one while every request stayed under its own timeout.
+    turn_timeout: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
     /// In-process hooks; empty by default, which is why adding the surface changed nothing.
@@ -973,6 +1126,9 @@ fn registry_sharing_model(
     hooks: LoopHooks,
     skills: Option<Vec<String>>,
 ) -> ToolRegistry {
+    // `#3011`: read before `hooks` moves into the `delegate` tool below — the same redactor the
+    // loop hook holds, so a `memory` write and a tool result are cleaned by one pattern set.
+    let redaction = hooks.redaction();
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
     // so a child is made without the configuration or the environment at hand.
@@ -987,6 +1143,7 @@ fn registry_sharing_model(
                 delegate: None,
                 flares: None,
                 skills: skills.clone(),
+                redaction: redaction.clone(),
             },
         )
         .with_hooks(Hooks::new(
@@ -1083,6 +1240,7 @@ fn registry_sharing_model(
             delegate,
             flares,
             skills,
+            redaction,
         },
     )
 }
@@ -1099,6 +1257,8 @@ pub(crate) struct RegistryParts<'a> {
     pub flares: Option<Arc<crate::flares::FlareTool>>,
     /// `Some(names)` keeps the index to those names; `None` is every root.
     pub skills: Option<Vec<String>>,
+    /// `#3011`: the run's redactor, so a `memory` write is redacted before the row lands.
+    pub redaction: Option<crate::hooks::Redaction>,
 }
 
 fn base_registry(
@@ -1205,7 +1365,10 @@ fn base_registry(
                 .with_bank(crate::memory_bank::Bank::new(&cfg.memory)),
             crate::config::MemoryBackend::File => crate::tools_memory::MemoryTool::new(memory),
         })
-        .with_max_bytes(cfg.tools.max_output_bytes);
+        .with_max_bytes(cfg.tools.max_output_bytes)
+        // `#3011`: the same redactor the loop hook runs, so `MEMORY.md` and the bank get the
+        // secret stripped before the row lands — the one seam `on_dispatch` cannot reach.
+        .with_redaction(parts.redaction.clone());
         registry.register(Arc::new(tool), cfg.tools.memory);
     }
 
@@ -1400,6 +1563,7 @@ impl Agent {
             title_name: None,
             judge_aux: None,
             judge_name: None,
+            aux_totals: Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
             vision: crate::config::VisionConfig::default(),
             tool_images: crate::config::ToolImages::default(),
             sight: None,
@@ -1445,6 +1609,11 @@ impl Agent {
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(45),
             lock_wait: crate::session::LOCK_WAIT,
+            // `#3015`: no wall-clock bound by default, which is the behaviour before the issue.
+            // The `[agent] turn_timeout_secs` key that sets the agent's own limit is owed to the
+            // release commit — it needs a `CONFIG_VERSION` bump, a `starter-vN.keys` fixture and a
+            // versioned CHANGELOG section naming the shape, and none of those may land before it.
+            turn_timeout: std::time::Duration::ZERO,
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
             max_malformed_calls: 0,
@@ -1533,6 +1702,14 @@ impl Agent {
     /// [`RunOptions::max_iterations`]. 0 is read as 1.
     pub fn with_max_iterations(mut self, iterations: usize) -> Self {
         self.max_iterations = iterations.max(1);
+        self
+    }
+
+    /// `#3015`: how long one turn may run, wall clock, before it is cut off with a summary. This
+    /// is the agent's own limit (`[agent] turn_timeout_secs`); a single run overrides it with
+    /// [`RunOptions::turn_timeout`]. Zero is no bound at all, which is the default.
+    pub fn with_turn_timeout(mut self, limit: std::time::Duration) -> Self {
+        self.turn_timeout = limit;
         self
     }
 
@@ -3340,6 +3517,30 @@ impl Agent {
         &self.aux
     }
 
+    /// `#3007`: what the agent's own housekeeping has spent so far — every judgement pass, session
+    /// title and smart approval this run, folded in as each one answered.
+    ///
+    /// `turns == 0` when nothing was spent, which is what keeps a session that used none of them
+    /// reading exactly as it did before.
+    pub fn aux_totals(&self) -> crate::usage::UsageTotals {
+        self.aux_totals
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    /// Fold one aux call's cost into the housekeeping totals (`#3007`).
+    ///
+    /// Ignoring a silent server is the point: `UsageTotals::add` already skips a usage that
+    /// reported nothing, so an aux route that measures nothing adds no turn and no zero.
+    fn record_aux_usage(&self, usage: Option<crate::usage::TurnUsage>) {
+        if let Some(usage) = usage {
+            if let Ok(mut totals) = self.aux_totals.lock() {
+                totals.add(&usage);
+            }
+        }
+    }
+
     /// The model this agent will use next: the one chosen at runtime, else the one the selected
     /// route is configured with.
     pub fn model(&self) -> Option<String> {
@@ -4262,7 +4463,12 @@ impl Agent {
         let store = SessionStore::new(cfg.sessions_dir(env)?)
             // `#1396`: the pictures live under the workspace, not beside the sessions, so the
             // store is told where they are instead of guessing it at delete time.
-            .with_attachments_root(cfg.attachments_dir(env));
+            .with_attachments_root(cfg.attachments_dir(env))
+            // `#2994`: and the same workspace is what a session row records, so `--continue` and
+            // the rail can tell one project's history from another's. `workspace` above is
+            // `Config::workspace_root` — the directory the file tools are confined to, so a
+            // session and the files it wrote name one directory.
+            .in_workspace(Some(workspace.clone()));
         let loop_hooks = crate::hooks::from_config_reporting(cfg, &store, reporting)?;
         let mut registry = registry_sharing_model(
             cfg,
@@ -4289,7 +4495,13 @@ impl Agent {
 
         // The layered context: the configured prompt, the AGENT.md files found from the
         // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
-        let ctx = crate::context_files::for_config_with(cfg, env, &loaded, skills.as_deref());
+        let ctx = crate::context_files::for_config_with(
+            cfg,
+            env,
+            &loaded,
+            skills.as_deref(),
+            Some(&registry.names()),
+        );
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         let first_provider = routes
@@ -4433,6 +4645,10 @@ impl Agent {
                 .map(|d| d.join("picture-tokens.json")),
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
+        // `#3015`: the agent's own turn wall clock, from `[agent] turn_timeout_secs`. Zero — the
+        // default — is no bound, which is what every run had before the key existed; a run may
+        // still override it through `RunOptions::turn_timeout`.
+        .with_turn_timeout(std::time::Duration::from_secs(cfg.agent.turn_timeout_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
         .with_routes(routes, chain.source)
@@ -4695,16 +4911,22 @@ impl Agent {
     /// unanswered calls so the provider accepts the history again — running the ones a durable
     /// approval has since permitted, and stopping on the ones nobody has answered.
     ///
-    /// Two different pasts look the same from the transcript, and they are not the same:
+    /// Three different pasts look the same from the transcript, and they are not the same:
     ///
-    /// - **Interrupted.** Nothing was ever recorded about the call, so nothing is known about what
-    ///   the user wanted. It is answered `interrupted before the tool finished`, as it always was;
-    ///   the model can ask again.
-    /// - **Waiting.** The call has a row in [`crate::approvals`]. A decision there means the user
-    ///   answered after the process that asked had gone: the call runs now, through the same
-    ///   registry, guards and hooks as a live one, and its result joins the transcript. No decision
-    ///   means nobody has answered — the run stops with the call still waiting rather than
-    ///   answering it on the user's behalf.
+    /// - **Interrupted.** No row in [`crate::approvals`] at all. A build from before `#2993` wrote
+    ///   none, so nothing is known about what the user wanted and the call is answered
+    ///   `interrupted before the tool finished`, as it always was. Unless `tool_outcomes` says it
+    ///   **ran** — then its result is the only thing missing and the answer says so.
+    /// - **Waiting.** The call has a row. `#2993` writes one for every call of a batch *before* it
+    ///   is dispatched, so a run that died in any other way — a restart, `SIGTERM`, a crash, a
+    ///   dropped stream — leaves one too, and the next run **asks** rather than inventing an
+    ///   answer. A decision there means the user answered after the process that asked had gone:
+    ///   the call runs now, through the same registry, guards and hooks as a live one, and its
+    ///   result joins the transcript. No decision means nobody has answered — the run stops with
+    ///   the call still waiting rather than answering it on the user's behalf.
+    /// - **Ran.** The row and a `tool_outcomes` row: the call returned and only its stored result
+    ///   is gone. It is never run again — the answer says the call ran and its result was not
+    ///   stored, and the model carries on.
     ///
     /// A mixed turn is all-or-nothing on purpose: if any waiting call is unanswered the run stops
     /// before running the others, so "did the approved half run?" never depends on which call the
@@ -4737,11 +4959,28 @@ impl Agent {
             return Ok(());
         }
         let recorded = self.store.pending_calls(id)?;
+        // `#2993`: what actually ran. A call with a `tool_outcomes` row was dispatched and returned,
+        // so its result is the only thing missing and it must never be run a second time.
+        let ran_outcomes = self.store.tool_outcomes(id)?;
         let mut waiting = 0usize;
         let mut decided: Vec<(crate::message::ToolCall, crate::approvals::Pending)> = Vec::new();
         for call in missing {
             let Some(row) = recorded.iter().find(|row| row.call.call_id == call.id) else {
-                // Never recorded: the run died before the gate saw it. The old answer still holds.
+                // `#2993`: no row at all. A build from before this change wrote none for an
+                // interrupted call, so the old sentence stays until those rows age out — but the
+                // outcome table still says whether the call ran.
+                if ran_outcomes.contains_key(&call.id) {
+                    let mut msg = Message::tool_result(
+                        call.id,
+                        "the call ran, but its result was not stored: the run ended before it \
+                         could be recorded",
+                    );
+                    msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
+                    history.push(msg);
+                    continue;
+                }
+                // Never recorded and never ran: the run died before the gate saw it. The old
+                // answer still holds.
                 let mut msg = Message::tool_result(call.id, "interrupted before the tool finished");
                 // `#2762`: the row's seq, so a later compaction can find it in the store and a
                 // stored handoff can cover the drop (`#2591`). Without it `span_of(history, …)`
@@ -4750,6 +4989,20 @@ impl Agent {
                 history.push(msg);
                 continue;
             };
+            // `#2993`: a row exists. If the call also has an outcome row it **ran** — its result
+            // was never stored, so there is nothing to ask and nothing to re-run: answer it and
+            // carry on. Without an outcome row it either never dispatched or was killed
+            // mid-flight, and both readings are answered by asking the person.
+            if ran_outcomes.contains_key(&call.id) {
+                let mut msg = Message::tool_result(
+                    call.id,
+                    "the call ran, but its result was not stored: the run ended before it could \
+                     be recorded, so it was not run again",
+                );
+                msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
+                history.push(msg);
+                continue;
+            }
             match &row.decision {
                 Some(_) => decided.push((call, row.call.clone())),
                 None => waiting += 1,
@@ -4906,6 +5159,19 @@ impl Agent {
             msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            // `#3005`: a replayed call is the same call, so it gets the same digest the live loop
+            // would have written — built from the arguments that actually ran and the result that
+            // was actually stored, after the hooks and the cap.
+            let _ = self.store.set_tool_digest(
+                id,
+                &call.id,
+                &crate::present::digest(
+                    &name,
+                    &arguments,
+                    msg.content.as_deref().unwrap_or(""),
+                    outcome.is_error,
+                ),
+            );
             // `#2709`: a call that ran on resume is a call that changed something — record it the
             // same way the live loop does, so a replayed transcript draws its rows too.
             //
@@ -5075,17 +5341,22 @@ Rules, and an answer that breaks them is thrown away whole:
             self.store.clone(),
             session_id.to_string(),
             opening.to_string(),
+            Arc::clone(&self.aux_totals),
         ));
     }
 
     /// The one naming call, as a future rather than a task so it can be awaited by a test without
     /// a sleep: what it writes is a store fact and the store is the only thing that decides
     /// whether it lands.
+    ///
+    /// `#3007`: it also takes the housekeeping totals, because the tokens this call spends are the
+    /// session's own spend — the `_usage` it used to throw away was the whole complaint.
     async fn upgrade_title(
         aux: Arc<dyn ChatProvider>,
         store: SessionStore,
         session_id: String,
         opening: String,
+        aux_totals: Arc<Mutex<crate::usage::UsageTotals>>,
     ) {
         let request = crate::naming::upgrade_prompt(&opening);
         const NO_DELTAS: crate::stream::DeltaFn<'_> = &|_| {};
@@ -5102,6 +5373,13 @@ Rules, and an answer that breaks them is thrown away whole:
             aux.chat_stream_patched(&request, &[], NO_DELTAS, &patch),
         )
         .await;
+        // `#3007`: the call's own cost, folded into the housekeeping totals before anything else
+        // looks at the answer. This is the `_usage` the naming path used to drop on the floor.
+        if let Ok(Ok((_, Some(usage)))) = &asked {
+            if let Ok(mut totals) = aux_totals.lock() {
+                totals.add(usage);
+            }
+        }
         let outcome = match asked {
             Err(_) => Err(format!(
                 "the naming call did not answer within {}s",
@@ -5159,7 +5437,7 @@ Rules, and an answer that breaks them is thrown away whole:
             ];
             match tokio::time::timeout(
                 self.judge_timeout,
-                self.judge_provider().chat(&request, &[]),
+                self.judge_provider().chat_measured(&request, &[]),
             )
             .await
             {
@@ -5180,7 +5458,12 @@ Rules, and an answer that breaks them is thrown away whole:
                     attempt += 1;
                 }
                 Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
-                Ok(Ok(reply)) => break (reply, digest),
+                // `#3007`: the judgement is a provider request with a model behind it. Its cost is
+                // the session's own spend, so it is folded in rather than dropped with the reply.
+                Ok(Ok((reply, usage))) => {
+                    self.record_aux_usage(usage);
+                    break (reply, digest);
+                }
             }
         };
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
@@ -5361,7 +5644,7 @@ Rules, and an answer that breaks them is thrown away whole:
         // of the work. Stopping here leaves the goal as it was; the next turn judges again.
         let judged = tokio::select! {
             _ = cancel.cancelled() => return Ok(None),
-            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat(&request, &[])) => judged,
+            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat_measured(&request, &[])) => judged,
         };
         let (mut verdict, mut why) = match judged {
             Err(_) => (
@@ -5375,11 +5658,12 @@ Rules, and an answer that breaks them is thrown away whole:
                 crate::goals::Verdict::Unreadable,
                 Some(format!("the judge call failed: {e}")),
             ),
-            Ok(Ok(answer)) => {
+            Ok(Ok((answer, usage))) => {
+                // `#3007`: a goal judgement is a provider request too.
+                self.record_aux_usage(usage);
                 crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
             }
-        };
-        // A gate is a command, not an opinion: "done" is only done when it passes.
+        }; // A gate is a command, not an opinion: "done" is only done when it passes.
         if verdict == crate::goals::Verdict::Done {
             if let Some(gate) = goal.gate.clone() {
                 match self.run_gate(&gate, cancel, approver).await {
@@ -5581,7 +5865,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let request = crate::loops::until_prompt(condition, reply.as_deref());
         let answer = match tokio::time::timeout(
             self.judge_timeout,
-            self.judge_provider().chat(&request, &[]),
+            self.judge_provider().chat_measured(&request, &[]),
         )
         .await
         {
@@ -5592,7 +5876,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 ))
             }
             Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
-            Ok(Ok(answer)) => answer,
+            Ok(Ok((answer, usage))) => {
+                // `#3007`: the `--until` check is a provider request like any other.
+                self.record_aux_usage(usage);
+                answer
+            }
         };
         Ok(crate::loops::verdict(
             answer.content.as_deref().unwrap_or_default(),
@@ -6077,6 +6365,20 @@ Rules, and an answer that breaks them is thrown away whole:
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             lock = self.store.lock(&session_id, self.lock_wait) => lock?,
         };
+        // `#3018`: an upgrade holds a swap lock while it replaces the binaries, and this is the
+        // half a run has to ask about — `no_run_in_progress` at the other end is a snapshot, so a
+        // run that started a moment after it was not stopped and the binary it was running from
+        // was replaced underneath it. `upgrade_in_progress` is the same question, asked by the
+        // side that could be the one slipping through.
+        if let Some(dir) = self.store.dir_for_upgrade_check() {
+            if crate::session::upgrade_in_progress(&dir)? {
+                return Err(Error::Session(format!(
+                    "an upgrade is swapping the binaries under {} right now; this run would have \
+                     been running from a binary that no longer exists. Try again when it finishes",
+                    dir.display()
+                )));
+            }
+        }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -6178,7 +6480,8 @@ Rules, and an answer that breaks them is thrown away whole:
                 &logged,
             )
             .with_log(log)
-            .with_tally(judge_tally.clone());
+            .with_tally(judge_tally.clone())
+            .with_usage(Arc::clone(&self.aux_totals));
             &judgement as &dyn Approver
         } else {
             &logged as &dyn Approver
@@ -6217,7 +6520,29 @@ Rules, and an answer that breaks them is thrown away whole:
             "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
         );
         let result = tracing::Instrument::instrument(
-            RUN_ROUTER.scope(run_provider.router.clone(), self.drive(&ctx, &mut turns)),
+            RUN_ROUTER.scope(run_provider.router.clone(), async {
+                // `#3015`: the turn's own wall clock, raced around the whole drive rather than at
+                // each await inside it. A future dropped here is a turn stopped mid-work — and it
+                // is the ONLY shape that also stops a tool still running, because `pgroup::Guard`
+                // kills the process group when the dispatch future is dropped. That is the
+                // acceptance line: a tool running at the deadline dies with its group.
+                let Some(limit) = opts.deadline(self.turn_timeout) else {
+                    // No bound: exactly the code before this issue, no race and no timer.
+                    return self.drive(&ctx, &mut turns).await;
+                };
+                let at = std::time::Instant::now() + limit;
+                let raced = tokio::select! {
+                    biased;
+                    result = self.drive(&ctx, &mut turns) => Some(result),
+                    _ = past_the_deadline(Some(at)) => None,
+                };
+                match raced {
+                    Some(result) => result,
+                    // Dropped with the drive: a tool in flight lost its future, its process group
+                    // is already killed, and nothing of this turn's batch was committed.
+                    None => self.timeout_summary(&ctx, limit).await,
+                }
+            }),
             invoke,
         )
         .await;
@@ -6236,6 +6561,9 @@ Rules, and an answer that breaks them is thrown away whole:
             // `#2431`: a run that spent its budget is neither an answer nor a failure — what the
             // run actually hit is the count, and the reply beside it is the summary of the work.
             Ok(run) if run.ended == RunEnd::BudgetReached => crate::hooks::Ending::BudgetReached,
+            // `#3015`: the other wall — the turn's own clock — is the same shape of ending for a
+            // hook, and a separate one because the two are two different reasons a turn stopped.
+            Ok(run) if run.ended == RunEnd::TimedOut => crate::hooks::Ending::TurnTimedOut,
             Ok(_) => crate::hooks::Ending::Answered,
             Err(Error::Cancelled) => crate::hooks::Ending::Cancelled,
             Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
@@ -6256,6 +6584,7 @@ Rules, and an answer that breaks them is thrown away whole:
             let ended = match &ending {
                 crate::hooks::Ending::Answered => crate::verdict::Ended::Answered,
                 crate::hooks::Ending::BudgetReached => crate::verdict::Ended::BudgetReached,
+                crate::hooks::Ending::TurnTimedOut => crate::verdict::Ended::TurnTimedOut,
                 crate::hooks::Ending::Stopped(_) => crate::verdict::Ended::Stopped,
                 crate::hooks::Ending::Cancelled => crate::verdict::Ended::Cancelled,
                 crate::hooks::Ending::Failed(_) => crate::verdict::Ended::Failed,
@@ -6702,7 +7031,18 @@ impl Agent {
             // it here — before the message is stored — is what makes the history itself small: the
             // stored turn carries the copy, and only the copy is replayed on every later turn.
             let (pictures, note) = self.settle_pictures(session_id, &opts.images)?;
-            let mut user = Message::user(format!("{prompt}{note}"));
+            // `#3011`: the person's own prompt is the second seam a run-level hook cannot reach —
+            // `on_completion_call` patches a request it cannot rewrite in place, and the prompt is
+            // already history by then. Redacting here is before the append, so a key typed into
+            // the composer is in neither the transcript nor the request, and the `allow` list
+            // exempts what it exempts everywhere else.
+            let mut said = format!("{prompt}{note}");
+            if let Some(redaction) = self.hooks.redaction() {
+                if let Some(redacted) = redaction.apply(session_id, &said) {
+                    said = redacted;
+                }
+            }
+            let mut user = Message::user(said);
             if !pictures.is_empty() {
                 user.images = pictures;
             }
@@ -6738,6 +7078,18 @@ impl Agent {
         }
 
         let specs = self.tools.specs();
+        // `#2999`: the caller's own tool definitions ride this run's request beside Eclipse's.
+        // They are not in the registry and never will be — a call naming one is handed back to
+        // the caller un-executed, not run here.
+        let caller_names: std::collections::HashSet<String> = opts
+            .caller_tools
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        let specs: Vec<crate::tools::ToolSpec> = specs
+            .into_iter()
+            .chain(opts.caller_tools.iter().cloned())
+            .collect();
         let mut spec_tokens = if self.context_budget() == 0 {
             0
         } else {
@@ -7031,7 +7383,14 @@ impl Agent {
                         .and_then(|s| s.write(text))
                         .map(|path| path.display().to_string())
                 };
-                let (smaller, done) = crate::prune::prune(&history, &self.prune, &wrote);
+                // `#3005`: what each result was reduced to when it was written, so the stub the
+                // prune commits can be the digest instead of a cut of the text. One query for the
+                // transcript, read here — never inside `prune`, which does no I/O. A read that
+                // fails, or a session recorded before this build, is an empty map and the prune
+                // shortens what it always shortened.
+                let digests = self.store.tool_digests(session_id).unwrap_or_default();
+                let (smaller, done) =
+                    crate::prune::prune_with_digests(&history, &self.prune, &wrote, &digests);
                 if !done.is_empty() {
                     let replanned = if forced_now {
                         crate::context::plan_forced(
@@ -7197,6 +7556,15 @@ impl Agent {
                         "json_schema": { "name": "reply", "schema": schema, "strict": true },
                     }),
                 );
+            }
+            // `#2999`: the caller's `tool_choice`, applied last because it is the one instruction
+            // the caller gave about *this* request. `none` also withholds Eclipse's own tools —
+            // a `none` that left them on offer would be a constraint that is not one.
+            if let Some(choice) = &opts.tool_choice {
+                if matches!(choice, crate::hooks::ToolChoice::None) {
+                    patch.active_tools = Some(Vec::new());
+                }
+                patch.tool_choice = Some(choice.clone());
             }
             apply_patch(&mut messages, &patch);
             // `#346`: the last thing done to the request before it goes out. Everything above
@@ -7663,7 +8031,7 @@ impl Agent {
                 }
             };
             note_hops();
-            let (reply, mut usage) = reply;
+            let (mut reply, mut usage) = reply;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if usage.latency_ms == 0 {
                 usage.latency_ms = elapsed_ms;
@@ -7789,6 +8157,18 @@ impl Agent {
                 crate::hooks::TurnAction::Stop(reason) => {
                     *turns = turn + 1;
                     return Err(Error::Stopped(reason));
+                }
+            }
+            // `#3011`: the model's own tool arguments are the second seam the outcome hook could
+            // never reach, and this is where they become history: the reply is about to be
+            // appended, so a secret inside a `write_file` call would be in SQLite and in every
+            // later request whatever happened to the call. Redacted here, before the append and
+            // before the batch runs, so `on_dispatch` sees a call that is already clean.
+            if let Some(redaction) = self.hooks.redaction() {
+                for call in &mut reply.tool_calls {
+                    if let Some(clean) = redaction.apply(session_id, &call.function.arguments) {
+                        call.function.arguments = clean;
+                    }
                 }
             }
             // `#2591`: the seq the store allocated is the seq the message in `history` carries.
@@ -7961,6 +8341,7 @@ impl Agent {
                     hops: Vec::new(),
                     children: Vec::new(),
                     ended: RunEnd::Completed,
+                    caller_calls: Vec::new(),
                 });
             }
 
@@ -7990,6 +8371,12 @@ impl Agent {
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
+            // `#2999`: a call naming one of the *caller's* own tools is not Eclipse's to run. It
+            // is collected here and ends the turn with the calls intact, so the OpenAI door can
+            // answer `finish_reason: "tool_calls"` and let the caller run its own function. No
+            // approvals row is written for it: this is somebody else's tool, not a decision the
+            // person who runs `eclipse approve` should ever be offered.
+            let mut caller_called: Vec<crate::message::ToolCall> = Vec::new();
             // `#2108`: the names this turn's `active_tools` allow-list withheld. Their schemas are
             // already absent from the request, so a call naming one — the model guessing, or a
             // repair moving it there — must not run either.
@@ -8034,10 +8421,31 @@ impl Agent {
                 if withheld_by_turn {
                     withheld.insert(call.id.clone());
                 }
+                // `#2999`: a name the caller owns is theirs to run, not Eclipse's. Collected and
+                // then handed back: the turn ends with the calls intact, and nothing in the batch
+                // is dispatched.
+                if caller_names.contains(&call.function.name) {
+                    caller_called.push(call.clone());
+                }
                 on_event(AgentEvent::ToolCall {
                     call_id: call.id.clone(),
                     name: call.function.name.clone(),
                     arguments: call.function.arguments.clone(),
+                });
+            }
+            // `#2999`: the caller's own tools come back un-executed. The reply is the model's own
+            // prose (if any) plus the calls it made, and the caller answers them — the OpenAI
+            // `finish_reason: "tool_calls"` shape. No approvals row is written and no tool result
+            // is invented: Eclipse did not run these and has no answer for them.
+            if !caller_called.is_empty() {
+                *turns = turn + 1;
+                return Ok(RunResult {
+                    session_id: session_id.to_string(),
+                    reply: reply.content.clone().unwrap_or_default(),
+                    hops: Vec::new(),
+                    children: Vec::new(),
+                    ended: RunEnd::CallerTools,
+                    caller_calls: caller_called,
                 });
             }
             // Approvals are asked one at a time whatever the gate is: two prompts on screen
@@ -8046,6 +8454,48 @@ impl Agent {
                 inner: approver,
                 gate: tokio::sync::Mutex::new(()),
             };
+            // `#2993`: the intent to run each call is written **before** the batch is dispatched.
+            //
+            // The row used to exist only for a call a gate asked about and nobody answered, so a
+            // run that died in any other way — a gateway restart, SIGTERM, a crash, a dropped
+            // stream — left nothing, and `resume_tool_calls` answered the dangling call with a
+            // fabricated `interrupted before the tool finished`. The model then believed a call it
+            // never heard about had been answered. With the row written here, the next run finds
+            // it and asks: the same fail-closed rule as any other approval, and the machinery for
+            // it (`eclipse approve <session>`) already exists.
+            //
+            // **Before the first call runs** is the whole point: a call that has already run by
+            // the time the process dies is indistinguishable from one that never did, and
+            // `tool_outcomes` is what tells them apart afterwards — `set_tool_outcome` is written
+            // on the live path for every call that returns.
+            //
+            // `#547`/`#2165`: each call carries its own position in its assistant message as `ord`,
+            // so a second call of the same batch cannot collide with the first and be dropped by
+            // `ON CONFLICT DO NOTHING`; and `ON CONFLICT DO NOTHING` itself is what keeps this
+            // harmless when the deferral arm below writes the same row again (it leaves an
+            // existing row alone). Ordering is record-then-dispatch and never the reverse — a call
+            // already answered in this same batch must not be turned back into a waiting row.
+            for (ord, call) in calls.iter().enumerate() {
+                if withheld.contains(&call.id) {
+                    // `#2108`: this call will be refused before it is dispatched, so there is
+                    // nothing to resume — no row, and the refusal is its answer.
+                    continue;
+                }
+                let pending = crate::approvals::Pending::new(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    self.tools
+                        .summary_of(&call.function.name, &call.function.arguments, scope),
+                    call.function.arguments.clone(),
+                );
+                crate::approvals::record_at(
+                    &self.store,
+                    session_id,
+                    reply_seq,
+                    ord,
+                    std::slice::from_ref(&pending),
+                )?;
+            }
             // One snapshot per directory per round: the dedup is cleared at the top of the
             // round rather than per call, so five edits in one reply cost one checkpoint.
             if let Some(checkpoints) = self.tools.checkpoints() {
@@ -8365,6 +8815,31 @@ impl Agent {
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                // `#3005`: the digest, computed here where Eclipse built the result string itself
+                // and **after** the hooks and the cap — it describes what the model is handed, not
+                // what the tool printed before redaction. Beside the outcome row and before
+                // `clear_call`, for the same reason the outcome is: a death in between leaves a row
+                // the resume reads as "it ran", and one that also has its digest.
+                //
+                // Best effort, like the change record: a digest that cannot be written costs a
+                // lossless stub later, never the turn.
+                let _ = self.store.set_tool_digest(
+                    session_id,
+                    &call.id,
+                    &crate::present::digest(
+                        name,
+                        &call.function.arguments,
+                        msg.content.as_deref().unwrap_or(""),
+                        outcome.is_error,
+                    ),
+                );
+                // `#2993`: the intent recorded before the dispatch has been carried out, so its row
+                // goes — the transcript is now the record of this call, and a row left behind would
+                // show up in `eclipse approve <session> --list` as a call nobody answered. The
+                // order matters: the outcome row above is written first, so a death in between
+                // leaves a row the resume reads as "it ran, its result was not stored" rather than
+                // one it would ask about again.
+                self.store.clear_call(session_id, &call.id)?;
                 // `#2709`: and what the call changed, computed **now** — not on every read. A
                 // `write_file`'s rows used to be re-derived from the checkpoint store at read time,
                 // which answered about the file as it is afterwards (so one later write silently
@@ -8622,9 +9097,10 @@ impl Agent {
         // carry on from, not a dead end — so the model gets one last tool-less call to say what it
         // did, where it stopped and what is left, and that answer is the turn's reply. The same
         // principle `#1277` set for a failing gate: name what the run actually hit, not the count.
-        self.budget_summary(
+        self.cap_summary(
             session_id,
-            budget,
+            Cap::Iterations(budget),
+            budget + 1,
             &mut history,
             &mut described,
             provider,
@@ -8636,16 +9112,113 @@ impl Agent {
         .await
     }
 
-    /// `#2431`: one final tool-less call after the iteration budget runs out, so the turn ends on
-    /// the work done rather than on a count.
+    /// `#3015`: end a turn whose own wall clock ran out, the way the iteration cap ends one.
     ///
-    /// The nudge is [`BUDGET_SUMMARY_NUDGE`], stored as an ordinary `user` row before the request
-    /// so a session projection can recognise the row it was delivered as, and so the summary has
-    /// a prompt to answer that stays in the transcript. An empty answer is retried once (a model
-    /// that returns an empty completion after a long run is not making a statement); reasoning
-    /// blocks are stripped from what is delivered, because a `think` span is not the answer; and a
-    /// summary call that fails — provider down, cancelled, still empty on the retry — falls back to
-    /// [`budget_fallback`], which names the budget and the real ways forward.
+    /// The drive future has already been dropped, which is what stopped the work — and what killed
+    /// the process group of any tool still running. What is left is to make the transcript
+    /// answerable again and ask the model for its account of the work: the `drive` that was
+    /// dropped mid-batch left the model's tool calls in the history with no results, and no
+    /// provider accepts `assistant(tool_calls) → assistant`. So the dangling calls are closed
+    /// first, each with the sentence that says why it has no answer, and then the summary call
+    /// runs with no tools — the same shape `#2431` gives a turn that ran out of iterations.
+    ///
+    /// The history is read back out of the store rather than kept from the dropped future: a drive
+    /// that was dropped holds nothing that can be borrowed, and the store is where every committed
+    /// row already is.
+    async fn timeout_summary(
+        &self,
+        ctx: &RunCtx<'_>,
+        limit: std::time::Duration,
+    ) -> Result<RunResult> {
+        let RunCtx {
+            session: session_id,
+            provider,
+            on_event,
+            cancel,
+            route_name,
+            router,
+            ..
+        } = *ctx;
+        let mut history = self.store.load(session_id).unwrap_or_default();
+        // A turn whose clock ran out before it committed anything has nothing to summarise: the
+        // honest report is the sentence naming the limit, stored as the answer.
+        if history.is_empty() {
+            let text = turn_timeout_fallback(limit, None);
+            let answer = Message::assistant(text.clone());
+            self.store.append(session_id, &answer)?;
+            on_event(AgentEvent::Message(text.clone()));
+            return Ok(cap_run_result(session_id, RunEnd::TimedOut, text));
+        }
+        self.close_dangling_calls(session_id, &mut history)?;
+        let mut described: std::collections::HashMap<String, String> = Default::default();
+        // One past the turn that was cut off: the summary is its own row in `turn_routes`, never a
+        // second row under the turn it summarises.
+        let next = history
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant)
+            .count()
+            + 1;
+        self.cap_summary(
+            session_id,
+            Cap::Time(limit),
+            next,
+            &mut history,
+            &mut described,
+            provider,
+            router,
+            route_name,
+            cancel,
+            on_event,
+        )
+        .await
+    }
+
+    /// `#3015`: give every tool call the dropped turn left unanswered a result, so the transcript
+    /// is one a provider will accept again.
+    ///
+    /// Distinct from [`Self::resume_tool_calls`], which asks a *person* about a call that never
+    /// ran: nobody was asked here and nothing is pending — the turn simply ran out of time, and
+    /// the model, not a human, is who reads the sentence. The call is not re-run either: the
+    /// deadline killed whatever was running, and a re-run is exactly the twenty minutes this issue
+    /// exists to prevent.
+    fn close_dangling_calls(&self, session_id: &str, history: &mut Vec<Message>) -> Result<()> {
+        let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
+            return Ok(());
+        };
+        let missing: Vec<crate::message::ToolCall> = history[last_call]
+            .tool_calls
+            .iter()
+            .filter(|c| {
+                !history[last_call + 1..]
+                    .iter()
+                    .any(|m| m.tool_call_id.as_deref() == Some(c.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        for call in missing {
+            let mut msg = Message::tool_result(
+                call.id,
+                "the turn ran out of time before this call finished; it was stopped, not completed",
+            );
+            // `#2762`: the row's seq, so a later compaction finds it in the store and a stored
+            // handoff can cover the drop.
+            msg.seq = Some(self.store.append_seq(session_id, &msg)? as u64);
+            history.push(msg);
+        }
+        Ok(())
+    }
+
+    /// `#2431`: one final tool-less call after a wall stops the turn, so it ends on the work done
+    /// rather than on a count or a clock.
+    ///
+    /// The nudge is [`Cap::nudge`] — [`BUDGET_SUMMARY_NUDGE`] for the iteration cap,
+    /// [`TURN_TIMEOUT_NUDGE`] (`#3015`) for the wall clock — stored as an ordinary `user` row
+    /// before the request so a session projection can recognise the row it was delivered as, and
+    /// so the summary has a prompt to answer that stays in the transcript. An empty answer is
+    /// retried once (a model that returns an empty completion after a long run is not making a
+    /// statement); reasoning blocks are stripped from what is delivered, because a `think` span is
+    /// not the answer; and a summary call that fails — provider down, cancelled, still empty on
+    /// the retry — falls back to [`Cap::fallback`], which names the wall and the real ways forward.
     ///
     /// An interrupt during this call is the interrupted path (`Error::Cancelled`), never the
     /// fallback: a stopped turn must not be reported as a provider failure, and the pending steer
@@ -8653,10 +9226,13 @@ impl Agent {
     // `#2452`: the summary is a request like any other, so it takes the same inputs as `drive`
     // does for the request it serves — the description map, the router and the route name.
     #[allow(clippy::too_many_arguments)]
-    async fn budget_summary(
+    async fn cap_summary(
         &self,
         session_id: &str,
-        budget: usize,
+        cap: Cap,
+        // The turn number this summary is recorded under: one past the last turn that ran, so a
+        // `turn_routes` row for the summary never collides with the turn it summarises.
+        summary_turn: usize,
         history: &mut Vec<Message>,
         described: &mut std::collections::HashMap<String, String>,
         provider: &dyn ChatProvider,
@@ -8667,7 +9243,7 @@ impl Agent {
     ) -> Result<RunResult> {
         // The nudge is a `user` row like a steer: stored under its own seq, in the history the
         // request is built from, so the transcript holds the sentence the summary answers.
-        let nudge = Message::user(BUDGET_SUMMARY_NUDGE);
+        let nudge = Message::user(cap.nudge());
         let seq = self.store.append_seq(session_id, &nudge)?;
         let mut nudge = nudge;
         nudge.seq = Some(seq as u64);
@@ -8762,7 +9338,7 @@ impl Agent {
                             for hop in router.hops().iter().skip(hops_before) {
                                 tracing::info!(
                                     session = session_id,
-                                    turn = budget + 1,
+                                    turn = summary_turn,
                                     from = %hop.from,
                                     to = %hop.to,
                                     reason = %hop.reason,
@@ -8811,7 +9387,7 @@ impl Agent {
                             .unwrap_or_else(|| "unknown".into());
                         let effort = self.sent_effort_for(&answered, &answered_model);
                         let record = crate::session::TurnRoute {
-                            turn: budget + 1,
+                            turn: summary_turn,
                             at_ms: cost.at_ms,
                             route: route_name.to_string(),
                             model: answered_model,
@@ -8836,7 +9412,7 @@ impl Agent {
                         self.store.append(session_id, &answer)?;
                         history.push(answer);
                         on_event(AgentEvent::Message(text.clone()));
-                        return Ok(budget_run_result(session_id, text));
+                        return Ok(cap_run_result(session_id, cap.ending(), text));
                     }
                     // Empty: a second chance, and only one — a request spent twice on an empty
                     // completion is a request that is not coming back with anything.
@@ -8857,24 +9433,27 @@ impl Agent {
         }
         // Nothing the model said survives: the honest copy names the budget and the way forward,
         // and it is stored as the answer so the session reads as the chat does.
-        let text = budget_fallback(budget, last_failure.as_deref());
+        let text = cap.fallback(last_failure.as_deref());
         let answer = Message::assistant(text.clone());
         self.store.append(session_id, &answer)?;
         history.push(answer);
         on_event(AgentEvent::Message(text.clone()));
-        Ok(budget_run_result(session_id, text))
+        Ok(cap_run_result(session_id, cap.ending(), text))
     }
 }
 
 /// `#2431`: the result a run that hit its iteration budget returns — the summary as the reply, and
-/// the ending that says the turn stopped at the cap rather than on a final answer.
-fn budget_run_result(session_id: &str, reply: String) -> RunResult {
+/// the ending that says the turn stopped at the cap rather than on a final answer. `#3015`: the
+/// same result for a turn that ran out of time — the ending is the caller's, because the two walls
+/// are the one thing that differs between them.
+fn cap_run_result(session_id: &str, ended: RunEnd, reply: String) -> RunResult {
     RunResult {
         session_id: session_id.to_string(),
         reply,
         hops: Vec::new(),
         children: Vec::new(),
-        ended: RunEnd::BudgetReached,
+        ended,
+        caller_calls: Vec::new(),
     }
 }
 
@@ -9444,6 +10023,94 @@ mod tests {
         );
     }
 
+    /// `#3007`: a judgement pass, a session title and a smart approval are provider requests with
+    /// a model behind them, and a session's totals could not see them — the aux provider's usage
+    /// slot was never drained, so the tokens were spent and reported nowhere.
+    ///
+    /// Three seams, one accumulator: the naming call and the judgement pass both fold what they
+    /// cost into `aux_totals`, and a session that spent nothing on either reads exactly as it did
+    /// before (`aux_text` is `None`, so no `aux` clause is printed).
+    #[tokio::test]
+    async fn an_aux_call_folds_its_cost_into_the_sessions_housekeeping_totals() {
+        /// Reports a cost **and honours a request patch** — the naming call carries a
+        /// `response_format`, and a provider that refuses patches never answers it at all, so the
+        /// usage this test is about would never be reported by the real code either.
+        struct MeteredPatched {
+            usage: crate::usage::TurnUsage,
+        }
+        #[async_trait]
+        impl ChatProvider for MeteredPatched {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("{\"title\": \"a named session\"}"))
+            }
+            async fn chat_stream_patched(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                _: crate::stream::DeltaFn<'_>,
+                _: &crate::hooks::RequestPatch,
+            ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
+                Ok((
+                    Message::assistant("{\"title\": \"a named session\"}"),
+                    Some(self.usage.clone()),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("rename sessions"))
+            .unwrap();
+        store.title_if_unnamed("s", "rename sessions").unwrap();
+        assert!(store.claim_title_upgrade("s").unwrap());
+
+        let metered = MeteredPatched {
+            usage: crate::usage::TurnUsage {
+                prompt_tokens: Some(1_200),
+                completion_tokens: Some(400),
+                ..crate::usage::TurnUsage::default()
+            },
+        };
+        let totals = Arc::new(Mutex::new(crate::usage::UsageTotals::default()));
+        assert_eq!(
+            totals.lock().unwrap().turns,
+            0,
+            "nothing spent before any aux call"
+        );
+
+        Agent::upgrade_title(
+            Arc::new(metered) as Arc<dyn ChatProvider>,
+            store.clone(),
+            "s".to_string(),
+            "rename sessions".to_string(),
+            Arc::clone(&totals),
+        )
+        .await;
+
+        let after = totals.lock().unwrap().clone();
+        assert_eq!(after.turns, 1, "the naming call counted as one request");
+        assert_eq!(after.prompt_tokens, 1_200);
+        assert_eq!(after.completion_tokens, 400);
+        assert_eq!(
+            after.aux_text().as_deref(),
+            Some("aux 1.2K/400"),
+            "named so it is not mistaken for the turn's own spend"
+        );
+        assert_eq!(
+            store.title("s").unwrap().as_deref(),
+            Some("a named session"),
+            "the name still lands — the cost is recorded beside it, not instead of it"
+        );
+
+        // And a session that spent nothing on its own behalf stays silent: no `aux 0/0`.
+        assert_eq!(
+            crate::usage::UsageTotals::default().aux_text(),
+            None,
+            "a session that used no aux call prints no aux clause"
+        );
+    }
+
     /// The one call, run directly so the test does not have to wait on a task: its answer replaces
     /// the derived name, and it goes out asking for JSON.
     #[tokio::test]
@@ -9464,6 +10131,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 
@@ -9500,6 +10168,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 
@@ -9533,6 +10202,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 
@@ -10716,6 +11386,28 @@ mod tests {
         .with_judgement(false, JUDGE_TEST_TIMEOUT)
     }
 
+    /// `#3015`: an agent whose registry carries one extra tool, for the two tests that need a call
+    /// that is *slow* rather than a scripted reply. Built the way every other test that needs its
+    /// own registry builds one — there is no `with_tools_extra`, and a builder only these two
+    /// tests would use is a builder that gets forgotten.
+    fn agent_with_slow_tool(
+        provider: Arc<Scripted>,
+        dir: &std::path::Path,
+        tool: Arc<dyn crate::tools::Tool>,
+    ) -> Agent {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.join("ws"));
+        tools.register(tool, crate::config::Policy::Allow);
+        Agent::new(
+            provider,
+            Arc::new(tools),
+            SessionStore::new(dir.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+    }
+
     /// The deferral router is registered after the plugin tools are matched, so its three names
     /// have to be reserved before them: a manifest declaring `tool_call` took the slot without
     /// `override = true`, and every deferred call from the model reached plugin code (#1065).
@@ -10818,8 +11510,9 @@ mod tests {
         );
         assert_eq!(
             before.text(12),
-            "ctx --/328K ░░░░░░░░░░│░",
-            "nobody has measured a prompt yet, and that is not zero"
+            "ctx --",
+            "`#3027`: nobody has measured a prompt yet, so there is no gauge to draw — the window \
+             and the threshold are still the process's, and `/status` states them"
         );
 
         let after = agent.context_reading(Some(30_000));
@@ -11009,6 +11702,244 @@ mod tests {
             "the stop waited out the hook: {took:?}"
         );
         assert!(!marker.exists(), "the call the hook was gating ran anyway");
+    }
+
+    /// `#3015`: a turn that overruns its own wall clock ends with the model's summary — never a
+    /// dropped future, never an error — and reports the wall that stopped it rather than the
+    /// iteration count. A slow tool is the shape the issue describes: every request under its own
+    /// `provider.timeout_secs`, and twenty minutes gone inside one turn.
+    #[tokio::test]
+    async fn a_turn_that_overruns_its_own_wall_clock_ends_with_its_summary() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "takes longer than the deadline"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                // Long enough that the only way this test passes is the deadline cutting it.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("never".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "slow", "{}"),
+            Message::assistant("Here is what I got done."),
+        ]);
+        let a = agent_with_slow_tool(Arc::clone(&p), dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is a summary, not an error");
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the deadline did not cut the turn: {took:?}"
+        );
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            run.ended.timed_out(),
+            "the ending names the wall and not the count"
+        );
+        assert_eq!(run.reply, "Here is what I got done.");
+        // The summary request is the second one: tool-less, and carrying the nudge that names the
+        // wall, so the model is asked about the clock and not about a count it never hit.
+        let seen = p.seen.lock().unwrap();
+        let summary = seen.last().expect("the summary call was made");
+        assert!(
+            summary
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|c| c == TURN_TIMEOUT_NUDGE),
+            "the summary is asked for in the wall clock's own words: {summary:?}"
+        );
+    }
+
+    /// `#3015`: a tool still running at the deadline is killed with its process group — the
+    /// acceptance line the issue asks for, and the reason the deadline races the whole `drive`
+    /// rather than sitting at a loop boundary: a dropped dispatch future is what drops
+    /// `pgroup::Guard`, and that is the one thing that stops a child the deadline found running.
+    ///
+    /// Proved by what the child *does not* get to do rather than by `kill(0)` or `/proc/<pid>`:
+    /// this harness runs commands inside their own PID namespace, so a pid the child prints is
+    /// not a pid this process can see. The child writes one marker when it starts (so the
+    /// assertion cannot pass against a command that never ran) and a second one after its sleep;
+    /// the sleep is short and the deadline much shorter, so the second marker is missing only
+    /// because the deadline's kill reached the group.
+    #[tokio::test]
+    async fn a_tool_still_running_at_the_deadline_is_killed_with_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let began = ws.join("began");
+        let finished = ws.join("finished");
+        let command = serde_json::json!({
+            "command": format!(
+                "echo x > {} && sleep 3 && echo x > {}",
+                began.display(),
+                finished.display()
+            )
+        });
+        let p = Scripted::new(vec![
+            tool_call("c1", "shell", &command.to_string()),
+            Message::assistant("Here is what I got done."),
+        ]);
+        let a = agent_cfg(
+            Arc::clone(&p) as Arc<dyn ChatProvider>,
+            dir.path(),
+            4,
+            ToolsConfig {
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_turn_timeout(std::time::Duration::from_millis(600));
+        let started = std::time::Instant::now();
+        let run = a
+            .run(None, "run it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is a summary, not an error");
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the deadline cut the turn: {:?}",
+            started.elapsed()
+        );
+        // Poll for the first marker: the child has to have started for this to prove anything.
+        let mut did_start = false;
+        for _ in 0..30 {
+            if began.exists() {
+                did_start = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            did_start,
+            "the slow child never started, so nothing was proved"
+        );
+        // Wait out the child's own sleep: if the group survived the deadline it would finish and
+        // write this. Four seconds is past the sleep and well inside the test's own budget.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert!(
+            !finished.exists(),
+            "the child the deadline found running outlived its process group and finished its work"
+        );
+    }
+
+    /// `#3015`: a timed-out turn whose summary call produced nothing still ends on an honest
+    /// sentence — naming the wall clock and the ways to give the turn more room — and the verdict
+    /// says *which* wall stopped it rather than reporting a budget it never ran out of.
+    #[tokio::test]
+    async fn a_summary_call_that_fails_names_the_wall_clock_and_the_way_forward() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "outlasts the deadline"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("never".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // One reply and no more: the turn's only model call is the one that asks for the slow
+        // tool, so the summary call the deadline makes finds the script spent and fails — which is
+        // the case this test is about.
+        let p = Scripted::new(vec![tool_call("c1", "slow", "{}")]);
+        let a = agent_with_slow_tool(Arc::clone(&p), dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::from_millis(200));
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is not reported as a dead run");
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            run.reply.contains("ran out of time"),
+            "the sentence names the wall clock: {}",
+            run.reply
+        );
+        assert!(
+            run.reply.contains("--timeout"),
+            "and the way to give the turn more room: {}",
+            run.reply
+        );
+        // The verdict reports the wall that stopped it, not the iteration cap it never reached.
+        let verdict = a
+            .store()
+            .last_verdict(&run.session_id)
+            .unwrap()
+            .expect("the timed-out turn wrote a verdict");
+        assert_eq!(
+            verdict.kind,
+            crate::verdict::Kind::TimedOut,
+            "the stored verdict names the clock"
+        );
+    }
+
+    /// `#3015`: a limit of zero is no bound at all — the config's shipped state — so a run with no
+    /// limit does exactly what it did before this issue existed, and a turn that takes its time
+    /// still answers.
+    #[tokio::test]
+    async fn a_zero_turn_timeout_is_no_bound_at_all() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "slow but inside the bound"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok("finished".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "slow", "{}"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with_slow_tool(p, dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::ZERO);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("no limit is not a limit of zero seconds");
+        assert_eq!(run.ended, RunEnd::Completed);
+        assert_eq!(run.reply, "done");
     }
 
     /// `#2247`: the same rule at the two sites `#2110` left inline. `on_run_start` and
@@ -13536,7 +14467,8 @@ mod tests {
 
     /// `#2763`: a describe route that cannot answer during the budget summary is a *failed summary
     /// call*, which the run reports as [`budget_fallback`] — not an `Err` that discards the turn
-    /// and everything it did. The `?` on `sight` in `budget_summary` did exactly that.
+    /// and everything it did. The `?` on `sight` in `cap_summary` did exactly that (`#3015` renamed it: the
+    /// iteration cap and the turn wall clock share the one renderer).
     #[tokio::test]
     async fn a_describe_route_that_fails_during_the_budget_summary_falls_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -16126,12 +17058,17 @@ mod tests {
         assert!(matches!(err, Error::Stopped(_)), "{err:?}");
 
         let rows = a.store().pending_calls("s1").unwrap();
-        assert_eq!(
-            rows.len(),
-            1,
-            "the deferred call is still on record: {rows:?}"
-        );
+        // `#2993`: both calls are on record now — the row is the intent to run, written for every
+        // call of the batch before any is dispatched, so the one the gate deferred AND the one the
+        // malformed-call guard ended the turn on both have a row. That is the point: the second one
+        // never ran and used to leave nothing, so the next run answered it with a fabricated
+        // sentence. What the assertion is really about is unchanged — the deferred call is there.
+        assert_eq!(rows.len(), 2, "both calls are on record: {rows:?}");
         assert_eq!(rows[0].call.call_id, "c1");
+        assert!(
+            rows.iter().any(|r| r.call.call_id == "c2"),
+            "the call the guard ended the turn on is on record too: {rows:?}"
+        );
         assert!(rows[0].is_waiting());
     }
 
@@ -16592,6 +17529,149 @@ mod tests {
         );
         // The answer is spent: a second resume finds nothing to replay and nothing to do.
         assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    /// `#2993`: a run killed mid-tool asks rather than inventing an answer.
+    ///
+    /// The approvals row used to exist only for a call a gate asked about and nobody answered, so
+    /// a run that died any other way left **nothing** — and the next run answered that call with a
+    /// fabricated `interrupted before the tool finished`, which tells the model the call was
+    /// answered when it may well have run. Here the process is killed by a cancel before the tool
+    /// returns, and the next run must find the call on record and stop for an answer.
+    #[tokio::test]
+    async fn a_run_killed_mid_tool_asks_on_the_next_run_instead_of_inventing_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // First process: one call that never comes back. A tool that sleeps is the cleanest way to
+        // be mid-flight at the moment the cancel lands — the turn is cancelled while the call is
+        // running, which is the shape SIGTERM and a gateway restart have.
+        {
+            let p = Scripted::new(vec![tool_call("c1", "shell", r#"{"command":"sleep 60"}"#)]);
+            let a = agent(p, dir.path(), 4);
+            let cancel = crate::cancel::Cancel::new();
+            let flag = cancel.clone();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_here = Arc::clone(&fired);
+            let out = a
+                .run_cancellable(
+                    Some("s1"),
+                    "run it",
+                    &AllowAll,
+                    &{
+                        let fired_here = Arc::clone(&fired_here);
+                        move |event| {
+                            // The `ToolCall` event is emitted for every call of the batch *before*
+                            // the batch is dispatched, so cancelling here is exactly "the process
+                            // died mid-flight": the row is on record, the call has not returned.
+                            // Cancelling on any earlier event would land before the rows are
+                            // written and prove nothing.
+                            if matches!(event, AgentEvent::ToolCall { .. })
+                                && !fired_here.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                flag.cancel();
+                            }
+                        }
+                    },
+                    &cancel,
+                )
+                .await;
+            assert!(out.is_err(), "the run was cancelled: {out:?}");
+        }
+
+        // The row is there, and it names the call.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let rows = store.pending_calls("s1").unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.call.call_id == "c1")
+            .unwrap_or_else(|| panic!("the killed call is on record: {rows:?}"));
+        assert!(row.is_waiting(), "and it is waiting for an answer: {row:?}");
+        assert_eq!(row.call.tool, "shell");
+
+        // Second process: the next run of that session must stop for the answer rather than
+        // appending a sentence the tool never said.
+        let p = Scripted::new(vec![Message::assistant("should not be reached")]);
+        let a = agent(p, dir.path(), 4);
+        let err = a
+            .run_with(
+                Some("s1"),
+                "",
+                &Defer,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the next run stops on the unanswered call");
+        assert!(
+            matches!(err, Error::AwaitingApproval(_)),
+            "it asks instead of inventing: {err:?}"
+        );
+        let history = a.store().load("s1").unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|m| m.content.as_deref() == Some("interrupted before the tool finished")),
+            "no fabricated answer was appended: {history:?}"
+        );
+    }
+
+    /// `#2993`: a call that **ran** is never re-run, however it is resumed.
+    ///
+    /// `tool_outcomes` is what tells the two readings apart: a row plus an outcome row means the
+    /// call returned and only the stored result is missing, so the resume answers that and carries
+    /// on instead of asking — and never dispatches it a second time.
+    #[tokio::test]
+    async fn a_call_whose_outcome_was_recorded_is_never_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+            let a = agent(p, dir.path(), 4);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        // The call really ran before the process died: its outcome row says so.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.set_tool_outcome("s1", "c1", false).unwrap();
+
+        let p = Scripted::new(vec![Message::assistant("carried on")]);
+        let a = agent(p, dir.path(), 4);
+        let run = a
+            .run_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a call that ran does not stop for an answer: {e:?}"));
+        assert_eq!(run.reply, "carried on");
+        // Never dispatched a second time: the probe was never written, because the resume did not
+        // run the call again.
+        assert!(
+            !dir.path().join("ws/probe.txt").exists(),
+            "the call was not re-run"
+        );
+        let history = a.store().load("s1").unwrap();
+        let answer = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .expect("the call was answered");
+        assert!(
+            answer
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the call ran"),
+            "and the answer says it ran and its result was not stored: {answer:?}"
+        );
     }
 
     #[tokio::test]
@@ -21121,6 +22201,99 @@ memory = {memory:?}
             std::path::Path::new(named).is_file(),
             "the stub names a file that exists: {named}"
         );
+    }
+
+    /// `#3005`: a result this build wrote carries a digest beside it, and the prune at the plan
+    /// site replaces the shortened result with that digest rather than with a cut of the text.
+    /// Asserted through what the provider was actually sent, so the whole lane is proved: the
+    /// runtime writes the digest where the result is produced, the plan site reads it, and pass 3
+    /// consumes it.
+    #[tokio::test]
+    async fn a_tool_result_written_by_this_build_is_stubbed_with_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(6);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        reg.register(Arc::new(DistinctBlob), Policy::Allow);
+        let mut a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            8,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        a = a.with_context_policy(0.7, 6, 6_200, 6_000);
+        a = a.with_prune(crate::prune::PruneConfig {
+            protect_last_n: 6,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..crate::prune::PruneConfig::default()
+        });
+        a = a.with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            Some(dir.path().join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        // The digest landed beside the call, written where the result was produced: one row for
+        // every tool call the run made, keyed by the call id the verdict and the change rows use.
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the run created a session")
+            .id;
+        let stored = a.store().tool_digests(&id).unwrap();
+        assert_eq!(stored.len(), 6, "one digest per tool call: {stored:?}");
+        let digest = stored
+            .values()
+            .next()
+            .expect("a tool result written by this build has a digest beside it")
+            .clone();
+        assert!(
+            digest.contains(" — "),
+            "the digest names what ran and how it went: {digest}"
+        );
+
+        // And the stub the provider was sent is that call's own digest, not a cut of the text.
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the answering request");
+        let stubs: Vec<&Message> = last
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|t| t.contains("cut by the context prune"))
+            })
+            .collect();
+        assert!(!stubs.is_empty(), "the prune stubbed nothing to assert on");
+        for m in &stubs {
+            let text = m.content.as_deref().unwrap();
+            let call = m.tool_call_id.as_deref().unwrap();
+            let own = stored
+                .get(call)
+                .unwrap_or_else(|| panic!("no digest stored for {call}: {stored:?}"));
+            assert!(
+                text.contains(own.as_str()),
+                "the stub carries the digest stored for its own call: {text}"
+            );
+            assert!(
+                !text.contains("kept the first"),
+                "and not a cut of the text: {text}"
+            );
+        }
     }
 
     /// `#2684`: a seeded session parked just over its rail, with the tool specs and system prompt

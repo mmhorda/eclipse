@@ -60,6 +60,16 @@ max = "high"
 # aux_model = "mmnuc/gemma-4-12b-it-qat"
 
 # Per model. A missing entry inherits everything above.
+
+# `#3014`: what a model can be asked for, by model id. A row that says `false` refuses that option
+# **before** the request is sent — naming the model and the feature — instead of letting the server
+# answer 400 about a field. A model with no row here is not described at all and behaves exactly as
+# it did before this table existed, so an empty table costs nothing. Only an explicit `false`
+# refuses; omitting a feature means "nothing claimed", which is why the two fields are optional.
+#
+#   [provider_profile.capabilities."mmnuc/some-model"]
+#   tool_choice = false       # no `tool_choice` (auto, required, none, or a tool's name)
+#   response_format = false   # no `response_format` (a typed run, [agent] output_schema)
 [provider_profile.models]
 
 # Measured 2026-12-01: every graded level produced exactly the same 273 characters of reasoning

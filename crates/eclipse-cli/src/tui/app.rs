@@ -98,6 +98,10 @@ pub enum StoreRead {
     /// count is left alone rather than flattened to zero — a read-out that cannot answer must not
     /// claim there is nothing to tell you.
     Notices(Option<usize>),
+    /// `#3061`: the background panel's rows, read on a blocking thread like the flare rows. This is
+    /// a directory of files on the one-second clock; on the terminal thread it was a `read_dir`
+    /// plus a parse per task standing between a keystroke and its frame.
+    Tasks(Vec<eclipse_core::tasks::Row>),
 }
 
 /// A tool waiting for a decision. The reply channel is how the approval reaches the
@@ -410,6 +414,32 @@ pub enum Overlay {
     Line,
 }
 
+impl Overlay {
+    /// Whether this overlay owns the keystroke a paste is, and so takes the pasted text away from
+    /// the composer (`#3056`).
+    ///
+    /// The routing in `tui::mod`'s paste arm used to be a chain of `Option::is_some()` tests that
+    /// named five of the six modals and had silently left `Help` out — so a paste landing on the
+    /// open `/help` page was inserted into a composer nobody could see, and the refusal note every
+    /// other dialog gets never appeared. This is a `match` over every variant, so a seventh modal
+    /// has to decide here at compile time instead of being forgotten there.
+    ///
+    /// The three composer overlays take the paste: `Menu` and `Running` are the line itself with
+    /// something drawn beside it — a `/` command menu, a turn in flight — and `Line` is the bare
+    /// composer.
+    pub fn blocks_paste(self) -> bool {
+        match self {
+            Overlay::Secret
+            | Overlay::Question
+            | Overlay::Approval
+            | Overlay::NewSession
+            | Overlay::Picker
+            | Overlay::Help => true,
+            Overlay::Menu | Overlay::Running | Overlay::Line => false,
+        }
+    }
+}
+
 impl App {
     pub fn overlay(&self) -> Overlay {
         if self.secret.is_some() {
@@ -571,6 +601,16 @@ pub struct App {
     /// `#2407`: the masked secret prompt, while one is up.
     pub secret: Option<SecretPrompt>,
     pub running: bool,
+    /// `#2995`: the newest turn ended at the iteration cap, so there is work left and a way to
+    /// carry on. Set from the run's own `RunEnd` when it settles and cleared when the next run
+    /// starts, because it describes *that* turn — a verdict that outlived its turn would offer a
+    /// Continue for work that is already done.
+    pub budget_ended: bool,
+    /// `#3061`: where the transcript's full-output log goes. The interface loop owns the writer and
+    /// this is the thin end of it, so `log_tool` can hand an entry over without doing any I/O on the
+    /// thread that paints. `None` in a test that has no log to write, and then nothing is recorded —
+    /// which is what "best effort" has always meant here.
+    pub tool_log: Option<std::sync::mpsc::SyncSender<crate::tui::toollog::ToolLine>>,
     /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
     /// run ends, so a second run in one session counts from its own start rather than from the
     /// moment the TUI was launched — which is what `Status::started` means.
@@ -585,6 +625,10 @@ pub struct App {
     pub model: String,
     /// The `/resume` list, when it is up.
     pub picker: Option<Picker>,
+    /// `#3028`: the provider list `/model` opened from, held while the models are being fetched.
+    /// The picker is `None` between the two steps, so the previous one has to wait somewhere —
+    /// and it waits whole, so going back returns to the same cursor and filter.
+    pub pending_provider_picker: Option<Picker>,
     /// `#2925`: the `/help` page, when it is up. It owns the keyboard the way a list does.
     pub help: Option<Help>,
     /// `#2925`: the width the painter drew the frame at, so `/help` wraps its text to the same
@@ -740,6 +784,9 @@ pub struct Welcome {
     /// `[cli] approval = "auto"`. The launch panel says it; the readout carries the live value,
     /// because a `/yolo` after this block was drawn would leave the block stale.
     pub approvals: bool,
+    /// `#3045`: `[cli] approval = "smart"` when the interface opened — the aux route decides
+    /// instead of asking, which is not `ask` and must not read as it on the first screen.
+    pub judged: bool,
 }
 
 impl Welcome {
@@ -973,6 +1020,10 @@ pub struct Picker {
     /// `/model`'s first step, carried into the second: which route the list of models came from.
     /// `None` when there was only one route to ask, so the two steps collapse into the old one.
     pub route: Option<String>,
+    /// `#3028`: the step this list was opened from, kept whole — rows, cursor, filter — so going
+    /// back is a return rather than a re-ask. `None` when there is nowhere to go back to, which
+    /// is every list that was not reached from another one.
+    pub back: Option<Box<Picker>>,
 }
 
 /// Where `needle` appears in `hay` as a subsequence, case-insensitively: the position of the last
@@ -1014,7 +1065,13 @@ impl Picker {
             query: String::new(),
             cursor,
             route,
+            back: None,
         }
+    }
+
+    /// `#3028`: whether esc has a previous step to return to rather than closing the list.
+    pub fn has_back(&self) -> bool {
+        self.back.is_some()
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -1074,7 +1131,10 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let hay = format!("{} {} {}", p.label(), p.preview, p.id);
+                // `#3057`: the badge is on screen and a reader types at what they can see —
+                // `pinned`, `current`, `failed`, `running` matched nothing because the note was
+                // not in the haystack.
+                let hay = format!("{} {} {} {}", p.label(), p.preview, p.id, p.note);
                 fuzzy_at(&self.query, &hay).map(|at| (at, i, p.clone()))
             })
             .collect();
@@ -1085,17 +1145,33 @@ impl Picker {
     /// `12 stored` — or `3 of 12 stored` while a query is narrowing it, so the count never
     /// pretends the list is shorter than it is.
     pub fn count_label(&self) -> String {
-        let what = match self.kind {
+        let total = self.all.len();
+        // `#3060`: `1 tasks` and `1 children` came from a fixed noun per kind. A count has to be
+        // readable, so the two kinds that name a thing that can be one get both spellings; the
+        // others (`stored`, `configured`, `served`) are adjectives and read on either number.
+        let what = |n: usize| match self.kind {
             PickerKind::Sessions => "stored",
             PickerKind::Provider => "configured",
             PickerKind::Model => "served",
-            PickerKind::Tasks => "tasks",
-            PickerKind::Children => "children",
+            PickerKind::Tasks => {
+                if n == 1 {
+                    "task"
+                } else {
+                    "tasks"
+                }
+            }
+            PickerKind::Children => {
+                if n == 1 {
+                    "child"
+                } else {
+                    "children"
+                }
+            }
         };
         if self.query.trim().is_empty() {
-            format!("{} {}", self.all.len(), what)
+            format!("{total} {}", what(total))
         } else {
-            format!("{} of {} {}", self.items.len(), self.all.len(), what)
+            format!("{} of {total} {}", self.items.len(), what(total))
         }
     }
 
@@ -1112,32 +1188,57 @@ impl Picker {
 /// page is a window over the same text, moved by the keys a reader already expects.
 #[derive(Debug, Clone, Default)]
 pub struct Help {
-    /// The rows, already wrapped to the width the page was opened at.
+    /// The rows, wrapped to the width the page is currently drawn at (`#3035`).
     pub lines: Vec<String>,
     /// The row drawn first. Clamped to the last pageful by `move_by`.
     pub top: usize,
     /// How many rows the frame had, so `End` and the clamp know what a pageful is.
     pub rows: usize,
+    /// `#3035`: the page's own text, unwrapped. It used to be thrown away after the first wrap,
+    /// so a resize left the lines at the old width and paging a row count that no longer matched.
+    raw: String,
+    /// The width `lines` was wrapped at, so `rewrap` can tell a real resize from a redraw.
+    width: usize,
 }
 
 impl Help {
     pub fn new(text: &str, width: usize, rows: usize) -> Self {
-        // The same wrap the transcript uses for a note, so a long command line reads identically
-        // on the page and in the scrollback.
-        let mut lines = Vec::new();
-        for line in text.lines() {
-            let wrapped = crate::tui::view::wrap(line, width.max(1));
-            if wrapped.is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.extend(wrapped);
-            }
-        }
-        Self {
-            lines,
+        let mut help = Self {
+            lines: Vec::new(),
             top: 0,
             rows: rows.max(1),
+            raw: text.to_string(),
+            width: 0,
+        };
+        help.rewrap(width.max(1), rows.max(1));
+        help
+    }
+
+    /// Re-wrap the page for a new frame (`#3035`).
+    ///
+    /// The painter calls this every frame with the width the page is *drawn* at, so a terminal
+    /// that grew or shrank re-wraps rather than keeping the lines of the size it was opened at.
+    /// The row count is refreshed either way — `End` and the pageful depend on it.
+    pub fn rewrap(&mut self, width: usize, rows: usize) {
+        self.rows = rows.max(1);
+        let width = width.max(1);
+        if self.width == width {
+            self.top = self.top.min(self.max_top());
+            return;
         }
+        self.width = width;
+        // The same wrap the transcript uses for a note, so a long command line reads identically
+        // on the page and in the scrollback.
+        self.lines.clear();
+        for line in self.raw.lines() {
+            let wrapped = crate::tui::view::wrap(line, width);
+            if wrapped.is_empty() {
+                self.lines.push(String::new());
+            } else {
+                self.lines.extend(wrapped);
+            }
+        }
+        self.top = self.top.min(self.max_top());
     }
 
     /// The last row that may be drawn first: a pageful less than the count, and never negative.
@@ -1249,6 +1350,8 @@ impl App {
             asking: None,
             secret: None,
             running: false,
+            budget_ended: false,
+            tool_log: None,
             run_started: None,
             queued: Vec::new(),
             profile,
@@ -1256,6 +1359,7 @@ impl App {
             models: Vec::new(),
             listing_models: false,
             picker: None,
+            pending_provider_picker: None,
             help: None,
             help_width: 0,
             help_rows: 0,
@@ -1326,7 +1430,7 @@ impl App {
             self.picker = None;
             return;
         }
-        self.picker = Some(Picker::of(PickerKind::Sessions, "session", items, 0, None));
+        self.show_picker(Picker::of(PickerKind::Sessions, "session", items, 0, None));
     }
 
     /// Re-read the reasoning dial into the read-out (`#264`).
@@ -1405,7 +1509,7 @@ impl App {
                 }
             })
             .collect();
-        self.picker = Some(Picker::of(PickerKind::Tasks, "task", items, 0, None));
+        self.show_picker(Picker::of(PickerKind::Tasks, "task", items, 0, None));
     }
 
     /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor
@@ -1440,7 +1544,19 @@ impl App {
             .collect();
         // The cursor starts where the reader is looking: the model already in use.
         let cursor = items.iter().position(|p| p.id == current).unwrap_or(0);
-        self.picker = Some(Picker::of(PickerKind::Model, "model", items, cursor, route));
+        let mut picker = Picker::of(PickerKind::Model, "model", items, cursor, route);
+        // `#3028`: the provider step this list came from travels with it, so esc steps back
+        // rather than throwing the reader out of `/model` altogether.
+        picker.back = self.pending_provider_picker.take().map(Box::new);
+        self.show_picker(picker);
+    }
+
+    /// `#3028`: step back to the list this one was opened from, or close it (`#3028`).
+    ///
+    /// Esc used to close `/model` outright from the models list, so inspecting a second
+    /// provider's models meant typing `/model` again.
+    pub fn close_or_back_picker(&mut self) {
+        self.picker = self.picker.take().and_then(|p| p.back).map(|b| *b);
     }
 
     /// Whether `/model` opens with the provider step, and opens it when it does.
@@ -1494,7 +1610,7 @@ impl App {
         let cursor = current
             .and_then(|c| items.iter().position(|p| p.id == c))
             .unwrap_or(0);
-        self.picker = Some(Picker::of(
+        self.show_picker(Picker::of(
             PickerKind::Provider,
             "provider",
             items,
@@ -1568,6 +1684,10 @@ impl App {
         // one's runs above the prompt until the next tick, and for good if the ledger errored.
         self.flares.clear();
         self.panel_open = [true, false, false, false, false];
+        // `#3062`: the paste chips belonged to the line a session was being asked in. The next
+        // session is a new conversation and its composer starts empty — chips left over expanded
+        // into text no line had asked for.
+        self.pastes.clear();
         self.clear_transcript();
     }
 
@@ -1618,6 +1738,13 @@ impl App {
         self.panel_open[at]
     }
 
+    /// `#3057`: a list that opens is the only surface the keyboard should reach, so the slash
+    /// menu goes with it. A menu left open behind a picker came back when the picker closed.
+    fn show_picker(&mut self, picker: Picker) {
+        self.menu = None;
+        self.picker = Some(picker);
+    }
+
     /// `#723`: the children, as a list `enter` can open, one row per child.
     ///
     /// The same shape `/tasks` puts up, because a row that opens a session is the same promise
@@ -1630,6 +1757,9 @@ impl App {
                 NoteKind::Info,
                 "this run has delegated nothing: the `delegate` tool is what starts a child",
             );
+            // `#3057`: a picker left open over an empty answer was a list of the previous
+            // child's rows, still selectable, saying nothing about what happened.
+            self.picker = None;
             return;
         }
         let items: Vec<Picked> = self
@@ -1657,7 +1787,7 @@ impl App {
             .collect();
         // The cursor rests on the child that failed: it is the row someone opened this list for.
         let cursor = items.iter().position(|p| p.note == "failed").unwrap_or(0);
-        self.picker = Some(Picker::of(
+        self.show_picker(Picker::of(
             PickerKind::Children,
             "child",
             items,
@@ -1702,6 +1832,15 @@ impl App {
                 true
             }
             StoreRead::Notices(None) => false,
+            // `#3061`: the background panel's rows, the same comparison the flare rows make so a
+            // read that changed nothing does not force a repaint.
+            StoreRead::Tasks(rows) => {
+                if rows == self.tasks {
+                    return false;
+                }
+                self.set_task_rows(rows);
+                true
+            }
         }
     }
 
@@ -1827,6 +1966,10 @@ impl App {
     /// Where a tool call's full output goes: `<state>/log/<session>.log`, beside the sessions it
     /// belongs to. The transcript prints one line per call and nothing else, so this file is what
     /// answers "what did that command actually print?" after the fact.
+    ///
+    /// `#3061`: the path is all this side of the split decides. The writing — `create_dir_all`, the
+    /// open, the append — happens in the writer the interface owns (`toollog::spawn`), so no system
+    /// call stands between a keystroke and the frame that answers it.
     fn tool_log_path(&self) -> Option<std::path::PathBuf> {
         let env = eclipse_core::config::process_env;
         let state = eclipse_core::config::state_dir_for(&env, self.profile.as_deref())?;
@@ -1837,33 +1980,27 @@ impl App {
         Some(state.join("log").join(file))
     }
 
-    /// Best effort: a transcript that refuses to scroll because a log directory could not be created
-    /// would be a worse trade than losing the log.
-    fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
-        use std::io::Write as _;
+    /// `#3061`: hand the entry to the writer and return at once. `try_send`, never `send` — a full
+    /// queue means the disk is behind, and blocking the thread that reads keys to make room would
+    /// trade the thing the queue exists to protect for a log line this function was always allowed
+    /// to drop.
+    ///
+    /// `pub(crate)` because the proof of the offload has to call *this* method, not the queue it
+    /// feeds: a test that exercised `try_send` would pass against the inline writer too.
+    pub(crate) fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
+        let Some(tx) = &self.tool_log else {
+            return;
+        };
         let Some(path) = self.tool_log_path() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        else {
-            return;
-        };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(
-            file,
-            "--- {stamp} {name} {} ---\n{name}({args})\n{}",
-            if is_error { "ERROR" } else { "ok" },
-            output.trim_end()
-        );
+        let _ = tx.try_send(crate::tui::toollog::ToolLine {
+            path,
+            name: name.to_string(),
+            args: args.to_string(),
+            output: output.to_string(),
+            is_error,
+        });
     }
 
     /// The reply that is still being streamed, wherever it sits in the list.
@@ -2133,24 +2270,42 @@ impl App {
         self.children = children.to_vec();
     }
 
-    pub fn on_done(&mut self, outcome: Result<String, String>) {
-        self.running = false;
-        // `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
-        // gone. Left up, it took every key and said nothing.
+    /// `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
+    /// gone. Left up, it took every key and said nothing.
+    ///
+    /// `#1089`: and the same for the cards still waiting their turn. `#870` cleared the two on the
+    /// frame; the queues behind them outlived a `/stop` or a failed run, so the next run's first
+    /// answered card pulled a dead call's approval up — with a oneshot whose receiver was gone, and
+    /// an approval in the transcript that belonged to no run.
+    ///
+    /// `#3049`: the same list when the *interface* is leaving rather than the run, which is why it
+    /// is one method both call. A card missed here is a `oneshot::Sender` outliving the run that is
+    /// waiting on it, and that kept the run blocked for the whole three-second exit flush.
+    pub fn clear_cards(&mut self) {
         self.approval = None;
         self.asking = None;
         self.secret = None;
+        self.pending_approvals.clear();
+        self.pending_questions.clear();
+    }
+
+    pub fn on_done(&mut self, outcome: Result<(String, eclipse_core::runtime::RunEnd), String>) {
+        // `#2995`: a run that spent its budget is the one ending with work left in it, so the
+        // verdict line offers `▶ Continue` for exactly this turn and no other. Recorded from the
+        // engine's own `RunEnd`, not inferred from the reply — a summary and an answer are both
+        // text, and only the ending says which one was read. `#3015`: a turn cut off at its own
+        // wall clock leaves work in the same way, so the control is offered for it too.
+        self.budget_ended = matches!(
+            outcome,
+            Ok((_, end)) if end.stopped_short()
+        );
+        self.running = false;
+        self.clear_cards();
         self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
         // to the next turn. Either way the readout stops counting it here.
         self.queued.clear();
-        // `#1089`: and the same for the cards still waiting their turn. `#870` cleared the two on
-        // the frame; the queues behind them outlived a `/stop` or a failed run, so the next run's
-        // first answered card pulled a dead call's approval up — with a oneshot whose receiver was
-        // gone, and an approval in the transcript that belonged to no run.
-        self.pending_approvals.clear();
-        self.pending_questions.clear();
         // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
         // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
         // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was
@@ -2167,7 +2322,7 @@ impl App {
             }
         }
         match outcome {
-            Ok(id) => {
+            Ok((id, _)) => {
                 self.session = Some(id);
                 self.status.session = self.session.clone();
                 self.last_error = None;
@@ -2383,6 +2538,17 @@ impl App {
         out
     }
 
+    /// Drop the pastes whose chip is no longer in the line (`#3062`).
+    ///
+    /// `expand_pastes` already ignores a chip that is gone, so a stale entry was harmless to the
+    /// text — but it was not harmless to `next_paste`'s numbering nor to `chip_before_cursor`, which
+    /// walked a list of chips that could no longer be typed. `kill_to_end` and the deletion paths
+    /// call this so the list is the line's chips and nothing else.
+    fn prune_pastes(&mut self) {
+        let input = &self.input;
+        self.pastes.retain(|p| input.contains(&p.chip));
+    }
+
     /// The chip that ends exactly at the cursor, if any. `backspace` deletes it whole: a chip is
     /// one thing a person put there, and deleting it a character at a time was how you ended up
     /// with `[Pasted #1: 1,9` and a paste you could no longer see.
@@ -2508,10 +2674,13 @@ impl App {
             self.history.reset();
             return;
         }
+        // `#3062`: one grapheme, so Backspace takes a ZWJ cluster whole. The chip arm above already
+        // removes a chip by its length; this is the ordinary case.
+        let step = self.cluster_before(self.cursor).unwrap_or(1);
         let end = self.byte_at(self.cursor);
-        let start = self.byte_at(self.cursor - 1);
+        let start = self.byte_at(self.cursor - step);
         self.input.replace_range(start..end, "");
-        self.cursor -= 1;
+        self.cursor -= step;
         self.history.reset();
     }
 
@@ -2519,9 +2688,12 @@ impl App {
         if self.cursor >= self.input.chars().count() {
             return;
         }
+        // `#3062`: and `Delete` likewise takes the cluster ahead of the cursor whole.
+        let step = self.cluster_at(self.cursor).unwrap_or(1);
         let start = self.byte_at(self.cursor);
-        let end = self.byte_at(self.cursor + 1);
+        let end = self.byte_at(self.cursor + step);
         self.input.replace_range(start..end, "");
+        self.prune_pastes();
         self.history.reset();
     }
 
@@ -2697,23 +2869,57 @@ impl App {
     }
 
     /// `End`: the end of the drawn row the cursor is on. `⌃E` is still [`App::end`].
+    ///
+    /// `#3062`: this set the cursor to `starts[row + 1]` — the *first* character of the next row —
+    /// so `End` on a soft-wrapped line jumped the cursor onto the following line at column 0 instead
+    /// of to the end of the row the reader was on. The row's own end is one char before that start,
+    /// or the whole input when this is the last row.
     pub fn end_row(&mut self) {
         let starts = self.row_starts();
         let row = Self::row_of(&starts, self.cursor);
-        self.cursor = starts
-            .get(row + 1)
-            .copied()
-            .unwrap_or_else(|| self.input.chars().count());
+        self.cursor = match starts.get(row + 1) {
+            // A wrapped row ends where the next one begins — not at its first character.
+            Some(&next) => next.saturating_sub(1),
+            None => self.input.chars().count(),
+        };
     }
 
     pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        // `#3062`: one *grapheme*, not one `char`. `"a👩‍🔬b"` is four chars and three graphemes;
+        // stepping by char stopped the cursor inside the ZWJ sequence, where the caret drew over
+        // half a glyph and the next Backspace took the woman and left the microscope.
+        self.cursor -= self.cluster_before(self.cursor).unwrap_or(0);
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor < self.input.chars().count() {
-            self.cursor += 1;
+        self.cursor += self.cluster_at(self.cursor).unwrap_or(0);
+        if self.cursor > self.input.chars().count() {
+            self.cursor = self.input.chars().count();
         }
+    }
+
+    /// How many chars the cluster ending at `at` takes, or `None` at the start of the line.
+    fn cluster_before(&self, at: usize) -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let byte = self.byte_at(at);
+        let head = &self.input[..byte];
+        head.grapheme_indices(true)
+            .next_back()
+            .map(|(start, _)| head[start..].chars().count())
+    }
+
+    /// How many chars the cluster starting at `at` takes, or `None` at the end of the line.
+    fn cluster_at(&self, at: usize) -> Option<usize> {
+        if at >= self.input.chars().count() {
+            return None;
+        }
+        let byte = self.byte_at(at);
+        self.input[byte..]
+            .graphemes(true)
+            .next()
+            .map(|cluster| cluster.chars().count())
     }
 
     pub fn home(&mut self) {
@@ -2727,14 +2933,34 @@ impl App {
     pub fn kill_line(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        // `#3062`: the chips went with the line. Left behind they outlived the text they stood for,
+        // and `chip_before_cursor` walked a list of chips nobody could type any more.
+        self.pastes.clear();
+        self.history.reset();
         // The line is gone, so the dismissal was about a line that no longer exists.
         self.menu_dismissed = false;
         self.menu = None;
     }
 
+    /// `Ctrl+K`: drop everything from the cursor to the end of the line (`#3062`).
+    ///
+    /// The inline arm in `act` truncated `app.input` itself, so the kill left the paste list, the
+    /// history position and the slash menu all describing a line that no longer existed.
+    pub fn kill_to_end(&mut self) {
+        let at = self.byte_at(self.cursor);
+        if at < self.input.len() {
+            self.input.truncate(at);
+            self.prune_pastes();
+            self.history.reset();
+            self.refilter_menu();
+        }
+    }
+
     pub fn earlier(&mut self) {
         if let Some(line) = self.history.previous(&self.input) {
             self.input = line;
+            // `#3062`: a recalled line has no chips in it, so the pastes they stood for go too.
+            self.pastes.clear();
             self.end();
         }
     }
@@ -2742,6 +2968,7 @@ impl App {
     pub fn later(&mut self) {
         if let Some(line) = self.history.next() {
             self.input = line;
+            self.pastes.clear();
             self.end();
         }
     }
@@ -3226,7 +3453,7 @@ mod tests {
         assert_eq!(a.pending_approvals.len(), 1);
         assert_eq!(a.pending_questions.len(), 1);
 
-        a.on_done(Ok("session-1".into()));
+        a.on_done(Ok(("session-1".into(), Default::default())));
         assert!(a.approval.is_none());
         assert!(a.asking.is_none());
         assert!(a.pending_approvals.is_empty(), "a dead run's card survived");
@@ -3530,7 +3757,7 @@ mod tests {
             }
         )));
 
-        a.on_done(Ok("s1".into()));
+        a.on_done(Ok(("s1".into(), Default::default())));
 
         for block in &a.blocks {
             match block {
@@ -3549,7 +3776,7 @@ mod tests {
     fn a_done_run_records_the_session_and_a_failure_does_not() {
         let mut a = app();
         a.running = true;
-        a.on_done(Ok("s1".into()));
+        a.on_done(Ok(("s1".into(), Default::default())));
         assert_eq!(a.session.as_deref(), Some("s1"));
         assert!(!a.running);
         assert_eq!(a.activity, Activity::Idle);
@@ -3663,9 +3890,9 @@ mod tests {
         s.budget = 1000;
         assert_eq!(
             context_text(&s, 4),
-            "ctx --/1.0K ░░░░",
-            "a configured rail with no window is all there is to be a share of, and it is \
-             still not marked"
+            "ctx --",
+            "`#3027`: a configured rail before the first turn is not a gauge — nothing has been \
+             measured, so there is no bar to draw against it and no denominator to print"
         );
         s.context_tokens = Some(250);
         let text = context_text(&s, 4);
@@ -3679,8 +3906,9 @@ mod tests {
         s.window = 327_680;
         assert_eq!(
             context_text(&s, 10),
-            format!("ctx --/328K {}", status::bar_marked(0.0, 0.85, 10)),
-            "328K, not 279K: the denominator is the model's window"
+            "ctx --",
+            "`#3027`: 328K, not 279K — the denominator is the model's window — but before the \
+             first turn there is no gauge to draw against either of them"
         );
         s.context_tokens = Some(12_300);
         let text = context_text(&s, 10);
@@ -3946,6 +4174,94 @@ mod tests {
         picker.type_char('l');
         picker.type_char(' ');
         assert_eq!(picker.items.len(), 1, "trailing space keeps the match");
+    }
+
+    /// `#3057`: three state bugs in the lists. A stale slash menu survived a picker opening and
+    /// came back when the list closed; an empty child list left the previous picker up; and a
+    /// filter never matched the badge printed beside a row.
+    #[test]
+    fn opening_a_picker_clears_a_stale_menu_and_an_empty_child_list_closes_it() {
+        // A menu open while the list arrives: the list takes the keyboard and the menu goes.
+        let mut first = app();
+        first.input = "/he".into();
+        first.cursor = 3;
+        first.refilter_menu();
+        assert!(first.menu.is_some(), "the fixture needs a menu up");
+        first.set_sessions(vec![picked("s1", Some("one"), "")]);
+        assert!(
+            first.menu.is_none(),
+            "a slash menu left open behind the picker came back when it closed"
+        );
+        assert!(first.picker.is_some());
+
+        // An empty child list: the picker that was up is gone, and the note says why.
+        let mut app = app();
+        app.set_sessions(vec![picked("s1", Some("one"), "")]);
+        assert!(app.picker.is_some());
+        app.set_children(Vec::new());
+        assert!(
+            app.picker.is_none(),
+            "an empty child list left the previous picker on screen"
+        );
+        assert!(
+            matches!(app.blocks.last(), Some(Block::Note { .. })),
+            "the note says there is nothing to show"
+        );
+    }
+
+    /// `#3057`: a reader filters at what they can see, and the badge is part of what they see.
+    #[test]
+    fn a_filter_matches_the_badge_printed_beside_each_row() {
+        let mut app = app();
+        // Neither title nor preview nor id carries the word `pinned`: the badge is the only
+        // place it appears, which is the point.
+        let mut pinned = picked("s1", Some("release notes"), "we argued about the version");
+        pinned.note = "pinned".to_string();
+        let mut plain = picked("s2", Some("the ordinary one"), "");
+        plain.note = String::new();
+        app.set_sessions(vec![pinned, plain]);
+        let picker = app.picker.as_mut().expect("the list");
+        for c in "pinned".chars() {
+            picker.type_char(c);
+        }
+        assert_eq!(
+            picker.items.len(),
+            1,
+            "typing the badge printed on the row matched nothing"
+        );
+        assert_eq!(picker.cursor_name(), Some("s1"));
+    }
+
+    /// `#3060`: a one-row Tasks or Children picker said `1 tasks` / `1 children`, because the noun
+    /// was fixed per kind. A count with one of a count-noun has to say the singular.
+    #[test]
+    fn a_one_row_picker_says_one_task_not_one_tasks() {
+        let one = |kind: PickerKind, title: &'static str, name: &str| Picker {
+            kind,
+            title,
+            items: Vec::new(),
+            all: vec![picked(name, Some(name), "")],
+            query: String::new(),
+            cursor: 0,
+            route: None,
+            back: None,
+        };
+        assert_eq!(one(PickerKind::Tasks, "task", "t").count_label(), "1 task");
+        assert_eq!(
+            one(PickerKind::Children, "child", "c").count_label(),
+            "1 child"
+        );
+        let mut two = one(PickerKind::Tasks, "task", "t");
+        two.all.push(picked("t2", None, ""));
+        assert_eq!(two.count_label(), "2 tasks");
+        let mut two = one(PickerKind::Children, "child", "c");
+        two.all.push(picked("c2", None, ""));
+        assert_eq!(two.count_label(), "2 children");
+        // The three adjective kinds read on either number and are left alone.
+        assert_eq!(
+            one(PickerKind::Sessions, "sessions", "s").count_label(),
+            "1 stored"
+        );
     }
 
     #[test]

@@ -177,6 +177,12 @@ pub struct MemoryTool {
     /// How many bytes of an answer this tool will hand back (`#2322`), from `tools.max_output_bytes`
     /// — the ceiling the other answering tools already hold themselves to (`#2014`).
     max_bytes: usize,
+    /// `#3011`: the run's redactor, when `[hooks] order` names `redact-secrets`. A `memory` write
+    /// is the model's own tool arguments — the seam a run-level hook cannot reach, because
+    /// `on_dispatch` sees the JSON the call is made of and this tool is what turns it into an
+    /// entry — so the file and the bank are redacted here, before the row lands and before the
+    /// model is told what was kept.
+    redaction: Option<crate::hooks::Redaction>,
 }
 
 impl MemoryTool {
@@ -185,6 +191,24 @@ impl MemoryTool {
             memory,
             bank: None,
             max_bytes: crate::tools::DEFAULT_OUTPUT_CAP,
+            redaction: None,
+        }
+    }
+
+    /// The run's redactor (`#3011`), handed in by whoever built this tool for a run.
+    pub fn with_redaction(mut self, redaction: Option<crate::hooks::Redaction>) -> Self {
+        self.redaction = redaction;
+        self
+    }
+
+    /// Redact one string this call is about to store, counting it into the run's one note.
+    fn redact(&self, session: &str, text: &str) -> (String, bool) {
+        match &self.redaction {
+            Some(redaction) => match redaction.apply(session, text) {
+                Some(clean) => (clean, true),
+                None => (text.to_string(), false),
+            },
+            None => (text.to_string(), false),
         }
     }
 
@@ -215,6 +239,16 @@ impl MemoryTool {
             .find_map(|k| args.get(*k).and_then(Value::as_str))
     }
 
+    /// `#3011`: the redaction of one `memory` write, as the note it leaves behind. `patch` and
+    /// `remove` read a needle out of the call too, and a needle is not stored — only the entry it
+    /// wrote is, so only the entry is redacted, and the sentence names `[hooks.redact-secrets]`.
+    fn note_redacted(&self, said: String, redacted: bool) -> String {
+        if !redacted {
+            return said;
+        }
+        format!("{said}\nnote: redact-secrets replaced a secret before storing it; [hooks] order turns it off")
+    }
+
     /// `patch`, on the file, whichever backend the profile names (`#1584`).
     ///
     /// `add` follows `[memory] backend` — a *new* fact belongs where the archive is — but
@@ -223,7 +257,11 @@ impl MemoryTool {
     /// profile left that file with no writer at all (`write_file` fences the memory directory
     /// out), so a wrong line stayed wrong for ever while the correction sat in an archive the
     /// prompt never reads. So this verb edits the file and never calls the bank.
-    fn patch_entry(&self, args: &Value) -> Result<String, ToolError> {
+    fn patch_entry(
+        &self,
+        args: &Value,
+        clean: &dyn Fn(&str) -> (String, bool),
+    ) -> Result<String, ToolError> {
         let old = self.edit_arg(args, &["old", "old_string"]).ok_or_else(|| {
             ToolError::InvalidArgs(
                 "patch needs the text that identifies the entry: `old` (also read as `old_string`)"
@@ -250,9 +288,10 @@ impl MemoryTool {
                 ))
             }
         };
+        let (text, redacted) = clean(text);
         self.memory
-            .patch(old, text)
-            .map(|outcome| outcome.describe())
+            .patch(old, &text)
+            .map(|outcome| self.note_redacted(outcome.describe(), redacted))
             .map_err(|e| ToolError::Failed(e.to_string()))
     }
 
@@ -550,8 +589,34 @@ for anything that belongs in this session's conversation."
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
+        self.run(args, None).await
+    }
+
+    /// `#3011`: the run's session id is what the redaction note is counted under, so a `memory`
+    /// write that had a secret in it lands in the same once-per-run line as a redacted tool
+    /// result. Called without a run (`call`) there is nothing to count and nothing is redacted
+    /// beyond what the tool was built with.
+    async fn call_scoped(
+        &self,
+        args: Value,
+        scope: &crate::tools::CallScope<'_>,
+    ) -> Result<String, ToolError> {
+        self.run(args, Some(scope.run.session.as_str())).await
+    }
+}
+
+impl MemoryTool {
+    /// The one implementation both `call` and `call_scoped` hand to.
+    async fn run(&self, args: Value, session: Option<&str>) -> Result<String, ToolError> {
         let action = str_arg(&args, "action")?;
         let fail = |e: crate::Error| ToolError::Failed(e.to_string());
+        // `#3011`: nothing a `memory` write stores may carry a secret. The write is the model's
+        // own tool arguments — the one seam `on_dispatch` cannot redact, because it sees the JSON
+        // a call is made of rather than the entry this tool turns it into.
+        let clean = |text: &str| match session {
+            Some(id) => self.redact(id, text),
+            None => (text.to_string(), false),
+        };
         // `#802`: with a bank configured the tool writes *new* facts to the bank and searches
         // there. `MEMORY.md` is still the identity layer on disk, injected every turn — `#1584`
         // gave it back its edit verbs (`patch`, `remove`) and a `list` that prints its entries
@@ -563,6 +628,7 @@ for anything that belongs in this session's conversation."
                 "reflect" => self.reflect(bank, &args).await,
                 "add" => {
                     let text = str_arg(&args, "text")?;
+                    let (text, redacted) = clean(text);
                     let items = [crate::memory_bank::RetainItem {
                         content: text.to_string(),
                         context: Some("a fact the agent kept about its user".into()),
@@ -571,7 +637,7 @@ for anything that belongs in this session's conversation."
                     let ack = bank.retain(&items).await.map_err(ToolError::Failed)?;
                     // `#1591`: the tool says what the bank did with the write, because with
                     // `bank_retain_async` on it is an acceptance and not a finished extraction.
-                    Ok(match ack.operation {
+                    let said = match ack.operation {
                         Some(operation) => format!(
                             "memory: handed {} item(s) to {} — the bank is extracting facts now \
                              (operation {operation})",
@@ -583,13 +649,14 @@ for anything that belongs in this session's conversation."
                             ack.items,
                             bank.describe()
                         ),
-                    })
+                    };
+                    Ok(self.note_redacted(said, redacted))
                 }
                 // `#1584`: a bank has no edit verb — a fact is an extracted row, not a line in a
                 // file — but `MEMORY.md` does, and it is the file this profile loads every turn.
                 // These two verbs used to refuse here, which left the identity layer with no
                 // writer on a banked profile; they now edit the file and never touch the bank.
-                "patch" => self.patch_entry(&args),
+                "patch" => self.patch_entry(&args, &clean),
                 "remove" => self.remove_entry(&args),
                 "list" => {
                     let stats = bank.stats().await.map_err(ToolError::Failed)?;
@@ -623,13 +690,14 @@ for anything that belongs in this session's conversation."
             ))),
             "add" => {
                 let text = str_arg(&args, "text")?;
-                let outcome = self.memory.add(text).map_err(fail)?;
-                Ok(outcome.describe())
+                let (text, redacted) = clean(text);
+                let outcome = self.memory.add(&text).map_err(fail)?;
+                Ok(self.note_redacted(outcome.describe(), redacted))
             }
             // The file verbs, on the file: `add` is the one that follows the backend, so these
             // three stay exactly what they were on a `file` profile (`#1584` moved them into
             // helpers so a banked profile calls the same implementation).
-            "patch" => self.patch_entry(&args),
+            "patch" => self.patch_entry(&args, &clean),
             "remove" => self.remove_entry(&args),
             "list" => self.list_entries(),
             other => Err(ToolError::InvalidArgs(format!(

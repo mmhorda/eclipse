@@ -34,10 +34,10 @@ issue; nothing in this file is work to pick up by reading it.
 | M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M5.6, M7, M8, M9 (+M9b), M10, M11, M14, M15, M16, M19, M20, M21, M23, M24, M26, M27 | done | nothing outstanding but the deliberate omissions below |
 | **M6** | shipped, **partial** | no per-job `max_iterations`, no session continuity for a cron job (`#3004`) |
 | **M22** | shipped, **partial** | no digest-at-birth beside a tool result (`#3005`) |
-| **M25** | shipped, **partial** | channels are hardcoded, not plugins; no `--repair` for a stopped endpoint (`#3006`) |
+| **M25** | shipped, **partial** | channels are hardcoded, not plugins (deferred to a post-sweep issue); `--repair` for a stopped endpoint landed (`#3006`) |
 | M12 | done | aux tokens counted nowhere; no `[provider.roles]` (`#3007`); no per-turn model selection (`#3000`) |
 | M13 | done | no waiting-approval count on the dashboard, no resume from the panel (`#3008`) |
-| M17 | done | no `workspace` column on a session (`#2994`) |
+| M17 | done | nothing outstanding — a session records its `workspace` (`#2994`) |
 | M18 | done | `--dry-run` cannot show what is new; held-run check is a snapshot (`#3018`) |
 | M19 | done | `/clear`, `/resume`, `/model` missing from the plain REPL; no argument completion (`#3009`) |
 | M20 | done | no wildcard but a trailing `*`; `tool_search` ignores parameter descriptions (`#3010`) |
@@ -235,9 +235,10 @@ a `[user]` overlay that differs per profile *surface* (CLI vs dashboard) — the
 today, **deliberate, not filed**; and a `MEMORY.md` conflict strategy beyond "last writer wins
 inside the lock" (no merging, no provenance) — **deliberate, not filed.**
 
-## M17 — Resume and switch sessions — DONE (workspace scoping open, `#2994`)
+## M17 — Resume and switch sessions — DONE
 
-**Done.** `eclipse -c` reopens the most recently used session for the profile; `/resume` lists
+**Done.** `eclipse -c` reopens the most recently used session for the profile **in this
+workspace** (`#2994`); `/resume` lists
 the recent ones in the interface (age, size, id) and switches without a restart; `/new` starts a
 fresh session; `sessions show <id> --last N` is the look-before-you-switch.
 
@@ -257,11 +258,15 @@ Decisions:
   `✗ … the run was interrupted` and opening the session warns once.
 
 **Not done, deliberately:**
-- **Workspace scoping.** "Most recent across two projects is a coin flip" stands: the `sessions`
-  table has no `workspace` column, and `--continue` says it is per profile rather than guessing
-  from a preview. Adding the column is a small migration, but old rows would have no value, so
-  the rule needs deciding (probably: an unknown workspace matches, and the newest matching row
-  wins) rather than being bolted on. **Still open — filed as `#2994`.**
+- ~~**Workspace scoping.**~~ — **since done** by `#2994`. The `sessions` table carries a nullable
+  `workspace` column, stamped with the canonical root (`[tools] workspace_root` when set, else the
+  process cwd — the same rule the file tools use) when a row is created. `-c` filters on it,
+  `sessions list` prints it and takes `--workspace`, and the dashboard's rail filters on it with a
+  chip row. **The rule for `NULL`, decided rather than inferred:** a `NULL` row matches **every**
+  workspace — a row written before the column existed, and a session with no project of its own
+  (`origin = 'api'`, a `subagent:` or `flare:` child). The filter runs first and the newest
+  matching row wins, so no install looks empty the morning after the upgrade. Stated in
+  `docs/USER.md`.
 - ~~**The dashboard has no session list.**~~ — **since done** by M23: the rail is built from
   `GET /api/sessions` and carries pin, rename, archive and delete (`#240`, `#2701`).
 - **`eclipse resume` as a subcommand.** `-c` covers it; a second spelling of the same thing is
@@ -393,8 +398,11 @@ the listing genuinely has to report.
 
 **Left for later, deliberately:** `[tools] disabled` is a list of names, not a pattern or a
 group — **deliberate, not filed** (a wildcard belongs to `[tools] deferred`, `#3010`). The
-dashboard has no tool view at all today — when it gets one, it should read `tools list --json`
-rather than grow a second registry walker — **filed as `#2997`.** And the hand-written table in
+dashboard had no tool view at all — **filed as `#2997`, and landed**: the Tools pane reads the
+same walk `eclipse tools list --json` prints (`eclipse_core::tools_view`, one registry walker for
+both, no second one grew), shows every registered tool with its source, policy, state and
+byte cost, names the key that hides a hidden one, and its one write edits `[tools] deferred`
+through the settings path. And the hand-written table in
 `docs/USER.md` stays: it documents the *default policies*, which the arguments schema does not
 carry, while `eclipse tools list` is authoritative for a particular install.
 
@@ -1186,7 +1194,9 @@ allow = []                       # literal strings that are never redacted
 - Scanning the user's prompt, the model's tool arguments, the system prompt, `MEMORY.md` and the
   `memory` tool. `RequestPatch` can carry documents and replace the conversation, and
   `on_dispatch` can rewrite a call as a whole, but neither rewrites the conversation in place.
-  **Still open — filed as `#3011`.**
+  **Landed as `#3011`**: the same redactor at the seams beside the hook — the prompt before it is
+  appended, the reply's tool arguments before the batch runs and before the reply is stored, and
+  a `memory` write before the row lands. The system prompt is still not scanned.
 - A regex engine or any new dependency; the scanner is hand-written. **Deliberate — not filed.**
 - More hooks, per-hook `[hooks.<name>]` settings beyond `allow`, or hook-defined hooks from
   plugins: a policy worth sharing is a plugin, and nothing asks for them yet. **Deliberate.**
@@ -2331,7 +2341,12 @@ terminal calls.
   `a_session_write_names_an_unknown_session_rather_than_creating_one`).
 
 **Deliberately not done.** No export from the web (a binary download is a different job), no
-multi-select or bulk delete, no tags or folders — **all three filed as `#3016`**.
+multi-select or bulk delete, no tags or folders — **all three filed as `#3016`, and all three
+landed in the 0.41.21 sweep**: the dashboard downloads a session through the CLI's own renderer
+(`GET /api/sessions/:id/export`), `POST /api/sessions/bulk` takes a list of ids with the same
+per-id refusal a single press gives, and a tag is a `session_tags` row — many per session, which
+is the choice the issue left open. `sessions tag`, `sessions tags` and `sessions list --tag` are
+the command line's half; the rail draws the same tags as chips and filters on one.
  `rename` and `delete` are not keyboard shortcuts;
 they are buttons on a row that already does one thing on click. There is no undo: delete is the
 whole session, because a soft delete is a query every later reader has to remember to exclude.
@@ -2440,7 +2455,9 @@ one `hermes` pid holding both `:8642` and `:9121`.**
 process; the systemd unit is in the CLI; the health readout is extended; the cron timer keeps
 its own unit. Deliberately not in that slice: channels as plugins (M25's last bullet) and a
 `--repair` path for a stopped model endpoint — both keep the shape, deferred to a later slice, and
-**both are still open: filed as `#3006`.**
+**both are still open: filed as `#3006`.** The `--repair` half has since landed in the sweep
+(`#3006`: `--repair <area>` re-probes that area and writes nothing); channels as plugins is the
+half still owed, deferred to a post-sweep issue.
 
 What landed, in one commit set:
 

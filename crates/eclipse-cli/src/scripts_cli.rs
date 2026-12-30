@@ -5,8 +5,13 @@
 //! [`tools_script::resolve`], [`tools_script::command`]), so the listing cannot describe a script
 //! the tool would not run and `run` applies the tool's refusals and gives the script the tool's
 //! environment. The differences are the point of having a CLI: `run` hands the script this
-//! terminal's stdio, so it works in a pipeline, and exits with the script's own exit code; and it
-//! has no timeout, because the timeout exists to limit an agent and a person can press Ctrl-C.
+//! terminal's stdio, so it works in a pipeline, and exits with the script's own exit code.
+//!
+//! `#3013`: `run` used to have no timeout, on the argument that the timeout exists to limit an
+//! agent and a person can press Ctrl-C. That is true at a terminal and wrong for a cron job or an
+//! editor macro, which is a caller this exists for — so the ceiling is `[tools] shell_timeout_secs`
+//! now (the same one `script` uses), a shorter `--timeout N` is allowed, and the script's process
+//! group is what gets stopped. A person can still Ctrl-C.
 
 use crate::ui::Style;
 use anyhow::{bail, Context, Result};
@@ -14,10 +19,18 @@ use eclipse_core::config::{process_env, Config};
 use eclipse_core::tools_script::{self, ScriptInfo};
 use serde_json::json;
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 /// The exit code for a script that was refused, as a shell uses it for "found, but cannot be
 /// executed": distinct from anything a script is likely to return on purpose.
 const REFUSED: i32 = 126;
+
+/// The exit code for a script stopped by the timeout, which is what `timeout(1)` returns for the
+/// same event (`#3013`).
+const TIMED_OUT: i32 = 124;
+
+/// How long a stopped script has to exit on SIGTERM before the group is killed outright.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// The most `cat` will read. A script is a short text file; this is a bound on a file the agent
 /// wrote, not a limit anyone should meet.
@@ -108,7 +121,13 @@ pub fn list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
 ///
 /// A refusal is reported on stderr and is [`REFUSED`], not `1`, so a pipeline can tell "the
 /// script said no" from "eclipse would not run it".
-pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
+///
+/// `#3013`: this used to have no timeout at all, on the argument that a person can press Ctrl-C.
+/// That is true at a terminal and false for the caller this exists to serve — a cron job, an
+/// editor macro, a pipeline — where a script that hangs hangs the caller. The ceiling is
+/// `[tools] shell_timeout_secs` (the same one `script` uses, so the two never disagree), or a
+/// shorter `--timeout N`, and it stops the script's **process group**, not just the one pid.
+pub fn run(cfg: &Config, name: &str, args: &[String], timeout_secs: Option<u64>) -> Result<i32> {
     let dir = scripts_dir(cfg)?;
     let script = match tools_script::resolve(&dir, name) {
         Ok(path) => path,
@@ -117,11 +136,100 @@ pub fn run(cfg: &Config, name: &str, args: &[String]) -> Result<i32> {
             return Ok(REFUSED);
         }
     };
-    let status = tools_script::command(&dir, &script, args)
+    let ceiling = Duration::from_secs(cfg.tools.shell_timeout_secs);
+    let timeout = match timeout_secs {
+        None => ceiling,
+        Some(secs) => Duration::from_secs(secs).min(ceiling),
+    };
+    let code = run_with_timeout(&dir, &script, args, name, timeout)?;
+    Ok(code)
+}
+
+/// A pty-free wrapper: start the script in a process group of its own and stop that group when the
+/// clock runs out, so a grandchild cannot outlive it.
+///
+/// The group is stopped with SIGTERM, then SIGKILL after the grace, then the child is reaped. On
+/// timeout the answer is `124`, which is what `timeout(1)` returns for the same event — a distinct
+/// code so a caller can tell "it hung" from "it exited non-zero on its own".
+#[cfg(unix)]
+fn run_with_timeout(
+    dir: &std::path::Path,
+    script: &std::path::Path,
+    args: &[String],
+    name: &str,
+    timeout: Duration,
+) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = tools_script::command(dir, script, args);
+    // The script's own group: a shell script that starts a server, or a build that spawns a
+    // compiler, is a tree, and killing only the pid leaves the rest holding this terminal's stdout.
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!(tools_script::start_error(&e)))
+        .with_context(|| format!("script {name:?}"))?;
+    let pgid = child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(exit_code(status)),
+            None => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "script {name:?} timed out after {}s; its process group was stopped \
+                         (raise `[tools] shell_timeout_secs` or pass `--timeout N`)",
+                        timeout.as_secs()
+                    );
+                    stop_group(pgid);
+                    // Reap it, so the wait above is not the thing that decides the exit code.
+                    let _ = child.wait();
+                    return Ok(TIMED_OUT);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_with_timeout(
+    dir: &std::path::Path,
+    script: &std::path::Path,
+    args: &[String],
+    name: &str,
+    _timeout: Duration,
+) -> Result<i32> {
+    let status = tools_script::command(dir, script, args)
         .status()
         .map_err(|e| anyhow::anyhow!(tools_script::start_error(&e)))
         .with_context(|| format!("script {name:?}"))?;
     Ok(exit_code(status))
+}
+
+/// SIGTERM to the group, a short grace, then SIGKILL — the same two-step the tool's own timeout
+/// uses, so a script that traps SIGTERM gets its chance to exit cleanly.
+#[cfg(unix)]
+fn stop_group(pgid: u32) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    // SAFETY: a negative pid signals the process group; the group exists because we started it and
+    // have not reaped its leader yet.
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    let grace = Instant::now() + GRACE;
+    while Instant::now() < grace {
+        // `kill(-pgid, 0)` answers whether anything is left in the group.
+        let alive = unsafe { libc::kill(-pgid, 0) } == 0;
+        if !alive {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
 }
 
 /// The code to exit with for `status`: the script's own, or `128 + n` when a signal ended it,

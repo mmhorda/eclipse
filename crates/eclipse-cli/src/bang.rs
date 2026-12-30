@@ -27,6 +27,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use eclipse_core::cancel::Cancel;
 use eclipse_core::risk;
 use eclipse_core::sandbox::Sandbox;
 use tokio::io::AsyncReadExt;
@@ -143,6 +144,8 @@ pub struct Ran {
     pub truncated: bool,
     /// It was not run, and why. Mutually exclusive with the fields above.
     pub refused: Option<String>,
+    /// A `Ctrl-C` reached it while it was running and stopped it (`#3064`).
+    pub cancelled: bool,
 }
 
 impl Ran {
@@ -150,6 +153,12 @@ impl Ran {
     pub fn summary(&self) -> String {
         if let Some(why) = &self.refused {
             return format!("! not run: {why}");
+        }
+        // `#3064`: a stop the person asked for is not a failure and not a timeout — it says so,
+        // and says that the rest of the session is still there, because the whole bug was a
+        // `Ctrl-C` that ended the REPL instead.
+        if self.cancelled {
+            return "! cancelled — the prompt is still here".to_string();
         }
         if self.timed_out {
             return format!(
@@ -174,8 +183,42 @@ pub async fn run(script: &str, cwd: &Path, sandbox: &Sandbox) -> Ran {
     run_within(script, cwd, sandbox, CEILING).await
 }
 
+/// [`run`] that can be stopped while it runs (`#3064`).
+///
+/// The plain REPL awaits a bang command with nothing racing it, so a `Ctrl-C` at a `!sleep 60`
+/// ended the *process* rather than the command: the session, its history and the turn in progress
+/// all went with it. The flag is cancelled here, the child's process group is killed the same way
+/// the ceiling kills it — so a `sh -c` that forked stops its children too — and the caller is told
+/// which happened rather than having to guess from an exit status that cannot tell the two apart.
+pub async fn run_cancellable(script: &str, cwd: &Path, sandbox: &Sandbox, cancel: &Cancel) -> Ran {
+    // `#3064`: cancelled before the command even started is a cancellation, not a run.
+    if cancel.is_cancelled() {
+        return Ran {
+            cancelled: true,
+            ..Ran::default()
+        };
+    }
+    run_stoppable(script, cwd, sandbox, CEILING, Some(cancel)).await
+}
+
 /// [`run`] with an explicit ceiling, so a test need not wait two minutes to prove one is enforced.
 pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Duration) -> Ran {
+    run_stoppable(script, cwd, sandbox, ceiling, None).await
+}
+
+/// The whole of a bang run, with an optional stop flag (`#3064`).
+///
+/// One body for the three entry points: the ceiling, the optional `Ctrl-C` and the ordinary run
+/// differ only in what stops the wait, and the stop itself — kill the process group, then reap —
+/// is the same code either way, so a `sh -c` that forked leaves nothing behind whichever one it
+/// was.
+async fn run_stoppable(
+    script: &str,
+    cwd: &Path,
+    sandbox: &Sandbox,
+    ceiling: Duration,
+    cancel: Option<&Cancel>,
+) -> Ran {
     if script.is_empty() {
         return Ran {
             refused: Some("usage: !command — everything after the bang goes to `sh -c`".into()),
@@ -303,10 +346,26 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     }
 
     let leader = child.id();
-    let ended = tokio::time::timeout(ceiling, child.wait()).await;
+    // `#3064`: why the wait ended. `None` is "the command finished on its own"; the ceiling and a
+    // `Ctrl-C` are two different stops that share the same teardown below, and only the caller's
+    // sentence differs.
+    let ended: Option<Why> = match cancel {
+        Some(cancel) => tokio::select! {
+            waited = tokio::time::timeout(ceiling, child.wait()) => match waited {
+                Ok(done) => Some(Why::Finished(done)),
+                Err(_) => Some(Why::Ceiling),
+            },
+            _ = cancel.cancelled() => Some(Why::Cancelled),
+        },
+        None => match tokio::time::timeout(ceiling, child.wait()).await {
+            Ok(done) => Some(Why::Finished(done)),
+            Err(_) => Some(Why::Ceiling),
+        },
+    };
     // `#583` / `#242`: stop it, *then* drain. With a cgroup, `cgroup.kill` stops every child on
-    // exit or timeout (including any double-forked daemon reparented to init).
-    let timed_out = if ended.is_err() {
+    // exit or a stop (including any double-forked daemon reparented to init).
+    let stopped = !matches!(ended, Some(Why::Finished(_)));
+    if stopped {
         if let Some(mut cg) = cgroup.take() {
             cg.kill_now();
             let _ = child.wait().await;
@@ -314,7 +373,6 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
         } else {
             stop(&mut child).await;
         }
-        true
     } else {
         if let Some(mut cg) = cgroup.take() {
             cg.kill_and_remove_async().await;
@@ -328,7 +386,6 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
                 kill_group(pid);
             }
         }
-        false
     };
     // Belt and braces: even a reader whose pipe is somehow still open must not hold the pane.
     //
@@ -349,21 +406,20 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     let truncated = cut.load(std::sync::atomic::Ordering::Relaxed);
 
     match ended {
-        Ok(Ok(status)) => Ran {
+        Some(Why::Finished(Ok(status))) => Ran {
             output: trim_trailing(&output),
             code: status.code(),
             truncated,
             ..Ran::default()
         },
-        Ok(Err(why)) => Ran {
+        Some(Why::Finished(Err(why))) => Ran {
             output: trim_trailing(&output),
             truncated,
             refused: Some(format!("`sh` could not be waited on: {why}")),
             ..Ran::default()
         },
-        Err(_) => {
+        Some(Why::Ceiling) => {
             // Already killed and reaped above, before the pipes were drained.
-            debug_assert!(timed_out);
             Ran {
                 output: trim_trailing(&output),
                 timed_out: true,
@@ -371,7 +427,35 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
                 ..Ran::default()
             }
         }
+        Some(Why::Cancelled) => {
+            // `#3064`: also already killed and reaped above — the same group kill the ceiling
+            // uses, so a `sh -c` that forked is stopped with its children.
+            Ran {
+                output: trim_trailing(&output),
+                cancelled: true,
+                truncated,
+                ..Ran::default()
+            }
+        }
+        // Every arm of the `select!` above produces one of the four, so this is unreachable; it is
+        // written out rather than `unreachable!()` so a future arm has a value to return instead of
+        // a panic path in the middle of a person's `!command`.
+        None => Ran {
+            output: trim_trailing(&output),
+            truncated,
+            ..Ran::default()
+        },
     }
+}
+
+/// Why the wait for the command ended (`#3064`).
+enum Why {
+    /// It finished on its own, with `child.wait()`'s answer.
+    Finished(std::io::Result<std::process::ExitStatus>),
+    /// The ceiling ran out and the command was killed.
+    Ceiling,
+    /// A `Ctrl-C` reached the run and the command was stopped.
+    Cancelled,
 }
 
 /// Kill the process group a finished command left behind (`#785`).
@@ -509,6 +593,117 @@ mod tests {
         let failed = rt.block_on(run("exit 3", Path::new("/tmp"), &Sandbox::off()));
         assert_eq!(failed.code, Some(3));
         assert!(failed.summary().contains("exit 3"), "{}", failed.summary());
+    }
+
+    /// `#3064`: the plain REPL awaited a bang command with nothing racing it, so a `Ctrl-C` at a
+    /// running `!command` ended the *process* — the session and its history with it. The flag now
+    /// stops the command itself, by the same group kill the ceiling uses.
+    ///
+    /// Nothing is asserted about *how* fast the stop lands beyond a bound the test can afford: the
+    /// point is that the call returns at all while the command is still running (`sleep 60` is
+    /// not going to finish), and that it says "cancelled" rather than "timed out" or "exit 0".
+    #[test]
+    fn a_cancelled_bang_command_stops_the_command_and_not_the_process() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cancel = Cancel::new();
+        let began = std::time::Instant::now();
+        // Cancelled from another thread rather than on the clock the run is racing: the flag is
+        // what stops it, so the test sets the flag rather than hoping a sleep has elapsed.
+        let cancel_for_task = cancel.clone();
+        let task = rt.spawn(async move {
+            run_cancellable(
+                "sleep 60",
+                Path::new("/tmp"),
+                &Sandbox::off(),
+                &cancel_for_task,
+            )
+            .await
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.cancel();
+        let ran = rt.block_on(task).expect("the run task");
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the cancel did not stop the command: it took {:?}",
+            began.elapsed()
+        );
+        assert!(
+            ran.cancelled,
+            "a cancelled command says so: {ran:?} / {}",
+            ran.summary()
+        );
+        assert_eq!(
+            ran.summary(),
+            "! cancelled — the prompt is still here",
+            "the line has to say the prompt survives, which is the whole of the bug"
+        );
+        // And a flag that was never cancelled is not a cancellation: the ordinary answer stands.
+        let ran = rt.block_on(run_cancellable(
+            "echo hi",
+            Path::new("/tmp"),
+            &Sandbox::off(),
+            &Cancel::new(),
+        ));
+        assert!(!ran.cancelled, "{ran:?}");
+        assert_eq!(ran.output, "hi");
+        assert_eq!(ran.summary(), "! exit 0");
+    }
+
+    /// `#3064`: and the group goes with it. `sh -c "sleep 60"` forks rather than execs, so a stop
+    /// that killed only the leader would leave `sleep` running — and holding the write end of the
+    /// pipe, which is what froze the pane on `#583`. The ceiling already kills the group; so does
+    /// this, because both go through the same teardown.
+    #[test]
+    fn a_cancelled_bang_command_takes_its_children_with_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cancel = Cancel::new();
+        // A directory of its own: tests run in parallel and a fixed path in `/tmp` is a collision.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let marker = dir.path().join("grandchild.pid");
+        // The grandchild writes its own pid down, so the test can ask whether it is still alive.
+        // Quoted for the shell: a temp path has no spaces but this is a `sh -c` string.
+        let script = format!("sleep 60 & echo $! > '{}'; wait", marker.display());
+        // Cancelled only once the pid is on disk. A fixed sleep is a race: under a loaded runner
+        // the shell may not have got as far as the `echo`, and then the marker never appears and
+        // the test fails for a reason that is nothing to do with the fix.
+        let task =
+            rt.spawn({
+                let cancel = cancel.clone();
+                async move {
+                    run_cancellable(&script, Path::new("/tmp"), &Sandbox::off(), &cancel).await
+                }
+            });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut pid: Option<i32> = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(n) = text.trim().parse::<i32>() {
+                    pid = Some(n);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = pid.expect("the grandchild wrote its pid before the cancel");
+        cancel.cancel();
+        let ran = rt.block_on(task).expect("the run task");
+        assert!(ran.cancelled, "{ran:?}");
+        // The group kill is a `SIGKILL` to `-pid`, so the grandchild is gone within a moment of the
+        // cancel. Given a window rather than a single read: the kernel reaps it asynchronously.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: `kill(pid, 0)` only asks whether the pid exists; it signals nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive,
+            "the grandchild `sleep 60` outlived the cancelled bang command"
+        );
     }
 
     #[test]

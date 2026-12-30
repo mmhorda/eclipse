@@ -308,6 +308,28 @@ fn locate_checkout(setup: &Setup, marker: &InstallMarker) -> Result<PathBuf> {
     Ok(workspace)
 }
 
+/// `#3018`: the swap lock, held by the upgrade for the length of the swap.
+///
+/// `no_run_in_progress` below is a snapshot; this is the other half that closes the window. A run
+/// about to start asks [`eclipse_core::session::upgrade_in_progress`], so neither side can slip
+/// through the other's check.
+pub(crate) fn take_swap_locks(setup: &Setup) -> Result<Vec<eclipse_core::session::UpgradeLock>> {
+    let mut locks = Vec::new();
+    for dir in &setup.session_dirs {
+        // A directory that does not exist holds nothing to swap under: a run creating it later
+        // would then start during the swap, so it is created and locked rather than skipped.
+        match eclipse_core::session::UpgradeLock::take(dir)? {
+            Some(lock) => locks.push(lock),
+            None => bail!(
+                "an upgrade is already swapping the binaries under {} — wait for it to finish, \
+                 then run `eclipse upgrade` again",
+                dir.display()
+            ),
+        }
+    }
+    Ok(locks)
+}
+
 /// Refuse while a run holds a session: replacing the binary under it could lose the session.
 pub(crate) fn no_run_in_progress(setup: &Setup) -> Result<()> {
     let runs: Vec<HeldLock> = setup
@@ -536,8 +558,55 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     let log_cmd = repo.cmd(&["log", "--oneline", "-n", &LOG_CAP.to_string(), &head_range]);
 
     if opts.dry_run {
+        // `#3018`: a plan that cannot say *what* it would take is a guess. The fetch is a read —
+        // the same GET `--check` makes — so a dry run makes it, says that it did, and names the
+        // commits or the tag it would land on. Everything after it that changes anything still
+        // does not run.
+        writeln!(
+            term.out,
+            "dry run: fetching {} to find out what is new (a request, nothing is changed)",
+            target
+        )?;
+        let fetched = repo.output(&["fetch"])?;
+        if !fetched.success {
+            bail!(
+                "could not fetch {} for the checkout at {}: {}. The remote may be unreachable; \
+                 nothing was changed",
+                target,
+                workspace.display(),
+                fetched.stderr.trim()
+            );
+        }
+        let to_take = repo.count(&head_range)?;
+        if to_take == 0 {
+            writeln!(
+                term.out,
+                "{} nothing to take: {} is already in the checkout",
+                term.style.green("dry run:"),
+                target
+            )?;
+        } else {
+            writeln!(
+                term.out,
+                "dry run: an upgrade would take {} new commit{} from {target}:",
+                to_take,
+                if to_take == 1 { "" } else { "s" }
+            )?;
+            let log =
+                repo.capture(&["log", "--oneline", "-n", &LOG_CAP.to_string(), &head_range])?;
+            for line in log.lines() {
+                writeln!(term.out, "  {line}")?;
+            }
+            if to_take > LOG_CAP {
+                writeln!(
+                    term.out,
+                    "  \u{2026} and {} more (`git -C {} log --oneline {head_range}`)",
+                    to_take - LOG_CAP,
+                    workspace.display()
+                )?;
+            }
+        }
         let mut plan = vec![
-            repo.cmd(&["fetch"]),
             log_cmd,
             repo.cmd(&["merge", "--ff-only", &target]),
             install_cmd,
@@ -702,6 +771,12 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     if !opts.check {
         wait_or_refuse(setup, opts, term)?;
     }
+    // `#3018`: that check was a snapshot — a run that started a moment after it was not stopped,
+    // and the binary it was running from was replaced underneath it. This lock is held for the
+    // whole swap and `upgrade_in_progress` is what a run about to start asks, so the window
+    // between the check and the swap is closed from both ends. Taken per sessions directory,
+    // because that is where runs look.
+    let _swap_locks = take_swap_locks(setup)?;
     let built = runner
         .run(&install_cmd)
         .map_err(|e| anyhow::anyhow!("could not run `{}`: {e}", install_cmd.display()))?;
@@ -749,9 +824,11 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     };
     writeln!(term.out, "  {shape_line}")?;
     let turn_word = if turns == 1 { "turn" } else { "turns" };
+    // `#3060`: `1 session(s) intact` — the plural was a suffix rather than a word.
+    let session_word = if sessions == 1 { "session" } else { "sessions" };
     writeln!(
         term.out,
-        "  {sessions} session(s) intact, {turns} live {turn_word} finished first"
+        "  {sessions} {session_word} intact, {turns} live {turn_word} finished first"
     )?;
     let facts = eclipse_core::maintenance::Facts {
         from: from_version.clone(),
@@ -944,7 +1021,10 @@ fn raise_doctor_notice(sessions: &Path, version: &str, count: usize, problem: bo
         format!("upgrade:{version}:doctor"),
         severity,
         SOURCE_UPGRADE,
-        format!("Upgrade to {version} left {count} finding(s) in `eclipse doctor`"),
+        format!(
+            "Upgrade to {version} left {count} {} in `eclipse doctor`",
+            if count == 1 { "finding" } else { "findings" }
+        ),
         eclipse_core::maintenance::now() * 1000,
     );
     let _ = eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);
@@ -2026,7 +2106,6 @@ mod tests {
         let (verdict, out, _) = f.go(opts, &run);
         assert_eq!(verdict.unwrap(), Verdict::Planned);
         for needle in [
-            " fetch",
             "log --oneline",
             "merge --ff-only origin/main",
             "install.sh --upgrade --prefix",
@@ -2036,7 +2115,7 @@ mod tests {
                 "{needle} missing from the plan:\n{out}"
             );
         }
-        for mutating in [" fetch", " pull", "install.sh", "cargo"] {
+        for mutating in [" pull", "install.sh", "cargo"] {
             assert!(
                 !run.ran(mutating),
                 "dry run ran {mutating}: {:?}",
@@ -2045,8 +2124,124 @@ mod tests {
         }
         assert_eq!(f.head(), before);
         assert!(!f.ws.join("install-calls").exists());
+    }
+
+    /// `#3018`: a dry run that cannot say what it would take is a guess. It fetches — a read, the
+    /// same GET `--check` makes — says that it did, and names the commits it would land on; the
+    /// checkout itself does not move and nothing is installed.
+    #[test]
+    fn a_dry_run_fetches_says_so_and_names_the_commits_it_would_take() {
+        let f = Fixture::new();
+        f.publish("add the second thing");
+        f.publish("and the third");
+        let before = f.head();
+        let run = Recording::new();
+        let opts = Opts {
+            check: false,
+            dry_run: true,
+            no_restart: false,
+            wait_for_idle: 0,
+        };
+        let (verdict, out, _) = f.go(opts, &run);
+        assert_eq!(verdict.unwrap(), Verdict::Planned);
+
+        // What it would take is named, not guessed.
+        assert!(
+            out.contains("2 new commits") && out.contains("from origin/main"),
+            "{out}"
+        );
+        assert!(
+            out.contains("add the second thing") && out.contains("and the third"),
+            "the commits themselves are listed: {out}"
+        );
+        // And it says it made a request.
+        assert!(
+            out.contains("fetching origin/main") && out.contains("a request"),
+            "a dry run has to say it went to the network: {out}"
+        );
+
+        // It changed nothing: the checkout is where it was, nothing was merged or installed.
+        assert_eq!(f.head(), before, "the checkout did not move");
+        assert!(!run.ran(" merge") && !run.ran(" pull") && !run.ran("install.sh"));
+        assert!(!f.ws.join("install-calls").exists());
+
+        // The fetch DID happen — `origin/main` now names the published tip, which it could not
+        // have without one (the fixture publishes after the clone, so nothing had fetched it).
         let tracking = sh(&f.ws, "git", &["rev-parse", "origin/main"]);
-        assert_eq!(tracking, before, "nothing was fetched");
+        assert_ne!(tracking, before, "the ref was fetched");
+    }
+
+    /// `#3018`: a dry run with nothing to take says that, and still does not move anything.
+    #[test]
+    fn a_dry_run_with_nothing_new_says_so_and_still_changes_nothing() {
+        let f = Fixture::new();
+        let before = f.head();
+        let run = Recording::new();
+        let opts = Opts {
+            check: false,
+            dry_run: true,
+            no_restart: false,
+            wait_for_idle: 0,
+        };
+        let (verdict, out, _) = f.go(opts, &run);
+        assert_eq!(verdict.unwrap(), Verdict::Planned);
+        assert!(
+            out.contains("nothing to take") && out.contains("already in the checkout"),
+            "{out}"
+        );
+        assert!(!run.ran(" merge") && !run.ran("install.sh"));
+        assert_eq!(f.head(), before);
+    }
+
+    /// `#3018`: the held-run check was a snapshot. An upgrade holds a swap lock for the length of
+    /// the swap, and a run about to start asks about it — so neither side can slip through the
+    /// other's check.
+    #[cfg(unix)]
+    #[test]
+    fn the_swap_lock_is_held_for_the_whole_swap_and_a_run_asks_about_it() {
+        let f = Fixture::new();
+        let sessions = f.state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // Nothing swapping: a run's question answers "no".
+        assert!(
+            !eclipse_core::session::upgrade_in_progress(&sessions).unwrap(),
+            "no swap lock, no swap in progress"
+        );
+        // Even with no directory at all, the answer is "no", not an error.
+        assert!(
+            !eclipse_core::session::upgrade_in_progress(&f.state.join("absent")).unwrap(),
+            "a directory that does not exist holds no swap"
+        );
+
+        // An upgrade takes the swap lock.
+        let held = eclipse_core::session::UpgradeLock::take(&sessions)
+            .unwrap()
+            .expect("nothing else holds it");
+
+        // A lock file in the sessions directory would be read as a RUN by `held_locks`; it is
+        // not one, and this is the proof: the dot-name is refused by `validate_id`, so
+        // `held_locks` skips it and the upgrade's own snapshot check sees no run.
+        assert!(
+            eclipse_core::session::held_locks(&sessions).is_empty(),
+            "the swap lock is not a session lock: {:?}",
+            eclipse_core::session::held_locks(&sessions)
+        );
+
+        // A run asking now is told an upgrade is swapping.
+        assert!(
+            eclipse_core::session::upgrade_in_progress(&sessions).unwrap(),
+            "the swap lock is visible to the run that would slip through"
+        );
+
+        // Dropping it clears the question, and the file does not linger as litter.
+        let path = held.path().to_path_buf();
+        drop(held);
+        assert!(
+            !eclipse_core::session::upgrade_in_progress(&sessions).unwrap(),
+            "a released swap lock is not a swap in progress"
+        );
+        assert!(!path.exists(), "the drop unlinked its own file");
     }
 
     #[test]

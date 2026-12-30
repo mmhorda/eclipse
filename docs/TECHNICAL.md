@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.41.21`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.42.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -104,7 +104,7 @@ never learns exists.
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
 | `setup_record` | `#1726`: what the wizard's probes were told, kept where `config check` and `doctor` can read it. `Probe` (`connection`, `url`, `model`, `answered`, `detail`, `at_ms`) and `SetupRecord` (`read` / `merge` / `write` / the locked `merge_and_write` over `<state>/setup.json`, one entry per connection), `drift` / `drift_for` (the three disagreements, and the one case that is a `warn`), `Severity`, `Drift`. Records setup time and never re-probes. See *The setup record*. |
-| `doctor` | `eclipse doctor`: reach for each thing that can be wrong, and print the command that fixes it. Every finding carries a repair, and the repairs safe to make unattended are made under `--fix` (create a directory, restore a permission, clear a lock whose holder is gone, drop a plugin that will not load). |
+| `doctor` | `eclipse doctor`: reach for each thing that can be wrong, and print the command that fixes it. Every finding carries a repair, and the repairs safe to make unattended are made under `--fix` (create a directory, restore a permission, clear a lock whose holder is gone, drop a plugin that will not load). `--repair <file>` is the one recovery for a malformed machine-written state file (`cron.json`, `install.json`, `setup.json`, `picture-tokens.json`): it moves it aside to `<name>.bad-<ms>` and writes a fresh one, and `--fix` never does — a guessed fix to somebody's file is worse than a refusal (`#3019`). The one value is also read as a doctor **area** — `AREA` is the bare word a row prints, `STATE_FILES` the dotted filenames, and the two sets are disjoint, so `--repair provider` re-runs that area's own probe (the same `probe_provider`/`probe_search`/`probe_audio` the report calls, `--offline` ignored) and writes nothing: a row still refusing prints its `fix` sentence and the exit code stays 0 (`#3006`). |
 | `migrate` | Moving an install that predates the one-directory layout — binaries under `--prefix`, config in `$XDG_CONFIG_HOME`, state in `$XDG_STATE_HOME` — into `~/.eclipse`, once, printing what it moves. |
 | `dotenv` | Strict, dependency-free `.env` parser: `KEY=VALUE`, `#` comments, optional quotes, and deliberately no interpolation or command substitution, because a `.env` holds secrets and is read before `config.toml`. |
 | `interpolate` | `${VAR}` substitution for config values, so a config checked into a repository names an environment variable instead of carrying one. |
@@ -116,12 +116,12 @@ never learns exists.
 | `compact` | Compaction's compute half: a conversation compiled into a handoff with no model in the loop, so the same transcript twice produces the same bytes and a fact that is not in it cannot appear. `eclipse compact verify` compiles twice and re-reads every `[#N]` from its row. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `memory_bank` | `#802`: the external memory bank behind `[memory] backend = "hindsight"` — an archive on a server that is searched on demand through a tool the model chooses to call, never injected on its own. `MEMORY.md` stays the identity layer. |
-| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result to its head and tail, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill, and a stub that cannot name a file or a row leaves that message whole. |
+| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill and the digests, and a stub that cannot name a file or a row leaves that message whole. `#3005`: pass 3 replaces a shortened result with the **digest** stored with it (`tool_digests`, built by `present::digest`) rather than a head-and-tail cut of a text nobody can read any more; a result with no digest — a session written before this build — is stubbed exactly as before. |
 | `prompt_blocks` | `#244`: the standing instruction blocks that ride after the configured system prompt — how to behave with tools, which is a property of a model family rather than of the project, so it lives in a small library instead of in the user's own words. |
 | `contextbar` | The context bar: how much of the model's window the last prompt took, in one arithmetic shared by the composer's line, the full-screen read-out and the dashboard's stats row (they had three, and the dashboard's denominator was the compaction rail). |
 | `panel` | `#723`, `#1166`: the region above the composer as one stack of five sections — the plan, the background runs, the flare runs, the words typed while it works, the children it delegated — in the one order every surface draws them. |
 | `paste` | Big pastes: the text is held aside and the line carries a chip (`[Pasted #1: 12 line(s), 4210 chars]`), put back in on submit. The model never sees a chip. |
-| `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. |
+| `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. `#3005`: `digest` is the same two classifiers condensed into the one bounded line stored beside a tool result (`tool_digests`), so a pruned result can be replaced by what ran and how it went. |
 | `deliver` | `MEDIA:` delivery: `MEDIA:/absolute/path` alone on its line is the marker every surface that can draw a file looks for, and the extension list decides what may be handed over at all. `#2602`: the store records every path a stored reply delivered in `<sessions>/delivered.txt` beside `sessions.db`, and the dashboard's read routes serve those paths in addition to the four read roots — the marker is the permission for that one file, never a fifth root, and the write routes stay on the workspace. |
 | `vision` | `#346`: what a turn does with a picture — `native` (the turn's own model, refused before the turn starts when it cannot see), `text` (a describe route) and `auto` — and the cloud gate the describe route keeps. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `ask` by default (prompting on tainted writes). |
@@ -134,6 +134,7 @@ never learns exists.
 | `tools_image` | `#1190`: `view_image`, so an agent that produced a screenshot, a render or a chart can see its own output; the bytes are checked to be a picture and returned as part of the tool result. |
 | `tools_cron` | `cronjob_manage`: the agent scheduling work for later, through the same `cron/jobs.toml` functions the CLI writes, so a job the model creates is one you can read and delete by hand. |
 | `tools_defer` | `tool_search`, `tool_describe` and `tool_call`: reaching a tool the model was not given, so an MCP server that registers forty tools does not cost forty descriptions in every turn's input. |
+| `tools_view` | `#2997`: the tools view — one walk over the registry's descriptors, drawn by `eclipse tools list --json` and by the dashboard's tools pane (`GET /api/tools`), so the two cannot answer differently. A row carries the descriptor plus what its schema costs (`schema_bytes` on the wire, `schema_chars` doctor's figure) and why it is hidden (`offered`, `deferred`, `disabled`, `denied`); `source_split` is the per-source arithmetic `doctor` prints, written once here. |
 | `tools_session` | `session_search`: read the archive a compiled handoff cites, around the `[#N]` row it cites — the citation is only worth printing if a ref can be followed. |
 | `worker` | `#1188`: `[[worker]]` hands one job to a program that is not this one — Pi, Copilot, Antigravity, anything speaking the Agent Client Protocol — with the one-JSON-object-per-line protocol this module defines. |
 | `flares` | `#171`: `FlareTool`, the per-group/per-route slot scheduler (`slots`, `RouteSlot`, and `pool` — the `#800` narrowing of the slot table by `[flares] routes` and a pin), the allowlists (`READ_TOOLS`, `WRITE_TOOLS`), `NoChildApprovals` (keeps child flares off the lead's approval gate), `CloseOnDrop` ledger guard, and the write-capable worktree orchestration + merge reporting. |
@@ -157,7 +158,7 @@ never learns exists.
 | `skills_install` | `#1199`: getting a skill or a plugin onto this machine, and remembering where it came from — the source, the commit it was pinned to, and a refusal to overwrite an edit made after installing. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `maintenance` | `/restart` and `/upgrade` (`#1612`, `#1613`): the marker a restart leaves for the gateway that comes up (`take_marker` — once, and only while it is current), the cost line a confirmation carries, the `systemd-run --user` argv both verbs are detached with, and `queue`, which refuses on a box with no user manager rather than falling back to a `--system` unit. See *The two verbs that replace their own process*. |
-| `cron` | `eclipse cron`: prompts that run on a timer. Three files under one root — `cron/jobs.toml` (yours to hand-edit; the tool and the CLI write the same format and nothing here rewrites a block it was not asked to), `state/cron.json` (what did) and `cron/runs/<job>/<ms>.md` (what came back). |
+| `cron` | `eclipse cron`: prompts that run on a timer. Three files under one root — `cron/jobs.toml` (yours to hand-edit; the tool and the CLI write the same format and nothing here rewrites a block it was not asked to), `state/cron.json` (what did) and `cron/runs/<job>/<ms>.md` (what came back). A `[[job]]` block may carry `max_iterations` (`#3004`: that job's own `RunOptions::max_iterations`; unset inherits `[agent]`, which is `unlimited` by default) and `session` (`#3004`: the conversation the job resumes each tick instead of starting cold — created on the job's own lane `bot:cron:<job>`, refused when the row is `native` or another bot's, so a tick can never append to somebody's own transcript). Both live in `cron/jobs.toml` and **not** in `config.toml`, so neither moves `CONFIG_VERSION`. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
 | `problems` | `#505`: one `Report` of everything the loaders complained about — plugin manifests, broken skills, the context notes a request is built from — each with a kind and the file it names. A re-read, not a cache: `collect` runs the same `plugins::load` / `skills::discover` / `context_files::for_config` a run does, so a fixed file disappears from the next answer. Read by `GET /api/problems` and the dashboard's problems pane. See *The loaders' report*. |
 | `attachments` | `#499`: files on disk — the original at full size under `<workspace>/attachments/<session>/<sha256[:16]>-<name>.<ext>` (`#1349`) and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, the least-recently-used byte budget, and `keep_file` for the kinds with no picture in them. See *A picture keeps both its facts*. |
@@ -195,7 +196,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset, SearXNG, transcription endpoint and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Probes what it can reach and — since `#1726` — writes what each probe answered into `<state>/setup.json` (`setup_record`) once the config has loaded. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
-| `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
+| `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio and exits with the script's code (`128+n` for a signal, `126` for a refusal, `124` for its timeout); it is bounded by `[tools] shell_timeout_secs` or a shorter `--timeout SECS`, and stops the script's own process group when the clock runs out (`#3013`). `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
 | `repl` | Line reader: `rustyline` history (the most recent `[cli] history_size` entries, default `1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | The ANSI painter over `eclipse_core::md` (only used when stdout is a colour TTY): an SGR code per span kind, and the `┌`/`│`/`└` frame a fenced block is drawn in. It decides nothing about what a line *is* — that is `md`'s job, so the interface and the dashboard cannot disagree with it. |
@@ -487,7 +488,11 @@ list, dedupes and takes ten; then each term is one `SessionStore::search` call (
 results are merged into `(session, seq) → number of terms matched`. Per-term queries rather than
 one query because the store's FTS requires *every* word of a query in one message, which for a
 whole prompt matches nothing. The best row per session wins (score, then recency), sessions sort
-by score, `results` truncates. No model is involved at any point, so the block cannot contain a
+by score with `#3017`'s demotion as a tie-break (`automation_rank`: `api` and `subagent:*` rank
+below a session the person wrote; `bot:*` and `flare:*` never reach here, `search` leaves them
+out), `results` truncates. And only the **top** hit carries the full snippet window — the rest
+get the headline row — so the cap buys more sessions instead of a long excerpt each. No model is
+involved at any point, so the block cannot contain a
 fact that was not in the archive.
 
 *What it costs, and the cap.* One `list()` plus up to ten FTS queries per prompt — microseconds
@@ -864,7 +869,15 @@ copy in use and is reported beside it, because losing a working procedure to a t
 failure.
 
 **The index** is `- name: description`, plus ` (needs tools: shell, fetch)` when `requires` is
-set, under a one-paragraph preamble that says how to load one. The budget
+set, under a one-paragraph preamble that says how to load one. **`requires` is enforced**
+(`#3012`): a skill naming a tool this build does not have — one never registered, or one the
+config disabled through `[tools] disabled` — is dropped from the index and reported as a broken
+skill with the sentence naming the missing tool, because a procedure that tells the model to call
+`browser_navigate` on an install with `[tools] browser = "deny"` cannot run. The check is
+`Report::drop_unsatisfied`, against the registry's own `ToolRegistry::names()`, and it is the
+same shape a skill with bad frontmatter gets, so `skill_view` and `skills list` report it the way
+they already report one. A caller with no registry to ask passes `None` and enforces nothing.
+The budget
 (`[skills] index_budget_chars`, 0 = no cap) covers the **whole injected text, preamble
 included**. Entries are ordered by how deliberately they were put there — workspace, profile,
 plugin, shared — then by name, and what does not fit is dropped *from the end of that order*:
@@ -1506,6 +1519,18 @@ description, JSON Schema for its arguments, policy, source (`builtin`, `plugin:<
 and the JSON Schema document `eclipse tools schema` prints. The CLI builds its registry through
 `runtime::registry_for`, the same function the agent uses, so a listing cannot describe a
 registry the agent does not have.
+
+`#2997`: the dashboard's tools pane is the fourth reader of that same walk. `tools_view::view` is
+the one place a descriptor becomes a **row** — the descriptor's own fields, plus what its schema
+costs (`schema_bytes`, the `json!` envelope as it goes on the wire; `schema_chars`, the figure
+`doctor` prints) and why it is hidden (`offered`, `deferred`, `disabled`, `denied`, with the reason
+naming `` `[tools] disabled` `` or the `[tools] deferred` entry that matched). `eclipse tools list
+--json` prints `view.rows` and `GET /api/tools` answers the same array, so the pane and the CLI
+cannot disagree about a tool; the pane's one write, `POST /api/tools/defer`, edits
+`[tools] deferred` through `apply_setting` — the same read-edit-prove-save `POST /api/settings`
+runs — so the two cannot disagree about the file. `tools_view::source_split` is the per-source
+byte split `doctor` prints, and `check_tool_schemas` now calls it, so there is one arithmetic and
+not two.
 
 `Tool::description(&self) -> &str` cannot be computed per call, so the `script` tool builds its
 description **once, when the registry is created**: it names the scripts directory and the
@@ -2177,6 +2202,15 @@ decision about what *not* to print:
   by way of `App::log_tool`, appended as it arrives. The transcript is a record of what was asked and
   answered; the log is the record of what was run. Keeping both in one column means the answer is
   buried under its own plumbing.
+- **`#3061`: the log is written off the UI thread.** `App::log_tool` only formats an owned
+  `toollog::ToolLine` and `try_send`s it on a bounded queue (`QUEUE`, 256) to one writer thread the
+  interface loop owns; the writer does `create_dir_all`, the append open and the `writeln!`. The
+  split exists because those are synchronous calls on the thread that also reads keys and paints, and
+  a slow disk is a stall between a keystroke and the frame that answers it. `try_send` never blocks:
+  a full queue drops the entry, which this log was always allowed to do ("a full disk costs the log
+  line, never the turn"). Dropping the sender — on every exit path, error ones included — closes the
+  channel, and the loop `join`s the writer, so everything queued is on disk before the process goes.
+  Nothing holds a file open between entries, so a `SIGKILL` loses only what was never dequeued.
 
 `UNSAVED` log files are named `unsaved.log`, and the path is best-effort: a full disk costs the log
 line, never the turn.
@@ -2252,7 +2286,13 @@ run, which differs from what the model wrote whenever an `on_dispatch` hook repa
 gate saw it. Replaying the transcript's version would run the call the repair existed to prevent,
 and re-asking the hook would run whatever it says *now*; neither is the call the human answered.
 A call with no recorded decision stops the run with `AwaitingApproval` again; a call with no row at
-all is the old interrupted case and is answered `interrupted before the tool finished`. The turn is
+all is the old interrupted case and is answered `interrupted before the tool finished`.
+
+`#2993`: a row is written for **every** call of a batch before it is dispatched, so a run that dies
+in any way other than an unanswered gate — a restart, `SIGTERM`, a crash, a dropped stream — leaves
+one too and the next run asks instead of inventing an answer. `tool_outcomes` tells the two
+readings apart: a row plus an outcome row means the call **ran** and only its stored result is
+gone, so it is never run again and the answer says so. The turn is
 all-or-nothing: if any waiting call is unanswered, nothing in that message runs. Once a call's
 result is in the transcript its row is deleted, which is what makes a second `approve` a no-op
 instead of a replay.
@@ -2611,7 +2651,7 @@ reads as its own:
   memory/                  context files, all three in one directory (see Context files)
     AGENT.md USER.md MEMORY.md
   skills/                  shared skills
-  scripts/                 shared scripts: plain executable files, no subdirectories
+  scripts/                 shared scripts: plain executable files, subdirectories allowed
   profiles/<p>/            the same set again for a profile, which replaces rather than
                            adds to the shared one (scripts/ included)
 ```
@@ -3485,8 +3525,9 @@ read by `unavailable_in`'s sentence: `/bg` from the dashboard is "only in the fu
 and the plain REPL (run eclipse without --plain)", naming both places rather than picking one.
 
 `parse(line, front)` is the parser both interfaces call first: it resolves the word through
-`lookup` and returns `Run(command, args)`, `Elsewhere(command)` (a real command the other
-interface has: "`/clear` is only in the full-screen interface" rather than "unknown"), or
+`lookup` and returns `Run(command, args)`, `Elsewhere(command)` (a real command this interface
+does not have: `/cancel` from the REPL is "only in the full-screen interface" rather than
+"unknown"), or
 `Unknown`. A command given text it takes no argument for is `Unknown`, as it was before.
 
 **Why dispatch stays a `match` and is not a table of closures.** The handlers need different
@@ -5102,7 +5143,8 @@ Search is keyword over whole words: the query is split into words (camelCase rea
 words, so `llm__GetDateTime` answers "time") and stop words are dropped unless a tool *name* uses
 the word — "off" is grammar in "turn off the lights" and the whole verb in
 `intent__HassTurnOff`. Four tiers: whole query in the name; every query word in the name; every
-query word across the combined name and description; and *some* query words. Within every tier,
+query word across the combined name, description and parameter descriptions; and *some* query
+words. Within every tier,
 matches are ranked by inverse-document-frequency score, with a name match counting three times, and
 ties broken by tool name. The fourth tier exists because of an
 observed failure: asked for "edit file", a tool whose description says "text file" matched
@@ -5420,9 +5462,12 @@ needs `workspace` and an `install.sh` in it
 branch the one track names, and the refusal names what it found, what it follows and the command
 that switches — the ref comes
 from `[update] track`, never from `@{u}`, so a checkout parked on a feature branch (which has an
-upstream of its own) cannot become an update channel nobody chose; `--dry-run` prints `fetch`,
-`log --oneline -n 20 HEAD..origin/<branch>`, `merge --ff-only origin/<branch>` and the
-`install.sh` line and stops (it cannot say what is new without fetching, so it does not); `git
+upstream of its own) cannot become an update channel nobody chose; `--dry-run` **fetches** (a
+read — the same GET `--check` makes) and says it did, names the commits it would take
+(`git log --oneline -n 20 HEAD..origin/<branch>`, capped and counted), then prints the
+`merge --ff-only origin/<branch>` and `install.sh` lines it would run and stops — nothing that
+changes anything runs and the checkout does not move (`#3018`: it used to print `fetch` in the
+plan and not make it, so it could not say what was new); `git
 fetch`; the ref has to exist (`rev-parse --verify origin/<branch>^{commit}`, refused by name when
 the remote carries no such branch or is not called `origin`); the list; `merge --ff-only
 origin/<branch>` (only if the checkout is behind, and named explicitly so it does not depend on the
@@ -5431,6 +5476,15 @@ list is capped at 20 and always prefixed with the true count. "Current" means no
 *and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
 manual `git pull`) still counts as behind, and the list then runs from the installed commit.
 Git is the only process it starts besides `install.sh`; there is no `git2`.
+
+**The held-run check is a lock, not a snapshot** (`#3018`). `no_run_in_progress` asked once, so a
+run that started a moment later was not stopped and the binary it was running from was replaced
+underneath it. The upgrade now holds an `UpgradeLock` (`.upgrade.lock`, one per sessions
+directory) for the whole swap, and a run about to pin its session asks
+`session::upgrade_in_progress` — the same question from the other side, so neither can slip
+through the other's check. It is a dot-name, so `validate_id` refuses it and `held_locks` never
+reads it as a run; the guard unlinks its own file on drop and the OS releases the `flock` if the
+upgrade dies, so a crash cannot leave runs permanently refused.
 
 **The release channel** (`release::run`). Same entry point, different question: `update::fetch_release`
 asks `[update] releases` (default `api.github.com/.../releases/latest`) with the same `http::get`
@@ -5659,8 +5713,9 @@ password under 8 characters, and it prints the path and the two variable names, 
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
-| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked as middleware, before the body is buffered (an unauthenticated caller is a 401 `auth_error` whatever its body holds, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
-the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `n` other than 1 refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard, the scheme matched case-insensitively per RFC 7235 (`#425`); the reply carries **no `usage`** (a whole agent run is not one completion's tokens) and always `finish_reason: "stop"` (nothing here can tell a provider-truncated reply from a finished one, so it never invents `length`) |
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped completion: the bearer token is checked as middleware, before the body is buffered (an unauthenticated caller is a 401 `auth_error` whatever its body holds, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
+the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `n` other than 1 refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard, the scheme matched case-insensitively per RFC 7235 (`#425`); the reply carries **no `usage`** (a whole agent run is not one completion's tokens) and always `finish_reason: "stop"` (nothing here can tell a provider-truncated reply from a finished one, so it never invents `length`). `#2999`: `stream: true` is a real SSE answer (`data: <chunk>` frames, a final chunk carrying `finish_reason`, then `data: [DONE]`; `ReasoningDelta` streams as nothing, and a mid-stream failure is a final `data:` error frame because the status line is already 200; `stream_options.include_usage` puts the run's own `TurnStats` on a chunk of its own); the caller's `tools` are passed through to the run and **never executed by Eclipse's registry** — a call naming one comes back as `tool_calls` with `finish_reason: "tool_calls"` (a name Eclipse already has is dropped, not shadowed); `tool_choice` is applied as the turn's patch, `none` withholding Eclipse's own tools too |
+| `GET /v1/models` | bearer | `#2999`: what the endpoint serves, in the OpenAI model-list shape (`{"object":"list","data":[{"id":…,"object":"model","owned_by":"eclipse"}]}`), the model in force first when the endpoint lists nothing; 401 without the bearer and 503 when no provider is configured |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
 **Layering detail.** `eclipse_web::app::routes(state)` applies the login and origin layers to
@@ -6259,6 +6314,16 @@ because these are the backend's constraints rather than one turn's wishes: a rou
 `temperature` rejects it whoever asked, and dropping a refused `response_format` is the difference
 between a prompt-only run and a 400.
 
+**A model's capabilities are a row beside `vision`** (`#3014`). `provider_profile.capabilities.
+"<model>"` declares `tool_choice` and `response_format`, each `Option<bool>` so that "the manifest
+said nothing" stays distinct from "the manifest said no": only an explicit `false` refuses, and a
+model with no row is refused nothing at all. The check runs in `OpenAiProvider::send`, on the
+finished body — the one path every request takes, and the body rather than the config, because a
+`tool_choice` can arrive from the config, the profile's default, a hook's per-turn patch or
+`#2999`'s `active_tools` collapse, and a check on the config would pass whichever of the other three
+asked. The refusal is a `ProviderFailure` with no status, so the dashboard's `upstream_status` field
+stays off a failure no server spoke to.
+
 **The off switch depends on where the request is going.** `reasoning::OffSwitch` is a level, a bool,
 or a body fragment, so a model whose only switch is `chat_template_kwargs.enable_thinking` is one
 manifest entry rather than a code path. `Policy::ollama_off` is used instead of `off` when
@@ -6336,7 +6401,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /healthz` | **none** | `{"status":"ok"}` and nothing else — a probe has no cookie and needs one word (`#425`) |
 | `GET /healthz` | login | the full report: `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root. The detail is behind the cookie because job names describe what the machine is doing and what it holds |
 | `GET /api/live` | login | `#1595`: `[{id, holder}]` — the sessions a live process holds an exclusive `flock` on, read by `session::held_locks` (one `readdir` and one non-blocking `flock` per lock file, on the blocking pool). `holder` is what the run wrote into the file (`pid 2145`, or `another process`); a finished run's leftover file is not reported, and a `SIGKILL` clears within a tick because the kernel drops the lock with the process. The page asks it every 3 s from the same tick as the list and the tail |
-| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, archived, subagent, pin, target}]`, pinned first; `pin` is the session's own row (`{route, model, at_ms}`, `null` when none) and `target` is what its next turn will ask for — `{route, model}` from `Agent::target_for_pin`: the pin, else the lane's route/model pick, else the chain head (`null` with no agent) — which is what the page's stats pill paints (`#2513`); the archived rows are absent unless the query says `?archived=1`, which is `list_with_archived()` — the `--archived` flag the command line has (#240) |
+| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, archived, subagent, pin, target, waiting}]`, pinned first; `pin` is the session's own row (`{route, model, at_ms}`, `null` when none) and `target` is what its next turn will ask for — `{route, model}` from `Agent::target_for_pin`: the pin, else the lane's route/model pick, else the chain head (`null` with no agent) — which is what the page's stats pill paints (`#2513`); `waiting` is `#3008`'s count of calls this session is holding for an answer (`SELECT count(*) FROM approvals WHERE decision IS NULL`, one query for the whole list), `0` for every session with nothing waiting so the rail draws nothing there; the archived rows are absent unless the query says `?archived=1`, which is `list_with_archived()` — the `--archived` flag the command line has (#240) |
+| `POST /api/sessions/:id/resume` | login + CSRF | `#3008`: answer the calls a stopped turn is holding and carry it on — `{approved: bool, reason?}` in, `{resumed, run_id, answered, approved}` out. The two steps are the ones `eclipse approve --all` takes, through the same core functions (`approvals::answer_all` then `Agent::run_with` with `resume: true`), so the panel and the command cannot disagree; the run is registered like any other, so `/stop` and `GET /api/sessions/:id/run` reach it. **404** with the store's own sentence when nothing is waiting, **409** while another run holds the session, **503** with no agent |
 | `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
 | `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
 | `POST /api/sessions/:id/archive` | login + CSRF | `{"archived": bool}` → `set_archived`: the row leaves `GET /api/sessions` and every retention policy, and keeps its transcript, its title and its place in `search`; 404 unknown id (#240) |
@@ -6354,7 +6420,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/fs/remove?path=…` | login + CSRF | `#1350`: move to `<state>/trash/…`, never unlink, so a misclick costs a move rather than a file; a directory goes only when the request says how many entries the page saw (`entries`) and the count matches. Symlink, `.git`, secret-file and hidden-root refusals as above |
 | (all six) | — | every path resolves through `eclipse_core::tools::confine` — the function `read_file`, `write_file` and `patch` already use — so `..`, an absolute path outside the root, and a symlink that leaves it are one refusal shape: **400** with the sentence. Hidden roots are compared after resolution, so a symlink pointing at `~/.ssh` is refused like the path itself. `confine` is the rule the page shares with the tools; it is not the whole rule for a write, which is why the two write routes carry the refusals in their own rows |
 | `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list_all()`, pinned-first — the same call the sidebar draws, `#1524`) |
-| `GET /api/models` | login | `{model, route, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` and `route` are the target of the next turn from `Agent::session_target`, answered for `?session=<id>` when given (pin, else lane pick, else chain head) and for the lane otherwise (`#2513`), `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
+| `GET /api/models` | login | `{model, route, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` and `route` are the target of the next turn from `Agent::session_target`, answered for `?session=<id>` when given (pin, else lane pick, else chain head) and for the lane otherwise (`#2513`), `configured` what the file names; an unreachable endpoint is **502** with the reason — and, `#3014`, with the upstream's own `upstream_status` and `request_id` beside the sentence — an endpoint listing nothing is a 200 with `[]` |
 | `GET /api/providers` | login | `{providers: [{name, base_url, lanes, reachable}], current}` — `Agent::providers()`, i.e. `router::providers()` over `route_infos()`: one row per distinct `base_url`, named for the route a person wrote down (`default` when it is there), with every route on that address under `lanes`; `current` is `Agent::session_target(?session)`'s route — the session's pin, else the lane's pick, else the first route (`#2513`), never a model name two lanes could serve; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this, asks with the open session's id, and its pick posts `{model, route, session}` to `POST /api/model` (#718) |
 | `GET /api/context` | login | the three context files as the loader resolves them: `name` (`agent`/`user`/`memory`, a closed set — never a path), `file`, `path` (`~`-shortened), `exists`, `text`, `chars`, `kept` (what the prompt will actually send), `truncated`, `max_chars`, `own_budget` (`MEMORY.md`'s, which is a refusal rather than a clip), `total`/`total_budget`, `position` in the drop order, and `others` (how many wider `AGENT.md` layers ride above the one this row edits). Always a list: a file that does not exist is a row saying where a save would create it, not a 404 (#268) |
 | `POST /api/context` | login + CSRF | `{"name": "user", "text": "…"}` writes that one file and answers with the row it now stands as, plus `applies`. The name is looked up in `context_files::editable`, so a path, a traversal or a typo is a **400** before the disk is touched; `MEMORY.md` goes through `memory::Memory` (lock, budget, rename), the two prose files through `memory::write_file_atomically` (#268) |
@@ -7356,7 +7422,8 @@ arrive at the same string. The wire shape is built where the wire is built.
   `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
   results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
   back-reference naming its index); cut an oversized `tool_calls[].function.arguments`; stub an old
-  tool result past `tool_result_floor_tokens` to its head and tail; retire older picture payloads
+  tool result past `tool_result_floor_tokens` — to its **digest** when the call has one, and to its
+  head and tail when it has none (`#3005`); retire older picture payloads
   keeping the newest `pictures_floor`. It is pure — the caller owns the spill — and returns a fresh
   `Vec<Message>` plus a `Pruned` count. Every stub carries `the spill file` **and** `row [#N]`,
   `Message::seq` being the row the store already gave it; a spill that fails leaves that message
@@ -7370,6 +7437,18 @@ arrive at the same string. The wire shape is built where the wire is built.
   the plan is computed: when the rail is crossed (or a compaction forced) the pruned history is
   planned again and every downstream reader — `compiled_note`, `assemble`, the overflow retrim —
   reads that one, so the request and its `Windows` indices cannot drift.
+- **A shortened result is replaced by its digest, not by a cut of its text** (`#3005`). Eclipse
+  builds its own result strings, so the digest is written where the result is produced — beside
+  `tool_outcomes` and `tool_changes`, as a `tool_digests` row keyed by the same call id — and not
+  by a regex over the text afterwards. `present::digest` is the one producer: the phrase
+  `present::call` already draws (past tense, since the call has finished) plus the `present::verdict`
+  line, bounded at `DIGEST_CHARS`. So a stub says `Ran \`cargo test\` — exit 0 · 14 lines` instead
+  of quoting the first and last of a result nobody can read any more, and the spill file and the
+  `[#N]` row are still named beside it. A session recorded before this build has no `tool_digests`
+  row, and its results are stubbed to head and tail exactly as they were: a digest is what makes a
+  stub lossless, not what makes it possible. The prune stays pure — the digest map is a parameter, so
+  the plan site reads it in one query (`SessionStore::tool_digests`) the way it already owns the
+  spill.
 - **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
   `messages_fts` row are one decision (a crash between them left a hit whose content no longer
   matched the message it names), the FTS write sits behind `db.fts` like every other one in this
