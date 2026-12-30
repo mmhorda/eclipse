@@ -2678,6 +2678,70 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
         }
     }
 
+    // `#2925`: the help page owns the keyboard while it is up — it is a window over a text that
+    // does not fit the frame, and every key that moves it would otherwise land in the composer
+    // behind it. Esc closes, and the quit keys quit, as they do on any list.
+    if app.overlay() == Overlay::Help {
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                app.help = None;
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.help = None;
+                return Action::Quit;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                app.help = None;
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(h) = app.help.as_mut() {
+                    h.move_by(-1);
+                }
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(h) = app.help.as_mut() {
+                    h.move_by(1);
+                }
+                return Action::None;
+            }
+            // A pageful is the window the page is drawn in, so `PageUp`/`PageDown` move by exactly
+            // what the reader can see. `Home`/`End` go to the ends, which is what the audit tried
+            // and found dead.
+            KeyCode::PageUp => {
+                if let Some(h) = app.help.as_mut() {
+                    let page = h.rows as isize;
+                    h.move_by(-page);
+                }
+                return Action::None;
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                if let Some(h) = app.help.as_mut() {
+                    let page = h.rows as isize;
+                    h.move_by(page);
+                }
+                return Action::None;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(h) = app.help.as_mut() {
+                    h.top = 0;
+                }
+                return Action::None;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some(h) = app.help.as_mut() {
+                    let end = h.lines.len().saturating_sub(h.rows);
+                    h.top = end;
+                }
+                return Action::None;
+            }
+            _ => {}
+        }
+        return Action::None;
+    }
+
     // The session list owns the keyboard while it is up, for the same reason an approval does:
     // a stray key must not switch the session out from under a person.
     //
@@ -3062,6 +3126,16 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // `#1302`: the composer wraps to the pane, and `⌃↑`/`⌃↓`/`Home`/`End` need the same width the
     // painter uses. The painter is the only thing that knows it.
     app.prompt_room = width.saturating_sub(view::PROMPT_GUTTER as usize);
+    // `#2925`: the help page wraps to the frame it is drawn in and pages by the rows it can show.
+    // The painter is the only thing that knows either, and the page is opened from `act()`.
+    // The rows are the **live region's**, not the terminal's: `view::draw` renders the inline
+    // viewport, so the page is drawn inside `LIVE_HEIGHT` rows however tall the terminal is — a
+    // page that sized itself from the terminal paged by 37 rows in a 13-row frame and never moved.
+    app.help_width = width;
+    app.help_rows = (terminal.size()?.height as usize)
+        .min(LIVE_HEIGHT as usize)
+        .saturating_sub(3)
+        .max(1);
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.
     // `#870`: a terminal shorter than the live window clips it, so the rows that are really there
@@ -3515,10 +3589,16 @@ fn command(app: &mut App, cmd: &str) -> Command {
     };
     match command.name {
         "/exit" => return Command::Quit,
-        "/help" => app.note(
-            NoteKind::Info,
-            format!("{}\n{KEY_HINTS}\n{FIELD_HINTS}", table::help(Front::Tui)),
-        ),
+        // `#2925`: the commands do not fit the live region — thirty-three of them plus two legend
+        // sentences is about as many rows as a 40-row terminal has in total — so printing them
+        // inline put `/new` through `/gateway` above the screen with no way back. The page is a
+        // window over the same text, opened here and moved by `act()`.
+        "/help" => {
+            let text = format!("{}\n{KEY_HINTS}\n{FIELD_HINTS}", table::help(Front::Tui));
+            let width = app.help_width.max(20);
+            let rows = app.help_rows.max(4);
+            app.help = Some(app::Help::new(&text, width, rows));
+        }
         "/new" => {
             // `#760`: switching session under a run in flight sent the old run's deltas into the
             // new transcript, and `on_done` then put the old session back. `!` already waits for
@@ -4286,6 +4366,7 @@ mod tests {
             Overlay::Approval => "approval",
             Overlay::NewSession => "new session",
             Overlay::Picker => "picker",
+            Overlay::Help => "help",
             Overlay::Menu => "menu",
             Overlay::Running => "running",
             Overlay::Line => "line",
@@ -4446,6 +4527,15 @@ mod tests {
             }
             Overlay::Picker => {
                 a.set_sessions(vec![picked("s1", "max horda", "we fixed the search")])
+            }
+            // `#2925`: a help page over text longer than any frame, so `PageDown` has somewhere to
+            // go — the same shape `command("/help")` builds.
+            Overlay::Help => {
+                let text: String = (1..=40)
+                    .map(|i| format!("line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                a.help = Some(app::Help::new(&text, 60, 10));
             }
             // `#1462`: what `/new` puts up when there is a conversation to file.
             Overlay::NewSession => {
@@ -5254,15 +5344,95 @@ mod tests {
         );
     }
 
+    /// `#2925`: `/help` is a page over text longer than the frame, so a test reads the page's own
+    /// rows rather than a note in the transcript — the note is gone. The rows are wrapped to the
+    /// frame, so the text is joined and its whitespace collapsed: what a test looks for is the
+    /// sentence, not the row breaks the frame happened to put in it.
+    fn help_text(a: &App) -> String {
+        match &a.help {
+            Some(h) => h
+                .lines
+                .iter()
+                .flat_map(|l| l.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => panic!("expected the help page to be up"),
+        }
+    }
+
+    /// `#2925`: `/help` is a page, not thirty-three rows printed above the screen. The list plus
+    /// the two legend sentences is more rows than the live region has, so printing it inline put
+    /// the top of it out of reach while the rows above the composer sat blank — the audit read
+    /// row 0 as a mid-entry `/platforms)` at 110x40, and 3 of 31 commands at 80x24. The page opens
+    /// at the top, moves by a screenful, and closes.
+    #[test]
+    fn help_opens_a_page_that_pages_instead_of_printing_off_the_top() {
+        let mut a = app();
+        // The painter sets these each frame; a test stands in for it.
+        a.help_width = 80;
+        a.help_rows = 10;
+
+        assert_eq!(command(&mut a, "/help"), Command::Keep);
+        let page = a.help.as_ref().expect("/help opens the page");
+        assert!(
+            page.lines.len() > 10,
+            "the fixture has more rows than a frame: {}",
+            page.lines.len()
+        );
+        assert_eq!(page.top, 0, "it opens at the top of the list");
+        assert!(
+            page.lines[0].contains("/new"),
+            "the first command is on the page, not above the screen: {:?}",
+            page.lines[0]
+        );
+        assert!(
+            a.blocks.is_empty(),
+            "and nothing was printed into the transcript: {:?}",
+            a.blocks
+        );
+
+        // Down a page: the window moves by exactly what the frame shows.
+        act(&mut a, plain(KeyCode::PageDown));
+        assert_eq!(
+            a.help.as_ref().unwrap().top,
+            10,
+            "a page down is a screenful"
+        );
+        // And back up.
+        act(&mut a, plain(KeyCode::PageUp));
+        assert_eq!(a.help.as_ref().unwrap().top, 0, "and a page up returns");
+
+        // End shows the last row; Home returns.
+        act(&mut a, plain(KeyCode::End));
+        let page = a.help.as_ref().unwrap();
+        assert!(page.at_end(), "End reaches the last page");
+        assert!(
+            page.top > 0,
+            "the page moved at all: {} rows, top {}",
+            page.lines.len(),
+            page.top
+        );
+        act(&mut a, plain(KeyCode::Home));
+        assert_eq!(a.help.as_ref().unwrap().top, 0, "Home goes back to the top");
+
+        // A key that would have leaked into the composer closes the page instead of typing.
+        act(&mut a, plain(KeyCode::Char('j')));
+        assert!(a.help.is_some(), "j moves the page, it does not type");
+        assert!(
+            a.input.is_empty(),
+            "nothing reached the composer: {:?}",
+            a.input
+        );
+        act(&mut a, plain(KeyCode::Esc));
+        assert!(a.help.is_none(), "esc closes the page");
+    }
+
     /// `#2439`: `/help` names the ↺ field too — the same sentence the dashboard's tooltip carries.
     #[test]
     fn help_names_the_fields_of_the_read_out() {
         let mut a = app();
         command(&mut a, "/help");
-        let text = match a.blocks.last() {
-            Some(Block::Note { text, .. }) => text.clone(),
-            other => panic!("expected a note, got {other:?}"),
-        };
+        let text = help_text(&a);
         assert!(
             text.contains("↺ = prompt tokens served from the server's KV/prefix cache"),
             "the legend is in /help: {text}"
@@ -5343,9 +5513,12 @@ mod tests {
         for cmd in ["/help", "/status"] {
             let mut a = app();
             command(&mut a, cmd);
+            // `#2925`: `/help` answers with a page and `/status` with a note; the legend sentence
+            // is in both, so the test asks whichever one the command produced.
             let text = match a.blocks.last() {
-                Some(Block::Note { text, .. }) => text.clone(),
-                other => panic!("expected a note from {cmd}, got {other:?}"),
+                Some(Block::Note { text, .. }) if a.help.is_none() => text.clone(),
+                _ if a.help.is_some() => help_text(&a),
+                other => panic!("expected a note or a page from {cmd}, got {other:?}"),
             };
             assert!(
                 text.contains("the row below the prompt: ctx = prompt tokens"),
@@ -6642,10 +6815,7 @@ mod tests {
     fn help_lists_every_command_the_interface_has_and_the_new_keys() {
         let mut a = app();
         command(&mut a, "/help");
-        let text = match a.blocks.last() {
-            Some(Block::Note { text, .. }) => text.clone(),
-            other => panic!("expected a note, got {other:?}"),
-        };
+        let text = help_text(&a);
         for c in eclipse_core::commands::COMMANDS {
             assert!(text.contains(c.name), "{} missing from\n{text}", c.name);
         }
