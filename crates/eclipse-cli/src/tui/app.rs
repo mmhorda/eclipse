@@ -2293,10 +2293,11 @@ impl App {
         // `#2995`: a run that spent its budget is the one ending with work left in it, so the
         // verdict line offers `▶ Continue` for exactly this turn and no other. Recorded from the
         // engine's own `RunEnd`, not inferred from the reply — a summary and an answer are both
-        // text, and only the ending says which one was read.
+        // text, and only the ending says which one was read. `#3015`: a turn cut off at its own
+        // wall clock leaves work in the same way, so the control is offered for it too.
         self.budget_ended = matches!(
             outcome,
-            Ok((_, eclipse_core::runtime::RunEnd::BudgetReached))
+            Ok((_, end)) if end.stopped_short()
         );
         self.running = false;
         self.clear_cards();

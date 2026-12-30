@@ -292,6 +292,10 @@ pub enum Ending<'a> {
     /// work done, where it stopped and what is left. Not an answer and not a failure: a hook that
     /// audits a run can tell it apart from both.
     BudgetReached,
+    /// `#3015`: the turn's own wall clock ran out and the reply is the model's summary of the work
+    /// done — the same shape as [`Self::BudgetReached`], and separate for the same reason it is
+    /// separate from an answer: a hook that audits a run is told which wall stopped it.
+    TurnTimedOut,
     /// A hook said stop, or the loop gave up. The run's history is on disk either way.
     Stopped(&'a str),
     Cancelled,
@@ -566,6 +570,7 @@ fn ev_clone_settled<'a>(ev: &Settled<'a>) -> Settled<'a> {
         ending: match ev.ending {
             Ending::Answered => Ending::Answered,
             Ending::BudgetReached => Ending::BudgetReached,
+            Ending::TurnTimedOut => Ending::TurnTimedOut,
             Ending::Stopped(r) => Ending::Stopped(r),
             Ending::Cancelled => Ending::Cancelled,
             Ending::Failed(r) => Ending::Failed(r),

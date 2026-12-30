@@ -126,6 +126,10 @@ enum Cmd {
         /// 1 is the minimum: a run allowed no request is not a run.
         #[arg(long, value_name = "N")]
         max_iterations: Option<usize>,
+        /// Stop the turn, wall clock, after this many seconds (0 for no limit). Overrides
+        /// `[agent] turn_timeout_secs` for this run. The turn ends with a summary of what it did.
+        #[arg(long, value_name = "N")]
+        timeout: Option<u64>,
         /// Record this run's provider traffic to a cassette file under <state>/cassettes/
         #[arg(long, value_name = "NAME", conflicts_with = "replay_cassette")]
         cassette: Option<String>,
@@ -7098,6 +7102,7 @@ async fn real_main() -> Result<()> {
             prompt,
             session,
             max_iterations,
+            timeout,
             cassette,
             replay_cassette,
             approvals_out,
@@ -7177,6 +7182,13 @@ async fn real_main() -> Result<()> {
             // `/status` report the budget the run actually used.
             let agent = match *max_iterations {
                 Some(n) => agent.with_max_iterations(n),
+                None => agent,
+            };
+            // `#3015`: the same shape for the turn's wall clock — on the agent, so `RunOptions`
+            // falls back to it and the readout and the loop cannot disagree. 0 is no limit, which
+            // is also the shipped default, so `--timeout 0` turns off whatever the config sets.
+            let agent = match *timeout {
+                Some(seconds) => agent.with_turn_timeout(std::time::Duration::from_secs(seconds)),
                 None => agent,
             };
             if let Some(model) = cli.model.clone() {

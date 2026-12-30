@@ -602,6 +602,10 @@ pub async fn chat_completions(
         // `tool_choice`, which `none` means over Eclipse's own tools as well.
         caller_tools,
         tool_choice,
+        // `#3015`: the OpenAI door takes the agent's own wall clock. A caller's own timeout is the
+        // HTTP client's business, and `[agent] turn_timeout_secs` ships as 0 — no bound — until
+        // the key lands in the release commit.
+        turn_timeout: None,
     };
     // `#2999`: `stream: true` answers server-sent events built from the loop's own events. The
     // status line is 200 by the time the first chunk is written, so a failure from here on is a

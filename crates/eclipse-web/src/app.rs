@@ -10186,6 +10186,10 @@ async fn chat(
         // that passes a caller's own tools through.
         caller_tools: Vec::new(),
         tool_choice: None,
+        // `#3015`: a dashboard turn takes the agent's own wall clock. There is no per-run field to
+        // set one from the page yet, and `[agent] turn_timeout_secs` ships as 0 (no bound), so
+        // this is the pre-existing behaviour until the key lands in the release commit.
+        turn_timeout: None,
     };
     // One renderer per run, not one per reader: the markdown parse (`#901`) and the file a call
     // produced (`#812`) are computed once, by the run, and every attachment is handed the same
@@ -19732,13 +19736,19 @@ mod tests {
 
     /// `#2995`: the dashboard's own Continue control — drawn from the verdict the server recorded,
     /// sending the same prompt Telegram's card and the TUI's `c` send, and drawing nothing for a
-    /// turn that ended any other way.
+    /// turn that ended any other way. `#3015`: the control is offered for either wall that stops
+    /// a turn with work left — the iteration cap and the turn's own clock — and the title names
+    /// which one it was.
     #[test]
-    fn the_page_draws_continue_only_for_a_budget_verdict() {
+    fn the_page_draws_continue_only_for_a_wall_that_stopped_the_turn() {
         for needle in [
             "<button class=\"waiting\" id=\"continue\" type=\"button\" hidden>▶ Continue</button>",
             "function paintContinue(kind) {",
-            "const offer = kind === 'budget' && !busy;",
+            // `#3015`: the offer is drawn from the two walls, each with its own sentence, so a
+            // turn cut off at its own clock is offered the same control and the title names the
+            // wall that actually stopped it.
+            "const wall = kind === 'budget' ? 'the iteration budget ran out'\n      : kind === 'timed out' ? 'the turn ran out of time' : null;",
+            "const offer = !!wall && !busy;",
             "paintContinue(open.verdict && open.verdict.kind);",
             // The prompt is the engine's own sentence, so the page cannot ask a different question
             // than the gateway's card and the terminal's `c` do.

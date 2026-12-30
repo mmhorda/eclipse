@@ -3071,6 +3071,21 @@ fn the_run_command_documents_its_budget_flag() {
     );
 }
 
+/// `#3015`: `eclipse run --timeout N` is the per-run override of the turn's wall clock, and the
+/// help says what it does and that 0 is the way to say "no limit".
+#[test]
+fn the_run_command_documents_its_turn_timeout_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["run", "--help"]);
+    assert!(out.status.success(), "{out:?}");
+    let help = stdout(&out);
+    assert!(help.contains("--timeout"), "{help}");
+    assert!(
+        help.contains("wall clock"),
+        "the flag says which clock it bounds: {help}"
+    );
+}
+
 // ---- M16: the front door ---------------------------------------------------------------
 //
 // A fresh install must be able to reach a working `eclipse` without hand-editing TOML. These

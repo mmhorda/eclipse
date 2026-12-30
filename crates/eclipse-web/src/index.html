@@ -2075,12 +2075,16 @@
   // `#2995`: one rule, drawn from the verdict the server recorded — `budget` means the turn ran out
   // of its iteration budget with work left. An `answered` turn, a cancel, a failure: no control,
   // because the verdict is not news there. Only while nothing is running: a press has nothing to
-  // carry on from mid-turn.
+  // carry on from mid-turn. `#3015`: `timed out` is the same shape of news — the turn was cut off
+  // at its own wall clock with the work still open — so the same control is offered, and its
+  // title names the wall that actually stopped the turn rather than the count.
   function paintContinue(kind) {
-    const offer = kind === 'budget' && !busy;
+    const wall = kind === 'budget' ? 'the iteration budget ran out'
+      : kind === 'timed out' ? 'the turn ran out of time' : null;
+    const offer = !!wall && !busy;
     continueBtn.hidden = !offer;
     if (offer) {
-      continueBtn.title = 'the iteration budget ran out — send the continuation prompt and carry the turn on';
+      continueBtn.title = wall + ' — send the continuation prompt and carry the turn on';
     }
   }
   continueBtn.addEventListener('click', () => {

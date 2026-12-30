@@ -156,6 +156,89 @@ pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 /// more with half the digest when the endpoint refused the first as over its context window.
 const JUDGE_ATTEMPTS: usize = 2;
 
+/// `#3015`: which wall stopped a turn. The iteration cap and the turn's own wall clock end a run
+/// the same way — one final tool-less call, then the summary of the work done as the reply — and
+/// they differ in the sentence that asks for it, the sentence that stands in when that call
+/// produced nothing, and the ending the run reports. One enum, so the two cannot drift apart and
+/// have a surface call a slow turn a long one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// `#2431`: the iteration budget ran out.
+    Iterations(usize),
+    /// `#3015`: the turn's wall clock ran out.
+    Time(std::time::Duration),
+}
+
+impl Cap {
+    /// What the model is told before the summary call. A separate sentence for each wall, because
+    /// naming the iteration cap to a run that ran out of *time* is a lie about what it hit.
+    fn nudge(self) -> &'static str {
+        match self {
+            Cap::Iterations(_) => BUDGET_SUMMARY_NUDGE,
+            Cap::Time(_) => TURN_TIMEOUT_NUDGE,
+        }
+    }
+
+    /// The ending the run reports.
+    fn ending(self) -> RunEnd {
+        match self {
+            Cap::Iterations(_) => RunEnd::BudgetReached,
+            Cap::Time(_) => RunEnd::TimedOut,
+        }
+    }
+
+    /// What the turn says when the summary call itself produced nothing.
+    fn fallback(self, why: Option<&str>) -> String {
+        match self {
+            Cap::Iterations(n) => budget_fallback(n, why),
+            Cap::Time(limit) => turn_timeout_fallback(limit, why),
+        }
+    }
+}
+
+/// `#3015`: resolves when a turn's own wall clock runs out, and never when there is no limit.
+///
+/// A free function rather than a `select!` arm written twice: the deadline has to be raced at
+/// every await a turn can hang in, and a second copy of the rule is how the two drift apart. The
+/// future is cheap to recreate, so each race makes its own.
+async fn past_the_deadline(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        // No bound: a future that never resolves, which is what makes the `select!` arm below
+        // exactly the behaviour before `#3015` for every run with no limit.
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// `#3015`: what a timed-out turn says when the summary call itself produced nothing — the twin of
+/// [`budget_fallback`], naming the wall that actually stopped it and the way to give it more room.
+pub fn turn_timeout_fallback(limit: std::time::Duration, why: Option<&str>) -> String {
+    let seconds = limit.as_secs().max(1);
+    let mut out = format!(
+        "I ran out of time this turn after {seconds} {} without finishing, and the summary call \
+did not answer",
+        if seconds == 1 { "second" } else { "seconds" }
+    );
+    match why {
+        Some(why) if !why.trim().is_empty() => out.push_str(&format!(" ({why})")),
+        _ => out.push_str(" (it came back empty)"),
+    }
+    out.push_str(
+        ". The work so far is in this session — nothing is lost. To carry on: ask again here \
+(fresh turn, same conversation)",
+    );
+    for word in ["/retry", "/resume"] {
+        if let Some(command) = crate::commands::lookup(word) {
+            out.push_str(&format!(", `{word}` in {}", places(command)));
+        }
+    }
+    out.push_str(
+        ", or give the turn more room: `eclipse run --timeout <seconds>` (0 for no limit), or \
+`[agent] turn_timeout_secs` in config.toml.",
+    );
+    out
+}
+
 /// `#2431`: what a run that spent its whole iteration budget is told, in one final tool-less call.
 ///
 /// The run stops at the cap with the work half done, and ending on a bare count threw away
@@ -171,6 +254,17 @@ far, where you stopped, and what remains — without calling any more tools.";
 /// beside the constant and pinned to it by a test, because the two drifting apart is exactly how a
 /// machinery row turns into a user turn in the digest.
 pub const BUDGET_NUDGE_PREFIX: &str = "you've reached the maximum number of too";
+
+/// `#3015`: the same request as [`BUDGET_SUMMARY_NUDGE`], for the other wall — one turn's wall
+/// clock rather than its iteration count. A separate sentence because naming the iteration cap
+/// would be a lie about what the run actually hit, and the summary is the same shape either way.
+pub const TURN_TIMEOUT_NUDGE: &str = "Your time for this turn has run out. Provide a final \
+response summarizing what you've found and accomplished so far, where you stopped, and what \
+remains — without calling any more tools.";
+
+/// `#3015`: the lowercase head [`crate::compact::is_scaffolding`] matches
+/// [`TURN_TIMEOUT_NUDGE`] on, for the same reason [`BUDGET_NUDGE_PREFIX`] exists.
+pub const TURN_TIMEOUT_NUDGE_PREFIX: &str = "your time for this turn has run out";
 
 /// `#2431`: what a press on the Continue button of a budget-exhausted reply sends as the next
 /// turn's prompt. A fresh turn with a fresh budget in the same conversation: the summary it
@@ -254,12 +348,28 @@ pub enum RunEnd {
     /// call is held in [`RunResult::caller_calls`], and the caller answers it (by sending the
     /// result back) — the OpenAI `finish_reason: "tool_calls"` shape.
     CallerTools,
+    /// `#3015`: one turn's wall clock ran out. The same shape as [`Self::BudgetReached`] — the
+    /// reply is the summary of the work done, nothing already committed is dropped — and a
+    /// separate variant because the count and the clock are two different walls, and a surface
+    /// that says "the iteration budget ran out" about a turn that ran out of *time* is a lie.
+    TimedOut,
 }
 
 impl RunEnd {
     /// Whether this run ended at the iteration cap rather than on a final answer.
     pub fn budget_reached(self) -> bool {
         matches!(self, RunEnd::BudgetReached)
+    }
+
+    /// `#3015`: whether the run ended at its own wall clock rather than on a final answer.
+    pub fn timed_out(self) -> bool {
+        matches!(self, RunEnd::TimedOut)
+    }
+
+    /// Whether the reply is a summary of unfinished work rather than an answer — either wall
+    /// stops a turn with work left, and a surface offering to carry on offers it for both.
+    pub fn stopped_short(self) -> bool {
+        matches!(self, RunEnd::BudgetReached | RunEnd::TimedOut)
     }
 }
 
@@ -415,12 +525,25 @@ pub struct RunOptions {
     /// `#2999`: the caller's `tool_choice`, as the request spelled it. Applied as this turn's
     /// patch — and `none` also withholds Eclipse's own tools, or the constraint would be a lie.
     pub tool_choice: Option<crate::hooks::ToolChoice>,
+    /// `#3015`: how long this whole turn may run, wall clock, before it is cut off with a summary
+    /// of the work done. `None` uses the agent's own limit (`[agent] turn_timeout_secs`, itself
+    /// `0` — no bound — by default). `Some(ZERO)` is an explicit "no bound" for this run, which is
+    /// how `eclipse run --timeout 0` turns off a limit the config sets.
+    pub turn_timeout: Option<std::time::Duration>,
 }
 
 impl RunOptions {
     /// The budget a run actually gets.
     fn budget(&self, configured: usize) -> usize {
         self.max_iterations.unwrap_or(configured).max(1)
+    }
+
+    /// `#3015`: the wall clock a run actually gets. `None` means no bound at all — a zero from
+    /// either source is "off", so a config that sets no limit and a run that asks for none are
+    /// the same thing and the pre-existing behaviour is what both give.
+    fn deadline(&self, configured: std::time::Duration) -> Option<std::time::Duration> {
+        let limit = self.turn_timeout.unwrap_or(configured);
+        (!limit.is_zero()).then_some(limit)
     }
 }
 
@@ -437,6 +560,7 @@ impl Default for RunOptions {
             retain_events: None,
             caller_tools: Vec::new(),
             tool_choice: None,
+            turn_timeout: None,
         }
     }
 }
@@ -745,6 +869,12 @@ pub struct Agent {
     /// the manifest's, as it has always been.
     advertised_visions: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     lock_wait: std::time::Duration,
+    /// `#3015`: how long one turn may run, wall clock, before it is cut off with a summary of the
+    /// work done (`[agent] turn_timeout_secs`). Zero — the default — is no bound, which is the
+    /// behaviour before the key existed. A `provider.timeout_secs` bounds one *request*; nothing
+    /// bounded a *turn*, and a model that calls a slow tool three times in a row could spend
+    /// twenty minutes inside one while every request stayed under its own timeout.
+    turn_timeout: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
     /// In-process hooks; empty by default, which is why adding the surface changed nothing.
@@ -1463,6 +1593,11 @@ impl Agent {
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(45),
             lock_wait: crate::session::LOCK_WAIT,
+            // `#3015`: no wall-clock bound by default, which is the behaviour before the issue.
+            // The `[agent] turn_timeout_secs` key that sets the agent's own limit is owed to the
+            // release commit — it needs a `CONFIG_VERSION` bump, a `starter-vN.keys` fixture and a
+            // versioned CHANGELOG section naming the shape, and none of those may land before it.
+            turn_timeout: std::time::Duration::ZERO,
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
             max_malformed_calls: 0,
@@ -1551,6 +1686,14 @@ impl Agent {
     /// [`RunOptions::max_iterations`]. 0 is read as 1.
     pub fn with_max_iterations(mut self, iterations: usize) -> Self {
         self.max_iterations = iterations.max(1);
+        self
+    }
+
+    /// `#3015`: how long one turn may run, wall clock, before it is cut off with a summary. This
+    /// is the agent's own limit (`[agent] turn_timeout_secs`); a single run overrides it with
+    /// [`RunOptions::turn_timeout`]. Zero is no bound at all, which is the default.
+    pub fn with_turn_timeout(mut self, limit: std::time::Duration) -> Self {
+        self.turn_timeout = limit;
         self
     }
 
@@ -4451,6 +4594,11 @@ impl Agent {
                 .map(|d| d.join("picture-tokens.json")),
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
+        // `#3015`: the agent's own turn wall clock. `[agent] turn_timeout_secs` does not exist yet
+        // — the key is owed to the release commit with the rest of Wave 4's keys — so this reads
+        // the same "no bound" the struct starts with, and the wiring is here for the commit that
+        // adds it.
+        .with_turn_timeout(std::time::Duration::ZERO)
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
         .with_routes(routes, chain.source)
@@ -6272,7 +6420,29 @@ Rules, and an answer that breaks them is thrown away whole:
             "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
         );
         let result = tracing::Instrument::instrument(
-            RUN_ROUTER.scope(run_provider.router.clone(), self.drive(&ctx, &mut turns)),
+            RUN_ROUTER.scope(run_provider.router.clone(), async {
+                // `#3015`: the turn's own wall clock, raced around the whole drive rather than at
+                // each await inside it. A future dropped here is a turn stopped mid-work — and it
+                // is the ONLY shape that also stops a tool still running, because `pgroup::Guard`
+                // kills the process group when the dispatch future is dropped. That is the
+                // acceptance line: a tool running at the deadline dies with its group.
+                let Some(limit) = opts.deadline(self.turn_timeout) else {
+                    // No bound: exactly the code before this issue, no race and no timer.
+                    return self.drive(&ctx, &mut turns).await;
+                };
+                let at = std::time::Instant::now() + limit;
+                let raced = tokio::select! {
+                    biased;
+                    result = self.drive(&ctx, &mut turns) => Some(result),
+                    _ = past_the_deadline(Some(at)) => None,
+                };
+                match raced {
+                    Some(result) => result,
+                    // Dropped with the drive: a tool in flight lost its future, its process group
+                    // is already killed, and nothing of this turn's batch was committed.
+                    None => self.timeout_summary(&ctx, limit).await,
+                }
+            }),
             invoke,
         )
         .await;
@@ -6291,6 +6461,9 @@ Rules, and an answer that breaks them is thrown away whole:
             // `#2431`: a run that spent its budget is neither an answer nor a failure — what the
             // run actually hit is the count, and the reply beside it is the summary of the work.
             Ok(run) if run.ended == RunEnd::BudgetReached => crate::hooks::Ending::BudgetReached,
+            // `#3015`: the other wall — the turn's own clock — is the same shape of ending for a
+            // hook, and a separate one because the two are two different reasons a turn stopped.
+            Ok(run) if run.ended == RunEnd::TimedOut => crate::hooks::Ending::TurnTimedOut,
             Ok(_) => crate::hooks::Ending::Answered,
             Err(Error::Cancelled) => crate::hooks::Ending::Cancelled,
             Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
@@ -6311,6 +6484,7 @@ Rules, and an answer that breaks them is thrown away whole:
             let ended = match &ending {
                 crate::hooks::Ending::Answered => crate::verdict::Ended::Answered,
                 crate::hooks::Ending::BudgetReached => crate::verdict::Ended::BudgetReached,
+                crate::hooks::Ending::TurnTimedOut => crate::verdict::Ended::TurnTimedOut,
                 crate::hooks::Ending::Stopped(_) => crate::verdict::Ended::Stopped,
                 crate::hooks::Ending::Cancelled => crate::verdict::Ended::Cancelled,
                 crate::hooks::Ending::Failed(_) => crate::verdict::Ended::Failed,
@@ -8775,9 +8949,10 @@ impl Agent {
         // carry on from, not a dead end — so the model gets one last tool-less call to say what it
         // did, where it stopped and what is left, and that answer is the turn's reply. The same
         // principle `#1277` set for a failing gate: name what the run actually hit, not the count.
-        self.budget_summary(
+        self.cap_summary(
             session_id,
-            budget,
+            Cap::Iterations(budget),
+            budget + 1,
             &mut history,
             &mut described,
             provider,
@@ -8789,16 +8964,113 @@ impl Agent {
         .await
     }
 
-    /// `#2431`: one final tool-less call after the iteration budget runs out, so the turn ends on
-    /// the work done rather than on a count.
+    /// `#3015`: end a turn whose own wall clock ran out, the way the iteration cap ends one.
     ///
-    /// The nudge is [`BUDGET_SUMMARY_NUDGE`], stored as an ordinary `user` row before the request
-    /// so a session projection can recognise the row it was delivered as, and so the summary has
-    /// a prompt to answer that stays in the transcript. An empty answer is retried once (a model
-    /// that returns an empty completion after a long run is not making a statement); reasoning
-    /// blocks are stripped from what is delivered, because a `think` span is not the answer; and a
-    /// summary call that fails — provider down, cancelled, still empty on the retry — falls back to
-    /// [`budget_fallback`], which names the budget and the real ways forward.
+    /// The drive future has already been dropped, which is what stopped the work — and what killed
+    /// the process group of any tool still running. What is left is to make the transcript
+    /// answerable again and ask the model for its account of the work: the `drive` that was
+    /// dropped mid-batch left the model's tool calls in the history with no results, and no
+    /// provider accepts `assistant(tool_calls) → assistant`. So the dangling calls are closed
+    /// first, each with the sentence that says why it has no answer, and then the summary call
+    /// runs with no tools — the same shape `#2431` gives a turn that ran out of iterations.
+    ///
+    /// The history is read back out of the store rather than kept from the dropped future: a drive
+    /// that was dropped holds nothing that can be borrowed, and the store is where every committed
+    /// row already is.
+    async fn timeout_summary(
+        &self,
+        ctx: &RunCtx<'_>,
+        limit: std::time::Duration,
+    ) -> Result<RunResult> {
+        let RunCtx {
+            session: session_id,
+            provider,
+            on_event,
+            cancel,
+            route_name,
+            router,
+            ..
+        } = *ctx;
+        let mut history = self.store.load(session_id).unwrap_or_default();
+        // A turn whose clock ran out before it committed anything has nothing to summarise: the
+        // honest report is the sentence naming the limit, stored as the answer.
+        if history.is_empty() {
+            let text = turn_timeout_fallback(limit, None);
+            let answer = Message::assistant(text.clone());
+            self.store.append(session_id, &answer)?;
+            on_event(AgentEvent::Message(text.clone()));
+            return Ok(cap_run_result(session_id, RunEnd::TimedOut, text));
+        }
+        self.close_dangling_calls(session_id, &mut history)?;
+        let mut described: std::collections::HashMap<String, String> = Default::default();
+        // One past the turn that was cut off: the summary is its own row in `turn_routes`, never a
+        // second row under the turn it summarises.
+        let next = history
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant)
+            .count()
+            + 1;
+        self.cap_summary(
+            session_id,
+            Cap::Time(limit),
+            next,
+            &mut history,
+            &mut described,
+            provider,
+            router,
+            route_name,
+            cancel,
+            on_event,
+        )
+        .await
+    }
+
+    /// `#3015`: give every tool call the dropped turn left unanswered a result, so the transcript
+    /// is one a provider will accept again.
+    ///
+    /// Distinct from [`Self::resume_tool_calls`], which asks a *person* about a call that never
+    /// ran: nobody was asked here and nothing is pending — the turn simply ran out of time, and
+    /// the model, not a human, is who reads the sentence. The call is not re-run either: the
+    /// deadline killed whatever was running, and a re-run is exactly the twenty minutes this issue
+    /// exists to prevent.
+    fn close_dangling_calls(&self, session_id: &str, history: &mut Vec<Message>) -> Result<()> {
+        let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
+            return Ok(());
+        };
+        let missing: Vec<crate::message::ToolCall> = history[last_call]
+            .tool_calls
+            .iter()
+            .filter(|c| {
+                !history[last_call + 1..]
+                    .iter()
+                    .any(|m| m.tool_call_id.as_deref() == Some(c.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        for call in missing {
+            let mut msg = Message::tool_result(
+                call.id,
+                "the turn ran out of time before this call finished; it was stopped, not completed",
+            );
+            // `#2762`: the row's seq, so a later compaction finds it in the store and a stored
+            // handoff can cover the drop.
+            msg.seq = Some(self.store.append_seq(session_id, &msg)? as u64);
+            history.push(msg);
+        }
+        Ok(())
+    }
+
+    /// `#2431`: one final tool-less call after a wall stops the turn, so it ends on the work done
+    /// rather than on a count or a clock.
+    ///
+    /// The nudge is [`Cap::nudge`] — [`BUDGET_SUMMARY_NUDGE`] for the iteration cap,
+    /// [`TURN_TIMEOUT_NUDGE`] (`#3015`) for the wall clock — stored as an ordinary `user` row
+    /// before the request so a session projection can recognise the row it was delivered as, and
+    /// so the summary has a prompt to answer that stays in the transcript. An empty answer is
+    /// retried once (a model that returns an empty completion after a long run is not making a
+    /// statement); reasoning blocks are stripped from what is delivered, because a `think` span is
+    /// not the answer; and a summary call that fails — provider down, cancelled, still empty on
+    /// the retry — falls back to [`Cap::fallback`], which names the wall and the real ways forward.
     ///
     /// An interrupt during this call is the interrupted path (`Error::Cancelled`), never the
     /// fallback: a stopped turn must not be reported as a provider failure, and the pending steer
@@ -8806,10 +9078,13 @@ impl Agent {
     // `#2452`: the summary is a request like any other, so it takes the same inputs as `drive`
     // does for the request it serves — the description map, the router and the route name.
     #[allow(clippy::too_many_arguments)]
-    async fn budget_summary(
+    async fn cap_summary(
         &self,
         session_id: &str,
-        budget: usize,
+        cap: Cap,
+        // The turn number this summary is recorded under: one past the last turn that ran, so a
+        // `turn_routes` row for the summary never collides with the turn it summarises.
+        summary_turn: usize,
         history: &mut Vec<Message>,
         described: &mut std::collections::HashMap<String, String>,
         provider: &dyn ChatProvider,
@@ -8820,7 +9095,7 @@ impl Agent {
     ) -> Result<RunResult> {
         // The nudge is a `user` row like a steer: stored under its own seq, in the history the
         // request is built from, so the transcript holds the sentence the summary answers.
-        let nudge = Message::user(BUDGET_SUMMARY_NUDGE);
+        let nudge = Message::user(cap.nudge());
         let seq = self.store.append_seq(session_id, &nudge)?;
         let mut nudge = nudge;
         nudge.seq = Some(seq as u64);
@@ -8915,7 +9190,7 @@ impl Agent {
                             for hop in router.hops().iter().skip(hops_before) {
                                 tracing::info!(
                                     session = session_id,
-                                    turn = budget + 1,
+                                    turn = summary_turn,
                                     from = %hop.from,
                                     to = %hop.to,
                                     reason = %hop.reason,
@@ -8964,7 +9239,7 @@ impl Agent {
                             .unwrap_or_else(|| "unknown".into());
                         let effort = self.sent_effort_for(&answered, &answered_model);
                         let record = crate::session::TurnRoute {
-                            turn: budget + 1,
+                            turn: summary_turn,
                             at_ms: cost.at_ms,
                             route: route_name.to_string(),
                             model: answered_model,
@@ -8989,7 +9264,7 @@ impl Agent {
                         self.store.append(session_id, &answer)?;
                         history.push(answer);
                         on_event(AgentEvent::Message(text.clone()));
-                        return Ok(budget_run_result(session_id, text));
+                        return Ok(cap_run_result(session_id, cap.ending(), text));
                     }
                     // Empty: a second chance, and only one — a request spent twice on an empty
                     // completion is a request that is not coming back with anything.
@@ -9010,24 +9285,26 @@ impl Agent {
         }
         // Nothing the model said survives: the honest copy names the budget and the way forward,
         // and it is stored as the answer so the session reads as the chat does.
-        let text = budget_fallback(budget, last_failure.as_deref());
+        let text = cap.fallback(last_failure.as_deref());
         let answer = Message::assistant(text.clone());
         self.store.append(session_id, &answer)?;
         history.push(answer);
         on_event(AgentEvent::Message(text.clone()));
-        Ok(budget_run_result(session_id, text))
+        Ok(cap_run_result(session_id, cap.ending(), text))
     }
 }
 
 /// `#2431`: the result a run that hit its iteration budget returns — the summary as the reply, and
-/// the ending that says the turn stopped at the cap rather than on a final answer.
-fn budget_run_result(session_id: &str, reply: String) -> RunResult {
+/// the ending that says the turn stopped at the cap rather than on a final answer. `#3015`: the
+/// same result for a turn that ran out of time — the ending is the caller's, because the two walls
+/// are the one thing that differs between them.
+fn cap_run_result(session_id: &str, ended: RunEnd, reply: String) -> RunResult {
     RunResult {
         session_id: session_id.to_string(),
         reply,
         hops: Vec::new(),
         children: Vec::new(),
-        ended: RunEnd::BudgetReached,
+        ended,
         caller_calls: Vec::new(),
     }
 }
@@ -10870,6 +11147,28 @@ mod tests {
         .with_judgement(false, JUDGE_TEST_TIMEOUT)
     }
 
+    /// `#3015`: an agent whose registry carries one extra tool, for the two tests that need a call
+    /// that is *slow* rather than a scripted reply. Built the way every other test that needs its
+    /// own registry builds one — there is no `with_tools_extra`, and a builder only these two
+    /// tests would use is a builder that gets forgotten.
+    fn agent_with_slow_tool(
+        provider: Arc<Scripted>,
+        dir: &std::path::Path,
+        tool: Arc<dyn crate::tools::Tool>,
+    ) -> Agent {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.join("ws"));
+        tools.register(tool, crate::config::Policy::Allow);
+        Agent::new(
+            provider,
+            Arc::new(tools),
+            SessionStore::new(dir.join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+    }
+
     /// The deferral router is registered after the plugin tools are matched, so its three names
     /// have to be reserved before them: a manifest declaring `tool_call` took the slot without
     /// `override = true`, and every deferred call from the model reached plugin code (#1065).
@@ -11164,6 +11463,244 @@ mod tests {
             "the stop waited out the hook: {took:?}"
         );
         assert!(!marker.exists(), "the call the hook was gating ran anyway");
+    }
+
+    /// `#3015`: a turn that overruns its own wall clock ends with the model's summary — never a
+    /// dropped future, never an error — and reports the wall that stopped it rather than the
+    /// iteration count. A slow tool is the shape the issue describes: every request under its own
+    /// `provider.timeout_secs`, and twenty minutes gone inside one turn.
+    #[tokio::test]
+    async fn a_turn_that_overruns_its_own_wall_clock_ends_with_its_summary() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "takes longer than the deadline"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                // Long enough that the only way this test passes is the deadline cutting it.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("never".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "slow", "{}"),
+            Message::assistant("Here is what I got done."),
+        ]);
+        let a = agent_with_slow_tool(Arc::clone(&p), dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is a summary, not an error");
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the deadline did not cut the turn: {took:?}"
+        );
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            run.ended.timed_out(),
+            "the ending names the wall and not the count"
+        );
+        assert_eq!(run.reply, "Here is what I got done.");
+        // The summary request is the second one: tool-less, and carrying the nudge that names the
+        // wall, so the model is asked about the clock and not about a count it never hit.
+        let seen = p.seen.lock().unwrap();
+        let summary = seen.last().expect("the summary call was made");
+        assert!(
+            summary
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|c| c == TURN_TIMEOUT_NUDGE),
+            "the summary is asked for in the wall clock's own words: {summary:?}"
+        );
+    }
+
+    /// `#3015`: a tool still running at the deadline is killed with its process group — the
+    /// acceptance line the issue asks for, and the reason the deadline races the whole `drive`
+    /// rather than sitting at a loop boundary: a dropped dispatch future is what drops
+    /// `pgroup::Guard`, and that is the one thing that stops a child the deadline found running.
+    ///
+    /// Proved by what the child *does not* get to do rather than by `kill(0)` or `/proc/<pid>`:
+    /// this harness runs commands inside their own PID namespace, so a pid the child prints is
+    /// not a pid this process can see. The child writes one marker when it starts (so the
+    /// assertion cannot pass against a command that never ran) and a second one after its sleep;
+    /// the sleep is short and the deadline much shorter, so the second marker is missing only
+    /// because the deadline's kill reached the group.
+    #[tokio::test]
+    async fn a_tool_still_running_at_the_deadline_is_killed_with_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let began = ws.join("began");
+        let finished = ws.join("finished");
+        let command = serde_json::json!({
+            "command": format!(
+                "echo x > {} && sleep 3 && echo x > {}",
+                began.display(),
+                finished.display()
+            )
+        });
+        let p = Scripted::new(vec![
+            tool_call("c1", "shell", &command.to_string()),
+            Message::assistant("Here is what I got done."),
+        ]);
+        let a = agent_cfg(
+            Arc::clone(&p) as Arc<dyn ChatProvider>,
+            dir.path(),
+            4,
+            ToolsConfig {
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_turn_timeout(std::time::Duration::from_millis(600));
+        let started = std::time::Instant::now();
+        let run = a
+            .run(None, "run it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is a summary, not an error");
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the deadline cut the turn: {:?}",
+            started.elapsed()
+        );
+        // Poll for the first marker: the child has to have started for this to prove anything.
+        let mut did_start = false;
+        for _ in 0..30 {
+            if began.exists() {
+                did_start = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            did_start,
+            "the slow child never started, so nothing was proved"
+        );
+        // Wait out the child's own sleep: if the group survived the deadline it would finish and
+        // write this. Four seconds is past the sleep and well inside the test's own budget.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert!(
+            !finished.exists(),
+            "the child the deadline found running outlived its process group and finished its work"
+        );
+    }
+
+    /// `#3015`: a timed-out turn whose summary call produced nothing still ends on an honest
+    /// sentence — naming the wall clock and the ways to give the turn more room — and the verdict
+    /// says *which* wall stopped it rather than reporting a budget it never ran out of.
+    #[tokio::test]
+    async fn a_summary_call_that_fails_names_the_wall_clock_and_the_way_forward() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "outlasts the deadline"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("never".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // One reply and no more: the turn's only model call is the one that asks for the slow
+        // tool, so the summary call the deadline makes finds the script spent and fails — which is
+        // the case this test is about.
+        let p = Scripted::new(vec![tool_call("c1", "slow", "{}")]);
+        let a = agent_with_slow_tool(Arc::clone(&p), dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::from_millis(200));
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a timed-out turn is not reported as a dead run");
+        assert_eq!(run.ended, RunEnd::TimedOut);
+        assert!(
+            run.reply.contains("ran out of time"),
+            "the sentence names the wall clock: {}",
+            run.reply
+        );
+        assert!(
+            run.reply.contains("--timeout"),
+            "and the way to give the turn more room: {}",
+            run.reply
+        );
+        // The verdict reports the wall that stopped it, not the iteration cap it never reached.
+        let verdict = a
+            .store()
+            .last_verdict(&run.session_id)
+            .unwrap()
+            .expect("the timed-out turn wrote a verdict");
+        assert_eq!(
+            verdict.kind,
+            crate::verdict::Kind::TimedOut,
+            "the stored verdict names the clock"
+        );
+    }
+
+    /// `#3015`: a limit of zero is no bound at all — the config's shipped state — so a run with no
+    /// limit does exactly what it did before this issue existed, and a turn that takes its time
+    /// still answers.
+    #[tokio::test]
+    async fn a_zero_turn_timeout_is_no_bound_at_all() {
+        struct SlowTool;
+        #[async_trait]
+        impl crate::tools::Tool for SlowTool {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "slow but inside the bound"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok("finished".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "slow", "{}"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with_slow_tool(p, dir.path(), Arc::new(SlowTool))
+            .with_turn_timeout(std::time::Duration::ZERO);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("no limit is not a limit of zero seconds");
+        assert_eq!(run.ended, RunEnd::Completed);
+        assert_eq!(run.reply, "done");
     }
 
     /// `#2247`: the same rule at the two sites `#2110` left inline. `on_run_start` and
@@ -13691,7 +14228,8 @@ mod tests {
 
     /// `#2763`: a describe route that cannot answer during the budget summary is a *failed summary
     /// call*, which the run reports as [`budget_fallback`] — not an `Err` that discards the turn
-    /// and everything it did. The `?` on `sight` in `budget_summary` did exactly that.
+    /// and everything it did. The `?` on `sight` in `cap_summary` did exactly that (`#3015` renamed it: the
+    /// iteration cap and the turn wall clock share the one renderer).
     #[tokio::test]
     async fn a_describe_route_that_fails_during_the_budget_summary_falls_back() {
         let dir = tempfile::tempdir().unwrap();

@@ -24,6 +24,8 @@ pub enum Ended {
     Answered,
     /// `#2431`: the iteration budget ran out and the reply is the model's summary.
     BudgetReached,
+    /// `#3015`: the turn's own wall clock ran out and the reply is the model's summary.
+    TurnTimedOut,
     /// A hook, a guard or a stop sentence ended the run.
     Stopped,
     /// The person pressed Stop, or the stream's cancel token fired.
@@ -41,6 +43,10 @@ pub enum Kind {
     Answered,
     /// The iteration budget ran out; the reply is the model's summary of what it did.
     Budget,
+    /// `#3015`: the turn's own wall clock ran out; the reply is the model's summary of what it
+    /// did. Its own word rather than `budget`, because a surface that says "the iteration budget
+    /// ran out" about a turn that ran out of *time* is telling the person the wrong thing.
+    TimedOut,
     /// A hook or a guard stopped the run, and said why.
     Stopped,
     /// Stop was pressed — and the turn ended on something the model could have gone on from.
@@ -61,6 +67,7 @@ impl Kind {
         match self {
             Kind::Answered => "answered",
             Kind::Budget => "budget",
+            Kind::TimedOut => "timed out",
             Kind::Stopped => "stopped",
             Kind::Cancelled => "stopped",
             Kind::Interrupted => "interrupted",
@@ -79,6 +86,7 @@ impl Kind {
         match self {
             Kind::Answered => "",
             Kind::Budget => "the iteration budget ran out — the reply is the summary",
+            Kind::TimedOut => "the turn ran out of time — the reply is the summary",
             Kind::Stopped => "a hook stopped this turn",
             Kind::Cancelled => "stopped",
             Kind::Interrupted => {
@@ -110,6 +118,7 @@ impl TurnVerdict {
         let kind = match ended {
             Ended::Answered => Kind::Answered,
             Ended::BudgetReached => Kind::Budget,
+            Ended::TurnTimedOut => Kind::TimedOut,
             Ended::Stopped => Kind::Stopped,
             // `#2801`: a run that failed while holding a tool call is the same shape a dropped
             // stream leaves, and the next turn has to repair the transcript either way — so it

@@ -1254,7 +1254,9 @@ pub fn is_scaffolding(text: &str) -> bool {
     // machinery, not something the person said — a projection that kept it would show the row as
     // a user's newest message. Matched on a lowercase head that
     // `budget_summary_nudge_opens_with_the_prefix_a_projection_matches_on` pins to the constant.
+    // `#3015`: the same for the sentence a turn cut off at its own wall clock is given.
     lower.starts_with(crate::runtime::BUDGET_NUDGE_PREFIX)
+        || lower.starts_with(crate::runtime::TURN_TIMEOUT_NUDGE_PREFIX)
 }
 
 // Keywords, not regexes: these run on every line of a long transcript, and a substring scan
