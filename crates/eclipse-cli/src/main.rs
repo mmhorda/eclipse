@@ -217,9 +217,10 @@ enum Cmd {
         /// Put a plugin back into [plugins] enabled
         #[arg(long, value_name = "PLUGIN")]
         enable: Option<String>,
-        /// Recover one malformed state file: moves it aside to `<name>.bad-<ms>` and writes a
-        /// fresh one (`#3019`). Never automatic — `--fix` leaves a malformed file alone
-        #[arg(long, value_name = "FILE")]
+        /// Recover one malformed state file, or re-probe one doctor area: a state file moves aside
+        /// to `<name>.bad-<ms>` and a fresh one is written (`#3019`), an area is asked again and
+        /// nothing is written (`#3006`). Never automatic — `--fix` does neither
+        #[arg(long, value_name = "FILE|AREA")]
         repair: Option<String>,
     },
     /// Inspect stored sessions
@@ -3940,6 +3941,155 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
     })
 }
 
+/// `#3006`: the online probes, one function per area, so `doctor` and `doctor --repair <area>`
+/// ask the same question of the same endpoint.
+///
+/// `doctor::check` opens no socket by design (`#2283`), so everything that reaches an endpoint is
+/// built here and closes the pass. `--repair <area>` re-runs the very same probe rather than a
+/// second copy of it — a repair that asked a different question could report a healthy install
+/// while the run still fails.
+fn probe_provider(cfg: &Config) -> eclipse_core::doctor::Finding {
+    use eclipse_core::doctor::{Finding, Level};
+    if let Ok(chain) = cfg.chain() {
+        let route = &chain.routes[0];
+        let key = route.config.api_key.clone();
+        let asked = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
+                &route.config.base_url,
+                key.as_deref(),
+                std::time::Duration::from_secs(3),
+            ))
+        });
+        match asked {
+            Ok(models) => Finding::ok(
+                "provider",
+                format!(
+                    "{} answers: {} model(s) at {}",
+                    route.config.model,
+                    models.len(),
+                    route.config.base_url
+                ),
+            ),
+            Err(e) => Finding::new(
+                Level::Problem,
+                "provider",
+                format!(
+                    "{} cannot be reached: {}",
+                    route.config.base_url,
+                    first_line(&e.to_string())
+                ),
+            )
+            .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
+        }
+    } else {
+        Finding::new(
+            Level::Problem,
+            "provider",
+            "no provider route is configured",
+        )
+        .fix("`eclipse setup` asks for the endpoint and the model")
+    }
+}
+
+/// `#644`: an instance that moved or stopped answering is found here rather than mid-task, where
+/// the model would have to explain a tool that failed. One query, the same one `setup` probes with.
+fn probe_search(cfg: &Config) -> Option<eclipse_core::doctor::Finding> {
+    use eclipse_core::doctor::{Finding, Level};
+    if cfg.search.url.trim().is_empty() {
+        return None;
+    }
+    let asked = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(eclipse_core::tools_web_search::probe(
+            &cfg.search.url,
+            std::time::Duration::from_secs(3),
+        ))
+    });
+    Some(match asked {
+        Ok(n) => Finding::ok(
+            "search",
+            format!(
+                "{} answers: {} result(s) for a test query",
+                cfg.search.url, n
+            ),
+        ),
+        Err(why) => Finding::new(Level::Warn, "search", why)
+            .fix("correct `[search] url`, or empty it to remove `web_search`"),
+    })
+}
+
+/// `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or mispointed
+/// transcription endpoint is reported here rather than mid-turn.
+fn probe_audio(cfg: &Config) -> Option<eclipse_core::doctor::Finding> {
+    use eclipse_core::doctor::{Finding, Level};
+    let route = eclipse_core::audio::AudioRoute::transcribe_from(cfg)?;
+    let asked = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(eclipse_core::audio::probe_transcribe(
+            &route.base_url,
+            &route.model,
+            route.api_key.as_deref(),
+            std::time::Duration::from_secs(5),
+        ))
+    });
+    Some(match asked {
+        Ok(_) => Finding::ok(
+            "audio",
+            format!(
+                "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
+                // `#1898`: the probe line is printed by `doctor`, and a base URL can carry a
+                // userinfo.
+                eclipse_core::config::redact_url(&route.base_url)
+                    .unwrap_or_else(|| route.base_url.clone()),
+                route.route_name
+            ),
+        ),
+        Err(why) => Finding::new(Level::Warn, "audio", why).fix(
+            "check `[audio] transcribe` and that the transcription server is up, or empty it to \
+             disable audio input",
+        ),
+    })
+}
+
+/// Every row `doctor --repair <area>` reports: the local checks for that area, plus its online
+/// probe when it has one (`#3006`).
+///
+/// The probe is what makes the repair real for a stopped endpoint: it writes nothing and says
+/// whether the thing answers now. Picking a different endpoint is a person's decision, which is
+/// why the finding carries a `fix` sentence and no `Repair` variant — `--fix` never touches
+/// `base_url` either.
+fn area_findings(cfg: &Config, area: &str) -> Vec<eclipse_core::doctor::Finding> {
+    let mut rows: Vec<eclipse_core::doctor::Finding> =
+        eclipse_core::doctor::check(cfg, &process_env)
+            .into_iter()
+            .filter(|f| f.area == area)
+            .collect();
+    match area {
+        "provider" => rows.push(probe_provider(cfg)),
+        "search" => rows.extend(probe_search(cfg)),
+        "audio" => rows.extend(probe_audio(cfg)),
+        // An area with no probe still gets re-checked; what it has to say is local by nature.
+        _ => {}
+    }
+    rows
+}
+
+/// One row, in the columns the report prints: `ok`/`note`/`warn`/`problem`, the area, the detail,
+/// and the fix sentence under a warning or a problem.
+fn say_finding(style: &Style, f: &eclipse_core::doctor::Finding) {
+    use eclipse_core::doctor::Level;
+    let label = match f.level {
+        Level::Ok => style.green("ok"),
+        Level::Note => style.dim("note"),
+        Level::Warn => style.yellow("warn"),
+        Level::Problem => style.red("problem"),
+    };
+    println!("{label:<7} {:<11} {}", f.area, f.detail);
+    if let Some(fix) = &f.fix {
+        if f.level >= Level::Warn {
+            println!("        {}{fix}", style.dim("fix: "));
+        }
+    }
+}
+
 /// The config file's text, for a command that edits one key in place.
 ///
 /// A missing file is not created here: `config set` on an install with no config would write one
@@ -3968,33 +4118,69 @@ fn doctor_command(
     // `#3019`: the one explicit recovery for a malformed machine-written state file. It is a
     // separate arm on purpose: it never runs from `--fix`, because a guessed fix to somebody's
     // file is worse than a refusal, and it says what it moved.
+    //
+    // `#3006`: the same value may name a doctor *area* instead — `--repair provider` re-probes a
+    // stopped endpoint rather than rewriting a file. The two sets cannot collide: a state file is
+    // a dotted filename (`cron.json`), an area is a bare word (`provider`), so the state-file
+    // reader is tried first and an area is what a `None` from it means. `--repair` still takes
+    // one value and the output says which kind it read.
     if let Some(name) = repair {
         let cfg = load_config(cli)?;
         let dir = cfg.state_dir(&process_env)?;
-        return match eclipse_core::doctor::repair_state_file(&dir, name)? {
-            Some(moved) => {
+        if let Some(moved) = eclipse_core::doctor::repair_state_file(&dir, name)? {
+            println!(
+                "{} {}",
+                style.green("repaired:"),
+                eclipse_core::doctor::repair_state_sentence(name, &moved)
+            );
+            return Ok(0);
+        }
+        // `--repair` is the online path by definition: `--offline` says what the *report* may
+        // ask, and a repair that refused to look would be a repair that did nothing.
+        if eclipse_core::doctor::is_area(name) {
+            let rows = area_findings(&cfg, name);
+            if rows.is_empty() {
                 println!(
-                    "{} {}",
-                    style.green("repaired:"),
-                    eclipse_core::doctor::repair_state_sentence(name, &moved)
+                    "{} nothing is wrong in `{name}` now — nothing was changed",
+                    style.dim("note:")
                 );
-                Ok(0)
+                return Ok(0);
             }
-            None => {
+            println!(
+                "{} re-checked `{name}` (a doctor area, not a state file) — nothing was written",
+                style.dim("note:")
+            );
+            for f in &rows {
+                say_finding(&style, f);
+            }
+            // The useful half of a repair for a stopped endpoint: the probe itself, asked again.
+            // It writes nothing — picking an endpoint is a person's decision, the same line
+            // `check_route_reach` holds — so a row that still refuses prints the sentence to act
+            // on and the exit code stays 0: a repair that found nothing to do is not an error.
+            if rows
+                .iter()
+                .any(|f| f.level >= eclipse_core::doctor::Level::Warn)
+            {
                 println!(
-                    "{} `{name}` is not a malformed state file in {} — nothing was changed \
-                     (doctor only repairs: {})",
-                    style.dim("note:"),
-                    dir.display(),
-                    eclipse_core::doctor::STATE_FILES
-                        .iter()
-                        .map(|(n, _)| *n)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "{} the row above says what to do — `--repair` rewrites no file for it",
+                    style.dim("note:")
                 );
-                Ok(0)
             }
-        };
+            return Ok(0);
+        }
+        println!(
+            "{} `{name}` is neither a malformed state file in {} nor one of doctor's areas \
+             — nothing was changed (state files: {}; areas: {})",
+            style.dim("note:"),
+            dir.display(),
+            eclipse_core::doctor::STATE_FILES
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", "),
+            eclipse_core::doctor::AREAS.join(", ")
+        );
+        return Ok(0);
     }
 
     if let Some(name) = enable {
@@ -4070,102 +4256,9 @@ fn doctor_command(
             // `#2283`: the bank row is a network probe, so it lives here with the other probes —
             // `doctor::check` above promises to open no socket, and `--offline` must mean it.
             eclipse_core::doctor::check_memory_bank(cfg, &mut findings);
-            if let Ok(chain) = cfg.chain() {
-                let route = &chain.routes[0];
-                let key = route.config.api_key.clone();
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
-                        &route.config.base_url,
-                        key.as_deref(),
-                        std::time::Duration::from_secs(3),
-                    ))
-                });
-                findings.push(match asked {
-                    Ok(models) => Finding::ok(
-                        "provider",
-                        format!(
-                            "{} answers: {} model(s) at {}",
-                            route.config.model,
-                            models.len(),
-                            route.config.base_url
-                        ),
-                    ),
-                    Err(e) => Finding::new(
-                        Level::Problem,
-                        "provider",
-                        format!(
-                            "{} cannot be reached: {}",
-                            route.config.base_url,
-                            first_line(&e.to_string())
-                        ),
-                    )
-                    .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
-                });
-            } else {
-                findings.push(
-                    Finding::new(
-                        Level::Problem,
-                        "provider",
-                        "no provider route is configured",
-                    )
-                    .fix("`eclipse setup` asks for the endpoint and the model"),
-                );
-            }
-            // `#644`: an instance that moved or stopped answering is found here rather than
-            // mid-task, where the model would have to explain a tool that failed. One query, the
-            // same one `setup` probes with.
-            if !cfg.search.url.trim().is_empty() {
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        eclipse_core::tools_web_search::probe(
-                            &cfg.search.url,
-                            std::time::Duration::from_secs(3),
-                        ),
-                    )
-                });
-                findings.push(match asked {
-                    Ok(n) => Finding::ok(
-                        "search",
-                        format!(
-                            "{} answers: {} result(s) for a test query",
-                            cfg.search.url, n
-                        ),
-                    ),
-                    Err(why) => Finding::new(Level::Warn, "search", why)
-                        .fix("correct `[search] url`, or empty it to remove `web_search`"),
-                });
-            }
-            // `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or
-            // mispointed transcription endpoint is reported here rather than mid-turn.
-            if let Some(route) = eclipse_core::audio::AudioRoute::transcribe_from(cfg) {
-                let asked = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        eclipse_core::audio::probe_transcribe(
-                            &route.base_url,
-                            &route.model,
-                            route.api_key.as_deref(),
-                            std::time::Duration::from_secs(5),
-                        ),
-                    )
-                });
-                findings.push(match asked {
-                    Ok(_) => Finding::ok(
-                        "audio",
-                        format!(
-                            "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
-                            // `#1898`: the probe line is printed by `doctor`, and a base URL can
-                            // carry a userinfo.
-                            eclipse_core::config::redact_url(&route.base_url)
-                                .unwrap_or_else(|| route.base_url.clone()),
-                            route.route_name
-                        ),
-                    ),
-                    Err(why) => Finding::new(Level::Warn, "audio", why).fix(
-                        "check `[audio] transcribe` and that the transcription server is up, or \
-                         empty it to disable audio input",
-                    ),
-                });
-            }
+            findings.push(probe_provider(cfg));
+            findings.extend(probe_search(cfg));
+            findings.extend(probe_audio(cfg));
         }
     }
 
@@ -4322,18 +4415,7 @@ fn doctor_command(
             println!("{}", style.cyan("eclipse doctor"));
         }
         for f in &findings {
-            let label = match f.level {
-                Level::Ok => style.green("ok"),
-                Level::Note => style.dim("note"),
-                Level::Warn => style.yellow("warn"),
-                Level::Problem => style.red("problem"),
-            };
-            println!("{label:<7} {:<11} {}", f.area, f.detail);
-            if let Some(fix) = &f.fix {
-                if f.level >= Level::Warn {
-                    println!("        {}{fix}", style.dim("fix: "));
-                }
-            }
+            say_finding(&style, f);
         }
         println!();
         if tally.repairable > 0 && !fix {

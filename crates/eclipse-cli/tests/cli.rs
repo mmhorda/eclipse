@@ -6523,6 +6523,66 @@ fn doctor_repairs_a_malformed_state_file_only_when_asked() {
     );
 }
 
+/// `#3006`: `--repair <area>` is the other half of the one value — a name that is a doctor area
+/// re-probes that area instead of rewriting a state file. A stopped endpoint is the case the
+/// issue names: the probe is asked again and says whether it answers now, and nothing is written.
+#[test]
+fn doctor_repair_of_an_area_reprobes_the_endpoint_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    // A dead endpoint: port 9 refuses at once, the house fixture for a stopped server.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let before = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+
+    // `--offline` is ignored on this path: a repair that refused to look would do nothing at all.
+    let repaired = run(
+        home.path(),
+        &["doctor", "--repair", "provider", "--offline"],
+    );
+    assert!(repaired.status.success(), "a repair exits 0: {repaired:?}");
+    let said = stdout(&repaired);
+    assert!(
+        said.contains("a doctor area, not a state file"),
+        "the output says which kind of name it read: {said}"
+    );
+    assert!(
+        said.contains("cannot be reached"),
+        "the stopped endpoint is re-probed and named: {said}"
+    );
+    assert!(
+        said.contains("fix:") && said.contains("correct provider.base_url"),
+        "the finding's own fix is printed as the thing to do: {said}"
+    );
+    assert!(
+        !said.contains("repaired:") && !said.contains("cron.json"),
+        "an area repair rewrites no state file: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap(),
+        before,
+        "an area repair writes nothing — picking an endpoint is a person's decision"
+    );
+
+    // And when the endpoint does answer, the same command says so, with the model count.
+    let (base, server) = serve_models(&["m", "other"]);
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let answered = run(home.path(), &["doctor", "--repair", "provider"]);
+    assert!(answered.status.success(), "{answered:?}");
+    let said = stdout(&answered);
+    assert!(
+        said.contains("answers: 2 model(s) at"),
+        "the re-probe reports what it found: {said}"
+    );
+    assert!(said.contains("a doctor area, not a state file"), "{said}");
+    server.join().unwrap();
+}
+
 #[test]
 fn doctor_finds_what_is_wrong_fixes_what_is_safe_and_goes_quiet() {
     let home = tempfile::tempdir().unwrap();

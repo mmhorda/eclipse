@@ -34,7 +34,7 @@ issue; nothing in this file is work to pick up by reading it.
 | M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M5.6, M7, M8, M9 (+M9b), M10, M11, M14, M15, M16, M19, M20, M21, M23, M24, M26, M27 | done | nothing outstanding but the deliberate omissions below |
 | **M6** | shipped, **partial** | no per-job `max_iterations`, no session continuity for a cron job (`#3004`) |
 | **M22** | shipped, **partial** | no digest-at-birth beside a tool result (`#3005`) |
-| **M25** | shipped, **partial** | channels are hardcoded, not plugins; no `--repair` for a stopped endpoint (`#3006`) |
+| **M25** | shipped, **partial** | channels are hardcoded, not plugins (deferred to a post-sweep issue); `--repair` for a stopped endpoint landed (`#3006`) |
 | M12 | done | aux tokens counted nowhere; no `[provider.roles]` (`#3007`); no per-turn model selection (`#3000`) |
 | M13 | done | no waiting-approval count on the dashboard, no resume from the panel (`#3008`) |
 | M17 | done | nothing outstanding — a session records its `workspace` (`#2994`) |
@@ -2455,7 +2455,9 @@ one `hermes` pid holding both `:8642` and `:9121`.**
 process; the systemd unit is in the CLI; the health readout is extended; the cron timer keeps
 its own unit. Deliberately not in that slice: channels as plugins (M25's last bullet) and a
 `--repair` path for a stopped model endpoint — both keep the shape, deferred to a later slice, and
-**both are still open: filed as `#3006`.**
+**both are still open: filed as `#3006`.** The `--repair` half has since landed in the sweep
+(`#3006`: `--repair <area>` re-probes that area and writes nothing); channels as plugins is the
+half still owed, deferred to a post-sweep issue.
 
 What landed, in one commit set:
 

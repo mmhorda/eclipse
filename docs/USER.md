@@ -683,6 +683,14 @@ transcripts are still on disk, and stops there. `--repair cron.json` moves it as
 `cron.json.bad-<ms>` (the original kept byte for byte) and writes a fresh one, and the next run
 starts clean. It is never automatic: `--fix` leaves a malformed file exactly as it found it.
 
+The same flag takes a **doctor area** instead — `--repair provider` re-probes that area and says
+what it found now (`#3006`). The two kinds cannot be confused: a state file is a dotted filename, an
+area is the bare word in the report's second column, and no name is in both. An area repair writes
+**nothing** and exits 0 either way — a stopped endpoint's row carries the sentence to act on
+(*"start the server, or correct provider.base_url"*) and no repair, because choosing an endpoint is
+a person's decision, the same rule `--fix` follows. `--offline` does not apply: asking is the whole
+point of a repair.
+
 Two things it deliberately does not do. A **config that does not parse is not repaired** — a guessed
 fix to somebody's file is worse than a sentence naming the line — it is the first finding and the
 exit code is 1. And a **broken skill is named and left alone**: there is no `[skills] disabled` list,

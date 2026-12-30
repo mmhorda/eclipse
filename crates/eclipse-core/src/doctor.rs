@@ -220,6 +220,44 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     found
 }
 
+/// The area names a finding carries — which is also what `doctor --repair <area>` takes (`#3006`).
+///
+/// The bare word a row prints in its second column, never a filename: no name here can collide
+/// with [`STATE_FILES`]'s dotted ones, which is what lets one `--repair` value be read as either
+/// kind. Sorted, and a test holds it to every area `check` itself emits.
+pub const AREAS: &[&str] = &[
+    "audio",
+    "browser",
+    "config",
+    "context",
+    "docs",
+    "formatters",
+    "generation",
+    "judge",
+    "layout",
+    "lsp",
+    "memory",
+    "permissions",
+    "plugins",
+    "provider",
+    "search",
+    "sessions",
+    "setup",
+    "shell",
+    "skills",
+    "state",
+    "tasks",
+    "tools",
+    "vision",
+    "web",
+];
+
+/// Whether `name` is one of doctor's own areas, which `--repair` reads as a probe to re-run
+/// rather than a state file to rewrite (`#3006`).
+pub fn is_area(name: &str) -> bool {
+    AREAS.contains(&name)
+}
+
 /// Which routes the breaker has benched, and how long is left (`#2608`).
 ///
 /// The breaker's whole purpose is to be invisible when it works — a route skipped for cooling off
@@ -5628,5 +5666,39 @@ for line in sys.stdin:
         assert!(repair_state_file(&dir.path().join("state"), "state.db")
             .unwrap()
             .is_none());
+    }
+
+    /// `#3006`: one `--repair` value is read as either a state file or a doctor area, so the two
+    /// sets have to stay disjoint and the area list has to be the one `check` really emits.
+    #[test]
+    fn the_area_list_is_the_one_the_check_emits_and_no_state_file_collides_with_it() {
+        // Every area the check itself produces on a bare install is in `AREAS`.
+        let (dir, env) = temp();
+        let emitted: Vec<&'static str> = check(&crate::config::Config::default(), &env)
+            .iter()
+            .map(|f| f.area)
+            .collect();
+        assert!(!emitted.is_empty(), "the check emits rows at all");
+        for area in &emitted {
+            assert!(
+                is_area(area),
+                "`check` emitted area `{area}`, which `--repair` would not read as an area: {AREAS:?}"
+            );
+        }
+        // And no state file name is also an area name — that is what lets the state-file reader
+        // be tried first and a `None` from it be read as "this must be an area instead".
+        for (file, _) in STATE_FILES {
+            assert!(
+                !is_area(file),
+                "`{file}` is both a state file and a doctor area; `--repair {file}` would be \
+                 ambiguous"
+            );
+        }
+        // Sorted and duplicate-free, so the list a person reads is one list.
+        let mut sorted = AREAS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, AREAS, "AREAS is sorted and has no duplicate");
+        let _ = dir;
     }
 }
