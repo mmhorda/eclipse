@@ -607,20 +607,21 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let cancel = Cancel::new();
         let began = std::time::Instant::now();
-        let waiting = {
-            let cancel = cancel.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                cancel.cancel();
-            })
-        };
-        let ran = rt.block_on(run_cancellable(
-            "sleep 60",
-            Path::new("/tmp"),
-            &Sandbox::off(),
-            &cancel,
-        ));
-        let _ = waiting.join();
+        // Cancelled from another thread rather than on the clock the run is racing: the flag is
+        // what stops it, so the test sets the flag rather than hoping a sleep has elapsed.
+        let cancel_for_task = cancel.clone();
+        let task = rt.spawn(async move {
+            run_cancellable(
+                "sleep 60",
+                Path::new("/tmp"),
+                &Sandbox::off(),
+                &cancel_for_task,
+            )
+            .await
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.cancel();
+        let ran = rt.block_on(task).expect("the run task");
         assert!(
             began.elapsed() < Duration::from_secs(30),
             "the cancel did not stop the command: it took {:?}",
@@ -656,27 +657,37 @@ mod tests {
     fn a_cancelled_bang_command_takes_its_children_with_it() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let cancel = Cancel::new();
-        let waiting = {
-            let cancel = cancel.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                cancel.cancel();
-            })
-        };
-        // A grandchild whose pid is written down, so the test can ask whether it is still alive.
-        let ran = rt.block_on(run_cancellable(
-            "sleep 60 & echo $! > /tmp/eclipse-bang-cancel.pid; wait",
-            Path::new("/tmp"),
-            &Sandbox::off(),
-            &cancel,
-        ));
-        let _ = waiting.join();
+        // A directory of its own: tests run in parallel and a fixed path in `/tmp` is a collision.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let marker = dir.path().join("grandchild.pid");
+        // The grandchild writes its own pid down, so the test can ask whether it is still alive.
+        // Quoted for the shell: a temp path has no spaces but this is a `sh -c` string.
+        let script = format!("sleep 60 & echo $! > '{}'; wait", marker.display());
+        // Cancelled only once the pid is on disk. A fixed sleep is a race: under a loaded runner
+        // the shell may not have got as far as the `echo`, and then the marker never appears and
+        // the test fails for a reason that is nothing to do with the fix.
+        let task =
+            rt.spawn({
+                let cancel = cancel.clone();
+                async move {
+                    run_cancellable(&script, Path::new("/tmp"), &Sandbox::off(), &cancel).await
+                }
+            });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut pid: Option<i32> = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(n) = text.trim().parse::<i32>() {
+                    pid = Some(n);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = pid.expect("the grandchild wrote its pid before the cancel");
+        cancel.cancel();
+        let ran = rt.block_on(task).expect("the run task");
         assert!(ran.cancelled, "{ran:?}");
-        let pid: i32 = std::fs::read_to_string("/tmp/eclipse-bang-cancel.pid")
-            .expect("the grandchild wrote its pid")
-            .trim()
-            .parse()
-            .expect("a pid");
         // The group kill is a `SIGKILL` to `-pid`, so the grandchild is gone within a moment of the
         // cancel. Given a window rather than a single read: the kernel reaps it asynchronously.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -689,7 +700,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = std::fs::remove_file("/tmp/eclipse-bang-cancel.pid");
         assert!(
             !alive,
             "the grandchild `sleep 60` outlived the cancelled bang command"
