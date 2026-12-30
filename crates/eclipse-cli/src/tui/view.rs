@@ -28,7 +28,9 @@ const USER: Color = rgb(eclipse_core::palette::USER);
 const OK: Color = rgb(eclipse_core::palette::OK);
 const BAD: Color = rgb(eclipse_core::palette::BAD);
 const WARN: Color = rgb(eclipse_core::palette::WARN);
-const DIM: Color = Color::DarkGray;
+// `#3037`: the ANSI slot 8 is darker than `(96, 96, 96)` on plenty of themes, which put the
+// secondary text *below* the faintest rules — the hierarchy upside down, and off the one table.
+const DIM: Color = rgb(eclipse_core::palette::DIM);
 const FAINT: Color = rgb(eclipse_core::palette::FAINT);
 
 /// One triple from [`eclipse_core::palette`], as the terminal's own colour. The table is the single
@@ -4966,7 +4968,6 @@ mod tests {
         );
         assert_eq!(colour_for("approvals", "ask"), DIM);
         assert_eq!(colour_for("approvals", "auto"), ACCENT, "amber while on");
-
         welcome.approvals = true;
         let said = text_of(&welcome_lines(&welcome, None, 96));
         assert!(
@@ -8070,5 +8071,19 @@ mod narrow_tool_row_tests {
                 );
             }
         }
+    }
+
+    /// `#3037`: `DIM` was the terminal's ANSI slot 8 while everything else on this pane came from
+    /// `eclipse_core::palette`. On a theme where slot 8 sits darker than `(96, 96, 96)` the
+    /// secondary text fell *below* the faintest rules — the hierarchy upside down, and one colour
+    /// off the one table that is supposed to hold every colour this UI draws.
+    #[test]
+    fn dim_comes_from_the_palette_and_sits_above_faint() {
+        assert_eq!(DIM, rgb(eclipse_core::palette::DIM));
+        assert!(
+            eclipse_core::palette::luminance(eclipse_core::palette::DIM)
+                > eclipse_core::palette::luminance(eclipse_core::palette::FAINT),
+            "secondary text must stand above the faintest rules"
+        );
     }
 }

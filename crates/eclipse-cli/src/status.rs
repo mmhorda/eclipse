@@ -280,11 +280,13 @@ fn budget_line_with(budget: usize, window: usize, keep: usize, pinned: bool) -> 
         (0, 0) => "no budget set".to_string(),
         (0, w) => format!("window {} · compaction off", short_tokens(w as u64)),
         (b, 0) if pinned => format!(
-            "rail {} from `provider.context_budget_tokens` · window unknown — no percentage              can be drawn from a window nobody stated{tail}",
+            "rail {} from `provider.context_budget_tokens` · window unknown — no percentage \
+             can be drawn from a window nobody stated{tail}",
             short_tokens(b as u64)
         ),
         (b, w) if pinned => format!(
-            "rail {} of {} window from `provider.context_budget_tokens` · compacts at {:.0}%              of the window; `compact_at` is not in force{tail}",
+            "rail {} of {} window from `provider.context_budget_tokens` · compacts at {:.0}% \
+             of the window; `compact_at` is not in force{tail}",
             short_tokens(b as u64),
             short_tokens(w as u64),
             b as f64 / w as f64 * 100.0
@@ -411,7 +413,9 @@ impl Status {
             }
             parts.push(style.dim(&short_duration(last.latency_ms)));
             if let Some(tps) = last.tokens_per_sec() {
-                parts.push(style.dim(&format!("↑{:.0} t/s", tps)));
+                // `#3046`: no arrow — `↑` a few fields later meant prompt tokens, so one glyph
+                // read as two unrelated quantities on one line. The TUI readout dropped it first.
+                parts.push(style.dim(&format!("{tps:.0} t/s")));
             }
             // Cache: the tokens the server did not have to prefill.
             match (last.cached_tokens, last.prompt_tokens) {
@@ -427,9 +431,15 @@ impl Status {
             }
         }
 
-        if self.totals.turns > 1 {
+        // `#3046`: a provider that sends no `usage` object used to print `Σ ↑0 · ↓0` here, which
+        // says nothing was consumed rather than nothing was reported. The TUI chip (`#2903`)
+        // already guards it, and the totals are `prompt/completion` there, so the two rows cannot
+        // read one glyph as two quantities.
+        if self.totals.turns > 1
+            && (self.totals.prompt_tokens > 0 || self.totals.completion_tokens > 0)
+        {
             parts.push(style.dim(&format!(
-                "Σ ↑{} · ↓{}",
+                "Σ {}/{}",
                 short_tokens(self.totals.prompt_tokens),
                 short_tokens(self.totals.completion_tokens)
             )));
@@ -1180,7 +1190,8 @@ mod tests {
         );
         assert!(line.contains(&percent), "expected {percent} in {line}");
         assert!(line.contains("8.4s"), "{line}");
-        assert!(line.contains("↑15 t/s"), "120 tokens in 8 s: {line}");
+        assert!(line.contains("15 t/s"), "120 tokens in 8 s: {line}");
+        assert!(!line.contains('↑'), "`↑` means one thing per line: {line}");
         assert!(line.contains("↺19.0K (82%)"), "{line}");
         assert!(line.contains("first 0.9s"), "{line}");
     }
@@ -1248,7 +1259,46 @@ mod tests {
         assert!(!s.line(&plain()).contains("Σ"));
         s.record(u);
         let line = s.line(&plain());
-        assert!(line.contains("Σ ↑200 · ↓20"), "{line}");
+        assert!(line.contains("Σ 200/20"), "{line}");
+    }
+
+    /// `#3046`: a server that reports an explicit zero usage left `Σ ↑0 · ↓0` on the line, which
+    /// says nothing was consumed rather than nothing was reported — the TUI chip guards this
+    /// since `#2903`, and the plain line did not.
+    #[test]
+    fn a_zero_reported_usage_prints_no_totals() {
+        let mut s = Status::new("m", "h", 1000, "/w".into());
+        let zeros = TurnUsage {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(0),
+            latency_ms: 800,
+            ..Default::default()
+        };
+        s.record(zeros.clone());
+        s.record(zeros);
+        assert_eq!(s.totals.turns, 2, "two turns were counted");
+        let line = s.line(&plain());
+        assert!(
+            line.contains("0.8s"),
+            "the turn is still on the line: {line}"
+        );
+        assert!(
+            !line.contains('Σ'),
+            "no zero totals from a server that counted nothing: {line}"
+        );
+    }
+
+    /// `#3039`: the pinned-rail sentences carried the source indentation of the literal they were
+    /// written in, so `/status` printed a 14-space hole mid-sentence.
+    #[test]
+    fn a_pinned_rail_sentence_has_no_embedded_gap() {
+        for line in [
+            budget_line_pinned(131_072, 0, 1),
+            budget_line_pinned(131_072, 131_072, 1),
+            budget_line_pinned(100_000, 200_000, 3),
+        ] {
+            assert!(!line.contains("  "), "unexpected gap in: {line:?}");
+        }
     }
 
     #[test]

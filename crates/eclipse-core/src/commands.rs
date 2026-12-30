@@ -210,7 +210,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/route",
         aliases: &[],
         args: Args::Unshown,
-        help: "pin this run to a lane (`/route pc1`), or say which one it is on",
+        help: "pin this run to a lane (`/route <name>`), or say which one it is on",
         fronts: &[Tui],
     },
     Command {
@@ -630,6 +630,15 @@ mod tests {
         assert!(lookup("/re").is_none(), "a prefix is not a command");
         assert!(lookup("/NEW").is_none());
         assert!(lookup("new").is_none());
+    }
+
+    /// `#3041`: the `/route` help named one person's lane (`/route pc1`) as the example, so the
+    /// table taught a route name that exists on one box and nowhere else.
+    #[test]
+    fn route_help_names_a_placeholder_not_a_personal_lane() {
+        let route = lookup("/route").expect("in the table");
+        assert!(!route.help.contains("pc1"), "{}", route.help);
+        assert!(route.help.contains("/route <name>"), "{}", route.help);
     }
 
     /// `#1095`, `#1494`: the lane answers with the dashboard's own implementation, so it serves

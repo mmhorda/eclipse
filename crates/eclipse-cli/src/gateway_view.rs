@@ -418,8 +418,10 @@ pub fn platforms(snapshot: &Snapshot, here: Option<&Where>) -> String {
     out.push('\n');
     if PLATFORMS.is_empty() {
         out.push_str("platforms: none configured\n");
+        // `#2677`: the tag stays here — it was printed in the output and a person read it as a
+        // reference they were supposed to follow.
         out.push_str(
-            "  the gateway carries the dashboard API and the scheduler; `#2677` a Telegram bot lane \
+            "  the gateway carries the dashboard API and the scheduler; a Telegram bot lane \
              is spawned from `[[bot]]` but it is not counted here yet\n",
         );
         out.push_str(
@@ -1028,6 +1030,12 @@ mod tests {
             "the columns are named rather than promised: {said}"
         );
         assert!(PLATFORMS.is_empty(), "there are none yet");
+        // `#3040`: the issue tag was inside the sentence, so a person reading `/platforms` got a
+        // GitHub reference they could not follow.
+        assert!(
+            !said.contains('#'),
+            "no issue number in user-facing text: {said}"
+        );
     }
 
     /// Running the verb leaves the config, the unit file and the store exactly as they were: a

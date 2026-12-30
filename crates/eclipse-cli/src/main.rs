@@ -58,6 +58,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use ui::{cells, clip, format_utc, pad, sanitize, EventPrinter, Style};
 
+/// `#3044`: the miss warning used to send the reader to `eclipse notices --all`, which clap
+/// refuses — bare `eclipse notices` already lists everything; `--ack all` marks them all read.
+const NOTICES_MISS: &str = "no notice with that id — `eclipse notices` lists them";
+
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
 struct Cli {
@@ -5788,7 +5792,8 @@ async fn real_main() -> Result<()> {
                             }
                         ),
                         (w, _, _) => format!(
-                            "{w} ({origin}; `provider.context_budget_tokens` is the rail                              — a mark on this window, not its axis)"
+                            "{w} ({origin}; `provider.context_budget_tokens` is the rail \
+                             — a mark on this window, not its axis)"
                         ),
                     }
                 );
@@ -6480,10 +6485,7 @@ async fn real_main() -> Result<()> {
                 Some(id) => {
                     // A miss is a stale view, not a failure: the feed below says what is there.
                     if !store.ack_notice(id)? {
-                        eprintln!(
-                            "{} no notice with that id — `eclipse notices --all` lists them",
-                            style.yellow("warning:")
-                        );
+                        eprintln!("{} {}", style.yellow("warning:"), NOTICES_MISS);
                     }
                 }
                 None => {}
@@ -8415,6 +8417,22 @@ mod tests {
         assert!(
             !learned.contains("900"),
             "the cold-start constant must not be printed over a learned price: {learned}"
+        );
+    }
+
+    /// `#3044`: the miss warning sent the reader to `eclipse notices --all`, which clap refuses.
+    /// Bare `eclipse notices` lists the feed, and `--ack all` is the acknowledging form.
+    #[test]
+    fn the_notices_miss_warning_names_a_flag_that_exists() {
+        assert!(NOTICES_MISS.contains("`eclipse notices`"), "{NOTICES_MISS}");
+        assert!(!NOTICES_MISS.contains("--all"), "{NOTICES_MISS}");
+        assert!(
+            Cli::try_parse_from(["eclipse", "notices", "--all"]).is_err(),
+            "the flag the warning used to name is not one this parser accepts"
+        );
+        assert!(
+            Cli::try_parse_from(["eclipse", "notices", "--ack", "all"]).is_ok(),
+            "and the form it should have named does parse"
         );
     }
 }
