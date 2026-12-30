@@ -3113,10 +3113,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 app.menu_dismissed = true;
                 return Action::None;
             }
+            // `#3062`: a control character is not text. `Ctrl+Q` (or any byte with no modifier flag a
+            // terminal failed to set) reached `app.insert` and put a `\x07` in the middle of the
+            // line, where it drew as nothing and was sent to the model as part of the prompt.
             KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !ch.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 app.insert(ch);
                 app.refilter_menu();
@@ -3234,10 +3238,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         app.refilter_menu();
                     }
                     'u' => app.kill_line(),
-                    'k' => {
-                        let keep: String = app.input.chars().take(app.cursor).collect();
-                        app.input = keep;
-                    }
+                    // `#3062`: this truncated `app.input` itself, so the paste list, the history
+                    // position and the slash menu all went on describing a line that no longer
+                    // existed. `kill_to_end` is the same edit with the books kept.
+                    'k' => app.kill_to_end(),
                     // `^L` clears an idle screen — the watermark reprint exists for that. Mid-run it
                     // dropped live tool blocks, whose later results then found no block to land in,
                     // so it takes the same guard `/clear` does (`#777`).
@@ -3269,6 +3273,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     }
                     _ => {}
                 }
+                return Action::None;
+            }
+            // `#3062`: a control character is not text. A byte the terminal sent with no modifier
+            // flag on it — `\x07` for a bell, a `Ctrl`-chord the front did not mark — reached
+            // `app.insert` here and put an invisible byte in the middle of the line, which was
+            // then sent to the model as part of the prompt. `act`'s other char arms guard this the
+            // same way; this was the one a plain keystroke takes.
+            if ch.is_control() {
                 return Action::None;
             }
             app.insert(ch);
@@ -3602,14 +3614,16 @@ fn stop_line(dropped: usize) -> String {
 /// long) is not drawn at all: the sentence explains, and a bubble that was never read would be a
 /// transcript claiming the model was told.
 fn steer(app: &mut App, flight: &Running, text: String) {
-    let words = app.expand_pastes(&text);
-    match flight.steer.push(words.clone()) {
+    // `#3062`: `act` already put the chips back — expanding here a second time searched text that
+    // no longer had a chip in it, and a paste whose content happened to contain a chip's wording
+    // was replaced again, so the model read something the person never pasted.
+    match flight.steer.push(text.clone()) {
         SteerPush::Queued { .. } => {
             // Only now do the chips go: a refusal has to leave the line exactly as it was.
             app.pastes.clear();
-            app.history.push(&words);
-            app.blocks.push(Block::User(words.clone()));
-            app.queued.push(words);
+            app.history.push(&text);
+            app.blocks.push(Block::User(text.clone()));
+            app.queued.push(text);
             app.activity = Activity::Requesting;
         }
         SteerPush::Refused(sentence) => {
@@ -3651,9 +3665,10 @@ fn submit_as(
         );
         return;
     }
-    // The line carried chips where the paste was; the model gets the paste. A retry's text comes
-    // back from the store already expanded, and the chips it belonged to are long gone.
-    let text = app.expand_pastes(&text);
+    // `#3062`: the chips are already back — `act` expands the line once, before it decides what
+    // the line is. A retry's text comes back from the store already expanded, and the chips it
+    // belonged to are long gone; expanding again here was the second pass over text with no chip
+    // in it.
     if how == Sent::New {
         app.pastes.clear();
         app.history.push(&text);
@@ -7959,6 +7974,141 @@ mod tests {
         assert_eq!(a.resolve_model("beta").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("9"), None);
     }
+
+    /// `#3062`: a control character is not text. A byte a terminal sent with no modifier flag on it
+    /// — `\x07`, or a `Ctrl`-chord the front did not mark — reached `app.insert` and put an
+    /// invisible byte in the middle of the line, which was then sent to the model as part of the
+    /// prompt.
+    #[test]
+    fn a_control_character_never_reaches_the_composer() {
+        let mut a = app();
+        a.input = "hello world".into();
+        a.cursor = 5;
+        act(&mut a, key(KeyCode::Char('\x07')));
+        assert_eq!(
+            a.input, "hello world",
+            "a bell is not a character to type: {:?}",
+            a.input
+        );
+        assert_eq!(a.cursor, 5, "and the caret did not move");
+        // The same for a plain `\x1b`, a NUL and a DEL: none of them is text.
+        for control in ['\x1b', '\0', '\x7f'] {
+            act(&mut a, key(KeyCode::Char(control)));
+            assert_eq!(a.input, "hello world", "{control:?} reached the line");
+        }
+        // And an ordinary character still types, so the guard did not close the door.
+        act(&mut a, key(KeyCode::Char('X')));
+        assert_eq!(
+            a.input, "helloX world",
+            "at the cursor it landed on, not appended"
+        );
+    }
+
+    /// `#3062`: the composer steps by grapheme cluster, not by `char`. `"a👩‍🔬b"` is five chars and
+    /// three graphemes — stepping by char stopped the caret inside the ZWJ sequence and Backspace
+    /// took the woman, leaving the microscope on its own.
+    #[test]
+    fn the_cursor_steps_over_a_zwj_cluster_as_one_thing() {
+        let mut a = app();
+        a.input = "a👩‍🔬b".into();
+        assert_eq!(a.input.chars().count(), 5, "the fixture is a ZWJ sequence");
+        a.cursor = 0;
+
+        a.move_right();
+        assert_eq!(a.cursor, 1, "past the `a`");
+        a.move_right();
+        assert_eq!(a.cursor, 4, "over the whole cluster, not into it");
+        a.move_right();
+        assert_eq!(a.cursor, 5, "past the `b`");
+        a.move_right();
+        assert_eq!(a.cursor, 5, "and no further");
+
+        a.move_left();
+        assert_eq!(a.cursor, 4, "back over the `b`");
+        a.move_left();
+        assert_eq!(a.cursor, 1, "and the cluster whole");
+        a.move_left();
+        assert_eq!(a.cursor, 0, "then the `a`");
+
+        // Backspace and Delete take the cluster whole, from either side.
+        a.cursor = 4;
+        a.backspace();
+        assert_eq!(a.input, "ab", "the cluster went, the `b` stayed");
+        a.cursor = 1;
+        a.delete();
+        assert_eq!(a.input, "a", "and Delete from before it takes it whole too");
+    }
+
+    /// `#3062`: the paste list is the line's chips and nothing else. `kill_line` left it behind,
+    /// `Ctrl+K` truncated the line without touching it, and `earlier`/`later` recalled a line with
+    /// no chips in it while the old ones stayed live.
+    #[test]
+    fn the_paste_list_and_history_follow_the_line_they_belong_to() {
+        let mut a = app();
+        a.prompt_room = 10;
+        a.take_paste("first paste line\nsecond paste line");
+        assert_eq!(a.pastes.len(), 1, "a chip is on the line");
+        let chip = a.pastes[0].chip.clone();
+
+        // `Ctrl+K` from in front of the chip cuts it off and prunes it.
+        a.cursor = 0;
+        a.kill_to_end();
+        assert_eq!(a.input, "", "everything from the cursor went");
+        assert!(
+            a.pastes.is_empty(),
+            "and the chip went with it: {:?}",
+            a.pastes
+        );
+
+        // `kill_line` clears both the line and the paste list.
+        a.take_paste("third line\nfourth line");
+        assert_eq!(a.pastes.len(), 1);
+        a.kill_line();
+        assert_eq!(a.input, "");
+        assert!(a.pastes.is_empty(), "kill_line took the chips too");
+
+        // A recalled history line has no chips, so the pastes go with it.
+        a.take_paste("fifth line\nsixth line");
+        a.history.push("an older line");
+        a.earlier();
+        assert_eq!(a.input, "an older line");
+        assert!(
+            a.pastes.is_empty(),
+            "a recalled line carries no chip: {:?}",
+            a.pastes
+        );
+        assert!(
+            !a.expand_pastes(&a.input).contains(&chip),
+            "and nothing expands into the old paste"
+        );
+
+        // A new session starts empty.
+        a.take_paste("seventh line\neighth line");
+        assert_eq!(a.pastes.len(), 1);
+        a.start_new_session();
+        assert!(a.pastes.is_empty(), "a new session starts with no chips");
+    }
+
+    /// `#3062`: the line is expanded once. `act` puts the chips back before deciding what the line
+    /// is, and `submit_as` expanded again — a second pass over text that no longer had a chip in
+    /// it, which would replace a paste whose *content* happened to spell a chip.
+    #[test]
+    fn a_paste_is_expanded_once_and_not_again_on_the_way_out() {
+        let mut a = app();
+        a.take_paste("first line\nsecond line");
+        let chip = a.pastes[0].chip.clone();
+        // A paste whose own text contains the chip's wording: one expansion is the truth, two
+        // would replace the inner chip too.
+        a.pastes[0].text = format!("inner {chip} text");
+        let once = a.expand_pastes(&a.input);
+        assert_eq!(once, format!("inner {chip} text"));
+        // Expanding the already-expanded text again is what the double pass did.
+        let twice = a.expand_pastes(&once);
+        assert_ne!(
+            once, twice,
+            "the second pass changes the text — which is why there must not be one"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8272,6 +8422,10 @@ mod wheel_and_paste_tests {
 
     /// `#1302`: `Home`/`End` act on the drawn row the cursor is on; `⌃A`/`⌃E` keep meaning the
     /// whole message, which is what the key table has always said.
+    ///
+    /// `#3062`: and `End` lands on the row's last character. Rows are `[0, 10, 20]` here, and the
+    /// painter reads a cursor exactly at 20 as the *next* row's column 0 — so `End` on row 1 put the
+    /// caret at the start of row 2, the row below the one the reader was on.
     #[test]
     fn home_and_end_act_on_the_drawn_row_and_ctrl_a_and_e_on_the_whole_message() {
         let mut a = app();
@@ -8281,7 +8435,21 @@ mod wheel_and_paste_tests {
         act(&mut a, key(KeyCode::Home));
         assert_eq!(a.cursor, 10, "the start of the row under the cursor");
         act(&mut a, key(KeyCode::End));
-        assert_eq!(a.cursor, 20, "and its end");
+        assert_eq!(a.cursor, 19, "and its end — not column 0 of the row below");
+        // The caret is on the row it started on, which is the whole point.
+        let starts = view::prompt_rows(&a.input, a.prompt_room);
+        assert_eq!(
+            starts.partition_point(|&s| s <= a.cursor).saturating_sub(1),
+            1,
+            "still the second row: {starts:?} with the cursor at {}",
+            a.cursor
+        );
+        // On the last row there is nothing below to jump to, so `End` is the end of the input.
+        a.cursor = 22;
+        act(&mut a, key(KeyCode::End));
+        assert_eq!(a.cursor, 26, "the last row ends at the end of the message");
+        a.cursor = 16;
+        act(&mut a, key(KeyCode::End));
         act(
             &mut a,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),

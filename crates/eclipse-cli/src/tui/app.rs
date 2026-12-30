@@ -1672,6 +1672,10 @@ impl App {
         // one's runs above the prompt until the next tick, and for good if the ledger errored.
         self.flares.clear();
         self.panel_open = [true, false, false, false, false];
+        // `#3062`: the paste chips belonged to the line a session was being asked in. The next
+        // session is a new conversation and its composer starts empty — chips left over expanded
+        // into text no line had asked for.
+        self.pastes.clear();
         self.clear_transcript();
     }
 
@@ -2515,6 +2519,17 @@ impl App {
         out
     }
 
+    /// Drop the pastes whose chip is no longer in the line (`#3062`).
+    ///
+    /// `expand_pastes` already ignores a chip that is gone, so a stale entry was harmless to the
+    /// text — but it was not harmless to `next_paste`'s numbering nor to `chip_before_cursor`, which
+    /// walked a list of chips that could no longer be typed. `kill_to_end` and the deletion paths
+    /// call this so the list is the line's chips and nothing else.
+    fn prune_pastes(&mut self) {
+        let input = &self.input;
+        self.pastes.retain(|p| input.contains(&p.chip));
+    }
+
     /// The chip that ends exactly at the cursor, if any. `backspace` deletes it whole: a chip is
     /// one thing a person put there, and deleting it a character at a time was how you ended up
     /// with `[Pasted #1: 1,9` and a paste you could no longer see.
@@ -2640,10 +2655,13 @@ impl App {
             self.history.reset();
             return;
         }
+        // `#3062`: one grapheme, so Backspace takes a ZWJ cluster whole. The chip arm above already
+        // removes a chip by its length; this is the ordinary case.
+        let step = self.cluster_before(self.cursor).unwrap_or(1);
         let end = self.byte_at(self.cursor);
-        let start = self.byte_at(self.cursor - 1);
+        let start = self.byte_at(self.cursor - step);
         self.input.replace_range(start..end, "");
-        self.cursor -= 1;
+        self.cursor -= step;
         self.history.reset();
     }
 
@@ -2651,9 +2669,12 @@ impl App {
         if self.cursor >= self.input.chars().count() {
             return;
         }
+        // `#3062`: and `Delete` likewise takes the cluster ahead of the cursor whole.
+        let step = self.cluster_at(self.cursor).unwrap_or(1);
         let start = self.byte_at(self.cursor);
-        let end = self.byte_at(self.cursor + 1);
+        let end = self.byte_at(self.cursor + step);
         self.input.replace_range(start..end, "");
+        self.prune_pastes();
         self.history.reset();
     }
 
@@ -2829,23 +2850,57 @@ impl App {
     }
 
     /// `End`: the end of the drawn row the cursor is on. `⌃E` is still [`App::end`].
+    ///
+    /// `#3062`: this set the cursor to `starts[row + 1]` — the *first* character of the next row —
+    /// so `End` on a soft-wrapped line jumped the cursor onto the following line at column 0 instead
+    /// of to the end of the row the reader was on. The row's own end is one char before that start,
+    /// or the whole input when this is the last row.
     pub fn end_row(&mut self) {
         let starts = self.row_starts();
         let row = Self::row_of(&starts, self.cursor);
-        self.cursor = starts
-            .get(row + 1)
-            .copied()
-            .unwrap_or_else(|| self.input.chars().count());
+        self.cursor = match starts.get(row + 1) {
+            // A wrapped row ends where the next one begins — not at its first character.
+            Some(&next) => next.saturating_sub(1),
+            None => self.input.chars().count(),
+        };
     }
 
     pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        // `#3062`: one *grapheme*, not one `char`. `"a👩‍🔬b"` is four chars and three graphemes;
+        // stepping by char stopped the cursor inside the ZWJ sequence, where the caret drew over
+        // half a glyph and the next Backspace took the woman and left the microscope.
+        self.cursor -= self.cluster_before(self.cursor).unwrap_or(0);
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor < self.input.chars().count() {
-            self.cursor += 1;
+        self.cursor += self.cluster_at(self.cursor).unwrap_or(0);
+        if self.cursor > self.input.chars().count() {
+            self.cursor = self.input.chars().count();
         }
+    }
+
+    /// How many chars the cluster ending at `at` takes, or `None` at the start of the line.
+    fn cluster_before(&self, at: usize) -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let byte = self.byte_at(at);
+        let head = &self.input[..byte];
+        head.grapheme_indices(true)
+            .next_back()
+            .map(|(start, _)| head[start..].chars().count())
+    }
+
+    /// How many chars the cluster starting at `at` takes, or `None` at the end of the line.
+    fn cluster_at(&self, at: usize) -> Option<usize> {
+        if at >= self.input.chars().count() {
+            return None;
+        }
+        let byte = self.byte_at(at);
+        self.input[byte..]
+            .graphemes(true)
+            .next()
+            .map(|cluster| cluster.chars().count())
     }
 
     pub fn home(&mut self) {
@@ -2859,14 +2914,34 @@ impl App {
     pub fn kill_line(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        // `#3062`: the chips went with the line. Left behind they outlived the text they stood for,
+        // and `chip_before_cursor` walked a list of chips nobody could type any more.
+        self.pastes.clear();
+        self.history.reset();
         // The line is gone, so the dismissal was about a line that no longer exists.
         self.menu_dismissed = false;
         self.menu = None;
     }
 
+    /// `Ctrl+K`: drop everything from the cursor to the end of the line (`#3062`).
+    ///
+    /// The inline arm in `act` truncated `app.input` itself, so the kill left the paste list, the
+    /// history position and the slash menu all describing a line that no longer existed.
+    pub fn kill_to_end(&mut self) {
+        let at = self.byte_at(self.cursor);
+        if at < self.input.len() {
+            self.input.truncate(at);
+            self.prune_pastes();
+            self.history.reset();
+            self.refilter_menu();
+        }
+    }
+
     pub fn earlier(&mut self) {
         if let Some(line) = self.history.previous(&self.input) {
             self.input = line;
+            // `#3062`: a recalled line has no chips in it, so the pastes they stood for go too.
+            self.pastes.clear();
             self.end();
         }
     }
@@ -2874,6 +2949,7 @@ impl App {
     pub fn later(&mut self) {
         if let Some(line) = self.history.next() {
             self.input = line;
+            self.pastes.clear();
             self.end();
         }
     }
