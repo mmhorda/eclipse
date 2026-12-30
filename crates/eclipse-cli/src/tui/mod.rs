@@ -2893,12 +2893,23 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             KeyCode::Tab => {
-                app.accept_menu();
+                // `#3055`: with no match there is nothing to accept, and accepting anyway left
+                // the invalid word to be submitted — the footer offers only `esc close`.
+                if app.menu.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                    app.accept_menu();
+                }
                 return Action::None;
             }
             // Accept, then fall through to the Enter below: running it is exactly what typing
-            // the command and pressing Enter does.
-            KeyCode::Enter => app.accept_menu(),
+            // the command and pressing Enter does — but only when there is a match to accept.
+            // `#3055`: `enter` on a menu that matched nothing submitted the typo instead.
+            KeyCode::Enter => {
+                if app.menu.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                    app.accept_menu()
+                } else {
+                    return Action::None;
+                }
+            }
             KeyCode::Esc => {
                 // The one keystroke that means "I do not want this", and the only thing that
                 // outlasts it is the line being committed or killed (#253).
@@ -2920,6 +2931,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // (#870 closed the others). It is an escape prefix, not a decision: the menu stays.
             KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => return Action::None,
             KeyCode::Backspace => {
+                app.backspace();
+                app.refilter_menu();
+                return Action::None;
+            }
+            // `#3055`: these three delete a character like Backspace does, and they closed the
+            // menu instead of refiltering it — so editing a command word inside the list threw
+            // the list away.
+            KeyCode::Delete => {
+                app.delete();
+                app.refilter_menu();
+                return Action::None;
+            }
+            KeyCode::Char('h') if ctrl => {
                 app.backspace();
                 app.refilter_menu();
                 return Action::None;
@@ -3005,8 +3029,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     'a' => app.home(),
                     'e' => app.end(),
                     // `#1302`: the byte some terminals send for `⌃Backspace` is `^H`, and it used to
-                    // fall through to `_ => {}` — the key deleted nothing at all.
-                    'h' => app.delete_word_left(),
+                    // fall through to `_ => {}` — the key deleted nothing at all. `#3055`: like
+                    // every other edit, it refilters the menu (see the call below the match).
+                    'h' => {
+                        app.delete_word_left();
+                        // `#3055`: this is the `⌃Backspace` byte, so it is an edit like Backspace
+                        // and refilters the menu the way the line's other edits do.
+                        app.refilter_menu();
+                    }
                     'u' => app.kill_line(),
                     'k' => {
                         let keep: String = app.input.chars().take(app.cursor).collect();
@@ -3062,6 +3092,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             } else {
                 app.backspace();
             }
+            // `#3055`: only a typed character refiltered the menu, so editing the line back into
+            // a command word (`/he lp`, delete the space) never reopened it.
+            app.refilter_menu();
             Action::None
         }
         KeyCode::Delete => {
@@ -3070,6 +3103,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             } else {
                 app.delete();
             }
+            app.refilter_menu();
             Action::None
         }
         // `#1302`: `⌃←`/`⌃→` are word motions, not the ends of the message. They cross one run of
@@ -5739,6 +5773,81 @@ mod tests {
         assert!(
             matches!(a.blocks.last(), Some(Block::Note { .. })),
             "the note lands in the transcript, where the closed list no longer hides it"
+        );
+    }
+
+    /// `#3055`: `enter` on a slash menu that matched nothing ran the typo anyway, and the
+    /// delete keys never refiltered the list — so editing the line back into a command word
+    /// (`/he lp`, delete the space) never reopened it.
+    #[test]
+    fn enter_on_an_unmatched_menu_does_not_run_the_typo() {
+        let mut a = app();
+        a.input = "/typo".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(
+            a.menu.as_ref().is_some_and(|m| m.items.is_empty()),
+            "the fixture needs a query that matches no command"
+        );
+        // The footer offers only `esc close`, so enter must do nothing at all — not submit.
+        let action = act(&mut a, plain(KeyCode::Enter));
+        assert_eq!(
+            action_name(&action),
+            "none",
+            "enter on an empty menu submitted the typo: {action:?}"
+        );
+        assert_eq!(a.input, "/typo", "and the line is untouched");
+        assert!(
+            a.menu.is_some(),
+            "the list stays up, as the footer says it does"
+        );
+
+        // With a match, enter still runs the command under the cursor.
+        let mut a = app();
+        a.input = "/hel".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(a.menu.as_ref().is_some_and(|m| !m.items.is_empty()));
+        let action = act(&mut a, plain(KeyCode::Enter));
+        assert_eq!(action_name(&action), "command", "{action:?}");
+    }
+
+    /// `#3055`: the three keys that delete a character have to refilter the menu the way a
+    /// typed character does — otherwise the list is a function of the line only for insertions.
+    #[test]
+    fn the_delete_keys_refilter_the_slash_menu() {
+        // Inside the list.
+        let mut a = app();
+        a.input = "/hel".into();
+        a.cursor = a.input.chars().count();
+        a.refilter_menu();
+        assert!(a.menu.as_ref().is_some_and(|m| !m.items.is_empty()));
+        act(&mut a, plain(KeyCode::Backspace));
+        assert_eq!(a.input, "/he");
+        assert!(
+            a.menu.is_some(),
+            "backspace closed the menu instead of refiltering it"
+        );
+        // Delete (forward) too, from the middle of the word.
+        let mut a = app();
+        a.input = "/hxlp".into();
+        a.cursor = 2;
+        a.refilter_menu();
+        act(&mut a, plain(KeyCode::Delete));
+        assert_eq!(a.input, "/hlp");
+        assert!(a.menu.is_some(), "delete closed the menu");
+
+        // And outside it: deleting the space in `/he lp` makes the line a command word again,
+        // which has to reopen the list.
+        let mut a = app();
+        a.input = "/he lp".into();
+        a.cursor = 3;
+        a.menu = None;
+        act(&mut a, plain(KeyCode::Delete));
+        assert_eq!(a.input, "/help");
+        assert!(
+            a.menu.as_ref().is_some_and(|m| !m.items.is_empty()),
+            "the line is a command word again and the menu never came back"
         );
     }
 
