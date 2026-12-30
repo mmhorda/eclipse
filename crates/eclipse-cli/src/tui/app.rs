@@ -1091,7 +1091,10 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let hay = format!("{} {} {}", p.label(), p.preview, p.id);
+                // `#3057`: the badge is on screen and a reader types at what they can see —
+                // `pinned`, `current`, `failed`, `running` matched nothing because the note was
+                // not in the haystack.
+                let hay = format!("{} {} {} {}", p.label(), p.preview, p.id, p.note);
                 fuzzy_at(&self.query, &hay).map(|at| (at, i, p.clone()))
             })
             .collect();
@@ -1385,7 +1388,7 @@ impl App {
             self.picker = None;
             return;
         }
-        self.picker = Some(Picker::of(PickerKind::Sessions, "session", items, 0, None));
+        self.show_picker(Picker::of(PickerKind::Sessions, "session", items, 0, None));
     }
 
     /// Re-read the reasoning dial into the read-out (`#264`).
@@ -1464,7 +1467,7 @@ impl App {
                 }
             })
             .collect();
-        self.picker = Some(Picker::of(PickerKind::Tasks, "task", items, 0, None));
+        self.show_picker(Picker::of(PickerKind::Tasks, "task", items, 0, None));
     }
 
     /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor
@@ -1503,7 +1506,7 @@ impl App {
         // `#3028`: the provider step this list came from travels with it, so esc steps back
         // rather than throwing the reader out of `/model` altogether.
         picker.back = self.pending_provider_picker.take().map(Box::new);
-        self.picker = Some(picker);
+        self.show_picker(picker);
     }
 
     /// `#3028`: step back to the list this one was opened from, or close it (`#3028`).
@@ -1565,7 +1568,7 @@ impl App {
         let cursor = current
             .and_then(|c| items.iter().position(|p| p.id == c))
             .unwrap_or(0);
-        self.picker = Some(Picker::of(
+        self.show_picker(Picker::of(
             PickerKind::Provider,
             "provider",
             items,
@@ -1689,6 +1692,13 @@ impl App {
         self.panel_open[at]
     }
 
+    /// `#3057`: a list that opens is the only surface the keyboard should reach, so the slash
+    /// menu goes with it. A menu left open behind a picker came back when the picker closed.
+    fn show_picker(&mut self, picker: Picker) {
+        self.menu = None;
+        self.picker = Some(picker);
+    }
+
     /// `#723`: the children, as a list `enter` can open, one row per child.
     ///
     /// The same shape `/tasks` puts up, because a row that opens a session is the same promise
@@ -1701,6 +1711,9 @@ impl App {
                 NoteKind::Info,
                 "this run has delegated nothing: the `delegate` tool is what starts a child",
             );
+            // `#3057`: a picker left open over an empty answer was a list of the previous
+            // child's rows, still selectable, saying nothing about what happened.
+            self.picker = None;
             return;
         }
         let items: Vec<Picked> = self
@@ -1728,7 +1741,7 @@ impl App {
             .collect();
         // The cursor rests on the child that failed: it is the row someone opened this list for.
         let cursor = items.iter().position(|p| p.note == "failed").unwrap_or(0);
-        self.picker = Some(Picker::of(
+        self.show_picker(Picker::of(
             PickerKind::Children,
             "child",
             items,
@@ -4017,6 +4030,62 @@ mod tests {
         picker.type_char('l');
         picker.type_char(' ');
         assert_eq!(picker.items.len(), 1, "trailing space keeps the match");
+    }
+
+    /// `#3057`: three state bugs in the lists. A stale slash menu survived a picker opening and
+    /// came back when the list closed; an empty child list left the previous picker up; and a
+    /// filter never matched the badge printed beside a row.
+    #[test]
+    fn opening_a_picker_clears_a_stale_menu_and_an_empty_child_list_closes_it() {
+        // A menu open while the list arrives: the list takes the keyboard and the menu goes.
+        let mut first = app();
+        first.input = "/he".into();
+        first.cursor = 3;
+        first.refilter_menu();
+        assert!(first.menu.is_some(), "the fixture needs a menu up");
+        first.set_sessions(vec![picked("s1", Some("one"), "")]);
+        assert!(
+            first.menu.is_none(),
+            "a slash menu left open behind the picker came back when it closed"
+        );
+        assert!(first.picker.is_some());
+
+        // An empty child list: the picker that was up is gone, and the note says why.
+        let mut app = app();
+        app.set_sessions(vec![picked("s1", Some("one"), "")]);
+        assert!(app.picker.is_some());
+        app.set_children(Vec::new());
+        assert!(
+            app.picker.is_none(),
+            "an empty child list left the previous picker on screen"
+        );
+        assert!(
+            matches!(app.blocks.last(), Some(Block::Note { .. })),
+            "the note says there is nothing to show"
+        );
+    }
+
+    /// `#3057`: a reader filters at what they can see, and the badge is part of what they see.
+    #[test]
+    fn a_filter_matches_the_badge_printed_beside_each_row() {
+        let mut app = app();
+        // Neither title nor preview nor id carries the word `pinned`: the badge is the only
+        // place it appears, which is the point.
+        let mut pinned = picked("s1", Some("release notes"), "we argued about the version");
+        pinned.note = "pinned".to_string();
+        let mut plain = picked("s2", Some("the ordinary one"), "");
+        plain.note = String::new();
+        app.set_sessions(vec![pinned, plain]);
+        let picker = app.picker.as_mut().expect("the list");
+        for c in "pinned".chars() {
+            picker.type_char(c);
+        }
+        assert_eq!(
+            picker.items.len(),
+            1,
+            "typing the badge printed on the row matched nothing"
+        );
+        assert_eq!(picker.cursor_name(), Some("s1"));
     }
 
     /// `#3060`: a one-row Tasks or Children picker said `1 tasks` / `1 children`, because the noun
