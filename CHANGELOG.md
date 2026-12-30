@@ -6,6 +6,110 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.20] — 2026-12-30
+
+The 0.41.8 minor pile finishes here: the whole TUI behaviour lane — 27 issues across four PRs —
+plus batched fixes from the code and web audits and the last of the CLI edges. Every fix carries a
+test that was reverted to watch it fail, and twelve were measured live in tmux against the binary
+before and after.
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### The TUI audit lane, keys and scrolling (`#2906`, `#2925`, `#2923`)
+
+`/help` opened a bordered page over the command list instead of printing thirty-three rows into the
+scrollback and losing the top of them (`#2925`); an approval card is settled by the frame that draws
+it, so the answer key goes to the card the reader can see rather than into the composer (`#2923`);
+and the transcript scrolling question closed on its documented answer — the interface never enters
+the alternate screen, so the terminal's own scrollback is the scrollback (`#2906`).
+
+### The TUI audit lane, commands and lifecycle (`#2927`, `#2932`, `#2933`, `#2910`)
+
+`/compress` on a session with no turns says there is nothing to compact (`#2927`); a turn cut off by
+Ctrl+D is counted apart as `1 turn (interrupted)` rather than reported as `no turns` (`#2932`); a
+terminal that never answers the cursor-position query is told so in a sentence and exit code 1
+instead of a ratatui panic and 101 (`#2933`); and the summary row a block is printed with promises
+the echo `^T` will actually give it (`#2910`).
+
+### The TUI audit lane, the streaming render (`#2909`, `#2905`)
+
+A streaming reply no longer drops a line out of its own window — `tail_chunk` budgets the cursor row
+and the closing blank as well as the text (`#2909`) — and a table split across a streaming chunk is
+handed over whole rather than padded in two halves (`#2905`).
+
+### The TUI audit lane, the composer, readout and popups (`#2912`, `#2913`, `#2914`, `#2918`, `#2921`, `#2930`, `#2902`, `#2903`, `#2911`, `#2926`, `#2834`, `#2919`, `#2922`)
+
+The card's bottom border gives way across the separator rule (`#2912`); a picker filtered to nothing
+and a command list at zero both say so instead of offering keys to nowhere (`#2913`, `#2914`); the
+approval card footer names `1-3 y/n` (`#2918`); the composer row under a question card says what
+`esc` really does (`#2921`); a draft during a run is marked off from the hint (`#2930`); `usize::MAX`
+reads as `unlimited` (`#2902`); `Σ 0/0` is omitted when the provider reported nothing (`#2903`); the
+readout reserves a two-cell gap and sheds optional badges before cutting the left (`#2911`); the
+approvals chip says `· auto` below 96 columns (`#2926`); a refusal is `approvals::is_declined`
+(`#2834`); a settled tool row reads `Ran`/`Read` (`#2919`); and a denied shell row keeps the command
+it refused on a narrow pane (`#2922`).
+
+### The TUI audit lane, the transient lines (`#2904`, `#2915`, `#2916`, `#2928`, `#2908`)
+
+A line the interface opened is settled by the answer that closes it: `! stopping…` by the run's own
+outcome (`#2904`), `/model`'s probe by `3 models served` (`#2915`), `/resume`'s by `4 sessions
+stored` (`#2916`). The legend names the row below the prompt, where the read-out actually is
+(`#2928`), and a re-docked screen draws its rules at the width it is drawn at (`#2908`).
+
+### The code audit, batch 3 — confinement, cap and redaction (`#2795`, `#2796`, `#2851`, `#2766`, `#2768`, `#2769`, `#2770`, `#2105`, `#2336`, `#2466`)
+
+`redact.rs` reads a percent-encoded separator (`#2795`), skips the whitespace a JSON string spells a
+fold with (`#2796`), and `RedactSecrets::on_outcome` redacts what it inserts (`#2851`); the
+confinement and cap edges of `#2766`, `#2768`, `#2769`, `#2770` close with them, on the separator
+walk `#2105`, `#2336` and `#2466` began.
+
+### The code audit, batch 4 — five eclipse-cli issues (`#2824`, `#2826`, `#2827`, `#2828`, `#2830`)
+
+`AgentEvent::Steered` goes through `sanitize` like every other text-bearing arm (`#2824`);
+`<state>/log/tui.log` is rotated at 4 MiB rather than growing without bound (`#2826`); the
+post-upgrade doctor notice is handed the version that was installed (`#2827`); and the two remaining
+CLI edges of the batch close with them (`#2828`, `#2830`).
+
+### The code audit, batch 5 — the setup probe's key, the restart's count and the verify envelope (`#2829`, `#2831`, `#2832`)
+
+The second-endpoint probe no longer falls back to the primary provider's key (`#2829`), `gateway
+restart` no longer reports `0 sessions intact` for a store it could not read (`#2831`), and the
+verify envelope is the one it means (`#2832`).
+
+### The code audit, batch 6 — the pinned session's read-outs and the Ollama window (`#2821`, `#2822`, `#2797`, `#2798`, `#2848`, `#2844`, `#2780`)
+
+Two `verb.rs` read-outs (`#2821`, `#2822`), the provider's Ollama window (`#2797`, `#2798`), a prune
+edge (`#2848`), a generation tool edge (`#2844`) and a flare row (`#2780`).
+
+### The code audit, batch 7 — the pre-start cancel, the pending record, the notice body and the docs filter (`#2779`, `#2839`, `#2853`, `#2823`, `#2771`, `#2773`)
+
+A cancel before the start (`#2779`), a pending record (`#2839`), a notice body (`#2853`), an `fs.rs`
+edge (`#2823`) and two docs-tool filters (`#2771`, `#2773`).
+
+### The code audit, batch 8 — the escaped caps, the header ceiling, stderr and the cooldown (`#2840`, `#2841`, `#2842`, `#2852`, `#2811`, `#2794`)
+
+Two diagnostics edges (`#2840`, `#2841`), an LSP framing edge (`#2842`), a cron cooldown (`#2852`),
+an MCP OAuth header ceiling (`#2811`) and a router/route-health edge (`#2794`).
+
+### The code audit, batch 9 — the shown count, the unchecked handoff, the silent vision route, the seeded mode and the dropped sections (`#2772`, `#2805`, `#2838`, `#2855`, `#2804`)
+
+A skills tool's shown count (`#2772`), an unchecked compaction handoff (`#2805`), a doctor edge
+(`#2838`), a checkpoints edge (`#2855`) and a compaction edge (`#2804`).
+
+### The code audit, batch 10 — the cleared roles, the base read, the comment scan, the unreadable range, the schema assertion, the focus and the tables (`#2819`, `#2820`, `#2857`, `#2858`, `#2859`, `#2873`, `#2888`, `#2890`)
+
+`roles_json` normalises every slot (`#2819`); an unreadable base config refuses the edit instead of
+proving it against an empty file (`#2820`); the native-terminal guard tracks string literals
+(`#2857`); the unreadable-range and schema tests assert the behaviour they are named for (`#2858`,
+`#2859`); `login.html` emits one autofocus on the field the shape shows (`#2873`); a pipe inside an
+inline code span no longer splits a table cell (`#2888`); and two tables written flush against each
+other stay two tables (`#2890`).
+
+### The search endpoint keeps its own query string (`#2775`)
+
+`[search] url` may carry a query string and the request keeps it, rather than replacing it with the
+endpoint's own.
+
 ## [0.41.19] — 2026-12-29
 
 Seventeen issues off the 0.41.8 minor pile in three merged batches, plus #2981 — the calmer tool
