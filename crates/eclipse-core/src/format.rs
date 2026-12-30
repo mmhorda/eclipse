@@ -558,7 +558,25 @@ pub async fn run(
         // whole tree ours to stop.
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut spawned = match cmd.spawn() {
+        // `#2995`'s CI red: `ETXTBSY` on the spawn is not "the formatter is broken" — it means
+        // something still holds the file open for writing, and in a program that writes a script
+        // and runs it the holder is usually a child forked by another thread a moment ago (the
+        // descriptor is inherited until that child execs). The window is microseconds, so a fresh
+        // attempt is the right answer here for the same reason `tools::start_retrying` retries it
+        // for `shell`. Under a loaded runner the window is wide enough to lose a run: CI failed
+        // with `code: None, why: None`, which is this arm and nothing else.
+        let mut attempt = 0u32;
+        let spawned = loop {
+            match cmd.spawn() {
+                Ok(child) => break Ok(child),
+                Err(e) if attempt < 4 && e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        let mut spawned = match spawned {
             Ok(child) => child,
             Err(_) => {
                 // Not installed, not executable, not on the scrubbed PATH: this entry did not
@@ -1565,6 +1583,53 @@ mod tests {
             outcome.note().unwrap(),
             "(half.sh exited 1; file left as written)"
         );
+    }
+
+    /// A formatter whose file is still open for writing elsewhere is not a broken formatter.
+    ///
+    /// `ETXTBSY` ("Text file busy") means someone holds the file open for writing — in a program
+    /// that writes a script and runs it, usually a child forked by another thread a moment ago,
+    /// whose descriptor is inherited until it execs. CI lost a run to it: the spawn was refused and
+    /// the outcome was `Failed { code: None, why: None }`, which reads as "could not be run" for a
+    /// formatter that is perfectly fine. The retry is what makes the two distinguishable, and this
+    /// test holds the file open long enough to force it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_formatter_held_open_for_writing_is_retried_rather_than_reported_as_unrunnable() {
+        let dir = tempfile::tempdir().unwrap();
+        let formatter = fake(dir.path(), "fmt.sh", "printf 'FORMATTED\\n' > \"$1\"");
+        let loaded = project_with_recipe(
+            dir.path(),
+            &format!("{{\"format\": [\"{}\", \"$FILE\"]}}", formatter.display()),
+        );
+        let file = dir.path().join("x.txt");
+        fs::write(&file, "one\n").unwrap();
+
+        // Hold the formatter open for writing the way another thread's just-forked child does.
+        // `O_WRONLY` without truncating: the bytes are beside the point, the write handle is not.
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .open(&formatter)
+            .expect("hold the formatter open");
+        let step = Step::new(Mode::Auto, Consent::Granted, after_the_recipe());
+        let running = step.apply(dir.path(), Some(&loaded), &file);
+        // Release the handle while the retry loop is still trying — the window the live bug has.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(held);
+        });
+        let outcome = running.await;
+        release.await.unwrap();
+
+        assert_eq!(
+            outcome,
+            Outcome::Formatted {
+                name: "fmt.sh".to_string(),
+                lines_changed: 1
+            },
+            "a formatter another thread was still writing is retried, not called unrunnable"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "FORMATTED\n");
     }
 
     #[tokio::test]
