@@ -255,8 +255,34 @@ mod tests {
         use crate::tui::app::App;
 
         let home = tempfile::tempdir().unwrap();
-        // The path the App will derive: `$HOME/.eclipse/state/log/<session>.log`.
+        // The path the App will derive: `<root>/state/log/<session>.log`, where the root is
+        // `$HOME/.eclipse` **unless `$ECLIPSE_HOME` is set** — `config.rs::home_root` prefers it,
+        // and the documented gate recipe for a host with its own `~/.eclipse/config.toml` is
+        // `ECLIPSE_HOME=/tmp/gate-scratch ./verify.sh`. So pinning `$HOME` alone left this test
+        // asserting on a path the process was not using: the writer wrote into the scratch home
+        // and `read_to_string` failed with "No such file or directory". Pin the whole root, not
+        // just the `~` half of it.
+        let root = home.path().join(".eclipse");
+        // Saved and put back, because `$ECLIPSE_HOME` and `$HOME` are process-wide and the other
+        // tests in this binary run in threads beside this one. The guard's `Drop` restores them
+        // even when an assertion below panics, so a red test cannot leave the next one pointed at
+        // a deleted directory.
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("ECLIPSE_HOME", v),
+                    None => std::env::remove_var("ECLIPSE_HOME"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("ECLIPSE_HOME"), std::env::var_os("HOME"));
         std::env::set_var("HOME", home.path());
+        std::env::set_var("ECLIPSE_HOME", &root);
         let mut app = App::new(
             crate::status::Status::new("m", "h:1", 1000, "/w".into()),
             "m",
@@ -267,12 +293,7 @@ mod tests {
         let (tx, writer) = spawn();
         app.tool_log = Some(tx);
 
-        let expected = home
-            .path()
-            .join(".eclipse")
-            .join("state")
-            .join("log")
-            .join("sesstest.log");
+        let expected = root.join("state").join("log").join("sesstest.log");
         app.log_tool("shell", r#"{"command":"ls"}"#, "the output", false);
         // **The assertion**: the UI thread's call is over and the entry is not on disk yet. Against
         // the inline writer this file exists here, because the append happened inside `log_tool`.
