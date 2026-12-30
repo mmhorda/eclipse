@@ -5792,7 +5792,7 @@ async fn real_main() -> Result<()> {
                             }
                         ),
                         (w, _, _) => format!(
-                            "{w} ({origin}; `provider.context_budget_tokens` is the rail \
+                            "{w} ({origin}; provider.context_budget_tokens is the rail \
                              — a mark on this window, not its axis)"
                         ),
                     }
@@ -5815,14 +5815,14 @@ async fn real_main() -> Result<()> {
                         (0, _) => "none: a request is never shortened".to_string(),
                         (b, 0) => format!("{b} estimated tokens"),
                         (b, _) if window > 0 => format!(
-                            "{b} estimated tokens from `provider.context_budget_tokens` — compacts \
-                             at {:.0}% of the window; `context.compact_at` {} is not in force",
+                            "{b} estimated tokens from provider.context_budget_tokens — compacts \
+                             at {:.0}% of the window; context.compact_at {} is not in force",
                             b as f64 / window as f64 * 100.0,
                             cfg.context.compact_at
                         ),
                         (b, _) => format!(
-                            "{b} estimated tokens from `provider.context_budget_tokens`; \
-                             `context.compact_at` {} is not in force",
+                            "{b} estimated tokens from provider.context_budget_tokens; \
+                             context.compact_at {} is not in force",
                             cfg.context.compact_at
                         ),
                     },

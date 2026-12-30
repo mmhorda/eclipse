@@ -280,13 +280,13 @@ fn budget_line_with(budget: usize, window: usize, keep: usize, pinned: bool) -> 
         (0, 0) => "no budget set".to_string(),
         (0, w) => format!("window {} · compaction off", short_tokens(w as u64)),
         (b, 0) if pinned => format!(
-            "rail {} from `provider.context_budget_tokens` · window unknown — no percentage \
+            "rail {} from provider.context_budget_tokens · window unknown — no percentage \
              can be drawn from a window nobody stated{tail}",
             short_tokens(b as u64)
         ),
         (b, w) if pinned => format!(
-            "rail {} of {} window from `provider.context_budget_tokens` · compacts at {:.0}% \
-             of the window; `compact_at` is not in force{tail}",
+            "rail {} of {} window from provider.context_budget_tokens · compacts at {:.0}% \
+             of the window; compact_at is not in force{tail}",
             short_tokens(b as u64),
             short_tokens(w as u64),
             b as f64 / w as f64 * 100.0
@@ -1298,6 +1298,8 @@ mod tests {
             budget_line_pinned(100_000, 200_000, 3),
         ] {
             assert!(!line.contains("  "), "unexpected gap in: {line:?}");
+            // `#3050`: the key name was wrapped in markdown backticks on a plain-text row.
+            assert!(!line.contains('`'), "no markdown on a status row: {line:?}");
         }
     }
 

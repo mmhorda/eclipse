@@ -210,7 +210,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/route",
         aliases: &[],
         args: Args::Unshown,
-        help: "pin this run to a lane (`/route <name>`), or say which one it is on",
+        help: "pin this run to a lane (/route <name>), or say which one it is on",
         fronts: &[Tui],
     },
     Command {
@@ -224,7 +224,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/profile",
         aliases: &[],
         args: Args::Unshown,
-        help: "which profile, from which file, under which home (`/profile list` for all)",
+        help: "which profile, from which file, under which home (/profile list for all)",
         fronts: &[Tui, Repl],
     },
     Command {
@@ -251,7 +251,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/upgrade",
         aliases: &[],
         args: Args::Shown("[check]"),
-        help: "move to the newest build (`check` asks whether there is one)",
+        help: "move to the newest build (check asks whether there is one)",
         fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
@@ -276,7 +276,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/loop",
         aliases: &[],
         args: Args::Shown("<interval> <prompt>"),
-        help: "send this prompt back into this session every interval (`status|pause|resume|stop`)",
+        help: "send this prompt back into this session every interval (status|pause|resume|stop)",
         // All three, and `Web` because the dashboard's gateway owns the timer there: a loop is the
         // one command whose meaning depends on which process is holding it, and every front has a
         // process. The line `/loop` answers with says which one.
@@ -286,14 +286,14 @@ pub const COMMANDS: &[Command] = &[
         name: "/cron",
         aliases: &[],
         args: Args::Unshown,
-        help: "the scheduled jobs: the table, `run <name>` and `logs <name> [n]`",
+        help: "the scheduled jobs: the table, run <name> and logs <name> [n]",
         fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/reasoning",
         aliases: &[],
         args: Args::Unshown,
-        help: "how much it thinks, and how much of it is drawn (`/reasoning high`)",
+        help: "how much it thinks, and how much of it is drawn (/reasoning high)",
         fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
@@ -314,7 +314,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/yolo",
         aliases: &[],
         args: Args::Unshown,
-        help: "stop asking before every tool call, until `/yolo off` (this session only)",
+        help: "stop asking before every tool call, until /yolo off (this session only)",
         // The dashboard gets it too (#285), and only because it can now show it: a `yolo` word in
         // the stats row, in the alert colour, painted from the server's state. The switch lived on
         // the terminal's bar and nowhere else while the browser had no strip to put it on, and a
@@ -340,7 +340,7 @@ pub const COMMANDS: &[Command] = &[
         name: "/archive",
         aliases: &[],
         args: Args::Unshown,
-        help: "file this session away — out of the list, still in the search (`list`, `off`)",
+        help: "file this session away — out of the list, still in the search (list, off)",
         fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
@@ -830,6 +830,10 @@ mod tests {
         assert!(tui.contains("/resume"), "{tui}");
         assert!(tui.contains("(also /sessions)"), "{tui}");
         assert!(tui.contains("(also /quit)"), "{tui}");
+        assert!(
+            !tui.contains('`'),
+            "no markdown in a plain-text table: {tui}"
+        );
         // The help column starts at the same place on every line.
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
