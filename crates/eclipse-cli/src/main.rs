@@ -6012,7 +6012,9 @@ async fn real_main() -> Result<()> {
                         } else {
                             memory.replace(kept.clone())?;
                             println!(
-                                "pruned {dropped} entr(y/ies); {} left, {used} of {budget} chars",
+                                "pruned {dropped} {}; {} left, {used} of {budget} chars",
+                                // `#3060`: `1 entr(y/ies)` was the last `(y/ies)` suffix left.
+                                if dropped == 1 { "entry" } else { "entries" },
                                 kept.len()
                             );
                             for entry in &entries[..dropped] {
@@ -6327,20 +6329,34 @@ async fn real_main() -> Result<()> {
                             Err(e) => eprintln!("{} {id}: {e}", style.yellow("skipped")),
                         }
                     }
-                    println!("{} {removed} session(s)", style.green("pruned"));
+                    println!(
+                        "{} {removed} {}",
+                        style.green("pruned"),
+                        if removed == 1 { "session" } else { "sessions" }
+                    );
                     if plan.pinned_kept > 0 {
                         println!(
-                            "{} pinned session(s) were out of reach (unpin to let a prune take one)",
-                            plan.pinned_kept
+                            "{} pinned {} were out of reach (unpin to let a prune take one)",
+                            plan.pinned_kept,
+                            if plan.pinned_kept == 1 {
+                                "session"
+                            } else {
+                                "sessions"
+                            }
                         );
                     }
                     // Archived rows are kept by default, and the sentence names the flag that
                     // would have taken them — a count with no way to act on it is noise (`#240`).
                     if plan.archived_kept > 0 {
                         println!(
-                            "{} archived session(s) were left alone (pass --archived to let a \
+                            "{} archived {} were left alone (pass --archived to let a \
                              prune take them)",
-                            plan.archived_kept
+                            plan.archived_kept,
+                            if plan.archived_kept == 1 {
+                                "session"
+                            } else {
+                                "sessions"
+                            }
                         );
                     }
                 }
@@ -6994,7 +7010,10 @@ async fn real_main() -> Result<()> {
                                 counted_servers.fetch_add(1, Ordering::Relaxed);
                                 counted_tools.fetch_add(count, Ordering::Relaxed);
                                 if startup == McpStartup::Lines {
-                                    println!("  mcp `{name}`: {count} tools");
+                                    println!(
+                                        "  mcp `{name}`: {count} {}",
+                                        if count == 1 { "tool" } else { "tools" }
+                                    );
                                 }
                             }
                             _ => {}
@@ -7014,9 +7033,14 @@ async fn real_main() -> Result<()> {
                 if startup == McpStartup::Summary {
                     let servers = servers.load(std::sync::atomic::Ordering::Relaxed);
                     if servers > 0 {
+                        // `#3060`: `1 servers` and `1 tools` read as a typo, and the space
+                        // before `s` made the duration a different shape from every other one
+                        // (`2.3s`).
+                        let tools = tools.load(std::sync::atomic::Ordering::Relaxed);
                         println!(
-                            "  mcp: {servers} servers, {} tools in {:.1} s",
-                            tools.load(std::sync::atomic::Ordering::Relaxed),
+                            "  mcp: {servers} {}, {tools} {} in {:.1}s",
+                            if servers == 1 { "server" } else { "servers" },
+                            if tools == 1 { "tool" } else { "tools" },
                             clock.elapsed().as_secs_f64()
                         );
                     }

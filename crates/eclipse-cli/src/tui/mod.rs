@@ -6898,7 +6898,7 @@ mod tests {
         let picker = a.picker.as_ref().expect("the list is up");
         assert_eq!(picker.kind, app::PickerKind::Tasks);
         assert_eq!(picker.title, "task");
-        assert_eq!(picker.count_label(), "1 tasks");
+        assert_eq!(picker.count_label(), "1 task");
         assert_eq!(picker.items[0].id, "1700000000000-1-0");
         assert!(
             picker.items[0].note.contains("running"),

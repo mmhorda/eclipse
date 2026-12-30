@@ -2938,7 +2938,14 @@ fn approval_summary(summary: &str, inner: usize, cap: usize) -> Vec<String> {
     // The last row is the count of what did not fit, so one row fewer of the command is shown.
     let hidden = wrapped.len() - cap + 1;
     let mut shown: Vec<String> = wrapped.into_iter().take(cap - 1).collect();
-    shown.push(truncate(&format!("… {hidden} more lines"), inner));
+    // `#3060`: one row left over read as "1 more lines".
+    shown.push(truncate(
+        &format!(
+            "… {hidden} more {}",
+            if hidden == 1 { "line" } else { "lines" }
+        ),
+        inner,
+    ));
     shown
 }
 

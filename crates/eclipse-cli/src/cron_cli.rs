@@ -1318,6 +1318,27 @@ fn eclipse_bin() -> std::path::PathBuf {
     std::path::PathBuf::from("eclipse")
 }
 
+/// ` (+400 more chars in /path/run.md)` — what the shown line leaves out (`#3060`).
+///
+/// It used to print the *whole* run's char count, so a 500-char run whose answer showed 100
+/// characters claimed "500 more chars" above a 100-character excerpt: a number that was neither
+/// the length of what was shown nor of what was missing. And one missing char is a char.
+fn more_chars_line(run: &eclipse_core::cron::RunView) -> String {
+    let shown = run.answer.chars().count();
+    let more = run.chars.saturating_sub(shown);
+    if more > 0 {
+        format!(
+            " (+{more} more {} in {})",
+            if more == 1 { "char" } else { "chars" },
+            run.path
+        )
+    } else if run.truncated {
+        format!(" (truncated in {})", run.path)
+    } else {
+        String::new()
+    }
+}
+
 /// `/cron run <name>`: fire one job now, in a child process, and report what it did.
 ///
 /// Waits: the issue asks for the exit code, and an exit code that arrives later in another pane is
@@ -1371,11 +1392,7 @@ pub fn run_now(
             "{} {}{}",
             style.dim("said:"),
             run.answer,
-            if run.truncated || run.chars > run.answer.chars().count() {
-                format!(" (+{} more chars in {})", run.chars, run.path)
-            } else {
-                String::new()
-            }
+            more_chars_line(run)
         ));
     }
     if !out.is_empty() {
@@ -1888,5 +1905,33 @@ mod tests {
         assert!(note.contains("outside the shown window"), "{note}");
         let note = monitor_note("before", "after");
         assert!(!note.contains("outside the shown window"), "{note}");
+    }
+
+    /// `#3060`: the line under a job's answer printed the *whole* run's char count, so a
+    /// 500-char run whose answer showed 100 characters claimed "500 more chars" over a 100-char
+    /// excerpt. What is missing is the difference, and one missing char is a char.
+    #[test]
+    fn a_job_answer_says_how_many_chars_are_missing_not_how_long_the_run_was() {
+        let run = |chars: usize, answer: &str, truncated: bool| eclipse_core::cron::RunView {
+            at_ms: 0,
+            at: String::new(),
+            answer: answer.to_string(),
+            text: answer.to_string(),
+            chars,
+            truncated,
+            path: "/tmp/run.md".into(),
+        };
+        let line = more_chars_line(&run(500, &"x".repeat(100), true));
+        assert!(line.contains("(+400 more chars in /tmp/run.md)"), "{line}");
+        let line = more_chars_line(&run(101, &"x".repeat(100), true));
+        assert!(
+            line.contains("(+1 more char in"),
+            "one char is a char: {line}"
+        );
+        // Nothing missing and nothing cut: no tail at all.
+        assert_eq!(more_chars_line(&run(100, &"x".repeat(100), false)), "");
+        // Cut with nothing left to count still says it was cut.
+        let line = more_chars_line(&run(100, &"x".repeat(100), true));
+        assert!(line.contains("(truncated in /tmp/run.md)"), "{line}");
     }
 }

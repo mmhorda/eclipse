@@ -749,9 +749,11 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     };
     writeln!(term.out, "  {shape_line}")?;
     let turn_word = if turns == 1 { "turn" } else { "turns" };
+    // `#3060`: `1 session(s) intact` — the plural was a suffix rather than a word.
+    let session_word = if sessions == 1 { "session" } else { "sessions" };
     writeln!(
         term.out,
-        "  {sessions} session(s) intact, {turns} live {turn_word} finished first"
+        "  {sessions} {session_word} intact, {turns} live {turn_word} finished first"
     )?;
     let facts = eclipse_core::maintenance::Facts {
         from: from_version.clone(),
@@ -944,7 +946,10 @@ fn raise_doctor_notice(sessions: &Path, version: &str, count: usize, problem: bo
         format!("upgrade:{version}:doctor"),
         severity,
         SOURCE_UPGRADE,
-        format!("Upgrade to {version} left {count} finding(s) in `eclipse doctor`"),
+        format!(
+            "Upgrade to {version} left {count} {} in `eclipse doctor`",
+            if count == 1 { "finding" } else { "findings" }
+        ),
         eclipse_core::maintenance::now() * 1000,
     );
     let _ = eclipse_core::session::SessionStore::new(dir).raise_notices(vec![notice]);

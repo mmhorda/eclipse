@@ -566,11 +566,14 @@ impl Status {
                         .map(short_duration)
                         .unwrap_or_else(|| "--".into()),
                     short_duration(last.latency_ms),
+                    // `#3060`: this row printed `25.0 t/s` while the line above the prompt printed
+                    // `25 t/s` — one measurement, two roundings. Both now round the same way, and
+                    // the TUI bar (`tokens_per_sec_text`) already did.
                     match (last.tokens_per_sec(), last.ttft_ms) {
                         (Some(tps), Some(ttft)) => {
-                            format!(" · {tps:.1} t/s · first token {}", short_duration(ttft))
+                            format!(" · {tps:.0} t/s · first token {}", short_duration(ttft))
                         }
-                        (Some(tps), None) => format!(" · {tps:.1} t/s"),
+                        (Some(tps), None) => format!(" · {tps:.0} t/s"),
                         _ => String::new(),
                     }
                 ),
@@ -1434,7 +1437,10 @@ mod tests {
         let text = s.detail(&plain());
         assert!(text.contains("prompt 1000 (900 cached)"), "{text}");
         assert!(text.contains("cache 90%"), "session cache ratio: {text}");
-        assert!(text.contains("25.0 t/s"), "{text}");
+        assert!(
+            text.contains("25 t/s"),
+            "one rounding for one measurement: {text}"
+        );
         assert!(text.contains("first token 0.3s"), "{text}");
     }
 

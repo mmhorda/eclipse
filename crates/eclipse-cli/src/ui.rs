@@ -261,7 +261,11 @@ impl EventPrinter {
                 let _ = writeln!(
                     err,
                     "{}",
-                    style.dim(&format!("🧠 recalled {facts} memories"))
+                    // `#3060`: one fact is a memory, not `1 memories`.
+                    style.dim(&format!(
+                        "🧠 recalled {facts} {}",
+                        if *facts == 1 { "memory" } else { "memories" }
+                    ))
                 );
             }
             // A printer writes the lines in order, so it needs no id (`#366`).
@@ -331,8 +335,12 @@ impl EventPrinter {
                     }
                     MemoryStatus::NotUsed => String::new(),
                 };
+                // `#3060`: `1 older turn(s)` read as a placeholder nobody filled in. One turn is
+                // a turn, one message is a message.
                 let line = format!(
-                    "[context: {turns} older turn(s), {messages} message(s) replaced by the compiled handoff to fit provider.context_budget_tokens{how}{}]",
+                    "[context: {turns} older {}, {messages} {} replaced by the compiled handoff to fit provider.context_budget_tokens{how}{}]",
+                    if *turns == 1 { "turn" } else { "turns" },
+                    if *messages == 1 { "message" } else { "messages" },
                     said(judgement)
                 );
                 let _ = writeln!(err, "{}", style.dim(&line));
@@ -439,7 +447,14 @@ fn print_diff(err: &mut dyn Write, style: &Style, rows: &[eclipse_core::diff::Ro
         let _ = writeln!(err, "{line}");
     }
     if hidden > 0 {
-        let _ = writeln!(err, "{}", style.dim(&format!("  … {hidden} more line(s)")));
+        let _ = writeln!(
+            err,
+            "{}",
+            style.dim(&format!(
+                "  … {hidden} more {}",
+                if hidden == 1 { "line" } else { "lines" }
+            ))
+        );
     }
 }
 
@@ -793,7 +808,7 @@ mod tests {
         let (_, err) = render(&[patch_event(&output)]);
         let rows: Vec<&str> = err.lines().collect();
         assert_eq!(rows.len(), DIFF_ROWS + 1, "the cap and the count: {err}");
-        assert!(rows.last().unwrap().contains("more line(s)"), "{err}");
+        assert!(rows.last().unwrap().contains("more lines"), "{err}");
     }
 
     #[test]
@@ -806,8 +821,8 @@ mod tests {
         }]);
         assert_eq!(out, "");
         assert!(
-            err.contains("3 older turn(s)")
-                && err.contains("12 message(s)")
+            err.contains("3 older turns")
+                && err.contains("12 messages")
                 && err.contains("compiled handoff")
                 && !err.contains("model-written summary"),
             "{err}"
@@ -824,7 +839,7 @@ mod tests {
         };
         let (_, used) = render(&[event(JudgementStatus::Used { bullets: 3 })]);
         assert!(
-            used.contains("2 older turn(s)")
+            used.contains("2 older turns")
                 && used.contains("compiled handoff")
                 && used.contains("3 grounded bullets added by the aux route"),
             "{used}"
@@ -931,5 +946,25 @@ mod tests {
         assert_eq!(sanitize("l1\n\tl2", true), "l1\n\tl2");
         assert_eq!(sanitize("l1\nl2", false), "l1\\nl2");
         assert!(!clip("\x1b[31mred", 20).contains('\x1b'));
+    }
+
+    /// `#3060`: the REPL printed `recalled 1 memories`, the diff cap printed `1 more line(s)` and
+    /// the context note printed `1 older turn(s)` — three ways of not deciding a plural.
+    #[test]
+    fn a_count_of_one_is_written_in_the_singular() {
+        let (_, err) = render(&[AgentEvent::Recalled { facts: 1 }]);
+        assert!(err.contains("recalled 1 memory"), "{err}");
+        assert!(!err.contains("1 memories"), "{err}");
+        let (_, used) = render(&[AgentEvent::ContextTrimmed {
+            turns: 1,
+            messages: 1,
+            memory: MemoryStatus::NotUsed,
+            judgement: JudgementStatus::Off,
+        }]);
+        assert!(
+            used.contains("1 older turn,") && used.contains("1 message replaced"),
+            "{used}"
+        );
+        assert!(!used.contains("(s)"), "{used}");
     }
 }

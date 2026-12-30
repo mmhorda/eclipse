@@ -1088,17 +1088,33 @@ impl Picker {
     /// `12 stored` — or `3 of 12 stored` while a query is narrowing it, so the count never
     /// pretends the list is shorter than it is.
     pub fn count_label(&self) -> String {
-        let what = match self.kind {
+        let total = self.all.len();
+        // `#3060`: `1 tasks` and `1 children` came from a fixed noun per kind. A count has to be
+        // readable, so the two kinds that name a thing that can be one get both spellings; the
+        // others (`stored`, `configured`, `served`) are adjectives and read on either number.
+        let what = |n: usize| match self.kind {
             PickerKind::Sessions => "stored",
             PickerKind::Provider => "configured",
             PickerKind::Model => "served",
-            PickerKind::Tasks => "tasks",
-            PickerKind::Children => "children",
+            PickerKind::Tasks => {
+                if n == 1 {
+                    "task"
+                } else {
+                    "tasks"
+                }
+            }
+            PickerKind::Children => {
+                if n == 1 {
+                    "child"
+                } else {
+                    "children"
+                }
+            }
         };
         if self.query.trim().is_empty() {
-            format!("{} {}", self.all.len(), what)
+            format!("{total} {}", what(total))
         } else {
-            format!("{} of {} {}", self.items.len(), self.all.len(), what)
+            format!("{} of {total} {}", self.items.len(), what(total))
         }
     }
 
@@ -3949,6 +3965,37 @@ mod tests {
         picker.type_char('l');
         picker.type_char(' ');
         assert_eq!(picker.items.len(), 1, "trailing space keeps the match");
+    }
+
+    /// `#3060`: a one-row Tasks or Children picker said `1 tasks` / `1 children`, because the noun
+    /// was fixed per kind. A count with one of a count-noun has to say the singular.
+    #[test]
+    fn a_one_row_picker_says_one_task_not_one_tasks() {
+        let one = |kind: PickerKind, title: &'static str, name: &str| Picker {
+            kind,
+            title,
+            items: Vec::new(),
+            all: vec![picked(name, Some(name), "")],
+            query: String::new(),
+            cursor: 0,
+            route: None,
+        };
+        assert_eq!(one(PickerKind::Tasks, "task", "t").count_label(), "1 task");
+        assert_eq!(
+            one(PickerKind::Children, "child", "c").count_label(),
+            "1 child"
+        );
+        let mut two = one(PickerKind::Tasks, "task", "t");
+        two.all.push(picked("t2", None, ""));
+        assert_eq!(two.count_label(), "2 tasks");
+        let mut two = one(PickerKind::Children, "child", "c");
+        two.all.push(picked("c2", None, ""));
+        assert_eq!(two.count_label(), "2 children");
+        // The three adjective kinds read on either number and are left alone.
+        assert_eq!(
+            one(PickerKind::Sessions, "sessions", "s").count_label(),
+            "1 stored"
+        );
     }
 
     #[test]
