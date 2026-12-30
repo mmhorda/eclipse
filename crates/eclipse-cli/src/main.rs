@@ -6347,12 +6347,12 @@ async fn real_main() -> Result<()> {
                     );
                     if plan.pinned_kept > 0 {
                         println!(
-                            "{} pinned {} were out of reach (unpin to let a prune take one)",
+                            "{} pinned {} out of reach (unpin to let a prune take one)",
                             plan.pinned_kept,
                             if plan.pinned_kept == 1 {
-                                "session"
+                                "session was"
                             } else {
-                                "sessions"
+                                "sessions were"
                             }
                         );
                     }
@@ -6360,13 +6360,13 @@ async fn real_main() -> Result<()> {
                     // would have taken them — a count with no way to act on it is noise (`#240`).
                     if plan.archived_kept > 0 {
                         println!(
-                            "{} archived {} were left alone (pass --archived to let a \
-                             prune take them)",
+                            "{} archived {} left alone (pass --archived to let a prune \
+                             take them)",
                             plan.archived_kept,
                             if plan.archived_kept == 1 {
-                                "session"
+                                "session was"
                             } else {
-                                "sessions"
+                                "sessions were"
                             }
                         );
                     }

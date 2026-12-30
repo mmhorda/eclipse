@@ -770,11 +770,8 @@ fn sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach() {
     );
     assert!(pruned.status.success(), "{pruned:?}");
     let said = stdout(&pruned);
-    assert!(said.contains("pruned 0 session(s)"), "{said}");
-    assert!(
-        said.contains("1 pinned session(s) were out of reach"),
-        "{said}"
-    );
+    assert!(said.contains("pruned 0 sessions"), "{said}");
+    assert!(said.contains("1 pinned session was out of reach"), "{said}");
     assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("old"));
 
     // Unpinned, the same rule takes it.
@@ -839,9 +836,9 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
     );
     assert!(pruned.status.success(), "{pruned:?}");
     let said = stdout(&pruned);
-    assert!(said.contains("pruned 0 session(s)"), "{said}");
+    assert!(said.contains("pruned 0 sessions"), "{said}");
     assert!(
-        said.contains("1 archived session(s) were left alone") && said.contains("--archived"),
+        said.contains("1 archived session was left alone") && said.contains("--archived"),
         "{said}"
     );
 
@@ -858,7 +855,7 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
         ],
     );
     assert!(pruned.status.success(), "{pruned:?}");
-    assert!(stdout(&pruned).contains("pruned 1 session(s)"));
+    assert!(stdout(&pruned).contains("pruned 1 session"));
 
     // And unarchive puts a row back where the list can see it.
     assert!(run(home.path(), &["sessions", "archive", "new"])
