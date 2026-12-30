@@ -1809,6 +1809,21 @@ if nothing at all falls back to it.
 of the chain, or the pinned one) and nothing new is printed. A config without routes needs no
 change.
 
+**One table instead of four keys** (`#3007`). `[provider.roles]` names a route per role — the same
+four roles, in one table:
+
+```toml
+[provider.roles]
+approver = "cheap"
+judgement = "big"
+```
+
+It slots into the same ladder between a role's own key and `aux`: **a role's own key** (`[provider]
+approver`, `title`, `judge`, `delegate`) **> `[provider.roles].<role>` > `[provider] aux` > the
+route the run is on**, and a `--route` pin still wins over all of it. An unknown route fails at
+load naming the routes that exist, and so does an unknown role — a misspelled key that matched
+nothing would be a pin that never applied.
+
 **If the aux route is down.** The judgement is skipped and the older turns are replaced by the
 compiled handoff without its decision section, with the reason in the trim event and on stderr;
 the run itself carries on. The aux route is not part of the `fallback` chain, so it is not walked
@@ -2544,6 +2559,11 @@ says exactly that when it refuses a file that is not executable.
   added one since, `{"list": true}` is the answer that is always current.
 
 Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"`.
+
+**One script at a time.** `[tools] script_allow = ["backup/run.sh"]` names the scripts that run
+without asking, exactly as a caller types them (a subdirectory included). The global `[tools]
+script` stays the rule for every other script, so granting one never widens another, and a
+`{"list": true}` is answered without a card either way.
 
 **From a shell.** `shell` runs with `ECLIPSE_SCRIPTS_DIR` set to the scripts directory, and with
 that directory on `PATH` **last**, so a script the agent wrote last run is a command when nothing

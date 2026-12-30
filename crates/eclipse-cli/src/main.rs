@@ -2210,10 +2210,10 @@ async fn repl(
     let session_allows = SessionAllows::new();
     // `#2996`: the grants that outlive the process — "Allow always" on the card. ONE set for the
     // whole session, like the one above, so a grant answers the *next* call too and not only the
-    // next run. It starts empty: the config key it is stored under, `[tools] always_allow`, is owed
-    // to the release commit (a new key moves `CONFIG_VERSION`), and that commit fills this with
-    // `AlwaysAllows::from_entries(cfg.tools.always_allow.clone())` — one line, here.
-    let already_allows = AlwaysAllows::new();
+    // next run. `#2996`'s key `[tools] always_allow` landed in the 0.42.0 release commit, so the
+    // set is now filled from the file: what a previous run's `Always` answer recorded is what this
+    // run starts with.
+    let already_allows = AlwaysAllows::from_entries(cfg.tools.always_allow.clone());
     // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
     // the line that made it. The file's own default is what the process starts with: the key
     // outlives the process, a keypress does not.
@@ -7789,6 +7789,9 @@ async fn real_main() -> Result<()> {
                     tool_display: cfg.cli.tool_display,
                     hook_notes,
                     spawner: spawner.clone(),
+                    // `#2996`: the durable grants, so an `Always` answer from a previous run
+                    // answers this one without a card.
+                    always_allow: cfg.tools.always_allow.clone(),
                     // The same sandbox the model's `shell` gets: a bang command is the human's,
                     // but `[tools] shell_isolate` is about the machine, not about who typed it.
                     sandbox: {

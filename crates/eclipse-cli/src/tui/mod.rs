@@ -679,6 +679,9 @@ pub struct Setup {
     /// What a `!command` runs under: the same `[tools] shell_isolate` the model's `shell` gets.
     /// Built by the caller, which has the config, so the two cannot disagree about the mode.
     pub sandbox: eclipse_core::sandbox::Sandbox,
+    /// `#2996`: the durable grants on disk — `[tools] always_allow` — so an `Always` answer from a
+    /// previous run answers this one without a card. Filled by the caller, which has the config.
+    pub always_allow: Vec<String>,
     /// `/bg` and `/tasks`: the registry and the flags a background run inherits. `None` when this
     /// session has no state directory, and then both verbs say so instead of guessing.
     pub spawner: Option<crate::bg::Spawner>,
@@ -794,6 +797,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         spawner,
         reasoning,
         tool_display,
+        always_allow,
     } = setup;
     // Before the terminal is touched, so there is no window where raw mode is on and the signal
     // that arrives is still the default one.
@@ -872,14 +876,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.set_checkpoints(agent.tools().checkpoints().cloned());
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
-    // `#2996`: and one for the durable grants, which answer the next *run* too. It starts empty —
-    // the config key they live in, `[tools] always_allow`, is owed to the release commit, which
-    // fills it with `AlwaysAllows::from_entries(cfg.tools.always_allow.clone())`.
+    // `#2996`: and one for the durable grants, which answer the next *run* too. `[tools]
+    // always_allow` landed in the 0.42.0 release commit, so the set is filled from the file.
     let l = Loop {
         handle: handle.clone(),
         tx: tx.clone(),
         agent: Arc::clone(&agent),
-        always: AlwaysAllows::new(),
+        always: AlwaysAllows::from_entries(always_allow),
         allows: SessionAllows::new(),
         sandbox,
         spawner,

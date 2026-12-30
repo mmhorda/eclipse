@@ -4645,11 +4645,10 @@ impl Agent {
                 .map(|d| d.join("picture-tokens.json")),
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
-        // `#3015`: the agent's own turn wall clock. `[agent] turn_timeout_secs` does not exist yet
-        // — the key is owed to the release commit with the rest of Wave 4's keys — so this reads
-        // the same "no bound" the struct starts with, and the wiring is here for the commit that
-        // adds it.
-        .with_turn_timeout(std::time::Duration::ZERO)
+        // `#3015`: the agent's own turn wall clock, from `[agent] turn_timeout_secs`. Zero — the
+        // default — is no bound, which is what every run had before the key existed; a run may
+        // still override it through `RunOptions::turn_timeout`.
+        .with_turn_timeout(std::time::Duration::from_secs(cfg.agent.turn_timeout_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
         .with_routes(routes, chain.source)

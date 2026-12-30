@@ -1107,6 +1107,39 @@ mod tests {
         assert!(always.entries().iter().all(|e| e != "shell_allowlist"));
     }
 
+    /// `#2996`'s key, `[tools] always_allow`, landed in the 0.42.0 release commit: what one run
+    /// wrote is what the next run's gate starts from, and a hand-edited widening in that key
+    /// grants nothing. Red with the call site left at `AlwaysAllows::new()`: the gate refused a
+    /// tool the config had already granted.
+    #[test]
+    fn a_grant_in_the_config_answers_the_next_run_and_a_widening_in_it_grants_nothing() {
+        let cfg = eclipse_core::config::Config::from_toml_str(
+            "[tools]\nalways_allow = [\"web_search\", \"shell:date\", \"shell\", \"script\"]\n",
+        )
+        .expect("a config naming the key");
+        let always = AlwaysAllows::from_entries(cfg.tools.always_allow.clone());
+        let gate =
+            TtyApprover::new(Style::plain(), SessionAllows::new()).with_always(always.clone());
+        assert!(
+            gate.allowed("web_search"),
+            "the grant the file carries answers this run"
+        );
+        assert!(!gate.allowed("fetch"), "one tool, not every tool");
+        // The two widenings a hand edit could write grant nothing: a bare `shell` and `script`.
+        assert!(
+            !always.contains("shell", Some("rm -rf x")),
+            "a bare `shell` entry in the file grants no program"
+        );
+        assert!(
+            always.contains("shell", Some("date -u")),
+            "the `shell:date` entry is the one that grants `date`"
+        );
+        assert!(
+            !always.contains("script", None),
+            "a `script` grant grants nothing"
+        );
+    }
+
     /// `#2996`: the command a grant is recorded from is the one in the call's own arguments — not
     /// the summary, which is a sentence for a person to read.
     #[test]

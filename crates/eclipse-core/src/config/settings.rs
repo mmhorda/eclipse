@@ -913,6 +913,7 @@ pub fn about(path: &str) -> &'static str {
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
         ("agent.trace_content", "Record full prompts, tool arguments and results in trace spans (off by default; may log sensitive data)"),
         ("agent.verify_gate", "After a run writes files: `off`, `warn` (state the recipe's outcome) or `block` (a failing phase goes back to the model, twice)"),
+        ("agent.turn_timeout_secs", "Wall-clock ceiling for one turn in seconds (a model reply plus the tool calls it leads to); 0 = no bound"),
         (
             "agent.prompt_blocks",
             "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
@@ -1064,6 +1065,7 @@ pub fn about(path: &str) -> &'static str {
         ("sessions.retention_keep_days", "Default for `sessions prune --keep-days`: delete sessions idle past this many days; 0 = off"),
         // [skills]
         ("skills.index_budget_chars", "Character ceiling for the skill index in the system prompt; excess skills drop (0 = no cap)"),
+        ("skills.dirs", "Extra directories searched for skills, after the workspace's and before any plugin's; `~` is the home directory"),
         // [vision]
         ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
         ("vision.route", "Route that describes images (`text` mode and `auto` fallback); empty = none; unknown name refused at load"),
@@ -1147,6 +1149,8 @@ pub fn about(path: &str) -> &'static str {
         ("tools.read_file", "Policy (`allow`/`ask`/`deny`) to read workspace files; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.rewrite_guard_bytes", "Size in bytes above which `write_file` needs `force` to overwrite an existing file; 0 = off"),
         ("tools.script", "Policy (`allow`/`ask`/`deny`) to run scripts from the scripts dir (`list` skips `ask`); `ask` prompts in CLI/web, refuses unattended"),
+        ("tools.script_allow", "Script names (as a caller types them, e.g. `backup/run.sh`) that run without asking; `[tools] script` stays the rule for every other one"),
+        ("tools.always_allow", "Durable grants an `Always` answer records: a tool name, or `shell:<program>` — never a bare `shell`, never `script`/`execute_code`"),
         ("tools.search", "Policy (`allow`/`ask`/`deny`) to query SearXNG (`web_search`); `ask` prompts in CLI/web and refuses unattended"),
         ("tools.browser", "Policy (`allow`/`ask`/`deny`) for all five browser tools; one key because driving a browser is one capability"),
         ("tools.search_files", "Policy (`allow`/`ask`/`deny`) to walk and search workspace files; `ask` prompts in CLI/web and refuses unattended"),

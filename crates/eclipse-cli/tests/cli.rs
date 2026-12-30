@@ -69,7 +69,7 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
           "recommended": "1.2.0",
           "versions": [
             {"version": "1.1.0", "source": "PLACEHOLDER_A", "api": 2, "eclipse": ">=0.40"},
-            {"version": "1.2.0", "source": "PLACEHOLDER_B", "api": 2, "eclipse": "0.41.x"}
+            {"version": "1.2.0", "source": "PLACEHOLDER_B", "api": 2, "eclipse": "PLACEHOLDER_ECLIPSE.x"}
           ]
         }
       ]
@@ -79,7 +79,14 @@ fn a_plugin_index_is_read_searched_and_installed_by_name() {
     // the install path exercised is a clone rather than a directory copy.
     let plugins = home.path().join("src-plugins");
     std::fs::create_dir_all(&plugins).unwrap();
+    // The claim tracks this build's own minor, so a version bump does not turn a compatible
+    // plugin into a refusal half-way through this test (`0.41.x` did, at 0.42.0).
+    let minor = env!("CARGO_PKG_VERSION")
+        .rsplit_once('.')
+        .map(|(minor, _)| minor)
+        .expect("a three-part version");
     let index_json = index_json
+        .replace("PLACEHOLDER_ECLIPSE.x", &format!("{minor}.x"))
         .replace(
             "PLACEHOLDER_A",
             &git_plugin_repo(&plugins, "pdf-tools", "1.1.0"),

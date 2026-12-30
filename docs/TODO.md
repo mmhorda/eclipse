@@ -17,6 +17,19 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.0**, dated **2026-12-30** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The 0.41.21 issue sweep: 63 open audit
+  issues worked in waves on one branch — 59 fixed, three left half built with what is left named on
+  the issue, one deferred. `eclipse doctor --repair <area>` re-probes an area and writes nothing
+  (`#3006`); `eclipse_core::tools_view` is one registry walker behind `eclipse tools list --json`
+  and `GET /api/tools` (`#2997`); a turn has its own wall clock (`#3015`); the aux spend is counted
+  (`#3007`); a skill whose `requires:` cannot be met is dropped (`#3012`); `scripts run` takes a
+  timeout and scripts live in subdirectories (`#3013`); a cron job caps its own turns and resumes
+  its own session (`#3004`); a shortened tool result becomes its digest (`#3005`); the dashboard
+  exports, bulk-acts and tags sessions (`#3016`); the redactor reaches tool arguments and the
+  prompt (`#3011`); a session records its project (`#2994`). Config shape moved: **41** — five
+  keys together (`[tools] always_allow`, `[provider.roles]`, `[tools] script_allow`,
+  `[skills] dirs`, `[agent] turn_timeout_secs`).
 - **0.41.21**, dated **2026-12-30** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). The 0.41.8 web audit lane: the seventeen
   fixes in the dashboard page merged as #3024 after 0.41.20 was tagged, and the eighteenth issue
@@ -202,6 +215,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.0** | The 0.41.21 issue sweep — 59 of 63 fixed on one branch. `doctor --repair <area>` re-probes an area and writes nothing (`#3006`); one registry walker behind `eclipse tools list --json` and the dashboard's tools pane (`#2997`); a turn's own wall clock (`#3015`); the aux spend counted (`#3007`); a skill whose `requires:` cannot be met dropped (`#3012`); a script timeout and subdirectories (`#3013`); a cron job capping its own turns (`#3004`); a shortened tool result becomes its digest (`#3005`); dashboard exports, bulk actions and tags (`#3016`); the redactor on tool arguments and the prompt (`#3011`); a session's own project (`#2994`) — config shape goes to **41** |
 | **0.41.21** | The 0.41.8 web audit lane — 17 fixes in the dashboard page (17 issues) and #2869 closed as falsified. A chip's accessible name is its measurement (`#2866`); the patch delta is printed once (`#2897`); the MCP empty cell spans the table (`#2900`); a diff copies as `copy diff` (`#2871`) and its marker draws the rest (`#2896`); search hits copy (`#2870`); a failed preview is not `loaded` (`#2872`); replay keeps file cards (`#2867`); `loadOlder` does not collapse (`#2868`); `/new` clears the stats (`#2884`); a blank rename is not sent (`#2892`); archiving the open session lets the pane go (`#2893`); a find hit is marked active (`#2894`); an orphan paste chip goes (`#2883`); `https://` is refused for its missing host (`#2885`); the gateway pill agrees with its card (`#2898`); a slow MCP save says `saving…` (`#2899`) — config shape does not move (**40**) |
 | **0.41.20** | The 0.41.8 TUI lane finished — 27 issues in four PRs — plus ten batched audit fixes and the last CLI edges. `/help` is a page that pages (`#2925`); a drawn approval card takes the answer key at once (`#2923`); `/compress` on an empty session says there is nothing to compact (`#2927`); Ctrl+D mid-stream counts `1 turn (interrupted)` (`#2932`); a silent PTY exits 1 with a sentence (`#2933`); the `^T` summary promises the echo it gets (`#2910`); a streaming reply keeps every line (`#2909`) and a table split across a chunk stays whole (`#2905`); the legend names the row below the prompt (`#2928`) — config shape does not move (**40**) |
 | **0.41.19** | Seventeen off the 0.41.8 minor pile across three merged batches, plus #2981. `md::code_spans` is public and `md::highlight_lines` wraps it per line, `Lang::from_path` names a language from a path, and shell text colours `--flag` and the operators — so the dashboard and the TUI draw one tool body from one core table (`#2981`). A folded dashboard card no longer opens itself and carries `+N`/`−M` in colour; the TUI row carries the same counts and tokenizes an unfolded body. `Yolo::apply` toggles with `fetch_xor` (`#2793`); `${NAME}` says "set but empty" (`#2778`); a `Failed` run holding a tool call is `Interrupted` and keeps its note (`#2801`, `#2802`); `merge_and_write` refuses a `setup.json` it cannot read instead of wiping it (`#2791`); `download()` redacts its URL and its reqwest error (`#2777`); `Report::conclude` ignores `bootstrap` (`#2837`); `edition_of` reads `edition.workspace = true` from the same manifest (`#2843`) — config shape does not move (**40**) |
@@ -271,13 +285,12 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.41.21 is released**: the 0.41.8 web audit lane — seventeen fixes in the dashboard page, merged as #3024, and the eighteenth issue closed as falsified. A stats chip's accessible name is its own measurement (`#2866`); a patch row prints its delta once (`#2897`); the MCP empty-state cell spans all seven columns (`#2900`); a diff copies as `copy diff` (`#2871`) and its `▾ N more lines` marker is a button that draws the rest (`#2896`); a `web_search` row with hits copies the hits (`#2870`); a preview whose read failed is no longer marked loaded (`#2872`); replay keeps the file cards behind a picture (`#2867`) and `loadOlder` no longer collapses into the newest page (`#2868`); `/new` clears the stats row (`#2884`); a blank rename is not sent (`#2892`); archiving the open session lets the pane go (`#2893`); a session opened from a find hit is marked active (`#2894`); an orphaned paste chip goes with its placeholder (`#2883`); the prefilled `https://` is refused for its missing host (`#2885`); the gateway pill agrees with its own card (`#2898`); and a slow MCP save says `saving…` and disables the button (`#2899`). `#2869` needed no code — `mdPin` already pins a short row's cells to their columns, fixed in `668077e1` (0.41.10). Config shape does not move (**40**).
+**0.42.0 is released**: the 0.41.21 issue sweep — 63 open audit issues worked in waves on one branch, 59 fixed here and three left half built with what is left named on the issue. The config shape goes to **41**, carrying the five settings the fixes needed: `[tools] always_allow` (`#2996`), `[provider.roles]` (`#3007`), `[tools] script_allow` (`#3013`), `[skills] dirs` (`#3012`) and `[agent] turn_timeout_secs` (`#3015`). `doctor --repair <area>` re-probes an area and writes nothing (`#3006`); `eclipse_core::tools_view` is one registry walker behind both the CLI and the dashboard's tools pane (`#2997`); a script takes a timeout and lives in a subdirectory (`#3013`); a skill whose `requires:` cannot be met is dropped from the index (`#3012`); a cron job caps its own turns (`#3004`); a shortened tool result is replaced by its digest (`#3005`); the dashboard exports, bulk-acts and tags sessions (`#3016`); the redactor reaches tool arguments and the prompt as well as the result (`#3011`); a session records the project it ran in (`#2994`).
 
-The 0.41.8 pile is closed. What is open is the roadmap of enhancements — the per-turn timeout
-(`#3015`), redaction of a secret in an argument rather than only in a tool result (`#3011`), a
-skill's `requires` actually enforced (`#3012`), `POST /v1/chat/completions` with stream and tools
-(`#2999`), and an `Always allow` on the approval card (`#2996`) among them. Nothing in that list is
-started.
+What is open is the roadmap of enhancements: per-turn model selection (`#3000`, deferred to its
+own PR), the two halves of `#3017` that no column links today — lineage dedup and reading the
+`memory` tool's own bank — and a skill shipping its own tool (`#3012`'s larger half). Nothing in
+that list is started.
 
 **0.41.20 is released**: the 0.41.8 TUI behaviour lane is finished — 27 issues across four PRs — with ten batched audit fixes and the last CLI edges beside it. `/help` opens a bordered page that pages rather than printing thirty-three rows off the top (`#2925`); an approval card is settled by the frame that draws it, so the answer key stops leaking into the composer (`#2923`); a turn cut off by Ctrl+D reads `1 turn (interrupted)` instead of `no turns` (`#2932`); a terminal that never answers the cursor-position query gets a sentence and exit 1 instead of a panic (`#2933`); a streaming reply stops dropping a line out of its own window (`#2909`) and a table split across a chunk is handed over whole (`#2905`); the summary row promises the echo `^T` will actually give it (`#2910`); `/compress` on an empty session says there is nothing to compact (`#2927`); and the transcript-scrolling finding closed on its documented answer — the interface never enters the alternate screen, so the terminal's own scrollback is the scrollback (`#2906`). Config shape does not move (**40**).
 

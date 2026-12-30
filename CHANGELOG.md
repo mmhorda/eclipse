@@ -6,6 +6,119 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.0] — 2026-12-30
+
+The 0.41.21 issue sweep: 63 open audit issues worked in waves on one branch — 59 fixed here, three
+left half built with what is left named on the issue, and one deferred. The config shape goes to
+**41**: five settings the fixes needed, which no build could carry until a release named the shape.
+
+### The four keys this shape adds (`#2996`, `#3007`, `#3013`, `#3012`)
+
+`[tools] always_allow` is what an `Always` answer on the approval card writes — a tool name, or
+`shell:<program>` and never a bare `shell`, read fail-closed by `tools_allowlist::always_grants`,
+and never `script`/`execute_code`. `[provider.roles]` names a route per role, slotted into the
+ladder the per-role keys already followed: a role's own key > `[provider.roles].<role>` >
+`[provider] aux` > the selected route, with a `--route` pin above all of it; an unknown route or an
+unknown role is a load error naming what exists. `[tools] script_allow` is the per-script grant —
+a script named there runs without a card while `[tools] script` stays the rule for every other
+one. `[skills] dirs` adds skill roots after the workspace's and before any plugin's
+(`Source::Config`). `[agent] turn_timeout_secs` is the turn wall clock, `0` by default so a config
+that does not set it behaves exactly as before. `starter-v41.keys` freezes the shape, and
+`tests/config_shape.rs` holds the starter to it verbatim.
+
+### The doctor's one recovery, widened (`#3006`)
+
+`eclipse doctor --repair` reads its one value as either a state file or a doctor **area**:
+`STATE_FILES` are dotted filenames and an area is the bare word the report prints, so no name is in
+both, the state-file reader is tried first and a `None` from it means an area. `--repair provider`
+re-runs that area's own probe — the report and the repair now share one
+`probe_provider`/`probe_search`/`probe_audio`, so they cannot ask different questions — ignoring
+`--offline`, and writes nothing: a stopped endpoint prints its `fix` sentence and exits 0.
+*Channels as plugins*, the issue's other half, is deferred to a post-sweep issue.
+
+### One registry walker for the tools view (`#2997`)
+
+`eclipse_core::tools_view::view` turns the registry's own descriptors into rows carrying the
+schema's cost and why a tool is hidden (`offered`/`deferred`/`disabled`/`denied`), and both
+`eclipse tools list --json` and the dashboard's tools pane (`GET /api/tools`) print those rows, so
+the two surfaces cannot disagree. `POST /api/tools/defer` writes `[tools] deferred` through the
+same prove-before-save path and refuses an unregistered name.
+
+### A turn with its own wall clock (`#3015`)
+
+`RunOptions::turn_timeout` and `eclipse run --timeout N` bound one turn — a model reply plus the
+tool calls it leads to — and the deadline ends it with its own reason and the summary of what got
+done. A tool still running at the deadline is killed with its process group.
+
+### A shortened tool result becomes its digest (`#3005`)
+
+`present::digest` names what ran and how it went in one bounded line; the prune's pass 3 stubs a
+shortened result to that digest, still naming the spill file and the `[#N]` row.
+
+### A cron job that caps its own turns and resumes its own session (`#3004`)
+
+`max_iterations` and `session` on a `[[job]]` in `cron/jobs.toml` — not keys in `config.toml`, so
+no shape move. A `native` row or another bot's is refused; a new one is created on the job's own
+lane `bot:cron:<job>`.
+
+### The dashboard's exports, bulk actions and tags (`#3016`)
+
+`GET /api/sessions/:id/export` renders a session through the CLI's own renderer,
+`POST /api/sessions/bulk` takes a list of ids with the same per-id refusal a single press gives,
+and a tag is a `session_tags` row — many per session, with `sessions tag`/`sessions tags`/
+`sessions list --tag` and a chip filter on the rail.
+
+### The redactor reaches the seams the hook could not (`#3011`)
+
+`hooks::Redaction` is one shared allow list and tally, applied to a reply's tool arguments, to the
+prompt at the append site, and inside `MemoryTool` before a write lands — not only to a tool
+result after the fact.
+
+### A session records the project it ran in (`#2994`)
+
+One nullable `workspace` column stamped at row creation by one `ALTER TABLE`; a `NULL` workspace
+matches every workspace, so a row from before the column still appears under the filter. `-c`
+filters on it and the rail gets a chip per project.
+
+### The two TUI lifecycle lanes — signals, logs and cancellation (`#3048`, `#3061`, `#3062`, `#3063`, `#3064`)
+
+`SIGTERM` cancels the same flag `^C` does, so the terminal is put back; the interface exits by
+re-raising the signal that stopped it (`128+sig`) rather than 0; a `SIGTSTP` handler re-arms
+itself from the `SIGCONT` handler, and the pty test puts its child in its own process group
+because a stop signal to an orphaned group is discarded by the kernel. `App::log_tool` runs on one
+bounded `mpsc` background writer owned by the TUI loop — `try_send` on the UI thread, a drop-flush
+on exit — instead of from whichever thread delivered the event.
+
+### Thirteen one-liners and string fixes (`#3037`, `#3039`, `#3040`, `#3041`, `#3042`, `#3043`, `#3044`, `#3045`, `#3046`, `#3050`, `#3054`, `#3059`, `#3060`)
+
+`DIM` comes from `eclipse_core::palette::DIM` rather than the ANSI `DarkGray` slot; the pinned-rail
+sentences lose their indentation gaps; `/platforms` stops printing a literal issue tag; `/route`
+help names `/route <name>`; `FIELD_HINTS` names the fields the bar draws; `/status` keeps its
+indent and names effort once; a notice points at `eclipse notices`, not a flag clap refuses; one
+word (`smart`) for the approval mode on every surface; `Status::line` drops the overloaded `↑` and
+suppresses totals on zero usage; literal backticks come off `/help` and the budget rows; and one
+ellipsis, one control-key spelling (`^T`, `^D`) and one modal title casing.
+
+### The TUI modal, footer and picker lane (`#3028`, `#3029`, `#3030`, `#3031`, `#3032`, `#3033`, `#3034`, `#3035`, `#3036`, `#3038`, `#3047`, `#3049`, `#3051`, `#3052`, `#3053`, `#3055`, `#3056`, `#3057`, `#3058`)
+
+A footer that grew past its box no longer cuts a key in half — the keys have long and short forms
+with the room measured as the inner width minus what the filter spent — the cursor still rests on
+`Deny`, a badge row is measured before the widget's rect clips it, and the tests read the row
+through `badge_line()`/`asking_rows()` so an assertion cannot pass against the bug it names.
+
+### The last of the core and gateway waves (`#2993`, `#2995`, `#2998`, `#2999`, `#3008`, `#3009`, `#3010`, `#3014`, `#3018`, `#3019`, `#3026`, `#3027`)
+
+A run killed mid-tool asks on the next run (`#2993`); `/retry` serves all four fronts with a
+composer (`#2995`); a route named after an unset role key is named as that collision (`#2998`);
+`POST /v1/chat/completions` carries stream and tools (`#2999`); `GET /api/sessions` carries
+`waiting: N` and the rail filters on it (`#3008`); the gateway's two endpoints are covered
+(`#3009`); `*` works anywhere in a deferred pattern and `tool_search` walks parameter descriptions
+(`#3010`); a provider failure reaches the dashboard as `upstream_status` and `request_id`
+(`#3014`); `upgrade --dry-run` fetches and names the commits it would take while
+`session::UpgradeLock` holds the swap (`#3018`); `doctor --repair <file>` recovers a malformed
+state file and `--fix` never touches it (`#3019`); `advertised_model` asks `/props?model=` first
+(`#3026`); and an idle readout is `ctx --` (`#3027`).
+
 ## [0.41.21] — 2026-12-30
 
 The 0.41.8 web audit lane: the seventeen fixes in the dashboard page that were merged as #3024

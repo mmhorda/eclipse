@@ -955,7 +955,8 @@ impl ToolRegistry {
                         Duration::from_secs(cfg.shell_timeout_secs),
                         cfg.max_output_bytes,
                     )
-                    .with_sandbox(sandbox.clone()),
+                    .with_sandbox(sandbox.clone())
+                    .with_allow(cfg.script_allow.clone()),
                 ),
                 script,
             );
