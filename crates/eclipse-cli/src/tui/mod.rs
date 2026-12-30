@@ -3123,12 +3123,6 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
-/// Print what has finished, then draw the live region.
-///
-/// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
-/// printed while it is still changing. `stable_line_count` says where the finished lines end, and
-/// the watermark in `App` says where printing left off.
-
 /// Give an open help page the width it is actually drawn at (`#3035`).
 ///
 /// The page used to wrap to the whole frame and be drawn in a box 70% of it wide, so every line
@@ -3142,6 +3136,11 @@ fn sync_help_width(app: &mut App, frame_width: usize, rows: usize) {
     }
 }
 
+/// Print what has finished, then draw the live region.
+///
+/// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
+/// printed while it is still changing. `stable_line_count` says where the finished lines end, and
+/// the watermark in `App` says where printing left off.
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
     // `#870`: `/clear` and `^L` ask for the screen to go, not just for the blocks behind it. The
     // wipe happens here, once, because this is the only place that owns the terminal.
