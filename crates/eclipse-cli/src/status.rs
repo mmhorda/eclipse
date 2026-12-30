@@ -314,14 +314,25 @@ pub use eclipse_core::contextbar::{bar_marked, short_tokens, MARKER};
 
 /// The marked bar with the tripwire painted apart from the fill. `status` returns text, so the
 /// caller owns colour — here and in the TUI, so both surfaces colour it the same way.
-fn marked_bar(style: &Style, share: f64, marker: f64, width: usize) -> String {
+/// The context bar with its compaction tripwire marked: the fill, the marker, the rest.
+///
+/// `#3053`: the fill was amber on every row, whatever the reading, while the pane's own readout
+/// (`view::readout`) draws it dim until the prompt has actually gone past the tripwire and only
+/// then turns it warm — two surfaces of one release disagreeing about what the same number looks
+/// like. `passed` is the same `Reading::passed()` the pane reads, so the two bars now warm at the
+/// same moment. The marker stays red either way: it is where compaction starts, not a warning.
+fn marked_bar(style: &Style, share: f64, marker: f64, width: usize, passed: bool) -> String {
     let bar = bar_marked(share, marker, width);
     let mut out = String::new();
     for (i, piece) in bar.split(MARKER).enumerate() {
         if i > 0 {
             out.push_str(&style.red(&MARKER.to_string()));
         }
-        out.push_str(&style.amber(piece));
+        out.push_str(&if passed {
+            style.amber(piece)
+        } else {
+            style.dim(piece)
+        });
     }
     out
 }
@@ -365,6 +376,7 @@ impl Status {
                 reading.share().unwrap_or(0.0),
                 reading.marker.unwrap_or(0.0),
                 12,
+                reading.passed(),
             ));
         }
         if let Some(percent) = &piece.percent {
@@ -820,6 +832,52 @@ mod tests {
 
     fn plain() -> Style {
         Style::plain()
+    }
+
+    /// `#3053`: the plain-CLI context bar painted its fill amber on every reading while the pane's
+    /// own readout draws it dim until the prompt has gone past the tripwire and only then turns it
+    /// warm — the same number, two surfaces of one release, disagreeing about what it looks like.
+    /// `passed` is now the same `Reading::passed()` the pane reads.
+    #[test]
+    fn the_context_bar_warms_only_once_the_prompt_is_past_the_tripwire() {
+        let style = Style::coloured();
+        // A quiet reading: the fill is dim, the tripwire marker is still red — it is where
+        // compaction starts, not a warning.
+        let cool = marked_bar(&style, 0.1, 0.8, 20, false);
+        assert!(
+            cool.contains("\x1b[2m"),
+            "the fill below the tripwire is not dim: {cool:?}"
+        );
+        assert!(
+            !cool.contains("38;5;214"),
+            "the fill below the tripwire is amber: {cool:?}"
+        );
+        assert!(
+            cool.contains("\x1b[31m"),
+            "the tripwire marker is gone: {cool:?}"
+        );
+
+        // Past it: the fill is amber, exactly as before.
+        let warm = marked_bar(&style, 0.95, 0.8, 20, true);
+        assert!(
+            warm.contains("38;5;214"),
+            "the fill past the tripwire is not amber: {warm:?}"
+        );
+        assert!(
+            warm.contains("\x1b[31m"),
+            "the tripwire marker is gone: {warm:?}"
+        );
+
+        // With no colour at all both are the bare bar: the marker is not lost, it is a character.
+        let no_colour = marked_bar(&plain(), 0.95, 0.8, 20, true);
+        assert!(
+            !no_colour.contains('\x1b'),
+            "a plain style emitted escapes: {no_colour:?}"
+        );
+        assert!(
+            no_colour.contains(MARKER),
+            "the tripwire marker is not in the plain bar: {no_colour:?}"
+        );
     }
 
     /// Labels are padded to a column, so assertions about `label value` pairs collapse runs

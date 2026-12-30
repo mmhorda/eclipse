@@ -1551,22 +1551,31 @@ fn build_lines_from(
                 }
                 // An edit is the one call that draws more than its row (`#656`): the diff is the
                 // deliverable of the turn, and a reader deciding whether to keep it should not
-                // have to open the log. The marker column is the fallback a page or a pipe needs;
-                // here the colour is the signal, so the `+`/`-` stays out of the drawing.
+                // have to open the log.
+                //
+                // `#3053`: the marker column was left out here on the argument that the colour is
+                // the signal — which is no signal at all with `NO_COLOR`, on a monochrome theme, or
+                // to a reader who cannot tell red from green, and it is gone the moment the line is
+                // copied out of the scrollback. `print_diff` in `ui.rs` already carries `+`/`-`
+                // whenever colour is off; the pane carries them always, because a diff row has to
+                // say which side it is on before it says it in colour.
                 if !diff.is_empty() {
                     let (shown, hidden) = eclipse_core::diff::preview(diff, app::DIFF_ROWS);
                     let room = width.saturating_sub(indent.len() + 4);
                     for row in shown {
-                        let colour = match row.kind {
-                            eclipse_core::diff::Kind::Add => OK,
-                            eclipse_core::diff::Kind::Remove => BAD,
-                            eclipse_core::diff::Kind::Context => DIM,
-                            eclipse_core::diff::Kind::Sep => FAINT,
+                        let (mark, colour) = match row.kind {
+                            eclipse_core::diff::Kind::Add => ('+', OK),
+                            eclipse_core::diff::Kind::Remove => ('-', BAD),
+                            eclipse_core::diff::Kind::Context => (' ', DIM),
+                            eclipse_core::diff::Kind::Sep => (' ', FAINT),
                         };
                         out.push(Line::from(vec![
-                            Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                            Span::styled(format!("{indent} {mark}"), Style::default().fg(colour)),
                             Span::styled(
-                                truncate(&crate::ui::sanitize(&row.text, false), room),
+                                truncate(
+                                    &crate::ui::sanitize(&row.text, false),
+                                    room.saturating_sub(2),
+                                ),
                                 Style::default().fg(colour),
                             ),
                         ]));
@@ -8675,6 +8684,84 @@ mod tool_row_tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert!(row.contains("+12"), "the diff badge is gone: {row:?}");
+    }
+
+    /// `#3053`: the pane drew a diff row with no marker column — only colour said which side it
+    /// was on. That is nothing at all with `NO_COLOR`, on a monochrome theme, to a reader who
+    /// cannot tell red from green, and gone the moment the line is copied out of the scrollback.
+    /// `ui.rs::print_diff` already carries `+`/`-` when colour is off; the pane carries them always.
+    #[test]
+    fn an_added_and_a_removed_line_are_told_apart_without_colour() {
+        let diff = vec![
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Add,
+                old: None,
+                new: Some(1),
+                text: "let added = true;".into(),
+            },
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Remove,
+                old: Some(2),
+                new: None,
+                text: "let removed = true;".into(),
+            },
+            eclipse_core::diff::Row {
+                kind: eclipse_core::diff::Kind::Context,
+                old: Some(3),
+                new: Some(3),
+                text: "let kept = true;".into(),
+            },
+        ];
+        let app = app_with(vec![Block::Tool {
+            call_id: "c1".into(),
+            name: "write_file".into(),
+            args: r#"{"path":"/w/a.rs","content":"x"}"#.into(),
+            state: ToolState::Ok,
+            output: "wrote 3 lines".into(),
+            diff,
+        }]);
+        let rows: Vec<String> = transcript_lines(&app, 110, usize::MAX)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let added = rows
+            .iter()
+            .find(|r| r.contains("let added = true;"))
+            .unwrap_or_else(|| panic!("the added line is not on screen: {rows:?}"));
+        assert!(
+            added.trim_start().starts_with('+'),
+            "an added line carries no `+`: {added:?}"
+        );
+        let removed = rows
+            .iter()
+            .find(|r| r.contains("let removed = true;"))
+            .unwrap_or_else(|| panic!("the removed line is not on screen: {rows:?}"));
+        assert!(
+            removed.trim_start().starts_with('-'),
+            "a removed line carries no `-`: {removed:?}"
+        );
+        let kept = rows
+            .iter()
+            .find(|r| r.contains("let kept = true;"))
+            .unwrap_or_else(|| panic!("the context line is not on screen: {rows:?}"));
+        assert!(
+            kept.trim_start().starts_with("let kept"),
+            "a context line gained a marker it should not have: {kept:?}"
+        );
+        // The marker does not cost the row its width — the badge test above pins that, and this
+        // pins that the text still fits beside the extra cell.
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= 110,
+                "{} cells in a 110-cell pane: {row:?}",
+                UnicodeWidthStr::width(row.as_str())
+            );
+        }
     }
 
     /// `#2834`: a failed call whose *output* happens to carry the word `declined` was drawn with
