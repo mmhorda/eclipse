@@ -3449,6 +3449,9 @@ appears in the transcript as a dim note — still not part of the session.
 - Everything after the bang goes to `sh -c`, in the workspace directory, with a **120 s** ceiling:
   a command still running then is killed and the exit line says so. This is for looking, not for
   jobs — a long build belongs in a terminal of its own.
+- **`Ctrl-C` stops the command, not the session.** A stop that reached the process used to end the
+  whole prompt with it; the command and everything it started are killed instead — the same group
+  kill the 120 s ceiling uses — and the exit line reads `! cancelled — the prompt is still here`.
 - **Not filtered by `shell_allowlist`.** That list constrains the model; you are not the model. What
   does apply is what protects the machine: commands classified as un-undoable (`rm -rf /`, a write to
   a block device, `git push --force`) are refused with the reason, `[tools] shell_isolate` wraps the

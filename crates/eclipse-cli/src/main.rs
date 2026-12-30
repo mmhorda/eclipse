@@ -1206,6 +1206,34 @@ fn owes_another_go_turn(outcome: &Result<PromptOutcome>) -> bool {
     matches!(outcome, Ok(PromptOutcome::Replied { .. }))
 }
 
+/// Record what a loop tick's reply cost (`#3064`).
+///
+/// A tick is a turn like any other — the same samples, the same route hops, the same session — and
+/// the tick arm used to discard all of it: the readout never saw a tick's tokens, and
+/// `status.session` stayed on whatever the previous turn had left there. Extracted so the rule is
+/// one thing a test can hold rather than a match arm it has to reach through a running REPL.
+fn record_turn_stats(
+    status: &mut status::Status,
+    session: &str,
+    samples: Vec<TurnSample>,
+    hops: Vec<eclipse_core::router::Hop>,
+) {
+    status.record_hops(hops);
+    for s in samples {
+        status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+    }
+    status.session = Some(session.to_string());
+}
+
+/// Count a turn the reader gave up on (`#2932`, `#3064`).
+///
+/// The goal turn and the loop tick both cancel the same way the main turn does, and both are turns
+/// the reader asked for: `totals.turns` stayed 0 without this, and the goodbye line said `no turns`
+/// about a session somebody had typed in.
+fn count_interrupted_turn(status: &mut status::Status) {
+    status.interrupted = status.interrupted.saturating_add(1);
+}
+
 /// Whether a reply is painted as markdown.
 ///
 /// `[cli] markdown` can turn rendering *off*; it cannot turn a terminal on, and it cannot turn
@@ -2054,12 +2082,16 @@ async fn repl(
                         if let Some(line) = describe_hops(&hops) {
                             eprintln!("{}", out.dim(&line));
                         }
-                        for s in samples {
-                            status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
-                        }
+                        // `#3064`: through the same helper the loop tick uses, so the two cannot
+                        // drift — this arm recorded the samples but not the hops.
+                        record_turn_stats(&mut status, &id, samples, hops);
                         true
                     }
                     Ok(PromptOutcome::Cancelled) => {
+                        // `#3064`: a cancelled goal turn is still a turn the reader asked for and
+                        // gave up on — the main and the loop turns count it the same way, and this
+                        // one was the only arm that did not.
+                        count_interrupted_turn(&mut status);
                         println!("{}", out.dim("[cancelled] — the goal keeps its turn count"));
                         false
                     }
@@ -2120,11 +2152,21 @@ async fn repl(
                         // `#865`: what ended the turn decides how it is recorded. A cancel and a
                         // parked approval are not failures, so neither counts towards the three
                         // that end a loop.
+                        //
+                        // `#3064`: and it is a turn like any other, so it is counted like one —
+                        // the samples and the hops went nowhere, a cancelled tick was not counted
+                        // as interrupted, and the timestamp was the one read before the run
+                        // instead of when it finished.
                         let tick = match outcome {
-                            Ok(PromptOutcome::Replied { .. }) => {
+                            Ok(PromptOutcome::Replied { samples, hops, .. }) => {
+                                if let Some(line) = describe_hops(&hops) {
+                                    eprintln!("{}", out.dim(&line));
+                                }
+                                record_turn_stats(&mut status, &id, samples, hops);
                                 loops::Tick::Ran(loops_cli::last_reply(&agent, &id))
                             }
                             Ok(PromptOutcome::Cancelled) => {
+                                count_interrupted_turn(&mut status);
                                 loops::Tick::Stopped("the tick was cancelled".into())
                             }
                             Ok(PromptOutcome::Waiting(_)) => loops::Tick::Stopped(
@@ -2132,7 +2174,11 @@ async fn repl(
                             ),
                             Err(e) => loops::Tick::Failed(format!("{e:#}")),
                         };
-                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
+                        let finished_at = eclipse_core::session::now_ms() as i64;
+                        if let Err(why) = agent
+                            .loop_tick_end(&root, &mut state, finished_at, tick)
+                            .await
+                        {
                             println!(
                                 "{}",
                                 out.yellow(&format!("could not record the loop tick: {why:#}"))
@@ -2189,7 +2235,24 @@ async fn repl(
                 &workspace,
                 cfg.scripts_dir(&process_env).as_deref(),
             );
-            let ran = bang::run(&b.script, &workspace, &sandbox).await;
+            let ran = {
+                // `#3064`: with nothing racing it, a `Ctrl-C` at a running `!command` ended the
+                // *process* — the session, its history and the turn in progress went with it. The
+                // signal is turned into a flag and the flag stops the command, which is the only
+                // thing the person asked to stop.
+                let cancel = eclipse_core::cancel::Cancel::new();
+                let stopper = {
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            cancel.cancel();
+                        }
+                    })
+                };
+                let ran = bang::run_cancellable(&b.script, &workspace, &sandbox, &cancel).await;
+                stopper.abort();
+                ran
+            };
             if !ran.output.is_empty() {
                 println!("{}", ran.output);
             }
@@ -2217,6 +2280,11 @@ async fn repl(
         // `/new` clears the session; `status` is otherwise only refreshed after a turn, so a
         // `/status` or the farewell line right after `/new` would name the session just left.
         clear_status_for_new(&mut status, &session);
+        // `#3064`: and the other way round. `/tasks <id>` opens a different session, so a `/status`
+        // or the farewell line right after it named the session just left — the readout saying one
+        // thing while the next question went to another. Refreshed here, before the line is
+        // answered.
+        sync_status_session(&mut status, &session);
         match step {
             None => {}
             Some(ReplStep::Quit) => break,
@@ -2406,6 +2474,18 @@ fn open_page(path: &std::path::Path) {
 fn clear_status_for_new(status: &mut status::Status, session: &Option<String>) {
     if session.is_none() {
         status.session = None;
+    }
+}
+
+/// The readout's session is the REPL's session (`#3064`).
+///
+/// [`clear_status_for_new`] only ever cleared, so a slash command that *opened* a session —
+/// `/tasks <id>` adopting a finished task's transcript — left `status.session` on the old id until
+/// the next turn finished. `/status` and the farewell line then named a session the next question
+/// would not go to.
+fn sync_status_session(status: &mut status::Status, session: &Option<String>) {
+    if status.session != *session {
+        status.session = session.clone();
     }
 }
 
@@ -7790,6 +7870,104 @@ mod tests {
         status.session = Some("s1".to_string());
         clear_status_for_new(&mut status, &Some("s1".to_string()));
         assert_eq!(status.session, Some("s1".to_string()));
+    }
+
+    /// `#3064`: the same rule in the other direction. `/tasks <id>` adopts a finished task's
+    /// session and the readout kept the old id until a turn finished, so `/status` and the farewell
+    /// line named a session the next question would not go to.
+    #[test]
+    fn opening_another_session_moves_the_readout_with_it() {
+        let mut status = repl_status();
+        status.session = Some("old".to_string());
+        // A slash command that opened another session.
+        sync_status_session(&mut status, &Some("task-1".to_string()));
+        assert_eq!(
+            status.session,
+            Some("task-1".to_string()),
+            "the readout has to name the session the next question goes to"
+        );
+        // And the ordinary case is still the ordinary case: the id that was already there stays.
+        sync_status_session(&mut status, &Some("task-1".to_string()));
+        assert_eq!(status.session, Some("task-1".to_string()));
+        // `/new` still clears, and neither helper undoes the other.
+        let none = None;
+        sync_status_session(&mut status, &none);
+        clear_status_for_new(&mut status, &none);
+        assert_eq!(status.session, None);
+    }
+
+    /// `#3064`: a loop tick's reply is a turn like any other, and the tick arm threw its cost away —
+    /// no hops, no samples, and `status.session` left on whatever the previous turn had put there.
+    /// The goal arm recorded the samples and not the hops. Both now go through one helper.
+    #[test]
+    fn a_tick_and_a_goal_turn_count_what_they_cost() {
+        use eclipse_core::router::Hop;
+
+        let mut status = repl_status();
+        status.session = Some("previous".to_string());
+        let hop = Hop {
+            from: "local".to_string(),
+            to: "big".to_string(),
+            reason: "HTTP 503".to_string(),
+        };
+        let sample = TurnSample {
+            usage: eclipse_core::usage::TurnUsage {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(50),
+                ..Default::default()
+            },
+            context_tokens: 200,
+            budget_tokens: 1000,
+        };
+        record_turn_stats(&mut status, "tick-1", vec![sample], vec![hop]);
+
+        assert_eq!(
+            status.session,
+            Some("tick-1".to_string()),
+            "a tick's reply is the session's turn too"
+        );
+        assert_eq!(
+            status.last_hops.len(),
+            1,
+            "the route hop was recorded, not discarded"
+        );
+        assert_eq!(
+            status.context_tokens,
+            Some(200),
+            "the sample's context was recorded"
+        );
+        assert_eq!(
+            status.totals.prompt_tokens, 100,
+            "the sample's usage was recorded"
+        );
+        assert_eq!(
+            status.totals.turns, 1,
+            "and it counts as a turn, like any other"
+        );
+
+        // And no hops is still no hops — the helper is not allowed to invent one.
+        let mut plain = repl_status();
+        record_turn_stats(&mut plain, "s2", Vec::new(), Vec::new());
+        assert!(plain.last_hops.is_empty(), "no hop was invented");
+        assert_eq!(plain.session, Some("s2".to_string()));
+    }
+
+    /// `#3064`: a cancelled goal turn and a cancelled tick are both turns the reader asked for and
+    /// gave up on. The main turn always counted one; these two did not.
+    #[test]
+    fn a_cancelled_tick_and_a_cancelled_goal_turn_are_counted_as_interrupted() {
+        let mut status = repl_status();
+        assert_eq!(status.interrupted, 0, "nothing has been interrupted yet");
+        count_interrupted_turn(&mut status);
+        assert_eq!(status.interrupted, 1);
+        // Called per cancel, so two cancels are two interrupted turns and not one.
+        count_interrupted_turn(&mut status);
+        assert_eq!(status.interrupted, 2);
+        // And it saturates rather than wrapping, like every other counter here.
+        let mut full = repl_status();
+        full.interrupted = u32::MAX;
+        count_interrupted_turn(&mut full);
+        assert_eq!(full.interrupted, u32::MAX);
     }
 
     #[test]
