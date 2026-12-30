@@ -145,7 +145,12 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "run the last question again, without asking it twice",
-        fronts: &[Tui, Repl],
+        // `#2995`: every front that has a composer, not just the two terminal ones. A session that
+        // ended on `interrupted` or `failed` needs a typed way back, and a front that cannot type
+        // the word is one where the only way out is to rephrase the question. Telegram has no
+        // Continue button for those two endings — the card exists for `budget` alone — so this is
+        // the fallback there too.
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     // `#645`: stopping was three gestures (esc, ctrl+c, a button that relabels itself) and no
     // word. The dashboard has no keyboard at all, so the word is the only way to say it there —
@@ -946,6 +951,9 @@ mod tests {
         // session in the browser is the sidebar rather than a line to type, and `/yolo`, because
         // approvals off has to be *visible* and this surface has nowhere to show it (#285).
         // `/stop` is here because a keyboard is not how that surface says anything (#645).
+        // `/retry` is here since `#2995`: the dashboard draws `▶ Continue` for a `budget` verdict,
+        // and this is the typed way back for the two endings that have no card (`interrupted`,
+        // `failed`). The model then reads *why* it is being asked again, which `/new` cannot say.
         // `/route` is the interface's alone: the page's model menu chooses a route together with a
         // model, which is the one front where "where the next turn goes" is part of picking what
         // answers, and the REPL takes `--route` when it starts (`#718`).
@@ -953,6 +961,7 @@ mod tests {
             web,
             [
                 "/new",
+                "/retry",
                 "/stop",
                 "/model",
                 "/id",
