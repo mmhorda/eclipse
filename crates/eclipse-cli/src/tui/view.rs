@@ -1994,6 +1994,9 @@ fn has_detail(kind: app::PickerKind, item: &app::Picked) -> bool {
 /// the rows that have one, from whatever the frame has left after the names. It used to charge
 /// every row two lines before drawing anything, so five models wanted seventeen rows and came out
 /// as three (`#726`).
+/// The name of the filter row, and the cells it spends (`#3058`).
+const FILTER_LABEL: &str = " filter ";
+
 fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     // A frame shorter than the chrome still gets a box it fits in: the rows give way, the border
@@ -2074,38 +2077,69 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     // The line under the rows: the filter, which is always drawn because a list you can type
     // into must say so, and the keys. It was a line above the title, a blank and a keys line —
     // four rows of chrome for the same two facts.
-    let mut footer = vec![(" filter ".to_string(), Style::default().fg(FAINT))];
-    if picker.query.is_empty() {
-        footer.push(("type to narrow".to_string(), Style::default().fg(FAINT)));
-    } else {
-        footer.push((picker.query.clone(), Style::default().fg(DIM)));
-    }
+    //
     // `#2913`: a filter that matches nothing drew a body with no rows and a footer still offering
     // `↑↓ choose · enter open` — the two halves of the box disagreeing with each other, and `enter`
     // on the empty box a no-op. The body says what happened and the keys say only what is left to
     // do, which is the shape the command list had already chosen (`menu_lines`).
-    // `#3028`: on the second `/model` step esc steps back to the provider list, so the footer
-    // has to say so — a hint promising `close` on a key that goes back is a hint that lies.
-    let esc = if picker.has_back() {
-        "esc clear/back"
+    //
+    // `#3028`: on the second `/model` step esc steps back to the provider list, so the footer has
+    // to say so — a hint promising `close` on a key that goes back is a hint that lies.
+    //
+    // `#3058`: and the verb is the key's own, in the mood the rest of the line uses. `esc` on a
+    // filter that holds something clears it, and on an empty one it closes the list (or steps
+    // back); `esc clears/closes` mixed two tenses in one slash and named the wrong action for
+    // whichever state the line was actually in. `enter` says what it does to the list it is on: a
+    // stored session or a task is opened, a provider is picked, a model is switched.
+    let esc = if !picker.query.is_empty() {
+        "esc clear"
+    } else if picker.has_back() {
+        "esc back"
     } else {
-        "esc clear/close"
+        "esc close"
     };
-    if picker.items.is_empty() {
-        footer.push((
-            if picker.has_back() {
-                " · esc clear/back".to_string()
-            } else {
-                " · esc clears/closes".to_string()
-            },
-            Style::default().fg(FAINT),
-        ));
+    // What the filter part of the line costs, so the keys can be given the rest of the row.
+    let filter = if picker.query.is_empty() {
+        "type to narrow".to_string()
     } else {
-        footer.push((
-            format!(" · ↑↓ choose · enter open · {esc}"),
-            Style::default().fg(FAINT),
-        ));
+        picker.query.clone()
+    };
+    let keys = if picker.items.is_empty() {
+        // The body already says what happened and the arrows have no row to move on: only the key
+        // that leaves is left.
+        format!(" · {esc}")
+    } else {
+        let enter = match picker.kind {
+            app::PickerKind::Provider => "enter pick",
+            app::PickerKind::Model => "enter switch",
+            app::PickerKind::Sessions | app::PickerKind::Tasks | app::PickerKind::Children => {
+                "enter open"
+            }
+        };
+        // `#3058`: the keys have a short form, the way the question card and the approval do
+        // (`hint_for`), because a narrow box gave up the tail of the line instead — `… · enter …`,
+        // a key line that names half the key. `tab` is the first thing to go; `choose` is not,
+        // because it is the only thing on the row that says `↑↓` does anything.
+        let long = format!(" · ↑↓/tab choose · {enter} · {esc}");
+        let short = format!(" · ↑↓ choose · {enter} · {esc}");
+        let filter_w =
+            UnicodeWidthStr::width(FILTER_LABEL) + UnicodeWidthStr::width(filter.as_str());
+        hint_for(inner.saturating_sub(filter_w), &long, &short).to_string()
+    };
+    // `#3058`: the placeholder gives way before the keys do. A line reading
+    // ` filter type to narrow · ↑↓/tab choose · enter switch · esc close` fits a 54-cell box only
+    // while the hint is still offering itself; one cell narrower and the key line is what gets cut,
+    // and a cut key line is a key nobody knows about. The filter keeps its own name — that is what
+    // says the row is typeable — and drops the invitation. It is left out of the list entirely
+    // rather than pushed empty: `fitting` stops at a zero-width span and would take the keys with it.
+    let keys_w = UnicodeWidthStr::width(keys.as_str());
+    let label_w = UnicodeWidthStr::width(FILTER_LABEL);
+    let drops_placeholder = picker.query.is_empty() && label_w + filter.len() + keys_w > inner;
+    let mut footer = vec![(FILTER_LABEL.to_string(), Style::default().fg(FAINT))];
+    if !drops_placeholder {
+        footer.push((filter, Style::default().fg(FAINT)));
     }
+    footer.push((keys, Style::default().fg(FAINT)));
     // The keys are the last thing on the box's last line, so they are what a narrow terminal would
     // have pushed out; `fitting` cuts them instead of letting them wrap (`#1973`).
     lines.push(fitting(footer, inner));
@@ -2192,14 +2226,19 @@ fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
         )));
     }
     // The last row of the box: where the reader is, and the keys that move them. A page that fits
-    // says so and offers only `esc`, so it does not advertise movement it cannot do.
+    // says so and offers only the ways out, so it does not advertise movement it cannot do.
+    //
+    // `#3058`: the keys the routing actually binds (`act()`, the Help overlay) — `esc`, `q` and
+    // `enter` all close it, `j`/`k` and Tab/BackTab move a row, `space` is a pageful, and `g`/`G`
+    // are the two ends. The footer named only arrows, PgUp/PgDn and Home/End, so the letters a
+    // reader is most likely to try were the ones the box never mentioned.
     let fits = help.lines.len() <= rows;
     let footer = if fits {
-        " esc closes".to_string()
+        " esc/q/enter close".to_string()
     } else {
         let last = (top + rows).min(help.lines.len());
         format!(
-            " {}-{} of {} · ↑↓ · PgUp/PgDn · Home/End · esc closes{}",
+            " {}-{} of {} · ↑↓/jk · PgUp/PgDn/space · g/G · esc/q close{}",
             top + 1,
             last,
             help.lines.len(),
@@ -2261,7 +2300,9 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
     // no way back but clearing the line (#253).
     if menu.items.is_empty() {
         return vec![Line::from(Span::styled(
-            truncate("  no command matches — esc closes this", width),
+            // `#3058`: the trailing `— esc closes this` said the same thing as the footer row
+            // under it, which prints `esc close`. One box, one sentence, one key line.
+            truncate("  no command matches", width),
             Style::default().fg(FAINT),
         ))];
     }
@@ -2308,6 +2349,11 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
 /// (`menu_lines`). Offering `↑↓ choose · enter open` under that sentence is one box telling a
 /// person two things at once, and the arrow keys have no row to move on: the only key left with a
 /// meaning is the one that closes it.
+///
+/// `#3058`: `tab` fills the word the cursor is on — the routing binds it (`act()`, the Menu
+/// overlay) and this line never said so, so the one key that saves typing a whole command name was
+/// invisible. The empty-menu row also printed `esc close` twice: once in the sentence above
+/// (`no command matches — esc closes this`) and once here.
 fn menu_footer(hidden: usize, nothing: bool, width: usize) -> Line<'static> {
     let mut text = String::new();
     if hidden > 0 {
@@ -2316,7 +2362,7 @@ fn menu_footer(hidden: usize, nothing: bool, width: usize) -> Line<'static> {
     if nothing {
         text.push_str("esc close");
     } else {
-        text.push_str("↑↓ choose · enter open · esc close");
+        text.push_str("↑↓ choose · tab fill · enter run · esc close");
     }
     Line::from(Span::styled(
         truncate(&text, width),
@@ -3003,15 +3049,35 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
     // The keys line is the one row of the frame that may be cut, and a cut key line is a key
     // nobody knows about: the short form says the same thing without the row that is printed on
     // every option anyway.
-    let full = if a.asked.multi {
-        "↑↓ move · 1-9 jump · enter tick · e type · esc decline"
+    //
+    // `#3058`: the verb follows the row the cursor is on. `enter` ticks an option of a multi
+    // question, sends the `done` row, declines on the decline row, and answers a single-choice one
+    // — printing `enter tick` on all four was the box offering a key that does something else. And
+    // while a typed answer is open the card is in a different mode altogether: `esc` goes back to
+    // the options (`a.text = None`) rather than declining, so the line says `esc back` and names no
+    // movement, because `↑↓` does nothing there.
+    let (full, short) = if a.text.is_some() {
+        ("enter send · esc back", "enter send · esc back")
+    } else if a.asked.multi && a.at == a.decline_row() {
+        (
+            "↑↓ move · 1-9 jump · enter decline · e type · esc decline",
+            "↑↓ · enter decline · e type · esc",
+        )
+    } else if a.asked.multi && Some(a.at) == a.done_row() {
+        (
+            "↑↓ move · 1-9 jump · enter send · e type · esc decline",
+            "↑↓ · enter send · e type · esc",
+        )
+    } else if a.asked.multi {
+        (
+            "↑↓ move · 1-9 jump · enter tick · e type · esc decline",
+            "↑↓ · enter tick · e type · esc",
+        )
     } else {
-        "↑↓ move · 1-9 jump · enter answer · e type · esc decline"
-    };
-    let short = if a.asked.multi {
-        "↑↓ · enter tick · e type · esc"
-    } else {
-        "↑↓ · enter answer · e type · esc"
+        (
+            "↑↓ move · 1-9 jump · enter answer · e type · esc decline",
+            "↑↓ · enter answer · e type · esc",
+        )
     };
     let hint = if UnicodeWidthStr::width(full) <= inner {
         full
@@ -6340,7 +6406,9 @@ mod tests {
         assert_eq!(lines.len(), 1, "one row, not none");
         let text = text_of(&lines);
         assert!(text.contains("no command matches"), "{text}");
-        assert!(text.contains("esc"), "and the way out: {text}");
+        // `#3058`: the way out is the footer's, not this row's — `esc closes this` here and
+        // `esc close` on the very next row said it twice, so this row states the fact only.
+        assert!(!text.contains("esc"), "the way out is the footer's: {text}");
         assert!(!text.contains("›"), "nothing is highlighted: {text}");
         // A narrow frame truncates it rather than spilling.
         let narrow = text_of(&menu_lines(&menu, 8, 12));
@@ -6648,7 +6716,13 @@ mod tests {
         let screen = rows.join("\n");
         let names = rows.iter().filter(|l| l.contains("model-")).count();
         assert_eq!(names, 9, "twelve minus the three chrome lines:\n{screen}");
-        assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
+        // `#3058`: the keys name `tab` as well now — it fills the word the cursor is on, and the
+        // line never said so. The keys still survive the twelve-row region.
+        assert!(
+            screen.contains("↑↓/tab choose"),
+            "the keys survive:\n{screen}"
+        );
+        assert!(screen.contains("esc close"), "and the way out:\n{screen}");
     }
 
     /// `#1973`: the box's height charges one row per name and one per detail line, so a label wider
@@ -8193,13 +8267,18 @@ mod empty_list_tests {
         // The box's own hint line, not the composer's — the composer row under the card says
         // `esc declines` too, and matching that is how the first version of this test passed
         // against the bug.
+        //
+        // `#3058`: while a typed answer is open the card is in typing mode — `esc` goes back to
+        // the options rather than declining, and `↑↓` does nothing — so the hint names those two
+        // keys and no movement. It is still the box's own line, and it is still on screen.
         assert!(
-            screen.contains("↑↓ move · 1-9 jump"),
+            screen.contains("enter send · esc back"),
             "the question's key hint was clipped off the bottom:\n{screen}"
         );
+        // `#3034`'s own promise: the answer and the key line are on screen together.
         assert!(
-            screen.contains("e type"),
-            "the key that opened the answer is not named on the box:\n{screen}"
+            screen.contains("type your answer: custom"),
+            "the typed answer is not on screen:\n{screen}"
         );
     }
 
@@ -8224,17 +8303,28 @@ mod empty_list_tests {
         ];
         let providers = eclipse_core::router::providers(&infos);
         assert!(app.open_provider_step(&providers, Some("local")));
-        // The provider step has nowhere to go back to, so it still closes.
+        // The provider step has nowhere to go back to, so it says `close`. `#3058`: the word is
+        // the key's own now — one verb, in the mood the rest of the line uses — and what it says
+        // depends on the state the box is in, not on a slash with two words in it.
         let first = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
-        assert!(first.contains("esc clear/close"), "{first}");
+        assert!(first.contains("esc close"), "{first}");
+        assert!(
+            !first.contains("esc clear"),
+            "an empty filter has nothing to clear: {first}"
+        );
         // Take a provider, then let the model list arrive.
         app.pending_provider_picker = app.picker.take();
         app.pending_provider_picker.as_mut().expect("held").back = None;
         app.set_models_from(Some("cloud".into()), vec!["m1".into()]);
         let second = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
         assert!(
-            second.contains("esc clear/back"),
+            second.contains("esc back"),
             "the model list does not say esc goes back:\n{second}"
+        );
+        // `#3058`: and `enter` says `switch` on a model list, not `open`.
+        assert!(
+            second.contains("enter switch"),
+            "the model list does not name what enter does there:\n{second}"
         );
     }
 
@@ -8254,7 +8344,7 @@ mod empty_list_tests {
             "the empty body says nothing about why it is empty:\n{screen}"
         );
         assert!(
-            !screen.contains("enter open"),
+            !screen.contains("enter switch"),
             "the footer still offers a key that does nothing:\n{screen}"
         );
         assert!(
@@ -8264,8 +8354,9 @@ mod empty_list_tests {
         // With a row in it the footer is the one it always was.
         app.picker.as_mut().expect("picker").clear_query();
         let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        // `#3058`: a model list switches rather than opens — the verb is the list's own.
         assert!(
-            screen.contains("enter open"),
+            screen.contains("enter switch"),
             "a list with rows in it lost its keys:\n{screen}"
         );
     }
@@ -8292,9 +8383,16 @@ mod empty_list_tests {
             screen.contains("zzzz"),
             "the query the reader typed is not on screen:\n{screen}"
         );
+        // `#3058`: the verb is the key's own and the state's: a filter holding `zzzz` is cleared
+        // by `esc`, not "clears/closes".
         assert!(
-            screen.contains("esc clears/closes"),
+            screen.contains("esc clear"),
             "the key that clears the filter is off the box:\n{screen}"
+        );
+        assert!(
+            !screen.contains("esc clears/closes"),
+            "the two-tense slash is back:
+{screen}"
         );
     }
 
@@ -8865,5 +8963,145 @@ mod narrow_tool_row_tests {
             None,
         );
         assert!(badge_line(&fresh, 80).is_none());
+    }
+
+    /// `#3058`: the four overlay footers named keys the routing does not bind and left out keys it
+    /// does. This pins each of the four against `act()`'s own bindings, so a footer cannot promise
+    /// a key that does nothing or hide one that works.
+    #[test]
+    fn every_overlay_footer_names_the_keys_its_overlay_actually_binds() {
+        use ratatui::backend::TestBackend;
+
+        let app_with = |setup: &dyn Fn(&mut App)| -> App {
+            let mut app = App::new(
+                crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+                "m",
+                "/w",
+                None,
+            );
+            setup(&mut app);
+            app
+        };
+        let screen_of = |app: &App| -> String {
+            let mut term = ratatui::Terminal::new(TestBackend::new(110, crate::tui::LIVE_HEIGHT))
+                .expect("test terminal");
+            term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+            crate::tui::view::tests::rows_of(&term).join("\n")
+        };
+
+        // --- Help: `esc`/`q`/`enter` close, `j`/`k` move, `space` is a pageful, `g`/`G` the ends.
+        // A page longer than the box, so the paging form is the one drawn.
+        let help = app_with(&|a| {
+            let text: String = (0..40).map(|i| format!("line {i} of the page\n")).collect();
+            a.help = Some(app::Help::new(&text, 60, 4));
+        });
+        let help_screen = screen_of(&help);
+        for want in ["esc/q close", "↑↓/jk", "PgUp/PgDn/space", "g/G"] {
+            assert!(
+                help_screen.contains(want),
+                "the help footer never says {want:?}, a key `act()` binds:\n{help_screen}"
+            );
+        }
+
+        // --- Picker on a model list: `tab` fills, `enter` switches, `esc` closes the empty filter.
+        let picker = app_with(&|a| a.open_models_from(None, vec!["m1".into(), "m2".into()]));
+        let picker_screen = screen_of(&picker);
+        assert!(
+            picker_screen.contains("↑↓/tab choose"),
+            "the picker footer never says tab, a key `act()` binds:\n{picker_screen}"
+        );
+        assert!(
+            picker_screen.contains("enter switch"),
+            "a model list is switched, not opened:\n{picker_screen}"
+        );
+        assert!(
+            picker_screen.contains("esc close"),
+            "and an empty filter has nothing to clear:\n{picker_screen}"
+        );
+        // With a query in it the same key is a clear, and nothing else.
+        let filtered = app_with(&|a| {
+            a.open_models_from(None, vec!["m1".into(), "m2".into()]);
+            a.picker.as_mut().expect("picker").type_char('m');
+        });
+        let filtered_screen = screen_of(&filtered);
+        assert!(
+            filtered_screen.contains("esc clear"),
+            "a filter with text in it is cleared by esc:\n{filtered_screen}"
+        );
+        assert!(
+            !filtered_screen.contains("esc clears/closes"),
+            "the two-tense slash is back:\n{filtered_screen}"
+        );
+
+        // --- Menu: `tab` fills, `enter` runs, and the empty body row does not repeat `esc close`.
+        let menu = app_with(&|a| {
+            a.input = "/mo".into();
+            a.cursor = 3;
+            a.refilter_menu();
+        });
+        let menu_screen = screen_of(&menu);
+        for want in ["↑↓ choose", "tab fill", "enter run", "esc close"] {
+            assert!(
+                menu_screen.contains(want),
+                "the command list footer never says {want:?}:\n{menu_screen}"
+            );
+        }
+        let nothing = app_with(&|a| {
+            a.input = "/effortx".into();
+            a.cursor = a.input.chars().count();
+            a.refilter_menu();
+        });
+        let nothing_screen = screen_of(&nothing);
+        assert!(
+            !nothing_screen.contains("esc closes this"),
+            "the empty body row says what the footer already says:\n{nothing_screen}"
+        );
+
+        // --- Question: the `enter` verb follows the row the cursor is on.
+        let multi = |at: usize| -> App {
+            app_with(&|a| {
+                let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+                    "question": "Which ones?",
+                    "multi": true,
+                    "options": [{ "label": "one" }, { "label": "two" }],
+                }))
+                .unwrap();
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let mut asking = app::Asking::new(asked, tx);
+                asking.at = at;
+                a.asking = Some(asking);
+            })
+        };
+        // On an option: `enter tick`.
+        let on_option = screen_of(&multi(0));
+        assert!(
+            on_option.contains("enter tick"),
+            "an option is ticked:\n{on_option}"
+        );
+        // On the `done` row: `enter send`.
+        let done_row = multi(0);
+        let done_at = done_row
+            .asking
+            .as_ref()
+            .expect("asking")
+            .done_row()
+            .expect("multi");
+        let on_done = screen_of(&multi(done_at));
+        assert!(
+            on_done.contains("enter send"),
+            "the done row sends, it does not tick:\n{on_done}"
+        );
+        assert!(
+            !on_done.contains("enter tick"),
+            "the done row still offers tick:\n{on_done}"
+        );
+        // On the decline row: `enter decline`.
+        let decline_row = multi(0);
+        let decline_at = decline_row.asking.as_ref().expect("asking").decline_row();
+        let on_decline = screen_of(&multi(decline_at));
+        assert!(
+            on_decline.contains("enter decline"),
+            "the decline row declines:\n{on_decline}"
+        );
     }
 }
