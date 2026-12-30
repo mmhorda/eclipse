@@ -669,6 +669,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             groups,
             skills,
             approvals: yolo.on(),
+            judged: app.status.judged,
         })),
     }
     // The badge comes from the disk, not from a line the caller was told: a run that is behind
@@ -5548,6 +5549,7 @@ mod tests {
             groups: Vec::new(),
             skills: Vec::new(),
             approvals: false,
+            judged: false,
         }));
         assert_eq!(command(&mut a, "/compress"), Command::Keep);
         let said = match a.blocks.last() {
@@ -6945,6 +6947,7 @@ mod tests {
     fn welcome() -> app::Welcome {
         app::Welcome {
             approvals: false,
+            judged: false,
             version: "0.1.0".into(),
             model: "m".into(),
             endpoint: "127.0.0.1:1".into(),

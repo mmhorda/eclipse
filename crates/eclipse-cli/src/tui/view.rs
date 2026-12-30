@@ -1690,7 +1690,15 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
     // the only warning before the first tool call.
     facts.push((
         "approvals",
-        if welcome.approvals { "auto" } else { "ask" }.to_string(),
+        if welcome.approvals {
+            "auto"
+        } else if welcome.judged {
+            // `#3045`: `smart` settles some calls without asking, so it is not `ask`.
+            "smart"
+        } else {
+            "ask"
+        }
+        .to_string(),
     ));
     facts
 }
@@ -1891,7 +1899,7 @@ fn colour_for(label: &str, value: &str) -> Color {
         ("model", _) => USER,
         ("profile", _) => OK,
         // Amber, and only when it is on: `ask` is the ordinary answer and must not be dressed up.
-        ("approvals", "auto") => ACCENT,
+        ("approvals", "auto" | "smart") => ACCENT,
         _ => DIM,
     }
 }
@@ -2551,10 +2559,15 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     } else if s.judged {
         // `#340`: `smart` is on, so some calls run without a card. Silent for `ask`, which is the
         // default and the ordinary case — the word here means "something is deciding for you".
-        left.push((
-            Span::styled(" · approvals: judged", Style::default().fg(ACCENT)),
-            true,
-        ));
+        // `#3045`: the same word `Status::line` and the panel use — one mode, one name, and it is
+        // the mode's own (`smart`), not a second word for it. `#2926` shape: the long label, or
+        // the word it ends on when the bar is narrow.
+        let smart = if area.width >= READOUT_CHIP_WIDTH {
+            " · approvals: smart"
+        } else {
+            " · smart"
+        };
+        left.push((Span::styled(smart, Style::default().fg(ACCENT)), true));
     }
 
     let mut right: Vec<Span> = Vec::new();
@@ -4804,6 +4817,7 @@ mod tests {
     fn sample_welcome() -> Welcome {
         Welcome {
             approvals: false,
+            judged: false,
             version: "0.1.0".into(),
             model: "basalt-inkling2".into(),
             endpoint: "127.0.0.1:18045".into(),
@@ -4968,6 +4982,18 @@ mod tests {
         );
         assert_eq!(colour_for("approvals", "ask"), DIM);
         assert_eq!(colour_for("approvals", "auto"), ACCENT, "amber while on");
+
+        // `#3045`: a `smart` box drew as `ask` here — the one word on the pane that was actively
+        // wrong, because `smart` settles calls without asking. It says the mode's own word, in
+        // the accent colour `auto` gets.
+        welcome.judged = true;
+        let said = text_of(&welcome_lines(&welcome, None, 96));
+        assert!(
+            said.lines()
+                .any(|l| l.contains("approvals") && l.contains("smart")),
+            "the pane says what the mode is: {said}"
+        );
+        assert_eq!(colour_for("approvals", "smart"), ACCENT, "amber while on");
         welcome.approvals = true;
         let said = text_of(&welcome_lines(&welcome, None, 96));
         assert!(
@@ -7825,6 +7851,24 @@ mod readout_bar_tests {
             wide.contains("approvals: auto"),
             "the wide bar lost its long label: {wide:?}"
         );
+    }
+
+    /// `#3045`: `[cli] approval = "smart"` read as `judged` in this bar while `Status::line` and
+    /// the startup panel called it `smart` — one mode with two names. The bar says the mode's own
+    /// word, in the accent colour `auto` gets, and keeps a short form on a narrow bar (`#2926`).
+    #[test]
+    fn a_smart_approval_mode_reads_smart_in_the_readout() {
+        let mut app = app();
+        app.status.judged = true;
+        let wide = bar(&app, 110);
+        assert!(wide.contains("approvals: smart"), "{wide:?}");
+        assert!(
+            !wide.contains("judged"),
+            "no second word for the mode: {wide:?}"
+        );
+        let narrow = bar(&app, 80);
+        assert!(narrow.contains(" · smart"), "{narrow:?}");
+        assert!(!narrow.contains('…'), "the chip is not cut: {narrow:?}");
     }
 
     /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply

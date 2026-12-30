@@ -740,6 +740,9 @@ pub struct Welcome {
     /// `[cli] approval = "auto"`. The launch panel says it; the readout carries the live value,
     /// because a `/yolo` after this block was drawn would leave the block stale.
     pub approvals: bool,
+    /// `#3045`: `[cli] approval = "smart"` when the interface opened — the aux route decides
+    /// instead of asking, which is not `ask` and must not read as it on the first screen.
+    pub judged: bool,
 }
 
 impl Welcome {
