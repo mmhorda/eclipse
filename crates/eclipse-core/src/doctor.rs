@@ -17,7 +17,7 @@
 //! than a sentence saying which line is wrong.
 
 use crate::config::{Config, EnvFn};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How bad a finding is. `Note` is information worth printing on a healthy install; `Problem` is
 /// something that will stop a run working.
@@ -54,6 +54,17 @@ pub enum Repair {
     /// Forget a background task whose process is gone. Its session and its log stay: what is
     /// dropped is the registry entry that claims to be alive.
     ForgetTask(PathBuf),
+    /// `#3019`: move a malformed machine-written state file aside to `<name>.bad-<ms>` and write
+    /// a fresh one. Never automatic — see [`Repair`]'s own note; this is only ever reached from
+    /// `doctor --repair <file>`.
+    ResetStateFile {
+        /// The file being replaced.
+        path: PathBuf,
+        /// What the fresh file holds, when a default is enough. Empty means the reader's own
+        /// default applies (a JSON object for the records that are objects, `[]` for the ones
+        /// that are lists) — written as the empty text so the reader treats it as "never ran".
+        fresh: String,
+    },
 }
 
 impl Repair {
@@ -70,6 +81,12 @@ impl Repair {
                 format!("removed `{name}` from [plugins] enabled (the directory stays)")
             }
             Repair::ForgetTask(path) => format!("forgot the background task {}", path.display()),
+            Repair::ResetStateFile { path, .. } => format!(
+                "moved {} aside and wrote a fresh one",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            ),
         }
     }
 }
@@ -193,6 +210,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_config_version(cfg, env, &mut found);
     check_route_health(cfg, env, &mut found);
     check_setup_record(cfg, env, &mut found);
+    check_state_files(cfg, env, &mut found);
     check_docs(env, &mut found);
     check_browser(cfg, &mut found);
     check_context_rail(cfg, &mut found);
@@ -292,6 +310,143 @@ fn check_setup_record(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         }
         found.push(finding);
     }
+}
+
+/// `#3019`: the small machine-written state files, and whether any of them is malformed.
+///
+/// Every one is written atomically (`atomic::write_file_atomically`), so a malformed one is a
+/// partial write that was interrupted — the record is genuinely gone, not a config a person got
+/// wrong. The finding says so and names the recovery; `--fix` deliberately does **not** touch it
+/// (a guessed fix to somebody's file is worse than a refusal), and `doctor --repair <file>` is
+/// the one explicit, operator-invoked path.
+///
+/// The transcripts are never part of this: the repair is about the small JSON, and the sentence
+/// about the store being safe is the one `check_sessions` already prints.
+fn check_state_files(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let Ok(dir) = cfg.state_dir(env) else {
+        return;
+    };
+    for entry in malformed_state_files(&dir) {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "state",
+                format!(
+                    "{} is malformed ({}); the record it holds is gone, and the transcripts are \
+                     still on disk",
+                    entry.path.display(),
+                    entry.why
+                ),
+            )
+            .fix(format!(
+                "`eclipse doctor --repair {}` moves it aside to `<name>.bad-<ms>` and writes a \
+                 fresh one — nothing is rewritten automatically",
+                entry.file
+            )),
+        );
+    }
+}
+
+/// One malformed state file, as the check sees it (`#3019`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedState {
+    /// The file's own name, which is what `doctor --repair <file>` takes.
+    pub file: &'static str,
+    pub path: PathBuf,
+    /// Why it will not parse, in the words the reader produced.
+    pub why: String,
+}
+
+/// The state files `#3019` recovers, and what a fresh one holds.
+///
+/// Every one is machine-written and atomic, so a malformed one is an interrupted write. A name
+/// that is not on this list is never touched: the list is the whole promise about what
+/// `--repair` may rewrite.
+pub const STATE_FILES: &[(&str, &str)] = &[
+    // The record of what ran, keyed by job name.
+    ("cron.json", "{}"),
+    // Which build is installed from which checkout.
+    ("install.json", "{}"),
+    // What the setup wizard probed.
+    ("setup.json", "{}"),
+    // The learned per-picture token price.
+    ("picture-tokens.json", "{}"),
+];
+
+/// Every malformed file of [`STATE_FILES`] in `dir`, in the list's own order.
+///
+/// A file that is absent is not malformed — an install that never ran a cron tick has no
+/// `cron.json` and that is the ordinary state, not a finding. Unreadable counts: a file doctor
+/// cannot read is a file the reader cannot read either.
+pub fn malformed_state_files(dir: &Path) -> Vec<MalformedState> {
+    let mut out = Vec::new();
+    for (name, _) in STATE_FILES {
+        let path = dir.join(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.push(MalformedState {
+                    file: name,
+                    path,
+                    why: e.to_string(),
+                });
+                continue;
+            }
+        };
+        // The list's records are all JSON values; anything that will not parse is malformed.
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+            // The reader's own first line, not the whole debug print: the finding is one row.
+            let why = e
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("it will not parse")
+                .trim()
+                .to_string();
+            out.push(MalformedState {
+                file: name,
+                path,
+                why,
+            });
+        }
+    }
+    out
+}
+
+/// `#3019`: the one explicit recovery — move a malformed state file aside and write a fresh one.
+///
+/// The original is preserved beside it as `<name>.bad-<ms>`, so nothing a person wrote by hand
+/// into that file is lost to the repair. `Ok(None)` means the named file is not one
+/// [`STATE_FILES`] covers, or is not malformed: a `--repair` that found nothing to do is not an
+/// error, and it must never rewrite a file that parses.
+pub fn repair_state_file(dir: &Path, file: &str) -> std::io::Result<Option<PathBuf>> {
+    let Some((name, fresh)) = STATE_FILES.iter().find(|(n, _)| *n == file) else {
+        return Ok(None);
+    };
+    let path = dir.join(name);
+    if !malformed_state_files(dir).iter().any(|m| m.file == *name) {
+        return Ok(None);
+    }
+    // The backup keeps the whole name and gains the timestamp: `cron.json.bad-<ms>`, so a second
+    // repair does not overwrite the first one's evidence.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let moved = dir.join(format!("{name}.bad-{stamp}"));
+    std::fs::rename(&path, &moved)?;
+    // The fresh file goes through the same atomic writer the live path uses, so a crash during
+    // the repair cannot leave a second malformed file in place of the first.
+    crate::atomic::write_file_atomically(&path, fresh)?;
+    Ok(Some(moved))
+}
+
+/// The sentence `doctor --repair <file>` prints, and what it moved (`#3019`).
+///
+/// One function so the CLI and a test cannot disagree about the words.
+pub fn repair_state_sentence(file: &str, moved: &Path) -> String {
+    format!("moved {file} to {} and wrote a fresh one", moved.display())
 }
 
 /// What the `docs` tool can answer from (`#1729`).
@@ -5402,5 +5557,86 @@ for line in sys.stdin:
             found.iter().all(|f| matches!(f.level, Level::Ok)),
             "a local endpoint that needs no key is green: {found:?}"
         );
+    }
+
+    /// `#3019`: a malformed machine-written state file is named by the check, repaired only when
+    /// asked, and the original is preserved beside the fresh one. `--fix` never touches it: the
+    /// finding carries no `repair`, which is the whole promise.
+    #[test]
+    fn a_malformed_state_file_is_named_and_only_repaired_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // An interrupted write: half a JSON object.
+        std::fs::write(state.join("cron.json"), "{\"jobs\": [").unwrap();
+        // A file that parses is never a finding, and one that is absent is not either.
+        std::fs::write(state.join("install.json"), "{\"channel\": \"source\"}").unwrap();
+
+        let found = malformed_state_files(&state);
+        assert_eq!(found.len(), 1, "only the broken one: {found:?}");
+        assert_eq!(found[0].file, "cron.json");
+        assert!(!found[0].why.is_empty(), "the reason is named");
+
+        // The finding says what happened and names the recovery; it offers NO `--fix` repair.
+        let mut rows = Vec::new();
+        let cfg = crate::config::Config::default();
+        // `check_state_files` resolves the state dir from the environment (`ECLIPSE_HOME/state`),
+        // so the check is driven through the same function with a root that points at the fixture.
+        let root = dir.path().to_string_lossy().into_owned();
+        let env = |key: &str| (key == "ECLIPSE_HOME").then(|| root.clone());
+        check_state_files(&cfg, &env, &mut rows);
+        let row = rows
+            .first()
+            .unwrap_or_else(|| panic!("the malformed file is named: {rows:?}"));
+        assert!(
+            row.detail.contains("cron.json") && row.detail.contains("malformed"),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail.contains("the transcripts are still on disk"),
+            "the safe-store sentence is kept: {}",
+            row.detail
+        );
+        let fix = row.fix.clone().unwrap_or_default();
+        assert!(
+            fix.contains("--repair cron.json"),
+            "the fix names the command: {fix}"
+        );
+        assert!(
+            row.repair.is_none(),
+            "`--fix` must not touch a malformed file: {:?}",
+            row.repair
+        );
+
+        // Now the operator asks. The original is preserved with the timestamp in its name.
+        let moved = repair_state_file(&dir.path().join("state"), "cron.json")
+            .unwrap()
+            .expect("the malformed file was repaired");
+        let name = moved.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("cron.json.bad-"), "{name}");
+        assert_eq!(
+            std::fs::read_to_string(&moved).unwrap(),
+            "{\"jobs\": [",
+            "the original is preserved byte for byte"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("state/cron.json")).unwrap(),
+            "{}",
+            "a fresh one is written"
+        );
+        // And the next tick starts clean: nothing is malformed any more.
+        assert!(
+            malformed_state_files(&dir.path().join("state")).is_empty(),
+            "the repair leaves nothing malformed behind"
+        );
+
+        // A file that parses is never rewritten, and a name outside the list is refused.
+        assert!(repair_state_file(&dir.path().join("state"), "install.json")
+            .unwrap()
+            .is_none());
+        assert!(repair_state_file(&dir.path().join("state"), "state.db")
+            .unwrap()
+            .is_none());
     }
 }

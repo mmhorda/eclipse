@@ -6383,6 +6383,93 @@ fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed
     assert!(listed.contains("hi") || listed.contains("go"), "{listed}");
 }
 
+/// `#3019`: a malformed state file is named by `doctor`, `--fix` leaves it alone, and
+/// `doctor --repair <file>` is the one explicit path that moves it aside and writes a fresh one.
+#[test]
+fn doctor_repairs_a_malformed_state_file_only_when_asked() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let state = home.path().join(".eclipse/state");
+    std::fs::create_dir_all(&state).unwrap();
+    // An interrupted write: half a JSON object, the record is genuinely gone.
+    std::fs::write(state.join("cron.json"), "{\"jobs\": [").unwrap();
+
+    // `doctor` names it, says the transcripts are safe, and names the recovery.
+    let out = run(home.path(), &["doctor", "--offline"]);
+    let said = stdout(&out);
+    assert!(
+        said.contains("cron.json") && said.contains("malformed"),
+        "the malformed file is named: {said}"
+    );
+    assert!(
+        said.contains("--repair cron.json"),
+        "the fix names the command: {said}"
+    );
+    assert!(
+        said.contains("the transcripts are still on disk"),
+        "the safe-store sentence is kept: {said}"
+    );
+
+    // `--fix` must NOT touch it — a guessed fix to somebody's file is worse than a refusal.
+    let fixed = run(home.path(), &["doctor", "--offline", "--fix"]);
+    assert!(
+        !stdout(&fixed).contains("fixed: moved cron.json"),
+        "--fix rewrote a malformed state file: {}",
+        stdout(&fixed)
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("cron.json")).unwrap(),
+        "{\"jobs\": [",
+        "`--fix` left the malformed file exactly as it was"
+    );
+
+    // The operator asks. The original is preserved beside the fresh one, timestamped.
+    let repaired = run(home.path(), &["doctor", "--repair", "cron.json"]);
+    assert!(repaired.status.success(), "{repaired:?}");
+    let said = stdout(&repaired);
+    assert!(
+        said.contains("repaired:") && said.contains("cron.json.bad-"),
+        "the repair says what it moved: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("cron.json")).unwrap(),
+        "{}",
+        "a fresh cron.json is written"
+    );
+    let backups: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("cron.json.bad-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "exactly one backup: {backups:?}");
+    assert_eq!(
+        std::fs::read_to_string(backups[0].path()).unwrap(),
+        "{\"jobs\": [",
+        "the original is preserved byte for byte"
+    );
+
+    // The next doctor run is clean about it.
+    let after = run(home.path(), &["doctor", "--offline"]);
+    assert!(
+        !stdout(&after).contains("cron.json is malformed"),
+        "the repair left a finding behind: {}",
+        stdout(&after)
+    );
+
+    // A name doctor does not repair says so, and changes nothing.
+    let other = run(home.path(), &["doctor", "--repair", "state.db"]);
+    assert!(other.status.success(), "{other:?}");
+    assert!(
+        stdout(&other).contains("nothing was changed"),
+        "{}",
+        stdout(&other)
+    );
+}
+
 #[test]
 fn doctor_finds_what_is_wrong_fixes_what_is_safe_and_goes_quiet() {
     let home = tempfile::tempdir().unwrap();

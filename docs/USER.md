@@ -676,6 +676,13 @@ that is a decision about somebody's install, and the finding says which file to 
 `--strict` exits 1 on warnings, for a script or a CI step. `--json` prints one object, for a tool
 that wants to read the findings. `--offline` skips the probe that asks the endpoint what it serves.
 
+`--repair <file>` is the one recovery for a malformed **machine-written state file** — `cron.json`,
+`install.json`, `setup.json`, `picture-tokens.json`. Each is written atomically, so a malformed one
+is an interrupted write and the record it held is genuinely gone; `doctor` names it, says the
+transcripts are still on disk, and stops there. `--repair cron.json` moves it aside to
+`cron.json.bad-<ms>` (the original kept byte for byte) and writes a fresh one, and the next run
+starts clean. It is never automatic: `--fix` leaves a malformed file exactly as it found it.
+
 Two things it deliberately does not do. A **config that does not parse is not repaired** — a guessed
 fix to somebody's file is worse than a sentence naming the line — it is the first finding and the
 exit code is 1. And a **broken skill is named and left alone**: there is no `[skills] disabled` list,

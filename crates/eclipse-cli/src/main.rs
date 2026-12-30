@@ -217,6 +217,10 @@ enum Cmd {
         /// Put a plugin back into [plugins] enabled
         #[arg(long, value_name = "PLUGIN")]
         enable: Option<String>,
+        /// Recover one malformed state file: moves it aside to `<name>.bad-<ms>` and writes a
+        /// fresh one (`#3019`). Never automatic — `--fix` leaves a malformed file alone
+        #[arg(long, value_name = "FILE")]
+        repair: Option<String>,
     },
     /// Inspect stored sessions
     Sessions {
@@ -3970,11 +3974,44 @@ fn doctor_command(
     json: bool,
     offline: bool,
     enable: Option<&str>,
+    repair: Option<&str>,
 ) -> Result<i32> {
     use eclipse_core::doctor::{Finding, Level, Repair, Tally};
 
     let style = Style::for_stdout();
     let path = config_target(cli)?;
+
+    // `#3019`: the one explicit recovery for a malformed machine-written state file. It is a
+    // separate arm on purpose: it never runs from `--fix`, because a guessed fix to somebody's
+    // file is worse than a refusal, and it says what it moved.
+    if let Some(name) = repair {
+        let cfg = load_config(cli)?;
+        let dir = cfg.state_dir(&process_env)?;
+        return match eclipse_core::doctor::repair_state_file(&dir, name)? {
+            Some(moved) => {
+                println!(
+                    "{} {}",
+                    style.green("repaired:"),
+                    eclipse_core::doctor::repair_state_sentence(name, &moved)
+                );
+                Ok(0)
+            }
+            None => {
+                println!(
+                    "{} `{name}` is not a malformed state file in {} — nothing was changed \
+                     (doctor only repairs: {})",
+                    style.dim("note:"),
+                    dir.display(),
+                    eclipse_core::doctor::STATE_FILES
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                Ok(0)
+            }
+        };
+    }
 
     if let Some(name) = enable {
         let text = read_config_text(&path)?;
@@ -4193,6 +4230,20 @@ fn doctor_command(
                         None => Ok(said_now),
                         Some(e) => Err(e),
                     }
+                }
+                Repair::ResetStateFile { ref path, .. } => {
+                    // `#3019`: `--fix` must never rewrite a malformed state file — a guessed fix
+                    // to somebody's file is worse than a refusal, and that is today's rule. The
+                    // finding carries no `repair` for it, so this arm is unreachable; it exists
+                    // so the match is exhaustive, and it refuses out loud rather than quietly.
+                    Err(format!(
+                        "{} is malformed and --fix will not rewrite it; run `eclipse doctor \
+                         --repair {}` instead",
+                        path.display(),
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ))
                 }
                 Repair::DisablePlugin(ref name) => {
                     // A broken config must not abort the rest of the repairs: the plugin it is
@@ -5535,8 +5586,17 @@ async fn real_main() -> Result<()> {
             json,
             offline,
             enable,
+            repair,
         }) => {
-            let code = doctor_command(&cli, *fix, *strict, *json, *offline, enable.as_deref())?;
+            let code = doctor_command(
+                &cli,
+                *fix,
+                *strict,
+                *json,
+                *offline,
+                enable.as_deref(),
+                repair.as_deref(),
+            )?;
             if code != 0 {
                 std::process::exit(code);
             }
