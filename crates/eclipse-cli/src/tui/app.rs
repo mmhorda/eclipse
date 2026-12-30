@@ -606,6 +606,11 @@ pub struct App {
     /// starts, because it describes *that* turn — a verdict that outlived its turn would offer a
     /// Continue for work that is already done.
     pub budget_ended: bool,
+    /// `#3061`: where the transcript's full-output log goes. The interface loop owns the writer and
+    /// this is the thin end of it, so `log_tool` can hand an entry over without doing any I/O on the
+    /// thread that paints. `None` in a test that has no log to write, and then nothing is recorded —
+    /// which is what "best effort" has always meant here.
+    pub tool_log: Option<std::sync::mpsc::SyncSender<crate::tui::toollog::ToolLine>>,
     /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
     /// run ends, so a second run in one session counts from its own start rather than from the
     /// moment the TUI was launched — which is what `Status::started` means.
@@ -1346,6 +1351,7 @@ impl App {
             secret: None,
             running: false,
             budget_ended: false,
+            tool_log: None,
             run_started: None,
             queued: Vec::new(),
             profile,
@@ -1960,6 +1966,10 @@ impl App {
     /// Where a tool call's full output goes: `<state>/log/<session>.log`, beside the sessions it
     /// belongs to. The transcript prints one line per call and nothing else, so this file is what
     /// answers "what did that command actually print?" after the fact.
+    ///
+    /// `#3061`: the path is all this side of the split decides. The writing — `create_dir_all`, the
+    /// open, the append — happens in the writer the interface owns (`toollog::spawn`), so no system
+    /// call stands between a keystroke and the frame that answers it.
     fn tool_log_path(&self) -> Option<std::path::PathBuf> {
         let env = eclipse_core::config::process_env;
         let state = eclipse_core::config::state_dir_for(&env, self.profile.as_deref())?;
@@ -1970,33 +1980,27 @@ impl App {
         Some(state.join("log").join(file))
     }
 
-    /// Best effort: a transcript that refuses to scroll because a log directory could not be created
-    /// would be a worse trade than losing the log.
-    fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
-        use std::io::Write as _;
+    /// `#3061`: hand the entry to the writer and return at once. `try_send`, never `send` — a full
+    /// queue means the disk is behind, and blocking the thread that reads keys to make room would
+    /// trade the thing the queue exists to protect for a log line this function was always allowed
+    /// to drop.
+    ///
+    /// `pub(crate)` because the proof of the offload has to call *this* method, not the queue it
+    /// feeds: a test that exercised `try_send` would pass against the inline writer too.
+    pub(crate) fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
+        let Some(tx) = &self.tool_log else {
+            return;
+        };
         let Some(path) = self.tool_log_path() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        else {
-            return;
-        };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(
-            file,
-            "--- {stamp} {name} {} ---\n{name}({args})\n{}",
-            if is_error { "ERROR" } else { "ok" },
-            output.trim_end()
-        );
+        let _ = tx.try_send(crate::tui::toollog::ToolLine {
+            path,
+            name: name.to_string(),
+            args: args.to_string(),
+            output: output.to_string(),
+            is_error,
+        });
     }
 
     /// The reply that is still being streamed, wherever it sits in the list.

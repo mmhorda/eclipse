@@ -2177,6 +2177,15 @@ decision about what *not* to print:
   by way of `App::log_tool`, appended as it arrives. The transcript is a record of what was asked and
   answered; the log is the record of what was run. Keeping both in one column means the answer is
   buried under its own plumbing.
+- **`#3061`: the log is written off the UI thread.** `App::log_tool` only formats an owned
+  `toollog::ToolLine` and `try_send`s it on a bounded queue (`QUEUE`, 256) to one writer thread the
+  interface loop owns; the writer does `create_dir_all`, the append open and the `writeln!`. The
+  split exists because those are synchronous calls on the thread that also reads keys and paints, and
+  a slow disk is a stall between a keystroke and the frame that answers it. `try_send` never blocks:
+  a full queue drops the entry, which this log was always allowed to do ("a full disk costs the log
+  line, never the turn"). Dropping the sender — on every exit path, error ones included — closes the
+  channel, and the loop `join`s the writer, so everything queued is on disk before the process goes.
+  Nothing holds a file open between entries, so a `SIGKILL` loses only what was never dequeued.
 
 `UNSAVED` log files are named `unsaved.log`, and the path is best-effort: a full disk costs the log
 line, never the turn.

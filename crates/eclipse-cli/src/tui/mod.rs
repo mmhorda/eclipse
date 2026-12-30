@@ -10,6 +10,9 @@
 //! forces it on one. That keeps piping and scripting exactly as they were.
 
 pub mod app;
+/// `#3061`: the transcript's full-output log, written by one task the loop owns instead of on the
+/// thread that paints.
+pub mod toollog;
 pub mod view;
 
 use crate::approve::{Choice, SessionAllows};
@@ -776,6 +779,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
+    // `#3061`: one writer for this interface's lifetime. `try_send` on the UI thread, and the drop
+    // below — on every exit path, error ones included — is the flush.
+    let (tool_log, tool_log_writer) = toollog::spawn();
+    app.tool_log = Some(tool_log.clone());
     app.tool_display = tool_display;
     if let Some((dial, control, config, at, display)) = &reasoning {
         app.reasoning_control = control.clone();
@@ -1879,6 +1886,18 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(terminal);
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
+    // `#3061`: the log's flush. Dropping this side of the channel — and the App's copy — is what
+    // tells the writer there is nothing more coming; the join is what makes "written before the
+    // process leaves" true rather than likely. It runs on every exit path, because this point is
+    // after the loop and before the signal re-raise, and the two are the only ways out.
+    drop(tool_log);
+    app.tool_log = None;
+    if let Some(writer) = tool_log_writer {
+        // Nothing else can observe the writer's end: the channel is closed, so this returns as soon
+        // as the queue is empty. A writer thread that panicked is already gone, and the join says so
+        // rather than hanging — the log is best effort and the exit is not.
+        let _ = writer.join();
+    }
     // `#3063`: last, once the terminal is the reader's again and the farewell is printed. A stop
     // that arrived while the interface was up leaves as that signal did, with its status, instead
     // of returning `Ok(())` and exiting 0.
