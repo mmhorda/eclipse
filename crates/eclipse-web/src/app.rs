@@ -29959,4 +29959,204 @@ model = \"small\"
         assert!(said.contains("no such voice"), "{said}");
         assert!(said.contains("[audio] speak"), "{said}");
     }
+
+    /// The page half of the 0.41.8 web lane, asserted on the shipped file the way the other page
+    /// tests are. Each of these is one sentence about the drawn page; the red-proof for each is
+    /// the check that fails against the code before the `#NNNN` comment's fix.
+    ///
+    /// What these do **not** prove: that the shipped page *runs* — `INDEX_HTML.contains` is a
+    /// source-level assertion, so a change that keeps the literal and breaks the flow would pass.
+    /// The behaviour is what the `audit-0.41.8-behaviour` scenarios drive in a real Chrome.
+    #[test]
+    fn the_page_states_what_it_knows_and_not_what_it_was_told() {
+        // `#2866`: a stats chip's accessible name is its own measurement. `aria-label = f.title`
+        // announced the tooltip sentence where `↑95 t/s` was, so the number never reached a reader.
+        assert!(
+            !INDEX_HTML.contains("span.setAttribute('aria-label', f.title)"),
+            "the chip's tooltip is still its accessible name"
+        );
+        assert!(
+            INDEX_HTML.contains("// `#2866`: `aria-label` is the chip's *name*")
+                && INDEX_HTML.contains("if (f.title) span.title = f.title;"),
+            "the tooltip sentence is gone instead of moved to the hover title"
+        );
+        // `#2871`: a `.diff` payload is a diff whatever its length — `copy file` promised rows the
+        // payload does not hold.
+        assert!(
+            !INDEX_HTML.contains("more ? 'copy diff' : 'copy file'"),
+            "a complete diff is still offered as the file"
+        );
+        assert!(
+            INDEX_HTML.contains("label: 'copy diff',"),
+            "the diff's copy control is not named for what it copies"
+        );
+        // `#2870`: the search-hits branch sat inside `typeof v === 'string'`, so it could not run.
+        // The ordering is the fix — the hits are asked for *before* the string loop, not inside it.
+        let hits = INDEX_HTML
+            .find(
+                "if (label === 'results' && Array.isArray(args.results) && args.results.length) {",
+            )
+            .expect("the structured results branch is gone");
+        let strings = INDEX_HTML
+            .find("if (typeof v === 'string' && v.trim()) {")
+            .expect("the plain-argument branch is gone");
+        assert!(
+            hits < strings,
+            "the structured results branch is still nested under the string test"
+        );
+        let rule = INDEX_HTML
+            .find("const rule = COPY_ARGUMENT[name];")
+            .expect("no copy rule");
+        assert!(
+            rule < hits,
+            "the hits branch is outside the copy rule it belongs to"
+        );
+        // `#2872`: `loaded` marks a preview that has something to read; a 5xx or a dropped
+        // connection used to set it and lock the pane to the error note.
+        assert!(
+            INDEX_HTML.contains("if (r.ok) sheet.dataset.loaded = '1';"),
+            "a failed read is still recorded as a loaded preview"
+        );
+        // `#2900`: the MCP table has seven columns, so the empty-state cell spans seven.
+        assert!(
+            INDEX_HTML.contains("td.colSpan = 7;\n      td.className = 'when';"),
+            "the empty-state row still stops one column short"
+        );
+        // `#2897`: the patch verdict already carries `+60 −60`; the summary added it a second time.
+        assert!(
+            INDEX_HTML.contains("const dup = (change.added || change.removed) && said && said.textContent.includes(delta);"),
+            "the summary cannot tell that the verdict already said the delta"
+        );
+        assert!(
+            INDEX_HTML.contains("if (!dup) {"),
+            "the second copy of the delta is unconditional again"
+        );
+        // `#2896`: the truncated diff's marker was a bare div with a caret and nothing behind it.
+        // The full row list is kept and the marker is a button that draws it.
+        assert!(
+            INDEX_HTML.contains("box._allRows = rows;"),
+            "the rows the page left out are thrown away with the slice"
+        );
+        assert!(
+            INDEX_HTML.contains("function paintMore(box, open)"),
+            "no control offers the remaining rows"
+        );
+        assert!(
+            INDEX_HTML.contains("more.type = 'button';")
+                && INDEX_HTML.contains("more.addEventListener('click', () => {"),
+            "the marker is still inert"
+        );
+        assert!(
+            !INDEX_HTML.contains("more.className = 'more';\n      more.textContent = '▾ '"),
+            "the inert div marker is back"
+        );
+        assert!(
+            INDEX_HTML.contains("box._allRows = rows;")
+                && INDEX_HTML.contains(
+                    "for (const row of rows.slice(DIFF_ROWS)) box.appendChild(diffRow(row));"
+                ),
+            "the press does not draw the rest of the diff"
+        );
+    }
+
+    /// `#2867`, `#2868`, `#2884`, `#2892`, `#2893`, `#2894`: the replay and the rail.
+    #[test]
+    fn replay_keeps_what_the_live_turn_drew_and_the_rail_keeps_up() {
+        // `#2867`: a delivered file card rides every assistant message, pictures or no words.
+        assert!(
+            INDEX_HTML.contains("if (m.role === 'assistant') drawFiles(box, m.files);"),
+            "a replayed message with a picture still drops its file cards"
+        );
+        assert!(
+            INDEX_HTML.contains("} else if (m.role === 'assistant' && (m.files || []).length) {"),
+            "a replayed message with no text of its own still drops its file cards"
+        );
+        // `#2868`: an older page has nothing to collapse against — the bottom of `log` is the
+        // newest page, which the reader is not looking at.
+        assert!(
+            INDEX_HTML.contains("let prev = null;\n    if (!prepending) {"),
+            "loadOlder can still collapse an older call into the newest page's card"
+        );
+        // `#2884`: `/new` clears the session, the transcript and the URL — and the stats row.
+        assert!(
+            INDEX_HTML.contains(
+                "if (data.clear_session) { sessionId = null; runId = null; enterDraft(null); markActive(); paintPanel(null); clearStats(); writeUrl(null); }"
+            ),
+            "`/new` still leaves the previous session's stats painted on the blank pane"
+        );
+        // `#2892`: an empty or blank title is nothing to do, not a request the store refuses.
+        assert!(
+            INDEX_HTML.contains("const trimmed = title.trim();\n      if (!trimmed) return;"),
+            "a blank rename still reaches the store's 400"
+        );
+        // `#2893`: archiving the open session while its row is hidden lets go of the pane.
+        assert!(
+            INDEX_HTML
+                .contains("if (act === 'archive' && id === sessionId && !showarchived.checked) {"),
+            "archiving the open session still leaves its URL and transcript on screen"
+        );
+        // `#2894`: the rail holds hit rows while a query is up, and they are not in `master`.
+        assert!(
+            INDEX_HTML.contains("for (const li of list.querySelectorAll('li[data-id]')) {\n      li.classList.toggle('active', li.dataset.id === sessionId);"),
+            "a session opened from a find hit is still never marked active"
+        );
+    }
+
+    /// `#2883`, `#2885`, `#2898`, `#2899`: the composer's own bookkeeping and the panels' state.
+    #[test]
+    fn the_composer_forgets_only_what_the_person_removed_and_the_panels_tell_the_truth() {
+        // `#2883`: a paste whose placeholder was deleted out of the box is not attached to the
+        // message, and the chip said it was.
+        assert!(
+            INDEX_HTML.contains("function prunePastes()"),
+            "no reconciliation between the paste chips and the box"
+        );
+        assert!(
+            INDEX_HTML.contains("input.addEventListener('input', prunePastes);"),
+            "the reconciliation is never called"
+        );
+        assert!(
+            INDEX_HTML
+                .contains("if (input.value.indexOf(pastes[i].chip) < 0) pastes.splice(i, 1);"),
+            "a chip whose marker is gone is kept"
+        );
+        // `#2885`: `https://` meets the scheme rule; it is missing a host, and that is what to say.
+        assert!(
+            !INDEX_HTML.contains("status.textContent = 'a link starts with http:// or https:// and holds no spaces';"),
+            "the prefilled https:// still gets the sentence about a rule it meets"
+        );
+        assert!(
+            INDEX_HTML.contains("'a link needs a host after http:// or https://'"),
+            "the missing host has no words of its own"
+        );
+        let setview = INDEX_HTML
+            .split("function setView(view) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function ").next())
+            .expect("setView is on the page");
+        assert!(
+            setview.contains("status.textContent = '';"),
+            "a composer refusal still follows the reader into the next view"
+        );
+        assert!(
+            setview.find("status.textContent = '';").unwrap()
+                < setview.find("cronPane.hidden = !cron;").unwrap(),
+            "the status line is cleared after the view has already been drawn"
+        );
+        // `#2898`: the pill and the card read the same health — an empty lanes list is a warn on
+        // both paths, or opening the card flips the pill to "every lane is attached".
+        assert!(
+            INDEX_HTML.contains("add('Lanes', 'none attached', 'warn');\n      raise('warn');"),
+            "opening the gateway card still turns `warn` into `ok` over `Lanes none attached`"
+        );
+        // `#2899`: a save in flight says so and cannot be pressed twice.
+        assert!(
+            INDEX_HTML.contains("mcpSave.disabled = true;\n    mcpSay('saving…');"),
+            "a slow MCP save still leaves the old error showing and the button enabled"
+        );
+        assert!(
+            INDEX_HTML.contains("} finally {\n      mcpSave.disabled = false;\n    }"),
+            "the save button is not re-enabled when the request ends"
+        );
+    }
 }
