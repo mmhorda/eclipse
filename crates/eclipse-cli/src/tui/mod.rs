@@ -1170,6 +1170,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     .map(|flight| flight.steer.drain().join("\n\n"))
                     .unwrap_or_default();
                 app.on_done(outcome);
+                // `#3007`: what the run's housekeeping spent — a judgement pass, a session title,
+                // a smart approval — read from the agent, which is where the aux calls folded it.
+                app.status.adopt_aux(l.agent.aux_totals());
                 // `#172`: a turn that just finished may owe the goal another one. The judge has
                 // already run inside the runtime, so this only reads the row.
                 //

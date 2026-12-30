@@ -7079,6 +7079,7 @@ inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s
 | `↑131 t/s` | decode speed — from the server's own decode timing when it reports one, else the wall time |
 | `↺724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was — `100%` only when nothing was prefilled, else the share that would round up prints one decimal (`99.6%`) |
 | `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
+| `aux 1.2K/400` | what the agent spent on its own behalf — a compaction judgement pass, a session title, a smart approval. Named `aux` so it is not read as the turn's own spend, and printed **only when something was spent**: a session that used none of the three has no `aux` clause at all |
 | `1.0s` | how long this CLI process has been running |
 | `~/projects/x` | the workspace |
 

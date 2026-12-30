@@ -126,6 +126,22 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
+    /// How a surface prints the housekeeping spend `#3007`: `aux 1.2K/400`.
+    ///
+    /// `None` when nothing was spent on the agent's own behalf, which is what makes a session
+    /// that used no judgement pass, no title and no smart approval byte-identical to before —
+    /// the readout adds nothing rather than printing `aux 0/0`.
+    pub fn aux_text(&self) -> Option<String> {
+        if self.turns == 0 || (self.prompt_tokens == 0 && self.completion_tokens == 0) {
+            return None;
+        }
+        Some(format!(
+            "aux {}/{}",
+            crate::contextbar::short_tokens(self.prompt_tokens),
+            crate::contextbar::short_tokens(self.completion_tokens)
+        ))
+    }
+
     pub fn add(&mut self, u: &TurnUsage) {
         // `#2792`: a silent server reports nothing, and this counted it as a turn worth 0 tokens
         // — the goodbye said "3 turns, 0 tokens". A turn that reported no usage at all is not a

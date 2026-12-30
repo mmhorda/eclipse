@@ -732,6 +732,11 @@ pub struct Agent {
     title_name: Option<String>,
     judge_aux: Option<Arc<dyn ChatProvider>>,
     judge_name: Option<String>,
+    /// `#3007`: what the agent's own housekeeping spent — a judgement pass, a session title, a
+    /// smart approval. Those are provider requests with a model behind them, and their tokens
+    /// lived in a slot on the aux provider that nothing drained, so a session's totals could not
+    /// see them. Every aux call folds what it cost in here; `aux_totals` is what a surface reads.
+    aux_totals: Arc<Mutex<crate::usage::UsageTotals>>,
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
@@ -1558,6 +1563,7 @@ impl Agent {
             title_name: None,
             judge_aux: None,
             judge_name: None,
+            aux_totals: Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
             vision: crate::config::VisionConfig::default(),
             tool_images: crate::config::ToolImages::default(),
             sight: None,
@@ -3511,6 +3517,30 @@ impl Agent {
         &self.aux
     }
 
+    /// `#3007`: what the agent's own housekeeping has spent so far — every judgement pass, session
+    /// title and smart approval this run, folded in as each one answered.
+    ///
+    /// `turns == 0` when nothing was spent, which is what keeps a session that used none of them
+    /// reading exactly as it did before.
+    pub fn aux_totals(&self) -> crate::usage::UsageTotals {
+        self.aux_totals
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    /// Fold one aux call's cost into the housekeeping totals (`#3007`).
+    ///
+    /// Ignoring a silent server is the point: `UsageTotals::add` already skips a usage that
+    /// reported nothing, so an aux route that measures nothing adds no turn and no zero.
+    fn record_aux_usage(&self, usage: Option<crate::usage::TurnUsage>) {
+        if let Some(usage) = usage {
+            if let Ok(mut totals) = self.aux_totals.lock() {
+                totals.add(&usage);
+            }
+        }
+    }
+
     /// The model this agent will use next: the one chosen at runtime, else the one the selected
     /// route is configured with.
     pub fn model(&self) -> Option<String> {
@@ -5293,17 +5323,22 @@ Rules, and an answer that breaks them is thrown away whole:
             self.store.clone(),
             session_id.to_string(),
             opening.to_string(),
+            Arc::clone(&self.aux_totals),
         ));
     }
 
     /// The one naming call, as a future rather than a task so it can be awaited by a test without
     /// a sleep: what it writes is a store fact and the store is the only thing that decides
     /// whether it lands.
+    ///
+    /// `#3007`: it also takes the housekeeping totals, because the tokens this call spends are the
+    /// session's own spend — the `_usage` it used to throw away was the whole complaint.
     async fn upgrade_title(
         aux: Arc<dyn ChatProvider>,
         store: SessionStore,
         session_id: String,
         opening: String,
+        aux_totals: Arc<Mutex<crate::usage::UsageTotals>>,
     ) {
         let request = crate::naming::upgrade_prompt(&opening);
         const NO_DELTAS: crate::stream::DeltaFn<'_> = &|_| {};
@@ -5320,6 +5355,13 @@ Rules, and an answer that breaks them is thrown away whole:
             aux.chat_stream_patched(&request, &[], NO_DELTAS, &patch),
         )
         .await;
+        // `#3007`: the call's own cost, folded into the housekeeping totals before anything else
+        // looks at the answer. This is the `_usage` the naming path used to drop on the floor.
+        if let Ok(Ok((_, Some(usage)))) = &asked {
+            if let Ok(mut totals) = aux_totals.lock() {
+                totals.add(usage);
+            }
+        }
         let outcome = match asked {
             Err(_) => Err(format!(
                 "the naming call did not answer within {}s",
@@ -5377,7 +5419,7 @@ Rules, and an answer that breaks them is thrown away whole:
             ];
             match tokio::time::timeout(
                 self.judge_timeout,
-                self.judge_provider().chat(&request, &[]),
+                self.judge_provider().chat_measured(&request, &[]),
             )
             .await
             {
@@ -5398,7 +5440,12 @@ Rules, and an answer that breaks them is thrown away whole:
                     attempt += 1;
                 }
                 Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
-                Ok(Ok(reply)) => break (reply, digest),
+                // `#3007`: the judgement is a provider request with a model behind it. Its cost is
+                // the session's own spend, so it is folded in rather than dropped with the reply.
+                Ok(Ok((reply, usage))) => {
+                    self.record_aux_usage(usage);
+                    break (reply, digest);
+                }
             }
         };
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
@@ -5579,7 +5626,7 @@ Rules, and an answer that breaks them is thrown away whole:
         // of the work. Stopping here leaves the goal as it was; the next turn judges again.
         let judged = tokio::select! {
             _ = cancel.cancelled() => return Ok(None),
-            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat(&request, &[])) => judged,
+            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat_measured(&request, &[])) => judged,
         };
         let (mut verdict, mut why) = match judged {
             Err(_) => (
@@ -5593,11 +5640,12 @@ Rules, and an answer that breaks them is thrown away whole:
                 crate::goals::Verdict::Unreadable,
                 Some(format!("the judge call failed: {e}")),
             ),
-            Ok(Ok(answer)) => {
+            Ok(Ok((answer, usage))) => {
+                // `#3007`: a goal judgement is a provider request too.
+                self.record_aux_usage(usage);
                 crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
             }
-        };
-        // A gate is a command, not an opinion: "done" is only done when it passes.
+        }; // A gate is a command, not an opinion: "done" is only done when it passes.
         if verdict == crate::goals::Verdict::Done {
             if let Some(gate) = goal.gate.clone() {
                 match self.run_gate(&gate, cancel, approver).await {
@@ -5799,7 +5847,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let request = crate::loops::until_prompt(condition, reply.as_deref());
         let answer = match tokio::time::timeout(
             self.judge_timeout,
-            self.judge_provider().chat(&request, &[]),
+            self.judge_provider().chat_measured(&request, &[]),
         )
         .await
         {
@@ -5810,7 +5858,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 ))
             }
             Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
-            Ok(Ok(answer)) => answer,
+            Ok(Ok((answer, usage))) => {
+                // `#3007`: the `--until` check is a provider request like any other.
+                self.record_aux_usage(usage);
+                answer
+            }
         };
         Ok(crate::loops::verdict(
             answer.content.as_deref().unwrap_or_default(),
@@ -6396,7 +6448,8 @@ Rules, and an answer that breaks them is thrown away whole:
                 &logged,
             )
             .with_log(log)
-            .with_tally(judge_tally.clone());
+            .with_tally(judge_tally.clone())
+            .with_usage(Arc::clone(&self.aux_totals));
             &judgement as &dyn Approver
         } else {
             &logged as &dyn Approver
@@ -9913,6 +9966,94 @@ mod tests {
         );
     }
 
+    /// `#3007`: a judgement pass, a session title and a smart approval are provider requests with
+    /// a model behind them, and a session's totals could not see them — the aux provider's usage
+    /// slot was never drained, so the tokens were spent and reported nowhere.
+    ///
+    /// Three seams, one accumulator: the naming call and the judgement pass both fold what they
+    /// cost into `aux_totals`, and a session that spent nothing on either reads exactly as it did
+    /// before (`aux_text` is `None`, so no `aux` clause is printed).
+    #[tokio::test]
+    async fn an_aux_call_folds_its_cost_into_the_sessions_housekeeping_totals() {
+        /// Reports a cost **and honours a request patch** — the naming call carries a
+        /// `response_format`, and a provider that refuses patches never answers it at all, so the
+        /// usage this test is about would never be reported by the real code either.
+        struct MeteredPatched {
+            usage: crate::usage::TurnUsage,
+        }
+        #[async_trait]
+        impl ChatProvider for MeteredPatched {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("{\"title\": \"a named session\"}"))
+            }
+            async fn chat_stream_patched(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                _: crate::stream::DeltaFn<'_>,
+                _: &crate::hooks::RequestPatch,
+            ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
+                Ok((
+                    Message::assistant("{\"title\": \"a named session\"}"),
+                    Some(self.usage.clone()),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("rename sessions"))
+            .unwrap();
+        store.title_if_unnamed("s", "rename sessions").unwrap();
+        assert!(store.claim_title_upgrade("s").unwrap());
+
+        let metered = MeteredPatched {
+            usage: crate::usage::TurnUsage {
+                prompt_tokens: Some(1_200),
+                completion_tokens: Some(400),
+                ..crate::usage::TurnUsage::default()
+            },
+        };
+        let totals = Arc::new(Mutex::new(crate::usage::UsageTotals::default()));
+        assert_eq!(
+            totals.lock().unwrap().turns,
+            0,
+            "nothing spent before any aux call"
+        );
+
+        Agent::upgrade_title(
+            Arc::new(metered) as Arc<dyn ChatProvider>,
+            store.clone(),
+            "s".to_string(),
+            "rename sessions".to_string(),
+            Arc::clone(&totals),
+        )
+        .await;
+
+        let after = totals.lock().unwrap().clone();
+        assert_eq!(after.turns, 1, "the naming call counted as one request");
+        assert_eq!(after.prompt_tokens, 1_200);
+        assert_eq!(after.completion_tokens, 400);
+        assert_eq!(
+            after.aux_text().as_deref(),
+            Some("aux 1.2K/400"),
+            "named so it is not mistaken for the turn's own spend"
+        );
+        assert_eq!(
+            store.title("s").unwrap().as_deref(),
+            Some("a named session"),
+            "the name still lands — the cost is recorded beside it, not instead of it"
+        );
+
+        // And a session that spent nothing on its own behalf stays silent: no `aux 0/0`.
+        assert_eq!(
+            crate::usage::UsageTotals::default().aux_text(),
+            None,
+            "a session that used no aux call prints no aux clause"
+        );
+    }
+
     /// The one call, run directly so the test does not have to wait on a task: its answer replaces
     /// the derived name, and it goes out asking for JSON.
     #[tokio::test]
@@ -9933,6 +10074,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 
@@ -9969,6 +10111,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 
@@ -10002,6 +10145,7 @@ mod tests {
             store.clone(),
             "s".to_string(),
             "rename sessions".to_string(),
+            Arc::new(Mutex::new(crate::usage::UsageTotals::default())),
         )
         .await;
 

@@ -1243,11 +1243,15 @@ fn record_turn_stats(
     session: &str,
     samples: Vec<TurnSample>,
     hops: Vec<eclipse_core::router::Hop>,
+    aux: eclipse_core::usage::UsageTotals,
 ) {
     status.record_hops(hops);
     for s in samples {
         status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
     }
+    // `#3007`: the housekeeping spend this run has accumulated — the goal turn and the loop tick
+    // go through this same helper, so all three surfaces report it the same way.
+    status.adopt_aux(aux);
     status.session = Some(session.to_string());
 }
 
@@ -2277,7 +2281,7 @@ async fn repl(
                         }
                         // `#3064`: through the same helper the loop tick uses, so the two cannot
                         // drift — this arm recorded the samples but not the hops.
-                        record_turn_stats(&mut status, &id, samples, hops);
+                        record_turn_stats(&mut status, &id, samples, hops, agent.aux_totals());
                         true
                     }
                     Ok(PromptOutcome::Cancelled) => {
@@ -2355,7 +2359,13 @@ async fn repl(
                                 if let Some(line) = describe_hops(&hops) {
                                     eprintln!("{}", out.dim(&line));
                                 }
-                                record_turn_stats(&mut status, &id, samples, hops);
+                                record_turn_stats(
+                                    &mut status,
+                                    &id,
+                                    samples,
+                                    hops,
+                                    agent.aux_totals(),
+                                );
                                 loops::Tick::Ran(loops_cli::last_reply(&agent, &id))
                             }
                             Ok(PromptOutcome::Cancelled) => {
@@ -2644,6 +2654,9 @@ async fn repl(
                 for s in samples {
                     status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
                 }
+                // `#3007`: what this run's housekeeping spent, on the same readout the turn's own
+                // numbers are drawn on.
+                status.adopt_aux(agent.aux_totals());
                 status.session = session.clone();
             }
             // Ctrl-C: the prompt stays in the session (it is not deleted), so the next
@@ -8263,7 +8276,13 @@ mod tests {
             context_tokens: 200,
             budget_tokens: 1000,
         };
-        record_turn_stats(&mut status, "tick-1", vec![sample], vec![hop]);
+        record_turn_stats(
+            &mut status,
+            "tick-1",
+            vec![sample],
+            vec![hop],
+            Default::default(),
+        );
 
         assert_eq!(
             status.session,
@@ -8291,7 +8310,7 @@ mod tests {
 
         // And no hops is still no hops — the helper is not allowed to invent one.
         let mut plain = repl_status();
-        record_turn_stats(&mut plain, "s2", Vec::new(), Vec::new());
+        record_turn_stats(&mut plain, "s2", Vec::new(), Vec::new(), Default::default());
         assert!(plain.last_hops.is_empty(), "no hop was invented");
         assert_eq!(plain.session, Some("s2".to_string()));
     }

@@ -37,6 +37,10 @@ pub struct Status {
     /// the server reports no usage; the server's own count always wins.
     pub context_tokens: Option<usize>,
     pub totals: UsageTotals,
+    /// `#3007`: what the agent's own housekeeping spent — judgement passes, session titles, smart
+    /// approvals. Separate from `totals` because it is not the turn's own spend: a session that
+    /// used none of them leaves this at zero, and the row prints nothing at all.
+    pub aux: UsageTotals,
     /// `#2932`: turns that were submitted and then interrupted before the server reported any
     /// usage — a Ctrl+D mid-stream, or a Ctrl+C on a run that had not answered yet. The shutdown
     /// summary read only `totals.turns`, which a cancelled run never increments: the goodbye said
@@ -112,6 +116,7 @@ impl Status {
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
+            aux: UsageTotals::default(),
             interrupted: 0,
             started: Instant::now(),
             approvals: false,
@@ -154,6 +159,14 @@ impl Status {
     pub fn record(&mut self, usage: TurnUsage) {
         self.totals.add(&usage);
         self.last = Some(usage);
+    }
+
+    /// `#3007`: adopt what the agent's housekeeping has spent so far.
+    ///
+    /// Assigns rather than adds: the agent's own totals are cumulative for the life of the run, so
+    /// adding them on every turn would count the first judgement pass once per turn afterwards.
+    pub fn adopt_aux(&mut self, totals: UsageTotals) {
+        self.aux = totals;
     }
 
     /// Fold in one request, adopting the runtime's own view of the prompt size and budget —
@@ -455,6 +468,13 @@ impl Status {
                 short_tokens(self.totals.prompt_tokens),
                 short_tokens(self.totals.completion_tokens)
             )));
+        }
+        // `#3007`: a judgement pass, a session title and a smart approval are provider requests
+        // with a model behind them, and a session's totals could not see them. Named `aux` so it
+        // is not mistaken for the turn's own spend, and printed only when something was spent —
+        // a session that used none of the three reads exactly as it did before.
+        if let Some(aux) = self.aux.aux_text() {
+            parts.push(style.dim(&aux));
         }
         parts.push(style.dim(&short_duration(self.started.elapsed().as_millis() as u64)));
         // Only while it is on: the readout's job is to say what is unusual about this session,
@@ -1361,6 +1381,53 @@ mod tests {
         s.record(u);
         let line = s.line(&plain());
         assert!(line.contains("Σ 200/20"), "{line}");
+    }
+
+    /// `#3007`: a judgement pass, a session title and a smart approval are provider requests with
+    /// a model behind them. Their tokens were spent and reported nowhere — the aux provider's
+    /// usage slot was never drained. Now they reach the same readout, named so they are not
+    /// mistaken for the turn's own spend, and a session that spent nothing on its own behalf is
+    /// byte-identical to before.
+    #[test]
+    fn the_housekeeping_spend_is_named_separately_and_only_when_there_is_some() {
+        let mut s = Status::new("m", "h", 1000, "/w".into());
+        // Nothing on the agent's own behalf: no clause at all.
+        let before = s.line(&plain());
+        assert!(
+            !before.contains("aux"),
+            "no aux clause with no spend: {before}"
+        );
+
+        // A run that spent a judgement pass and a title: both are reported, named `aux`.
+        let mut aux = eclipse_core::usage::UsageTotals::default();
+        aux.add(&TurnUsage {
+            prompt_tokens: Some(1_200),
+            completion_tokens: Some(400),
+            ..Default::default()
+        });
+        aux.add(&TurnUsage {
+            prompt_tokens: Some(300),
+            completion_tokens: Some(20),
+            ..Default::default()
+        });
+        s.adopt_aux(aux);
+        let line = s.line(&plain());
+        assert!(line.contains("aux 1.5K/420"), "{line}");
+        assert!(
+            s.totals.turns == 0,
+            "the housekeeping spend is not the turn's own: {}",
+            s.totals.turns
+        );
+
+        // An aux route that measured nothing adds no clause and no zero.
+        let mut silent = eclipse_core::usage::UsageTotals::default();
+        silent.add(&TurnUsage::default());
+        s.adopt_aux(silent);
+        let line = s.line(&plain());
+        assert!(
+            !line.contains("aux"),
+            "a silent aux route prints nothing: {line}"
+        );
     }
 
     /// `#3046`: a server that reports an explicit zero usage left `Σ ↑0 · ↓0` on the line, which

@@ -563,6 +563,10 @@ pub struct Judge<'a> {
     refused: std::sync::Mutex<Vec<Refused>>,
     /// `#1310`: what this run's rulings came to, so the turn can say it escalated everything.
     tally: std::sync::Arc<Tally>,
+    /// `#3007`: where a ruling's own cost goes. `None` for a judge built without one, which is
+    /// what a test that only cares about the ruling wants — the tokens are then simply not
+    /// counted, and nothing else changes.
+    usage: Option<std::sync::Arc<std::sync::Mutex<crate::usage::UsageTotals>>>,
 }
 
 /// One refusal, remembered for the rest of the turn (`#1271`).
@@ -595,7 +599,18 @@ impl<'a> Judge<'a> {
             log: None,
             refused: std::sync::Mutex::new(Vec::new()),
             tally: std::sync::Arc::new(Tally::default()),
+            usage: None,
         }
+    }
+
+    /// `#3007`: where this judge's own spend goes — the agent's housekeeping totals, so a smart
+    /// approval's tokens reach the same readout a judgement pass and a title do.
+    pub fn with_usage(
+        mut self,
+        usage: std::sync::Arc<std::sync::Mutex<crate::usage::UsageTotals>>,
+    ) -> Self {
+        self.usage = Some(usage);
+        self
     }
 
     /// Record each ruling where a later reader can find it.
@@ -617,13 +632,20 @@ impl<'a> Judge<'a> {
     /// caller threw it away, so the identity `match` at the end was a no-op around `parse_reply`.
     async fn consult(&self, call: &Pending) -> Ruling {
         let request = prompt(self.ask, call);
-        match tokio::time::timeout(self.timeout, self.aux.chat(&request, &[])).await {
+        match tokio::time::timeout(self.timeout, self.aux.chat_measured(&request, &[])).await {
             Err(_) => Ruling::Escalate(format!(
                 "the judge did not answer within {}s",
                 self.timeout.as_secs()
             )),
             Ok(Err(e)) => Ruling::Escalate(format!("the judge call failed: {e}")),
-            Ok(Ok(answer)) => {
+            Ok(Ok((answer, usage))) => {
+                // `#3007`: a smart approval is a provider request with a model behind it. Its
+                // tokens are the session's spend, so they are folded in rather than dropped.
+                if let (Some(totals), Some(usage)) = (&self.usage, usage) {
+                    if let Ok(mut totals) = totals.lock() {
+                        totals.add(&usage);
+                    }
+                }
                 let ruling = parse_reply(answer.content.as_deref().unwrap_or_default());
                 // `#1112`, `#1271`: the one refusal that must not be final. A denial that
                 // contradicts the state the judge was given rests on something it invented, and

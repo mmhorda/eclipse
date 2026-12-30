@@ -59,6 +59,25 @@ pub trait ChatProvider: Send + Sync {
         Ok((reply, self.take_usage()))
     }
 
+    /// One call that also says what it cost (`#3007`).
+    ///
+    /// `chat` returns the reply alone, so a caller that is not the turn — a judgement pass, a
+    /// session title, a smart approval — left the numbers in the provider's own slot and nothing
+    /// read them: a session's totals could not see what its housekeeping spent. This is the same
+    /// call with the usage handed back beside the reply.
+    ///
+    /// The default is `chat` plus [`take_usage`](Self::take_usage), which is exactly what a
+    /// provider that already fills that slot does; a provider that measures nothing answers `None`
+    /// and the readout says nothing rather than inventing a number.
+    async fn chat_measured(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<(Message, Option<TurnUsage>)> {
+        let reply = self.chat(messages, tools).await?;
+        Ok((reply, self.take_usage()))
+    }
+
     /// What the most recent call cost, if the server said. Taken rather than borrowed so a
     /// caller cannot show the same turn twice; providers that do not measure return `None`.
     fn take_usage(&self) -> Option<TurnUsage> {
