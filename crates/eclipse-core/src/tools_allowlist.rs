@@ -330,6 +330,83 @@ pub fn check_list(allowlist: &[String]) -> Vec<BadEntry> {
     allowlist.iter().filter_map(|e| check_entry(e)).collect()
 }
 
+/// The entry a durable `Always` answer may record for one call, or the sentence saying why this
+/// call cannot be remembered (`#2996`).
+///
+/// One rule for the approval card and for the config key, because the two have to agree about what
+/// a durable grant *is*. The shape is the narrow one the issue asks for, never the wide one
+/// `shell = "allow"` is:
+///
+/// - `shell` is remembered as `shell:<program>`, and only for a program **free of shell
+///   metacharacters** — a command with `;` or `|` runs through `sh -c`, so a grant for its first
+///   word would be a grant for the whole shell — **and** one [`check_entry`] accepts: an
+///   interpreter, a launcher or a destroyer is refused with its own [`Refusal`]'s sentence, the
+///   same reason the load-time rule gives `shell_allowlist`.
+/// - `script` and `execute_code` refuse `Always` outright: what they run is a program the model
+///   chose, so remembering it is the `shell_allowlist` hole under a new name.
+/// - Every other tool is remembered by its own name.
+///
+/// `command` is the shell command text when the caller has it (`None` for every other tool).
+///
+/// Nothing here writes anything. Where a grant is stored and what reads it is the config key
+/// `[tools] always_allow`, and a new key moves `CONFIG_VERSION` — so that key, its bump, its
+/// `starter-vN.keys` fixture and a versioned CHANGELOG section all land in the **release commit**
+/// together. This is the part the key will call, built and proved first.
+pub fn always_entry(tool: &str, command: Option<&str>) -> Result<String, String> {
+    match tool {
+        "script" | "execute_code" => Err(format!(
+            "`{tool}` cannot be allowed always: what it runs is a program the model chose, so a \
+             grant that outlives the run would be a door with no lock on it — allow it once, or for \
+             the session"
+        )),
+        "shell" => {
+            let command = command.unwrap_or("");
+            if crate::tools::has_shell_syntax(command) {
+                return Err(
+                    "this command cannot be allowed always: shell syntax is not remembered, only \
+                     a single program"
+                        .to_string(),
+                );
+            }
+            let Some(program) = command.split_whitespace().next().filter(|p| !p.is_empty()) else {
+                return Err("an empty command cannot be allowed always".to_string());
+            };
+            if let Some(bad) = check_entry(program) {
+                return Err(format!(
+                    "`{}` cannot be allowed always: {}",
+                    bad.program,
+                    bad.refusal.why()
+                ));
+            }
+            Ok(format!("shell:{program}"))
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+/// Whether a list of durable grants answers this call without asking (`#2996`).
+///
+/// The reader the release commit's `[tools] always_allow` feeds. Fail-closed twice over: a grant is
+/// one program or one tool name and never a wildcard, and a `script`/`execute_code` grant — which
+/// [`always_entry`] never writes, but a hand-edited file could — grants nothing at all.
+pub fn always_grants(entries: &[String], tool: &str, command: Option<&str>) -> bool {
+    if matches!(tool, "script" | "execute_code") {
+        return false;
+    }
+    let command = command.unwrap_or("");
+    entries
+        .iter()
+        .any(|entry| match entry.strip_prefix("shell:") {
+            Some(program) => {
+                tool == "shell"
+                    && !crate::tools::has_shell_syntax(command)
+                    && command.split_whitespace().next() == Some(program)
+            }
+            // A bare `shell` entry is not a grant for the shell: it is the hole this exists to close.
+            None => entry == tool && tool != "shell",
+        })
+}
+
 /// The same verdict read straight out of a config file's text, without loading it.
 ///
 /// This exists for the install that already carries such a list: [`check_list`] refuses the file
@@ -477,5 +554,90 @@ mod tests {
         assert!(check_entry("").is_none());
         assert!(check_entry("   ").is_none());
         assert!(normalise("").is_empty());
+    }
+
+    /// `#2996`: `Always` on the approval card records one narrow entry and refuses the rest with a
+    /// reason. The refusals are the point — a durable grant for `python3`, for a command with a
+    /// shell in it, or for `script`/`execute_code` would be the hole the policy gate exists to
+    /// close, under a new name.
+    #[test]
+    fn an_always_answer_records_one_program_and_refuses_the_widening_kinds() {
+        // Every other tool is remembered by its own name.
+        assert_eq!(always_entry("web_search", None).unwrap(), "web_search");
+        assert_eq!(always_entry("patch", None).unwrap(), "patch");
+
+        // `shell` is remembered as the program, never as the shell.
+        assert_eq!(
+            always_entry("shell", Some("date +%Y")).unwrap(),
+            "shell:date",
+            "a shell grant names the program and nothing else"
+        );
+        assert_eq!(
+            always_entry("shell", Some("  jq -r .k")).unwrap(),
+            "shell:jq"
+        );
+
+        // An interpreter, a launcher, a destroyer: refused, with the reason the load-time rule
+        // gives `shell_allowlist`.
+        for (command, program, refusal) in [
+            ("python3 x.py", "python", Refusal::Interpreter),
+            ("sh -c ls", "sh", Refusal::Interpreter),
+            ("env FOO=1 ls", "env", Refusal::Launcher),
+            ("rm -rf build", "rm", Refusal::Destructive),
+        ] {
+            let why = always_entry("shell", Some(command))
+                .expect_err("an interpreter must not become a durable grant");
+            assert!(why.contains(program), "{command}: {why}");
+            assert!(why.contains(refusal.why()), "{command}: {why}");
+        }
+
+        // A command with shell syntax runs through `sh -c`, so a grant for its first word would be
+        // a grant for the whole shell.
+        for command in [
+            "ls; rm -rf /",
+            "echo ok | sh",
+            "date && curl x",
+            "echo $(id)",
+        ] {
+            let why =
+                always_entry("shell", Some(command)).expect_err("shell syntax is not a program");
+            assert!(why.contains("shell syntax"), "{command}: {why}");
+        }
+        assert!(
+            always_entry("shell", Some("   ")).is_err(),
+            "no program at all"
+        );
+
+        // `script` and `execute_code` refuse outright: what they run is the model's choice.
+        for tool in ["script", "execute_code"] {
+            let why = always_entry(tool, None).expect_err("not a durable grant");
+            assert!(why.contains(tool), "{why}");
+        }
+    }
+
+    /// `#2996`: what a grant answers, and the two things it must never answer.
+    #[test]
+    fn a_durable_grant_answers_one_program_and_never_the_whole_shell() {
+        let grants = vec!["web_search".to_string(), "shell:date".to_string()];
+        assert!(always_grants(&grants, "web_search", None));
+        assert!(always_grants(&grants, "shell", Some("date +%Y")));
+        assert!(
+            !always_grants(&grants, "shell", Some("rm -rf build")),
+            "a grant for `date` is not a grant for the shell"
+        );
+        assert!(
+            !always_grants(&grants, "shell", Some("date; rm -rf build")),
+            "and it does not stretch across shell syntax"
+        );
+        assert!(!always_grants(&grants, "fetch", None));
+
+        // A hand-edited bare `shell` entry grants nothing: that is `shell = "allow"` written down.
+        let hand_edited = vec!["shell".to_string(), "script".to_string()];
+        assert!(!always_grants(&hand_edited, "shell", Some("date")));
+        assert!(
+            !always_grants(&hand_edited, "script", None),
+            "`script` is refused on both sides, whatever a file says"
+        );
+        assert!(!always_grants(&[], "web_search", None));
     }
 }

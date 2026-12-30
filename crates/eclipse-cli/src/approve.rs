@@ -31,16 +31,22 @@ impl Approver for DeferAll {
 
 /// What the person chose. `Approver` carries only a bool, so `Deny` is `false` and the middle
 /// answer is remembered as a side effect on [`SessionAllows`].
+///
+/// `#2996`: the third yes — `Always` — is the one that is meant to outlive the process. The entry
+/// it records is not the tool's name for `shell`: see
+/// [`eclipse_core::tools_allowlist::always_entry`], which is the one rule for what may be
+/// remembered and what is refused with a reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Once,
     Session,
+    Always,
     Deny,
 }
 
 impl Choice {
     /// In the order the menu shows them, with the safe one last so the cursor can rest there.
-    pub const ALL: [Choice; 3] = [Choice::Once, Choice::Session, Choice::Deny];
+    pub const ALL: [Choice; 4] = [Choice::Once, Choice::Session, Choice::Always, Choice::Deny];
 
     pub fn label(&self, tool: &str) -> String {
         match self {
@@ -49,6 +55,10 @@ impl Choice {
             // escaped like the question above it — a `\r` or an ANSI sequence here could make the
             // safe row read as the selected one, in the menu that decides a dangerous call.
             Choice::Session => format!("Allow {} for this session", ui::sanitize(tool, false)),
+            // `#2996`: no tool name on this row. It is the row that writes something down, so the
+            // word that matters is that it lasts — and a row that grew with a long MCP tool name
+            // would be the one that got cut.
+            Choice::Always => "Allow always".to_string(),
             Choice::Deny => "Deny".to_string(),
         }
     }
@@ -91,10 +101,91 @@ impl SessionAllows {
     }
 }
 
+/// The grants that outlive the process: what an `Always` answer wanted to record (`#2996`).
+///
+/// The entries are the shape [`eclipse_core::tools_allowlist::always_entry`] writes — a tool name,
+/// or `shell:<program>` — and [`SessionAllows`] they are not: they are read through
+/// [`eclipse_core::tools_allowlist::always_grants`], so a `shell` grant answers one program and
+/// never the shell.
+///
+/// **Where these are stored is the config key `[tools] always_allow`, and that key is owed to the
+/// release commit** (a new key moves `CONFIG_VERSION`, and `tests/docs_claims.rs` requires the
+/// newest versioned CHANGELOG section to name the shape a build ships, so the key, the bump, the
+/// `starter-vN.keys` fixture and the changelog section all land in that one commit together).
+/// This type is the seam it plugs into: the commit that adds the key calls
+/// [`AlwaysAllows::from_entries`] with what the file holds and writes through [`Self::record`],
+/// and nothing else here has to change.
+#[derive(Clone, Default)]
+pub struct AlwaysAllows(Arc<Mutex<Vec<String>>>);
+
+impl AlwaysAllows {
+    /// Nothing granted yet: what a config with no `[tools] always_allow` means.
+    pub fn new() -> Self {
+        Self::from_entries(Vec::new())
+    }
+
+    /// The grants a config file holds — the release commit's one new call site.
+    pub fn from_entries(entries: Vec<String>) -> Self {
+        Self(Arc::new(Mutex::new(entries)))
+    }
+
+    /// Every entry recorded so far, for the note that names the key it was written to.
+    pub fn entries(&self) -> Vec<String> {
+        self.0.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Whether a durable grant already answers this call — the read the two cards make before they
+    /// ask at all.
+    pub fn contains(&self, tool: &str, command: Option<&str>) -> bool {
+        self.0
+            .lock()
+            .map(|e| eclipse_core::tools_allowlist::always_grants(&e, tool, command))
+            .unwrap_or(false)
+    }
+
+    /// Record one `Always` answer, or say why it cannot be recorded (`#2996`).
+    ///
+    /// The refusal is the point: an `Always` on `shell python3 x.py` is not stored, and the person
+    /// is told why in the words `shell_allowlist`'s own validator uses. Nothing is written to
+    /// `shell_allowlist` by any of this — that key flips `shell` into deny-everything-else mode and
+    /// disables `script` and `execute_code`, so a card must never turn it on.
+    pub fn record(&self, tool: &str, command: Option<&str>) -> Result<String, String> {
+        let entry = eclipse_core::tools_allowlist::always_entry(tool, command)?;
+        if let Ok(mut entries) = self.0.lock() {
+            if !entries.contains(&entry) {
+                entries.push(entry.clone());
+            }
+        }
+        Ok(entry)
+    }
+}
+
+/// The command a `Pending` carries, when the tool is `shell` (`#2996`).
+///
+/// Read out of the args the call will run with, not out of the one-line summary: the summary is for
+/// a human to read, and a grant recorded from it would be a grant for whatever the summary's first
+/// word happened to be.
+pub fn shell_command(call: &Pending) -> Option<String> {
+    if call.tool != "shell" {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&call.args)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        })
+}
+
 /// Asks on the terminal, with a menu when there is a person to drive it.
 pub struct TtyApprover {
     style: Style,
     session: SessionAllows,
+    /// `#2996`: the durable grants an `Always` answer records. Empty until the release commit's
+    /// `[tools] always_allow` fills it ([`AlwaysAllows`]), so nothing about today's behaviour
+    /// changes and the wiring is already in place for the commit that adds the key.
+    always: AlwaysAllows,
     /// `#3048`: the run's own stop flag, when the caller has one. `menu` and `secret_line` block
     /// inside crossterm's reader with the terminal in raw mode — and the menu with the cursor
     /// hidden — so nothing else can tell them the run was cancelled. Polling the flag between
@@ -132,8 +223,16 @@ impl TtyApprover {
         Self {
             style,
             session,
+            always: AlwaysAllows::new(),
             cancel: None,
         }
+    }
+
+    /// `#2996`: hand the gate the durable grants, so an `Always` answer is remembered past this
+    /// process. The release commit's `[tools] always_allow` is what fills it.
+    pub fn with_always(mut self, always: AlwaysAllows) -> Self {
+        self.always = always;
+        self
     }
 
     /// `#3048`: hand the gate the run's stop flag, so a prompt that is blocking on the keyboard
@@ -156,6 +255,13 @@ impl Approver for TtyApprover {
     async fn decide(&self, call: &Pending) -> Decision {
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.session.contains(tool) {
+            return Decision::Allow;
+        }
+        // `#2996`: a grant recorded by an earlier run answers here, before the card is drawn — it
+        // is the whole point of `Always`. `always_grants` is what reads it, so a `shell` grant
+        // answers one program and not the shell.
+        let command = shell_command(call);
+        if self.always.contains(tool, command.as_deref()) {
             return Decision::Allow;
         }
         let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
@@ -226,6 +332,23 @@ impl Approver for TtyApprover {
         if choice == Choice::Session {
             self.session.insert(tool);
         }
+        // `#2996`: `Always` records the durable entry — and says so, naming the key it was written
+        // to, because a grant the person cannot find is one they cannot take back. A refusal
+        // (an interpreter, a command with shell syntax, `script`/`execute_code`) is printed with
+        // the reason and **allows this call once**: the person did press the row, so the call they
+        // just approved runs, and what is refused is the remembering, not the yes.
+        if choice == Choice::Always {
+            match self.always.record(tool, command.as_deref()) {
+                Ok(entry) => eprintln!(
+                    "{}",
+                    self.style.dim(&format!(
+                        "remembered `{entry}` in [tools] always_allow — the approvals card will \
+                         not ask again"
+                    ))
+                ),
+                Err(why) => eprintln!("{} {}", self.style.yellow("note:"), why),
+            }
+        }
         match choice {
             Choice::Deny => Decision::Deny("declined at the prompt".to_string()),
             _ => Decision::Allow,
@@ -237,8 +360,14 @@ impl Approver for TtyApprover {
     /// `Allow shell for this session` used to stop the *card* and not the *ruling*: the judge
     /// wraps this gate, so it was consulted first and could deny a tool the person had already
     /// allowed. The session's answer now outranks it.
+    ///
+    /// `#2996`: a durable grant outranks it for the same reason — the person said "never ask me
+    /// again" and the judge is there for when nobody is.
     fn allowed(&self, tool: &str) -> bool {
         self.session.contains(tool)
+            || self.always.entries().iter().any(|e| {
+                eclipse_core::tools_allowlist::always_grants(std::slice::from_ref(e), tool, None)
+            })
     }
 
     /// `#714`: the question, asked the way this front asks everything — on the terminal, in the
@@ -675,7 +804,10 @@ fn menu_key(key: &ratatui::crossterm::event::KeyEvent, selected: &mut usize) -> 
         KeyCode::Char('n') | KeyCode::Char('N') if plain_char => Some(Choice::Deny),
         KeyCode::Char('1') if plain_char => Some(Choice::Once),
         KeyCode::Char('2') if plain_char => Some(Choice::Session),
-        KeyCode::Char('3') if plain_char => Some(Choice::Deny),
+        // `#2996`: the digits name the rows, so `3` is the fourth answer now that there is one and
+        // `4` is the refusal. The letters are unchanged, so `y`/`n` still mean what they always did.
+        KeyCode::Char('3') if plain_char => Some(Choice::Always),
+        KeyCode::Char('4') if plain_char => Some(Choice::Deny),
         KeyCode::Char('c') | KeyCode::Char('d')
             if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
@@ -785,6 +917,8 @@ fn menu(style: &Style, tool: &str, summary: &str, stopped: &dyn Fn() -> bool) ->
             &format!("allowed {} for this session", ui::sanitize(tool, false)),
             width.saturating_sub(2),
         )),
+        // `#2996`: it says what it did, which is leave something behind.
+        Choice::Always => style.green("allowed always"),
         Choice::Deny => style.red("deny"),
     };
     let _ = write!(
@@ -924,6 +1058,74 @@ mod tests {
         session.insert("shell");
         assert!(gate.allowed("shell"), "and then it is, for this session");
         assert!(!gate.allowed("patch"), "one tool at a time");
+    }
+
+    /// `#2996`: an `Always` answer records one narrow entry, and that entry is what the gate reads
+    /// — a `shell` grant answers one program and not the shell, and a widening is refused with the
+    /// reason rather than stored.
+    #[test]
+    fn the_always_answer_records_a_grant_that_answers_the_next_run() {
+        let always = AlwaysAllows::new();
+        let gate =
+            TtyApprover::new(Style::plain(), SessionAllows::new()).with_always(always.clone());
+        assert!(
+            !gate.allowed("web_search"),
+            "nothing is allowed before it is said"
+        );
+
+        assert_eq!(always.record("web_search", None).unwrap(), "web_search");
+        assert!(
+            gate.allowed("web_search"),
+            "the durable grant is the gate's answer to the judge too"
+        );
+        assert!(!gate.allowed("fetch"), "one tool at a time");
+
+        // A `shell` grant names the program.
+        assert_eq!(
+            always.record("shell", Some("date +%Y")).unwrap(),
+            "shell:date"
+        );
+        assert!(always.contains("shell", Some("date -u")));
+        assert!(
+            !always.contains("shell", Some("rm -rf build")),
+            "a grant for `date` is not a grant for the shell"
+        );
+
+        // The widening kinds are refused, and nothing is stored for them.
+        assert!(always.record("shell", Some("python3 x.py")).is_err());
+        assert!(!always.contains("shell", Some("python3 x.py")));
+        assert!(always.record("script", None).is_err());
+        assert!(always.record("execute_code", None).is_err());
+        assert_eq!(
+            always.entries(),
+            vec!["web_search".to_string(), "shell:date".to_string()],
+            "exactly what was granted, and nothing from the refusals"
+        );
+
+        // `shell_allowlist` is never what an `Always` writes: this type holds the entries and there
+        // is no config field behind it yet.
+        assert!(always.entries().iter().all(|e| e != "shell_allowlist"));
+    }
+
+    /// `#2996`: the command a grant is recorded from is the one in the call's own arguments — not
+    /// the summary, which is a sentence for a person to read.
+    #[test]
+    fn the_command_is_read_out_of_the_calls_arguments() {
+        let call = Pending::new(
+            "c1",
+            "shell",
+            "run `date +%Y`".to_string(),
+            serde_json::json!({"command": "date +%Y"}).to_string(),
+        );
+        assert_eq!(shell_command(&call).as_deref(), Some("date +%Y"));
+        // The summary's own words would have made a grant for `run`.
+        let other = Pending::new(
+            "c2",
+            "web_search",
+            "search: rm -rf".to_string(),
+            serde_json::json!({"query": "rm -rf"}).to_string(),
+        );
+        assert_eq!(shell_command(&other), None, "only `shell` has a command");
     }
 
     /// `#1059`: an answer on a pipe is the answer, even when the process also has a terminal.
@@ -1229,6 +1431,11 @@ mod tests {
         );
         assert_eq!(
             menu_key(&key(KeyCode::Char('3'), none), &mut selected),
+            Some(Choice::Always),
+            "`#2996`: the digits name the rows in the order the menu draws them"
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('4'), none), &mut selected),
             Some(Choice::Deny)
         );
         // `Ctrl-C`/`Ctrl-D` still mean deny; the cursor keys and `j`/`k` still move.

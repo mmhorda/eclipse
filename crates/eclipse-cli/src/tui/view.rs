@@ -2505,14 +2505,14 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    // `#3051`: the card prints `1-3 y/n` and `esc deny` (`#2918`) and this row named only the two
-    // letters — half the keys that answer a call which can delete files.
+    // `#3051`: the card prints `1-4 y/n` and `esc deny` (`#2918`, `#2996`) and this row named only
+    // the two ends of it — half the keys that answer a call which can delete files.
     if app.approval.is_some() {
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 prompt,
                 Span::styled(
-                    "waiting for a decision (1-3 / y / n / enter / esc)",
+                    "waiting for a decision (1-4 / y / n / enter / esc)",
                     Style::default().fg(WARN),
                 ),
             ])),
@@ -3248,10 +3248,23 @@ fn approval_summary(summary: &str, inner: usize, cap: usize) -> Vec<String> {
 fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
-    // The rows the card spends on everything but the summary: two borders, the title, the blank
-    // under the summary, one row per answer, the blank and the key hint — `7 + answers`, the
-    // height it shipped with when the summary was one line (`#609`).
-    let chrome = 7 + Choice::ALL.len();
+    // The rows the card spends on everything but the summary: two borders, the title, one row per
+    // answer and the key hint — `6 + answers` — plus the two blank rows it breathes with, which is
+    // the `7 + answers` the card shipped with when the summary was one line (`#609`).
+    //
+    // `#2996`: the fourth answer costs a row, and a card that spent it *and* its breathing room
+    // reached the composer row the person reads the keys on (`#3051`) — at `LIVE_HEIGHT` the card
+    // was eleven rows in a thirteen-row region and its bottom edge cut the composer row in half.
+    // So: the two blank rows are the rows that give way first, when the padded card would no longer
+    // leave the composer and the read-out their own. The frame is still the ceiling (`#2917`: a
+    // long command is what the decision is made on, and the card grows for it), and the answers,
+    // the keys and the summary's own rows are never what is spent.
+    let room = (area.height as usize).saturating_sub(2);
+    let answers = Choice::ALL.len();
+    let padded = 7 + answers;
+    let tight = 5 + answers;
+    let spaced = room > padded;
+    let chrome = if spaced { padded } else { tight };
     // One summary row is always shown; every row the frame can spare above the chrome is another.
     let cap = (area.height as usize).saturating_sub(chrome) + 1;
     let summary_rows = approval_summary(summary, inner, cap);
@@ -3284,7 +3297,12 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     for row in &summary_rows {
         lines.push(Line::from(Span::styled(row.clone(), Style::default())));
     }
-    lines.push(Line::from(""));
+    // `#2996`: the two blank rows go first when the band is too short for the padded card — the
+    // answers and the keys are what a decision is made on, and this is what makes `tight` above
+    // honest rather than a number that promised two rows it still drew.
+    if spaced {
+        lines.push(Line::from(""));
+    }
     for option in Choice::ALL {
         let label = truncate(&option.label(tool), label_room);
         lines.push(if option == choice {
@@ -3299,17 +3317,20 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
             ))
         });
     }
-    lines.push(Line::from(""));
-    // `#2918`: `1`, `2` and `3` are bound to the three answers and `y`/`n` to the two ends of them
-    // (`act()`, the Approval overlay) — the footer named neither, and the composer row below named
+    // `#2996`: the second blank goes with the first when the card is tight.
+    if spaced {
+        lines.push(Line::from(""));
+    }
+    // `#2918`: the digits are bound to the answers in the order they are drawn and `y`/`n` to the
+    // two ends of them (`act()`, the Approval overlay) — the footer named neither, and the composer row below named
     // only `y / n`. The short form is the one the card has always drawn; the full one is the same
     // line with the digits and the letters that do the same job. A key the card never printed is a
     // key nobody knows about, and this card answers a call that can delete files.
     // The short form keeps `enter confirm` and `esc deny` — they are the two words a card this
     // narrow has always printed, and a test pins both — and gives up the `y/n` spelling the
     // composer row right under it prints anyway.
-    let full = "↑↓ move · enter confirm · 1-3 y/n · esc deny";
-    let short = "↑↓ · enter confirm · 1-3 · esc deny";
+    let full = "↑↓ move · enter confirm · 1-4 y/n · esc deny";
+    let short = "↑↓ · enter confirm · 1-4 · esc deny";
     let hint = if UnicodeWidthStr::width(full) <= inner {
         full
     } else {
@@ -8095,7 +8116,7 @@ mod under_a_card_tests {
             "the safe answer is gone:\n{screen}"
         );
         assert!(
-            screen.contains("1-3 y/n"),
+            screen.contains("1-4 y/n"),
             "the keys row is gone with it:\n{screen}"
         );
 
@@ -8116,7 +8137,7 @@ mod under_a_card_tests {
         let app = approval_app();
         let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
         let screen = rows.join("\n");
-        for want in ["1-3", "y/n", "esc deny"] {
+        for want in ["1-4", "y/n", "esc deny"] {
             assert!(
                 screen.contains(want),
                 "the card never says {want:?}, so nobody knows the key exists:\n{screen}"
@@ -8134,7 +8155,7 @@ mod under_a_card_tests {
     }
 
     /// `#3051`: the composer row named half the keys that answer a call which can delete files —
-    /// `1-3`, `enter` and `esc` were on the card and missing here. The row is what a person reads at
+    /// `1-4`, `enter` and `esc` were on the card and missing here. The row is what a person reads at
     /// the line they are typing on, so it has to name the same set.
     #[test]
     fn the_composer_row_under_an_approval_names_every_key_the_card_offers() {
@@ -8144,7 +8165,7 @@ mod under_a_card_tests {
             .iter()
             .find(|r| r.contains("waiting for a decision"))
             .unwrap_or_else(|| panic!("the composer row is gone: {rows:?}"));
-        for want in ["1-3", "y", "n", "enter", "esc"] {
+        for want in ["1-4", "y", "n", "enter", "esc"] {
             assert!(
                 composer_row.contains(want),
                 "the composer row never says {want:?}, a key the card above it takes: \

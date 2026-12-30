@@ -35,7 +35,7 @@ mod web_cmd;
 use eclipse_core::yolo;
 
 use anyhow::{bail, Context, Result};
-use approve::{DeferAll, SessionAllows, TtyApprover};
+use approve::{AlwaysAllows, DeferAll, SessionAllows, TtyApprover};
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
@@ -1422,8 +1422,9 @@ pub enum Gate {
     Everything,
     /// Nobody can answer (a script, a cron job): record the calls and stop.
     Nobody,
-    /// Somebody is at the terminal, and may have already allowed a tool for this session.
-    Terminal(SessionAllows),
+    /// Somebody is at the terminal, and may have already allowed a tool for this session — or, for
+    /// good (`#2996`), with an `Always` answer.
+    Terminal(SessionAllows, AlwaysAllows),
 }
 
 /// What this run must reply with, when it must: the schema that shapes the request and the check
@@ -1582,10 +1583,14 @@ async fn run_prompt(
         // Nobody is going to answer here, and denying would be a decision nobody made: record the
         // calls and stop. `--yes` still wins, because it is the user saying they answered already.
         Gate::Nobody => &defer_everything,
-        Gate::Terminal(allows) => {
+        Gate::Terminal(allows, always) => {
             // `#3048`: the prompt polls this flag, so a `^C` or a `SIGTERM` that reached it is
             // something the menu can see instead of a terminal held raw until a keypress.
-            tty = TtyApprover::new(err_style, allows).with_cancel(cancel.clone());
+            // `#2996`: and it carries the durable grants, so the fourth answer on the card has
+            // somewhere to write.
+            tty = TtyApprover::new(err_style, allows)
+                .with_always(always)
+                .with_cancel(cancel.clone());
             &tty
         }
     };
@@ -2187,6 +2192,12 @@ async fn repl(
     // One set for the whole session: "allow shell for this session" has to survive the turn
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
+    // `#2996`: the grants that outlive the process — "Allow always" on the card. ONE set for the
+    // whole session, like the one above, so a grant answers the *next* call too and not only the
+    // next run. It starts empty: the config key it is stored under, `[tools] always_allow`, is owed
+    // to the release commit (a new key moves `CONFIG_VERSION`), and that commit fills this with
+    // `AlwaysAllows::from_entries(cfg.tools.always_allow.clone())` — one line, here.
+    let already_allows = AlwaysAllows::new();
     // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
     // the line that made it. The file's own default is what the process starts with: the key
     // outlives the process, a keypress does not.
@@ -2243,7 +2254,7 @@ async fn repl(
                 let gate = if yolo.on() {
                     Gate::Everything
                 } else {
-                    Gate::Terminal(session_allows.clone())
+                    Gate::Terminal(session_allows.clone(), already_allows.clone())
                 };
                 let spec = TurnSpec {
                     gate,
@@ -2319,7 +2330,7 @@ async fn repl(
                         let gate = if yolo.on() {
                             Gate::Everything
                         } else {
-                            Gate::Terminal(session_allows.clone())
+                            Gate::Terminal(session_allows.clone(), already_allows.clone())
                         };
                         // Not a titled turn: a tick is not the session's first message, and the
                         // name a session gets should come from the person who opened it.
@@ -2607,7 +2618,7 @@ async fn repl(
         let gate = if yolo.on() {
             Gate::Everything
         } else {
-            Gate::Terminal(session_allows.clone())
+            Gate::Terminal(session_allows.clone(), already_allows.clone())
         };
         let spec = TurnSpec {
             gate,
@@ -6469,7 +6480,7 @@ async fn real_main() -> Result<()> {
                     } else if allow_all(cli.yes, &cfg) {
                         Gate::Everything
                     } else {
-                        Gate::Terminal(SessionAllows::new())
+                        Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
                     };
                     run_prompt(
                         &agent,
@@ -7261,7 +7272,7 @@ async fn real_main() -> Result<()> {
                 // (`the_plain_prompt_still_answers_on_a_pipe`). What was wrong is the two ends:
                 // EOF is already answered as undecided rather than "declined", and a pipe that
                 // never closes is a wait with no ceiling — which wants a timeout, not a demotion.
-                Gate::Terminal(SessionAllows::new())
+                Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
             };
             let prompt_result = run_prompt(
                 &agent,

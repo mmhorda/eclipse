@@ -15,7 +15,7 @@ pub mod app;
 pub mod toollog;
 pub mod view;
 
-use crate::approve::{Choice, SessionAllows};
+use crate::approve::{AlwaysAllows, Choice, SessionAllows};
 use crate::bang;
 use crate::farewell;
 use crate::loops_cli;
@@ -162,6 +162,9 @@ struct UiApprover {
     tx: Sender<UiEvent>,
     /// Tools already allowed for this session: answered without a modal.
     allows: SessionAllows,
+    /// `#2996`: the grants that outlive the process. The card draws the same four answers the
+    /// terminal menu does, so the fourth has to write somewhere or it would be a row that lies.
+    always: AlwaysAllows,
     /// `#825`: how long the modal waits for a person, `None` for as long as they take.
     timeout: Option<std::time::Duration>,
     /// `#3049`: the run's own stop flag. A card whose answer can no longer come — the interface is
@@ -205,6 +208,14 @@ impl Approver for UiApprover {
         use eclipse_core::approvals::{Answered, Decider};
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.allows.contains(tool) {
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
+        }
+        // `#2996`: what an earlier `Always` answer recorded answers here, before the card is drawn.
+        let command = crate::approve::shell_command(call);
+        if self.always.contains(tool, command.as_deref()) {
             return Answered {
                 decision: Decision::Allow,
                 by: Decider::User,
@@ -256,6 +267,22 @@ impl Approver for UiApprover {
         };
         if choice == Choice::Session {
             self.allows.insert(tool);
+        }
+        // `#2996`: the fourth answer. It records the durable entry and says so in the transcript,
+        // naming the key it was written to; a refusal (an interpreter, a command with shell syntax,
+        // `script`/`execute_code`) is a warning note and the call still runs once, because the
+        // person did press the row and what is refused is the remembering, not the yes.
+        if choice == Choice::Always {
+            match self.always.record(tool, command.as_deref()) {
+                Ok(entry) => {
+                    let _ = self.tx.send(UiEvent::Report(Ok(format!(
+                        "remembered `{entry}` in [tools] always_allow — this card will not ask again"
+                    ))));
+                }
+                Err(why) => {
+                    let _ = self.tx.send(UiEvent::Report(Err(why)));
+                }
+            }
         }
         match choice {
             Choice::Deny => Answered {
@@ -845,10 +872,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.set_checkpoints(agent.tools().checkpoints().cloned());
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
+    // `#2996`: and one for the durable grants, which answer the next *run* too. It starts empty —
+    // the config key they live in, `[tools] always_allow`, is owed to the release commit, which
+    // fills it with `AlwaysAllows::from_entries(cfg.tools.always_allow.clone())`.
     let l = Loop {
         handle: handle.clone(),
         tx: tx.clone(),
         agent: Arc::clone(&agent),
+        always: AlwaysAllows::new(),
         allows: SessionAllows::new(),
         sandbox,
         spawner,
@@ -2001,6 +2032,9 @@ struct Loop {
     tx: Sender<UiEvent>,
     agent: Arc<Agent>,
     allows: SessionAllows,
+    /// `#2996`: the grants that outlive the process, one set for the interface session's life like
+    /// `allows` above. Empty until the release commit's `[tools] always_allow` fills it.
+    always: AlwaysAllows,
     /// For `!command`: the human types it, so the allowlist does not apply, but the sandbox does.
     sandbox: eclipse_core::sandbox::Sandbox,
     /// `/bg` starts a process; `/tasks` reads what those processes wrote. One struct holds both,
@@ -2865,7 +2899,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // sentence the person was writing, not to a card they have not seen yet. It goes into
             // the composer, where the steer it was meant to be is still there once the card is
             // answered. Esc and Enter stay live: both mean "no" by default.
-            KeyCode::Char(c @ ('1' | '2' | '3' | 'y' | 'Y' | 'n' | 'N'))
+            KeyCode::Char(c @ ('1' | '2' | '3' | '4' | 'y' | 'Y' | 'n' | 'N'))
                 if !app.approval.as_ref().is_some_and(|a| a.settled()) =>
             {
                 app.input.push(c);
@@ -2890,6 +2924,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             KeyCode::Char('3')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // `#2996`: the rows are numbered in the order the card draws them, so `3` is the
+                // fourth answer now that there is one, and the refusal is `4`.
+                app.answer_approval(Choice::Always);
+                return Action::None;
+            }
+            KeyCode::Char('4')
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -3778,6 +3822,9 @@ fn submit_as(
     let approval_timeout = agent.approval_timeout();
     let tx = l.tx.clone();
     let allows = l.allows.clone();
+    // `#2996`: the durable grants travel with the session's own — a card answered `Always` has to
+    // answer the next call in this same interface, not only the next run.
+    let always = l.always.clone();
     // The spawned task owns the switch: it is an `Arc` inside, so this is the same flag the
     // composer flips, not a copy of the value at submit time.
     let yolo = yolo.clone();
@@ -3794,6 +3841,7 @@ fn submit_as(
         let ask = UiApprover {
             tx: tx.clone(),
             allows,
+            always,
             timeout: approval_timeout,
             cancel: Some(cancel.clone()),
         };
@@ -4778,6 +4826,7 @@ mod tests {
         let approver = UiApprover {
             tx,
             allows: crate::approve::SessionAllows::new(),
+            always: AlwaysAllows::new(),
             timeout: Some(std::time::Duration::from_secs(60)),
             cancel: None,
         };
@@ -4805,6 +4854,7 @@ mod tests {
         let approver = UiApprover {
             tx,
             allows: crate::approve::SessionAllows::new(),
+            always: AlwaysAllows::new(),
             timeout: Some(std::time::Duration::from_millis(20)),
             cancel: None,
         };
@@ -5617,6 +5667,12 @@ mod tests {
         card.backdate();
         a.approval = Some(card);
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(
+            a.pending_choice(),
+            Some(Choice::Always),
+            "`#2996`: the fourth row sits between the session answer and the refusal"
+        );
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.pending_choice(), Some(Choice::Session));
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.pending_choice(), Some(Choice::Once));
@@ -5627,6 +5683,22 @@ mod tests {
         assert_eq!(a.pending_choice(), Some(Choice::Once));
         assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
         assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    /// `#2996`: the row that writes a durable grant is one arrow up from the resting cursor, and the
+    /// resting cursor is still `Deny` — an accidental Enter still runs nothing.
+    #[test]
+    fn the_always_row_sits_one_press_above_the_safe_answer() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
+        assert_eq!(a.pending_choice(), Some(Choice::Deny), "safe by default");
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Always));
+        assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Always));
     }
 
     #[test]

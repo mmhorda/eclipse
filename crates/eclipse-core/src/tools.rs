@@ -3151,6 +3151,15 @@ const SHELL_META: &[char] = &[
     ';', '&', '|', '<', '>', '$', '`', '\n', '(', ')', '\\', '"', '\'', '*', '?',
 ];
 
+/// Whether a command text carries shell syntax (`#2996`).
+///
+/// `pub(crate)` for one reader outside this module: [`crate::tools_allowlist::always_entry`], which
+/// refuses a durable `Always` for a command that would run through `sh -c`. Two copies of this list
+/// is how a grant gets recorded for a command the allowlist rule could never have named.
+pub(crate) fn has_shell_syntax(command: &str) -> bool {
+    command.contains(SHELL_META)
+}
+
 /// Whether a command text looks like it puts work in the background.
 ///
 /// An approximation, and deliberately a cheap one: its only job is to decide whether to print

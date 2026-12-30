@@ -4873,6 +4873,7 @@ believe is off and is not.
 
     Allow once
     Allow shell for this session
+    Allow always
   › Deny
 
   ↑↓ move · enter confirm · esc deny
@@ -4881,8 +4882,24 @@ believe is off and is not.
 The cursor starts on **Deny**, so a stray Enter cannot run a command. "For this
 session" is remembered for the rest of the interface session — the next `shell` call
 runs without asking, which is what makes a local agent usable — and it is per tool, so
-allowing `shell` says nothing about `write_file`. Nothing is written to the config: a new
-session asks again.
+allowing `shell` says nothing about `write_file`. A new session asks again for that one.
+
+**"Allow always" is the answer that outlives the process.** It records a durable grant in
+`[tools] always_allow`, and the card says so, naming the key it wrote. The grant is the narrow
+shape and never `shell = "allow"`, because that key flips `shell` into deny-everything-else mode
+and turns `script` and `execute_code` off:
+
+- for `shell` it remembers the **program** — `shell:date`, not `shell` — and only when the
+  command carries no shell syntax and the program is one `shell_allowlist` would accept. An
+  interpreter (`python3`), a launcher (`env`) or a destroyer (`rm`) is **refused with the reason**
+  and nothing is stored: the call runs once, because you did press the row, but the remembering
+  is what is refused;
+- `script` and `execute_code` refuse it outright, for the same reason — what they run is a program
+  the model chose;
+- every other tool is remembered by its own name.
+
+`[tools] always_allow` is read at startup and is editable by hand like any other key, so
+`eclipse config show` prints the list and removing an entry brings the question back.
 
 Through a pipe, a script or `-y`, there is no menu and no arrow keys: the prompt is
 `? Allow <tool>: <summary> [y/s/N]`, where `y` is once, `s` is the session and anything
