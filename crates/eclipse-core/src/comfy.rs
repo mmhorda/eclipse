@@ -3470,6 +3470,12 @@ mod tests {
     /// exist fails by naming the file it wanted.
     #[tokio::test]
     async fn the_mode_picks_the_template_variant() {
+        // `#2994`'s CI red: this test calls `render_video`, which takes the process-wide
+        // `RENDER_LOCK`, and it did so without taking `TEST_SERIAL` like every other render test
+        // here. Any test holding the lock at that moment made it fail with "a generation job is
+        // already running in this process" — which is what redded CI on a diff that never touched
+        // this file. The lock is process-wide on purpose; the test has to take its turn.
+        let _serial = TEST_SERIAL.lock().await;
         let dir = std::env::temp_dir().join(format!(
             "eclipse-video-mode-{}",
             crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
