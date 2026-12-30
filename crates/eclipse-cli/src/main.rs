@@ -549,6 +549,9 @@ enum ScriptsCmd {
     /// Run a script, with this terminal's stdio, and exit with its exit code
     Run {
         name: String,
+        /// Seconds this run may take before it is stopped (capped by `[tools] shell_timeout_secs`)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
         /// Arguments for the script (everything after the name, flags included)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -5153,8 +5156,12 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             match action {
                 ScriptsCmd::List { json } => scripts_cli::list(&cfg, &style, *json)?,
-                ScriptsCmd::Run { name, args } => {
-                    let code = scripts_cli::run(&cfg, name, args)?;
+                ScriptsCmd::Run {
+                    name,
+                    args,
+                    timeout,
+                } => {
+                    let code = scripts_cli::run(&cfg, name, args, *timeout)?;
                     if code != 0 {
                         std::process::exit(code);
                     }

@@ -2492,7 +2492,9 @@ it by name. You can also run it yourself: `eclipse scripts run backup-media.sh`.
 profile is in effect; a profile's scripts do not mix with the shared ones, in the same way a
 profile's skills and memory do not. `eclipse scripts list` prints the directory and what is in
 it. A directory that does not exist yet is not an error: it is created the first time the agent
-writes there. Scripts are plain files in that one directory, with no subdirectories.
+writes there. A script may sit in a subdirectory — `scripts/backup/run.sh`, called as
+`backup/run.sh` (`#3013`); an absolute path and `..` are still refused, and a symlink may not lead
+out of the tree.
 
 **What a script is.** An executable file that starts with a `#!` line (`#!/bin/sh`,
 `#!/usr/bin/env python3`). Its description is its first comment line after the shebang, so
@@ -2563,13 +2565,16 @@ tools.write_file = "allow" (default)
 
 ```
 eclipse scripts list [--json]        name, description and path of each script
-eclipse scripts run NAME [ARGS...]   run one as the tool would, and exit with its exit code
+eclipse scripts run NAME [--timeout SECS] [ARGS...]   run one and exit with its exit code
 eclipse scripts cat NAME             print the file, shebang included, before you run it
 ```
 
 `run` runs the script with your terminal's stdin, stdout and stderr, so it works in a
-pipeline, and applies the same refusals as the tool. It has no timeout: the timeout exists to
-limit an agent, and you can press Ctrl-C.
+pipeline, and applies the same refusals as the tool. It is bounded by `[tools] shell_timeout_secs`
+— the same ceiling the `script` tool has — or a shorter `--timeout SECS` (`#3013`); when the clock
+runs out the script's **process group** is stopped, so a child it started cannot outlive it, and
+the exit code is `124`, which is what `timeout(1)` returns for the same event. You can still press
+Ctrl-C.
 
 ## `eclipse run`
 

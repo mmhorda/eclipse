@@ -195,7 +195,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset, SearXNG, transcription endpoint and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Probes what it can reach and — since `#1726` — writes what each probe answered into `<state>/setup.json` (`setup_record`) once the config has loaded. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
-| `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
+| `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio and exits with the script's code (`128+n` for a signal, `126` for a refusal, `124` for its timeout); it is bounded by `[tools] shell_timeout_secs` or a shorter `--timeout SECS`, and stops the script's own process group when the clock runs out (`#3013`). `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
 | `repl` | Line reader: `rustyline` history (the most recent `[cli] history_size` entries, default `1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | The ANSI painter over `eclipse_core::md` (only used when stdout is a colour TTY): an SGR code per span kind, and the `┌`/`│`/`└` frame a fenced block is drawn in. It decides nothing about what a line *is* — that is `md`'s job, so the interface and the dashboard cannot disagree with it. |
@@ -2611,7 +2611,7 @@ reads as its own:
   memory/                  context files, all three in one directory (see Context files)
     AGENT.md USER.md MEMORY.md
   skills/                  shared skills
-  scripts/                 shared scripts: plain executable files, no subdirectories
+  scripts/                 shared scripts: plain executable files, subdirectories allowed
   profiles/<p>/            the same set again for a profile, which replaces rather than
                            adds to the shared one (scripts/ included)
 ```

@@ -5203,8 +5203,13 @@ fn scripts_home() -> (tempfile::TempDir, std::path::PathBuf) {
 fn write_script(dir: &std::path::Path, name: &str, text: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join(name), text).unwrap();
-    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    let path = dir.join(name);
+    // `#3013`: a script may live in a subdirectory (`backup/run.sh`), so the parents are made.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[cfg(unix)]
@@ -5318,8 +5323,8 @@ fn scripts_run_refuses_what_the_tool_refuses_with_a_reason_and_its_own_exit_code
     let absolute = scripts.join("plain.sh").display().to_string();
     for (name, why) in [
         ("a..b", "`..`"),
-        ("../config.toml", "path separator"),
-        ("sub/x.sh", "path separator"),
+        ("../config.toml", "`..`"),
+        ("sub\\x.sh", "backslash"),
         (absolute.as_str(), "absolute path"),
         ("missing.sh", "no such file"),
         ("plain.sh", "chmod +x"),
@@ -5333,6 +5338,86 @@ fn scripts_run_refuses_what_the_tool_refuses_with_a_reason_and_its_own_exit_code
             "{name}: {err}"
         );
     }
+    // `#3013`: a forward slash is a subdirectory now, and one that is not there says so.
+    let out = run(home.path(), &["scripts", "run", "sub/x.sh"]);
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    assert!(stderr(&out).contains("no such file"), "{}", stderr(&out));
+}
+
+/// `#3013`: a script in a subdirectory runs by the name a person types, from the CLI as from the
+/// tool, and `scripts list` shows it under that same name.
+#[cfg(unix)]
+#[test]
+fn scripts_run_runs_a_script_in_a_subdirectory_by_its_path() {
+    let (home, scripts) = scripts_home();
+    write_script(
+        &scripts,
+        "backup/run.sh",
+        "#!/bin/sh\n# Back up the workspace\necho backed up\n",
+        0o755,
+    );
+    let out = run(home.path(), &["scripts", "run", "backup/run.sh"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out).trim(), "backed up");
+
+    let listed = stdout(&run(home.path(), &["scripts", "list"]));
+    assert!(
+        listed.contains("backup/run.sh"),
+        "the listing names it by the path inside the directory: {listed}"
+    );
+    assert!(
+        listed.contains("Back up the workspace"),
+        "and keeps its description: {listed}"
+    );
+}
+
+/// `#3013`: `eclipse scripts run` has a timeout, and it stops the script's **process group**.
+///
+/// A `sleep` that starts a second `sleep` is the shape a timeout has to be right about: killing
+/// only the pid leaves the grandchild holding the terminal's stdout, so the test asks the
+/// grandchild's own pid whether it is still alive.
+#[cfg(unix)]
+#[test]
+fn scripts_run_stops_a_script_and_its_children_when_the_timeout_runs_out() {
+    let (home, scripts) = scripts_home();
+    let pid_file = home.path().join("child.pid");
+    write_script(
+        &scripts,
+        "hang.sh",
+        &format!(
+            "#!/bin/sh\nsleep 120 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+        0o755,
+    );
+    let started = std::time::Instant::now();
+    let out = run(
+        home.path(),
+        &["scripts", "run", "hang.sh", "--timeout", "1"],
+    );
+    let elapsed = started.elapsed();
+    // 124 is what `timeout(1)` returns, and distinct from a script's own non-zero exit.
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the run must stop near the timeout, not at the script's own 120 s: {elapsed:?}"
+    );
+    assert!(
+        stderr(&out).contains("timed out"),
+        "and says so: {}",
+        stderr(&out)
+    );
+    // The grandchild is gone too: the group was stopped, not just the one pid.
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("the script recorded its child's pid")
+        .trim()
+        .parse::<i32>()
+        .expect("a pid");
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(
+        !alive,
+        "the grandchild {pid} outlived the timeout — the group was not stopped"
+    );
 }
 
 #[cfg(unix)]

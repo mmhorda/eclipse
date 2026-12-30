@@ -173,17 +173,18 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 /// Regular files only, dotfiles skipped (editor swap files, `.DS_Store`). A missing directory
 /// gives an empty listing; any other failure to read it is an error.
 pub fn list_scripts(dir: &Path) -> Result<Listing, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Listing::default()),
-        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
-    };
+    if let Err(e) = std::fs::read_dir(dir) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Listing::default());
+        }
+        return Err(format!("cannot read {}: {e}", dir.display()));
+    }
     let canonical_dir = std::fs::canonicalize(dir).ok();
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
+    // `#3013`: the walk goes into subdirectories, because a script may be called `backup/run.sh`
+    // now. Names are the ones a caller would type — relative to `dir`, with forward slashes — and
+    // the depth is bounded so a deep tree cannot turn a listing into a filesystem crawl.
+    let mut names: Vec<String> = Vec::new();
+    collect_names(dir, "", 0, &mut names);
     names.sort();
     let omitted = names.len().saturating_sub(MAX_LISTED);
     names.truncate(MAX_LISTED);
@@ -222,11 +223,54 @@ pub fn list_scripts(dir: &Path) -> Result<Listing, String> {
     })
 }
 
+/// How deep the listing walks (`#3013`). A script in a subdirectory is one level down in every
+/// case anyone has asked for; this bound is what stops a stray `node_modules` in the scripts
+/// directory from turning `list` into a walk of ten thousand files.
+const MAX_LIST_DEPTH: usize = 3;
+
+/// The script names under `dir`, as a caller would type them: `run.sh`, `backup/run.sh`.
+///
+/// A dot-name is skipped at every level (`.git`, a swap file), and so is anything the walk cannot
+/// read — the listing is a convenience and must not fail because one directory is unreadable.
+fn collect_names(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(String, bool)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            let is_dir = e.file_type().ok()?.is_dir();
+            Some((name, is_dir))
+        })
+        .collect();
+    children.sort();
+    for (name, is_dir) in children {
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if is_dir {
+            if depth + 1 < MAX_LIST_DEPTH {
+                collect_names(&dir.join(&name), &relative, depth + 1, out);
+            }
+            continue;
+        }
+        out.push(relative);
+    }
+}
+
 /// Turn `name` into the file to run, or a sentence saying why it will not be.
 ///
-/// The refusals, in the order they are checked: an empty name, an absolute path, a path
-/// separator, `..`, a file that does not exist, one that resolves outside `dir` once symlinks
-/// are followed, one that is not a regular file, and one that is not executable. The returned
+/// The refusals, in the order they are checked: an empty name, an absolute path, `..`, a
+/// backslash, a file that does not exist, one that resolves outside `dir` once symlinks
+/// are followed, one that is not a regular file, and one that is not executable. A forward
+/// slash is **not** refused: `backup/run.sh` is a script in a subdirectory (`#3013`), and what
+/// keeps that safe is the canonical-path check below. The returned
 /// path is canonical, so what was checked is what runs.
 pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let (canonical, meta) = locate(dir, name)?;
@@ -261,17 +305,23 @@ fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String
             dir.display()
         ));
     }
-    if name.contains('/') || name.contains('\\') {
-        return Err(
-            "it contains a path separator; scripts are called by file name only, and the scripts directory has no subdirectories".into(),
-        );
-    }
     if name.contains("..") {
         return Err(
             "it contains `..`; a script cannot be named by walking out of the scripts directory"
                 .into(),
         );
     }
+    if name.contains('\\') {
+        return Err(
+            "it contains a backslash; a script in a subdirectory is called `dir/name`, with \
+             forward slashes"
+                .into(),
+        );
+    }
+    // `#3013`: a subdirectory is a script's own name now — `backup/run.sh` — where a separator
+    // used to be refused outright. Everything below is unchanged and is what keeps it safe: the
+    // name is resolved inside the scripts directory and the canonical answer has to stay under
+    // it, so a symlink in a subdirectory still cannot lead out of the tree.
     let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!(
@@ -773,6 +823,10 @@ mod tests {
     fn write_script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
+        // `#3013`: a script may live in a subdirectory (`backup/run.sh`), so the parents are made.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(&path, body).unwrap();
         #[cfg(unix)]
         {
@@ -1124,9 +1178,8 @@ mod tests {
         for (name, why) in [
             ("", "empty"),
             ("   ", "empty"),
-            ("../outside.sh", "path separator"),
-            ("sub/ok.sh", "path separator"),
-            ("sub\\ok.sh", "path separator"),
+            ("../outside.sh", "`..`"),
+            ("sub\\ok.sh", "backslash"),
             ("..", "`..`"),
             ("a..b", "`..`"),
             (absolute.as_str(), "absolute path"),
@@ -1142,11 +1195,76 @@ mod tests {
             );
             assert!(e.contains(why), "{name:?} should say {why:?}: {e}");
         }
+        // `#3013`: a forward slash is a subdirectory, not a refusal — and a path that is not there
+        // still says so rather than running something else.
+        let e = refused(call(&t, json!({"name": "sub/ok.sh"})).await);
+        assert!(e.contains("no such file"), "a missing subdirectory: {e}");
         // The same tool still runs the good one.
         assert!(call(&t, json!({"name": "ok.sh"}))
             .await
             .unwrap()
             .contains("ok"));
+    }
+
+    /// `#3013`: a script in a subdirectory is called `backup/run.sh` — by the tool, by
+    /// `eclipse scripts run` and by the listing. Nothing about the refusals changed: an absolute
+    /// path and `..` are still refused, and a symlink in a subdirectory still cannot lead out of
+    /// the tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_in_a_subdirectory_is_named_by_its_path_inside_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scripts");
+        write_script(&dir, "backup/run.sh", "#!/bin/sh\necho backed up\n", 0o755);
+        let t = tool(&dir);
+
+        // The tool runs it by the name a person would type.
+        let out = call(&t, json!({"name": "backup/run.sh"})).await.unwrap();
+        assert!(out.contains("backed up"), "{out}");
+
+        // And the listing shows it under that same name, with its description.
+        let listing = list_scripts(&dir).unwrap();
+        let names: Vec<&str> = listing.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&"backup/run.sh"),
+            "the listing names the script by its path inside the directory: {names:?}"
+        );
+        assert!(
+            !listing.scripts.iter().any(|s| s.name == "run.sh"),
+            "and not by the bare file name, which is not what a caller types: {names:?}"
+        );
+
+        // The refusals still hold: `..` out of the tree, and an absolute path.
+        for name in ["../outside.sh", "/etc/passwd", "backup/../../outside.sh"] {
+            let e = refused(call(&t, json!({"name": name})).await);
+            assert!(e.contains("refused"), "{name:?} must be refused: {e}");
+        }
+    }
+
+    /// `#3013`: the walk into subdirectories is bounded and skips dot-names, so a stray deep tree
+    /// in the scripts directory cannot turn a listing into a filesystem crawl.
+    #[tokio::test]
+    async fn a_listing_walks_subdirectories_to_a_bound_and_skips_dot_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scripts");
+        write_script(&dir, "top.sh", "#!/bin/sh\necho top\n", 0o755);
+        write_script(&dir, "one/a.sh", "#!/bin/sh\necho a\n", 0o755);
+        write_script(&dir, "one/two/b.sh", "#!/bin/sh\necho b\n", 0o755);
+        write_script(&dir, "one/two/three/c.sh", "#!/bin/sh\necho c\n", 0o755);
+        write_script(&dir, ".hidden/d.sh", "#!/bin/sh\necho d\n", 0o755);
+        let listing = list_scripts(&dir).unwrap();
+        let names: Vec<&str> = listing.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"top.sh"), "{names:?}");
+        assert!(names.contains(&"one/a.sh"), "{names:?}");
+        assert!(names.contains(&"one/two/b.sh"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains(".hidden")),
+            "a dot-name is skipped at every level: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("c.sh")),
+            "the walk stops at its depth bound: {names:?}"
+        );
     }
 
     #[cfg(unix)]
