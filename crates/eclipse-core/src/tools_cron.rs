@@ -477,6 +477,29 @@ just this conversation."
                     skills,
                     deliver,
                     schema,
+                    // `#3004`: a job's own turn ceiling, and the session it resumes. Both are
+                    // optional and both keep today's behaviour when absent.
+                    max_iterations: match args.get("max_iterations") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64().ok_or_else(|| {
+                            ToolError::InvalidArgs(format!(
+                                "`max_iterations` must be a whole number of turns, but it is {}",
+                                kind(v)
+                            ))
+                        })? as usize),
+                    },
+                    session: match args.get("session") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) if !s.trim().is_empty() => {
+                            Some(s.trim().to_string())
+                        }
+                        Some(other) => {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "`session` must be a session name, but it is {}",
+                                kind(other)
+                            )))
+                        }
+                    },
                 }
                 .to_job_in(&self.root)
                 .map_err(fail)?;

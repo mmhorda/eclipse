@@ -1800,6 +1800,12 @@
       <label>workdir (optional)
         <input id="cr-workdir" autocomplete="off" spellcheck="false" placeholder="~/notes">
       </label>
+      <label>max_iterations (optional)
+        <input id="cr-maxiter" autocomplete="off" spellcheck="false" placeholder="200">
+      </label>
+      <label>session (optional)
+        <input id="cr-session" autocomplete="off" spellcheck="false" placeholder="daily-brief">
+      </label>
       <div class="row">
         <button type="submit" class="go" id="cronsave">save</button>
         <button type="button" id="croncancel">cancel</button>
@@ -10075,6 +10081,9 @@
   const crSchedule = document.getElementById('cr-schedule');
   const crPrompt = document.getElementById('cr-prompt');
   const crWorkdir = document.getElementById('cr-workdir');
+  // `#3004`: the two per-job settings the form now carries.
+  const crMaxIter = document.getElementById('cr-maxiter');
+  const crSession = document.getElementById('cr-session');
   const crEditing = document.getElementById('cronediting');
   const cronLogsBox = document.getElementById('cronlogs');
   let cronOpen = false;
@@ -10289,6 +10298,9 @@
     crSchedule.value = job.schedule;
     crPrompt.value = job.prompt;
     crWorkdir.value = job.workdir || '';
+    // `#3004`: an empty field is "not set", which is what the job inherits.
+    crMaxIter.value = job.max_iterations || '';
+    crSession.value = job.session || '';
     crEditing.textContent = 'editing “' + job.name + '”';
     cronForm.hidden = false;
     cronPane.scrollTop = 0;
@@ -10310,6 +10322,9 @@
       schedule: crSchedule.value.trim(),
       prompt: crPrompt.value,
       workdir: crWorkdir.value.trim() || null,
+      // `#3004`: a number or nothing — an empty field means the job inherits the default.
+      max_iterations: crMaxIter.value.trim() ? Number(crMaxIter.value.trim()) : null,
+      session: crSession.value.trim() || null,
     };
     const r = cronEditingName
       ? await write('PUT', '/api/cron/' + encodeURIComponent(cronEditingName), body)

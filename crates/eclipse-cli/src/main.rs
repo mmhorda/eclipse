@@ -829,6 +829,13 @@ enum CronCmd {
         /// and a job whose answer misses it counts as failed
         #[arg(long)]
         schema: Option<String>,
+        /// Cap this job's turns (`#3004`); without it the job inherits `[agent] max_iterations`
+        #[arg(long, value_name = "N")]
+        max_iterations: Option<usize>,
+        /// Resume this session between ticks instead of starting cold each time (`#3004`); a
+        /// session that does not exist yet is created on the job's own lane
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
     },
     /// Remove a job, leaving every other one as it was
     Remove { name: String },
@@ -5483,6 +5490,8 @@ async fn real_main() -> Result<()> {
                     workdir,
                     skills,
                     schema,
+                    max_iterations,
+                    session,
                 } => cron_cli::add(
                     &root,
                     name,
@@ -5506,6 +5515,8 @@ async fn real_main() -> Result<()> {
                     workdir.as_deref(),
                     skills.clone(),
                     schema.as_deref(),
+                    *max_iterations,
+                    session.as_deref(),
                     &style,
                 )?,
                 CronCmd::Remove { name } => cron_cli::remove(&root, name, &style)?,

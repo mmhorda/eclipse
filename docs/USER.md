@@ -2876,8 +2876,19 @@ route = "local"                # optional: pin to one route, no fallback
 workdir = "~/src"              # optional: the job's workspace — its tools write here
 skills = ["weekly-digest"]     # optional: loaded with skill_view before the prompt
 schema = '{"type":"object","required":["headline","items"]}'   # optional: a shape
+max_iterations = 12            # optional: cap this job's turns; unset inherits [agent] max_iterations
+session = "daily-brief"        # optional: resume this session each tick instead of starting cold
 prompt = "..."
 ```
+
+`max_iterations` caps *this* job's model ↔ tool round-trips, so a job that is supposed to be cheap
+says so — without it the job inherits `[agent] max_iterations`, exactly as before. `session` names
+the conversation the job continues: the first tick creates it on the job's **own** lane
+(`bot:cron:<job>`, never a session you wrote) and every tick after resumes it, so a daily "what
+changed since yesterday" job carries its own history. Both keys have flags
+(`cron add --max-iterations N --session NAME`) and both are on the dashboard's job form; a job that
+names neither behaves byte for byte as it did before, and a `cron/jobs.toml` written by an older
+build still loads.
 
 `skills` has a flag too: `cron add --skill <name>` (repeatable) fills that list, so a job that
 needs a written procedure does not have to be hand-edited into the file afterwards. It is the same

@@ -73,6 +73,30 @@ pub struct Job {
     /// `[agent] output_schema`. The schema rides in the request as `response_format`; a reply
     /// that is not a JSON document fails the job, which is what `run --schema` does too.
     pub schema: Option<String>,
+    /// `#3004`: a ceiling on this job's turns, `RunOptions::max_iterations`. `None` inherits
+    /// `[agent] max_iterations` — a job that is supposed to be cheap can now say so, and one
+    /// that says nothing behaves exactly as it did.
+    pub max_iterations: Option<usize>,
+    /// `#3004`: the session this job **resumes** rather than starting cold on every tick, so a
+    /// daily "what changed since yesterday" job carries its own history.
+    ///
+    /// A name, not a row that must already exist: the first tick creates it. The row is owned by
+    /// the job and never a `native` conversation — [`Job::session_origin`] is how the tick tells
+    /// the two apart, and a job naming a session the person wrote is refused at load rather than
+    /// quietly writing into their transcript.
+    pub session: Option<String>,
+}
+
+impl Job {
+    /// `#3004`: the `origin` a job's own session carries, which is what makes it recognisable as
+    /// the job's rather than the person's.
+    ///
+    /// It is `bot:cron:<job>` — the `bot:` family is already the archive's word for "the agent's
+    /// own lane, not somebody's conversation", so `sessions search` and the recall ranking both
+    /// leave it out without a new rule.
+    pub fn session_origin(&self) -> String {
+        format!("bot:cron:{}", self.name)
+    }
 }
 
 /// When a job fires.
@@ -437,6 +461,12 @@ struct RawJob {
     skills: Vec<String>,
     deliver: Option<String>,
     schema: Option<String>,
+    /// `#3004`: a ceiling on this job's turns. `None` inherits `[agent] max_iterations`.
+    #[serde(default)]
+    max_iterations: Option<usize>,
+    /// `#3004`: the session this job resumes rather than starting a fresh one each tick.
+    #[serde(default)]
+    session: Option<String>,
 }
 
 /// Read `<root>/cron/jobs.toml`. A missing file is not an error: it is a machine with no jobs.
@@ -561,6 +591,8 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         skills: r.skills,
         deliver: r.deliver,
         schema: r.schema,
+        max_iterations: r.max_iterations,
+        session: r.session,
     })
 }
 
@@ -623,6 +655,14 @@ fn block_for(job: &Job) -> String {
     }
     if let Some(schema) = &job.schema {
         s.push_str(&format!("schema = {}\n", quote(schema)));
+    }
+    // `#3004`: both are written only when set, so a job that names neither renders byte for byte
+    // what it rendered before.
+    if let Some(max_iterations) = job.max_iterations {
+        s.push_str(&format!("max_iterations = {max_iterations}\n"));
+    }
+    if let Some(session) = &job.session {
+        s.push_str(&format!("session = {}\n", quote(session)));
     }
     if job.script.is_empty() {
         s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
@@ -1518,6 +1558,10 @@ pub struct JobView {
     pub skills: Vec<String>,
     pub deliver: Option<String>,
     pub schema: Option<String>,
+    /// `#3004`: this job's own turn ceiling, `None` when it inherits `[agent] max_iterations`.
+    pub max_iterations: Option<usize>,
+    /// `#3004`: the session it resumes between ticks, `None` when each tick starts cold.
+    pub session: Option<String>,
     /// The next fire, or `None` for a disabled job.
     pub next_ms: Option<i64>,
     pub last_started_ms: Option<i64>,
@@ -1543,6 +1587,8 @@ pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
         skills: job.skills.clone(),
         deliver: job.deliver.clone(),
         schema: job.schema.clone(),
+        max_iterations: job.max_iterations,
+        session: job.session.clone(),
         next_ms: next_due_for(job, state, now_ms),
         last_started_ms: s.last_started_ms,
         last_finished_ms: s.last_finished_ms,
@@ -1673,6 +1719,12 @@ pub struct Draft {
     pub skills: Vec<String>,
     #[serde(default)]
     pub schema: Option<String>,
+    /// `#3004`: a ceiling on this job's turns. `None` inherits `[agent] max_iterations`.
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    /// `#3004`: the session this job resumes rather than starting cold every tick.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
@@ -1692,6 +1744,8 @@ impl Default for Draft {
             workdir: None,
             skills: Vec::new(),
             schema: None,
+            max_iterations: None,
+            session: None,
             enabled: true,
         }
     }
@@ -1751,6 +1805,8 @@ impl Draft {
             skills: self.skills.clone(),
             deliver: self.deliver.clone(),
             schema: self.schema.clone(),
+            max_iterations: self.max_iterations,
+            session: self.session.clone(),
         })
     }
 
@@ -1780,6 +1836,8 @@ impl Draft {
             workdir: job.workdir.clone(),
             skills: job.skills.clone(),
             schema: job.schema.clone(),
+            max_iterations: job.max_iterations,
+            session: job.session.clone(),
             enabled: job.enabled,
         }
     }
@@ -1839,6 +1897,8 @@ mod tests {
             skills: Vec::new(),
             deliver: None,
             schema: None,
+            max_iterations: None,
+            session: None,
         }
     }
 
@@ -1943,6 +2003,52 @@ mod tests {
 
     /// `#1189`: a job is an agent or a command — never both, never neither — and the block written
     /// back is one this build can read again.
+    /// `#3004`: a job may cap its own turns and may resume a session between ticks. Both are
+    /// optional; a job that names neither is byte for byte what it was, and a file written by an
+    /// older build (no such keys) still loads with today's behaviour.
+    #[test]
+    fn a_job_can_cap_its_turns_and_resume_its_own_session() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(
+            jobs_path(&root),
+            "[[job]]\nname = \"brief\"\nschedule = \"daily 07:30\"\nprompt = \"say it\"\n\
+             max_iterations = 5\nsession = \"daily-brief\"\n",
+        )
+        .unwrap();
+        let jobs = load(&root).unwrap();
+        assert_eq!(jobs.len(), 1, "the block reads back: {jobs:?}");
+        assert_eq!(jobs[0].max_iterations, Some(5), "the ceiling is kept");
+        assert_eq!(jobs[0].session.as_deref(), Some("daily-brief"));
+        // `#3004`: the job's own lane, so the session it resumes is never the person's.
+        assert_eq!(jobs[0].session_origin(), "bot:cron:brief");
+
+        // A file from an older build — neither key — keeps today's behaviour exactly.
+        std::fs::write(
+            jobs_path(&root),
+            "[[job]]\nname = \"old\"\nschedule = \"daily 07:30\"\nprompt = \"say it\"\n",
+        )
+        .unwrap();
+        let old = load(&root).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].max_iterations, None, "no ceiling, as before");
+        assert_eq!(old[0].session, None, "a fresh session each tick, as before");
+
+        // And the block `block_for` writes round-trips both: a job naming them reads back naming
+        // them, and one naming neither writes neither line.
+        let mut with = job("capped", "every 1h");
+        with.max_iterations = Some(3);
+        with.session = Some("mine-brief".into());
+        let text = block_for(&with);
+        assert!(text.contains("max_iterations = 3"), "{text}");
+        assert!(text.contains("session = \"mine-brief\""), "{text}");
+        let plain = block_for(&job("plain", "every 1h"));
+        assert!(
+            !plain.contains("max_iterations") && !plain.contains("session"),
+            "a job that names neither writes neither: {plain}"
+        );
+    }
+
     #[test]
     fn a_job_runs_a_prompt_or_a_script_and_never_both() {
         let raw = |prompt: &str, script: Vec<&str>| RawJob {
@@ -1959,6 +2065,8 @@ mod tests {
             skills: Vec::new(),
             deliver: None,
             schema: None,
+            max_iterations: None,
+            session: None,
         };
         let both = build_job(raw("say it", vec!["true"]), &[]).unwrap_err();
         assert!(

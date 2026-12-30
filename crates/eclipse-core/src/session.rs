@@ -2171,8 +2171,17 @@ impl SessionStore {
         self.begin_row(id, &format!("{SUBAGENT_ORIGIN}{parent}:{route}"))
     }
 
-    /// Create the row for one flare of a run (`#171`), before it has a message.
+    /// `#3004`: open the row a cron job continues across its ticks, on the job's own lane.
     ///
+    /// `bot:cron:<job>` is the origin, so the session is neither `native` (the person's) nor
+    /// another bot's — and the archive's existing `bot:` rule keeps it out of `sessions search`
+    /// and the recall ranking without a new one. `begin_row` is `ON CONFLICT DO NOTHING`, so a
+    /// second tick against a row that already exists leaves it alone.
+    pub fn begin_job_session(&self, id: &str, origin: &str) -> Result<()> {
+        self.begin_row(id, origin)
+    }
+
+    /// Create the row for one flare of a run (`#171`), before it has a message.    ///
     /// A flare is a child like a subagent's, and the run id is not a session id — it names the
     /// ledger row, not a conversation — so it is only checked for shape here.
     pub fn begin_flare(&self, id: &str, run: &str, n: usize) -> Result<()> {
