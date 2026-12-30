@@ -864,7 +864,15 @@ copy in use and is reported beside it, because losing a working procedure to a t
 failure.
 
 **The index** is `- name: description`, plus ` (needs tools: shell, fetch)` when `requires` is
-set, under a one-paragraph preamble that says how to load one. The budget
+set, under a one-paragraph preamble that says how to load one. **`requires` is enforced**
+(`#3012`): a skill naming a tool this build does not have — one never registered, or one the
+config disabled through `[tools] disabled` — is dropped from the index and reported as a broken
+skill with the sentence naming the missing tool, because a procedure that tells the model to call
+`browser_navigate` on an install with `[tools] browser = "deny"` cannot run. The check is
+`Report::drop_unsatisfied`, against the registry's own `ToolRegistry::names()`, and it is the
+same shape a skill with bad frontmatter gets, so `skill_view` and `skills list` report it the way
+they already report one. A caller with no registry to ask passes `None` and enforces nothing.
+The budget
 (`[skills] index_budget_chars`, 0 = no cap) covers the **whole injected text, preamble
 included**. Entries are ordered by how deliberately they were put there — workspace, profile,
 plugin, shared — then by name, and what does not fit is dropped *from the end of that order*:

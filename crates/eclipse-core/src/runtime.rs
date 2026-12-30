@@ -4495,7 +4495,13 @@ impl Agent {
 
         // The layered context: the configured prompt, the AGENT.md files found from the
         // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
-        let ctx = crate::context_files::for_config_with(cfg, env, &loaded, skills.as_deref());
+        let ctx = crate::context_files::for_config_with(
+            cfg,
+            env,
+            &loaded,
+            skills.as_deref(),
+            Some(&registry.names()),
+        );
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         let first_provider = routes
