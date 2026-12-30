@@ -5608,9 +5608,13 @@ returned, not as two unrelated lines.
 **A session that was interrupted says so.** Stopping a run mid-tool-call (Ctrl-C, `esc`, a closed
 connection) leaves a call the model never saw answered. That call is marked
 `✗ … no result: the run was interrupted before this call returned`, and opening the session
-warns once: continuing will answer that call with the placeholder
-`interrupted before the tool finished`, which the model will then see in its own history. The
-alternative — silence — leaves the model reading a stranger's answer as its own.
+warns once: continuing will put that call to you as an approval card (`#2993`) — the run stops
+with `AwaitingApproval` and `eclipse approve <session> --list` names it, so the call is decided
+rather than answered on your behalf. A call whose result was recorded but never stored is never
+run again: the answer says it ran. Only a session written before that change still answers the
+call with the placeholder `interrupted before the tool finished`, which the model will then see in
+its own history. The alternative — silence — leaves the model reading a stranger's answer as its
+own.
 
 **Searching the archive from inside a run.** The agent has a `session_search` tool with four
 shapes: `query` alone searches *every* session in the profile and names the ones that matched

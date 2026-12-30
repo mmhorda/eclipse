@@ -2252,7 +2252,13 @@ run, which differs from what the model wrote whenever an `on_dispatch` hook repa
 gate saw it. Replaying the transcript's version would run the call the repair existed to prevent,
 and re-asking the hook would run whatever it says *now*; neither is the call the human answered.
 A call with no recorded decision stops the run with `AwaitingApproval` again; a call with no row at
-all is the old interrupted case and is answered `interrupted before the tool finished`. The turn is
+all is the old interrupted case and is answered `interrupted before the tool finished`.
+
+`#2993`: a row is written for **every** call of a batch before it is dispatched, so a run that dies
+in any way other than an unanswered gate — a restart, `SIGTERM`, a crash, a dropped stream — leaves
+one too and the next run asks instead of inventing an answer. `tool_outcomes` tells the two
+readings apart: a row plus an outcome row means the call **ran** and only its stored result is
+gone, so it is never run again and the answer says so. The turn is
 all-or-nothing: if any waiting call is unanswered, nothing in that message runs. Once a call's
 result is in the transcript its row is deleted, which is what makes a second `approve` a no-op
 instead of a replay.

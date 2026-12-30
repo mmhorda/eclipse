@@ -4695,16 +4695,22 @@ impl Agent {
     /// unanswered calls so the provider accepts the history again — running the ones a durable
     /// approval has since permitted, and stopping on the ones nobody has answered.
     ///
-    /// Two different pasts look the same from the transcript, and they are not the same:
+    /// Three different pasts look the same from the transcript, and they are not the same:
     ///
-    /// - **Interrupted.** Nothing was ever recorded about the call, so nothing is known about what
-    ///   the user wanted. It is answered `interrupted before the tool finished`, as it always was;
-    ///   the model can ask again.
-    /// - **Waiting.** The call has a row in [`crate::approvals`]. A decision there means the user
-    ///   answered after the process that asked had gone: the call runs now, through the same
-    ///   registry, guards and hooks as a live one, and its result joins the transcript. No decision
-    ///   means nobody has answered — the run stops with the call still waiting rather than
-    ///   answering it on the user's behalf.
+    /// - **Interrupted.** No row in [`crate::approvals`] at all. A build from before `#2993` wrote
+    ///   none, so nothing is known about what the user wanted and the call is answered
+    ///   `interrupted before the tool finished`, as it always was. Unless `tool_outcomes` says it
+    ///   **ran** — then its result is the only thing missing and the answer says so.
+    /// - **Waiting.** The call has a row. `#2993` writes one for every call of a batch *before* it
+    ///   is dispatched, so a run that died in any other way — a restart, `SIGTERM`, a crash, a
+    ///   dropped stream — leaves one too, and the next run **asks** rather than inventing an
+    ///   answer. A decision there means the user answered after the process that asked had gone:
+    ///   the call runs now, through the same registry, guards and hooks as a live one, and its
+    ///   result joins the transcript. No decision means nobody has answered — the run stops with
+    ///   the call still waiting rather than answering it on the user's behalf.
+    /// - **Ran.** The row and a `tool_outcomes` row: the call returned and only its stored result
+    ///   is gone. It is never run again — the answer says the call ran and its result was not
+    ///   stored, and the model carries on.
     ///
     /// A mixed turn is all-or-nothing on purpose: if any waiting call is unanswered the run stops
     /// before running the others, so "did the approved half run?" never depends on which call the
@@ -4737,11 +4743,28 @@ impl Agent {
             return Ok(());
         }
         let recorded = self.store.pending_calls(id)?;
+        // `#2993`: what actually ran. A call with a `tool_outcomes` row was dispatched and returned,
+        // so its result is the only thing missing and it must never be run a second time.
+        let ran_outcomes = self.store.tool_outcomes(id)?;
         let mut waiting = 0usize;
         let mut decided: Vec<(crate::message::ToolCall, crate::approvals::Pending)> = Vec::new();
         for call in missing {
             let Some(row) = recorded.iter().find(|row| row.call.call_id == call.id) else {
-                // Never recorded: the run died before the gate saw it. The old answer still holds.
+                // `#2993`: no row at all. A build from before this change wrote none for an
+                // interrupted call, so the old sentence stays until those rows age out — but the
+                // outcome table still says whether the call ran.
+                if ran_outcomes.contains_key(&call.id) {
+                    let mut msg = Message::tool_result(
+                        call.id,
+                        "the call ran, but its result was not stored: the run ended before it \
+                         could be recorded",
+                    );
+                    msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
+                    history.push(msg);
+                    continue;
+                }
+                // Never recorded and never ran: the run died before the gate saw it. The old
+                // answer still holds.
                 let mut msg = Message::tool_result(call.id, "interrupted before the tool finished");
                 // `#2762`: the row's seq, so a later compaction can find it in the store and a
                 // stored handoff can cover the drop (`#2591`). Without it `span_of(history, …)`
@@ -4750,6 +4773,20 @@ impl Agent {
                 history.push(msg);
                 continue;
             };
+            // `#2993`: a row exists. If the call also has an outcome row it **ran** — its result
+            // was never stored, so there is nothing to ask and nothing to re-run: answer it and
+            // carry on. Without an outcome row it either never dispatched or was killed
+            // mid-flight, and both readings are answered by asking the person.
+            if ran_outcomes.contains_key(&call.id) {
+                let mut msg = Message::tool_result(
+                    call.id,
+                    "the call ran, but its result was not stored: the run ended before it could \
+                     be recorded, so it was not run again",
+                );
+                msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
+                history.push(msg);
+                continue;
+            }
             match &row.decision {
                 Some(_) => decided.push((call, row.call.clone())),
                 None => waiting += 1,
@@ -8046,6 +8083,48 @@ impl Agent {
                 inner: approver,
                 gate: tokio::sync::Mutex::new(()),
             };
+            // `#2993`: the intent to run each call is written **before** the batch is dispatched.
+            //
+            // The row used to exist only for a call a gate asked about and nobody answered, so a
+            // run that died in any other way — a gateway restart, SIGTERM, a crash, a dropped
+            // stream — left nothing, and `resume_tool_calls` answered the dangling call with a
+            // fabricated `interrupted before the tool finished`. The model then believed a call it
+            // never heard about had been answered. With the row written here, the next run finds
+            // it and asks: the same fail-closed rule as any other approval, and the machinery for
+            // it (`eclipse approve <session>`) already exists.
+            //
+            // **Before the first call runs** is the whole point: a call that has already run by
+            // the time the process dies is indistinguishable from one that never did, and
+            // `tool_outcomes` is what tells them apart afterwards — `set_tool_outcome` is written
+            // on the live path for every call that returns.
+            //
+            // `#547`/`#2165`: each call carries its own position in its assistant message as `ord`,
+            // so a second call of the same batch cannot collide with the first and be dropped by
+            // `ON CONFLICT DO NOTHING`; and `ON CONFLICT DO NOTHING` itself is what keeps this
+            // harmless when the deferral arm below writes the same row again (it leaves an
+            // existing row alone). Ordering is record-then-dispatch and never the reverse — a call
+            // already answered in this same batch must not be turned back into a waiting row.
+            for (ord, call) in calls.iter().enumerate() {
+                if withheld.contains(&call.id) {
+                    // `#2108`: this call will be refused before it is dispatched, so there is
+                    // nothing to resume — no row, and the refusal is its answer.
+                    continue;
+                }
+                let pending = crate::approvals::Pending::new(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    self.tools
+                        .summary_of(&call.function.name, &call.function.arguments, scope),
+                    call.function.arguments.clone(),
+                );
+                crate::approvals::record_at(
+                    &self.store,
+                    session_id,
+                    reply_seq,
+                    ord,
+                    std::slice::from_ref(&pending),
+                )?;
+            }
             // One snapshot per directory per round: the dedup is cleared at the top of the
             // round rather than per call, so five edits in one reply cost one checkpoint.
             if let Some(checkpoints) = self.tools.checkpoints() {
@@ -8365,6 +8444,13 @@ impl Agent {
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                // `#2993`: the intent recorded before the dispatch has been carried out, so its row
+                // goes — the transcript is now the record of this call, and a row left behind would
+                // show up in `eclipse approve <session> --list` as a call nobody answered. The
+                // order matters: the outcome row above is written first, so a death in between
+                // leaves a row the resume reads as "it ran, its result was not stored" rather than
+                // one it would ask about again.
+                self.store.clear_call(session_id, &call.id)?;
                 // `#2709`: and what the call changed, computed **now** — not on every read. A
                 // `write_file`'s rows used to be re-derived from the checkpoint store at read time,
                 // which answered about the file as it is afterwards (so one later write silently
@@ -16127,12 +16213,17 @@ mod tests {
         assert!(matches!(err, Error::Stopped(_)), "{err:?}");
 
         let rows = a.store().pending_calls("s1").unwrap();
-        assert_eq!(
-            rows.len(),
-            1,
-            "the deferred call is still on record: {rows:?}"
-        );
+        // `#2993`: both calls are on record now — the row is the intent to run, written for every
+        // call of the batch before any is dispatched, so the one the gate deferred AND the one the
+        // malformed-call guard ended the turn on both have a row. That is the point: the second one
+        // never ran and used to leave nothing, so the next run answered it with a fabricated
+        // sentence. What the assertion is really about is unchanged — the deferred call is there.
+        assert_eq!(rows.len(), 2, "both calls are on record: {rows:?}");
         assert_eq!(rows[0].call.call_id, "c1");
+        assert!(
+            rows.iter().any(|r| r.call.call_id == "c2"),
+            "the call the guard ended the turn on is on record too: {rows:?}"
+        );
         assert!(rows[0].is_waiting());
     }
 
@@ -16593,6 +16684,149 @@ mod tests {
         );
         // The answer is spent: a second resume finds nothing to replay and nothing to do.
         assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    /// `#2993`: a run killed mid-tool asks rather than inventing an answer.
+    ///
+    /// The approvals row used to exist only for a call a gate asked about and nobody answered, so
+    /// a run that died any other way left **nothing** — and the next run answered that call with a
+    /// fabricated `interrupted before the tool finished`, which tells the model the call was
+    /// answered when it may well have run. Here the process is killed by a cancel before the tool
+    /// returns, and the next run must find the call on record and stop for an answer.
+    #[tokio::test]
+    async fn a_run_killed_mid_tool_asks_on_the_next_run_instead_of_inventing_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // First process: one call that never comes back. A tool that sleeps is the cleanest way to
+        // be mid-flight at the moment the cancel lands — the turn is cancelled while the call is
+        // running, which is the shape SIGTERM and a gateway restart have.
+        {
+            let p = Scripted::new(vec![tool_call("c1", "shell", r#"{"command":"sleep 60"}"#)]);
+            let a = agent(p, dir.path(), 4);
+            let cancel = crate::cancel::Cancel::new();
+            let flag = cancel.clone();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_here = Arc::clone(&fired);
+            let out = a
+                .run_cancellable(
+                    Some("s1"),
+                    "run it",
+                    &AllowAll,
+                    &{
+                        let fired_here = Arc::clone(&fired_here);
+                        move |event| {
+                            // The `ToolCall` event is emitted for every call of the batch *before*
+                            // the batch is dispatched, so cancelling here is exactly "the process
+                            // died mid-flight": the row is on record, the call has not returned.
+                            // Cancelling on any earlier event would land before the rows are
+                            // written and prove nothing.
+                            if matches!(event, AgentEvent::ToolCall { .. })
+                                && !fired_here.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                flag.cancel();
+                            }
+                        }
+                    },
+                    &cancel,
+                )
+                .await;
+            assert!(out.is_err(), "the run was cancelled: {out:?}");
+        }
+
+        // The row is there, and it names the call.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let rows = store.pending_calls("s1").unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.call.call_id == "c1")
+            .unwrap_or_else(|| panic!("the killed call is on record: {rows:?}"));
+        assert!(row.is_waiting(), "and it is waiting for an answer: {row:?}");
+        assert_eq!(row.call.tool, "shell");
+
+        // Second process: the next run of that session must stop for the answer rather than
+        // appending a sentence the tool never said.
+        let p = Scripted::new(vec![Message::assistant("should not be reached")]);
+        let a = agent(p, dir.path(), 4);
+        let err = a
+            .run_with(
+                Some("s1"),
+                "",
+                &Defer,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the next run stops on the unanswered call");
+        assert!(
+            matches!(err, Error::AwaitingApproval(_)),
+            "it asks instead of inventing: {err:?}"
+        );
+        let history = a.store().load("s1").unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|m| m.content.as_deref() == Some("interrupted before the tool finished")),
+            "no fabricated answer was appended: {history:?}"
+        );
+    }
+
+    /// `#2993`: a call that **ran** is never re-run, however it is resumed.
+    ///
+    /// `tool_outcomes` is what tells the two readings apart: a row plus an outcome row means the
+    /// call returned and only the stored result is missing, so the resume answers that and carries
+    /// on instead of asking — and never dispatches it a second time.
+    #[tokio::test]
+    async fn a_call_whose_outcome_was_recorded_is_never_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+            let a = agent(p, dir.path(), 4);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        // The call really ran before the process died: its outcome row says so.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store.set_tool_outcome("s1", "c1", false).unwrap();
+
+        let p = Scripted::new(vec![Message::assistant("carried on")]);
+        let a = agent(p, dir.path(), 4);
+        let run = a
+            .run_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a call that ran does not stop for an answer: {e:?}"));
+        assert_eq!(run.reply, "carried on");
+        // Never dispatched a second time: the probe was never written, because the resume did not
+        // run the call again.
+        assert!(
+            !dir.path().join("ws/probe.txt").exists(),
+            "the call was not re-run"
+        );
+        let history = a.store().load("s1").unwrap();
+        let answer = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .expect("the call was answered");
+        assert!(
+            answer
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("the call ran"),
+            "and the answer says it ran and its result was not stored: {answer:?}"
+        );
     }
 
     #[tokio::test]
