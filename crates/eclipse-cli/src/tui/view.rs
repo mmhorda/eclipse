@@ -2385,11 +2385,33 @@ pub(crate) fn prompt_rows(text: &str, room: usize) -> Vec<usize> {
 
 fn composer(f: &mut Frame, app: &App, area: Rect) {
     let prompt = Span::styled("❯ ", Style::default().fg(ACCENT));
+    // `#3051`: a masked secret prompt is raised *while* the call is running, so `busy()` was true
+    // and this row said `esc stops the run` under a card whose esc declines the password instead.
+    // The card's own footer wording is what this row repeats; the precedence is `draw()`'s, so the
+    // row and the card above it cannot describe different keys.
+    if app.secret.is_some() {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                prompt,
+                Span::styled(
+                    "entering a secret (enter sends, esc declines)",
+                    Style::default().fg(WARN),
+                ),
+            ])),
+            area,
+        );
+        return;
+    }
+    // `#3051`: the card prints `1-3 y/n` and `esc deny` (`#2918`) and this row named only the two
+    // letters — half the keys that answer a call which can delete files.
     if app.approval.is_some() {
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 prompt,
-                Span::styled("waiting for a decision (y / n)", Style::default().fg(WARN)),
+                Span::styled(
+                    "waiting for a decision (1-3 / y / n / enter / esc)",
+                    Style::default().fg(WARN),
+                ),
             ])),
             area,
         );
@@ -2476,7 +2498,12 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(Text::from(lines)), area);
-    if !app.busy() && app.approval.is_none() {
+    // `#3051`: the hardware cursor was hidden only under an approval or a run, so it stayed
+    // blinking in the composer behind `/new`, a picker or the help page — where the keys that move
+    // it go to the modal, not to the line. The guard is `Overlay::blocks_paste`'s question asked
+    // again: does a modal own the keyboard? Only the `/` menu is left out, because it is not a
+    // modal — it is drawn beside a line that is still taking text and still moving its cursor.
+    if !app.busy() && !app.overlay().blocks_paste() {
         let x = area.x + PROMPT_GUTTER + before_cursor as u16;
         let x = x.min(area.x + area.width.saturating_sub(1));
         let y = area.y + (at - top) as u16;
@@ -7727,6 +7754,115 @@ mod under_a_card_tests {
             composer_row.contains("y / n"),
             "the composer row still answers to the old key set: {composer_row:?}"
         );
+    }
+
+    /// `#3051`: the composer row named half the keys that answer a call which can delete files —
+    /// `1-3`, `enter` and `esc` were on the card and missing here. The row is what a person reads at
+    /// the line they are typing on, so it has to name the same set.
+    #[test]
+    fn the_composer_row_under_an_approval_names_every_key_the_card_offers() {
+        let app = approval_app();
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains("waiting for a decision"))
+            .unwrap_or_else(|| panic!("the composer row is gone: {rows:?}"));
+        for want in ["1-3", "y", "n", "enter", "esc"] {
+            assert!(
+                composer_row.contains(want),
+                "the composer row never says {want:?}, a key the card above it takes: \
+                 {composer_row:?}"
+            );
+        }
+    }
+
+    /// `#3051`: a masked secret prompt is raised while the call it belongs to is running, so the
+    /// composer row underneath was busy — and said `esc stops the run` under a card whose `esc`
+    /// declines the password instead. Two answers on one screen, and the wrong one at the line.
+    #[test]
+    fn the_composer_row_under_a_secret_prompt_says_what_esc_does_there() {
+        let mut app = app_with_model();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.secret = Some(app::SecretPrompt::new(
+            eclipse_core::question::SecretAsked::new("the API token for the registry", "shell"),
+            tx,
+        ));
+        // A secret prompt only ever appears mid-call: that is why the old row fell through to the
+        // running hint rather than to the placeholder.
+        app.running = true;
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        let screen = rows.join("\n");
+        assert!(
+            !screen.contains("esc stops the run"),
+            "the composer row still claims esc stops the run:\n{screen}"
+        );
+        // The composer's own row, not the card's footer: the card has said `esc decline` all along.
+        let composer_row = rows
+            .iter()
+            .find(|r| r.contains('❯'))
+            .unwrap_or_else(|| panic!("the composer row is gone:\n{screen}"));
+        assert!(
+            composer_row.contains("esc declines"),
+            "the composer row says nothing about what esc does here: {composer_row:?}"
+        );
+    }
+
+    /// `#3051`: the hardware cursor was hidden under an approval and a run and nowhere else, so it
+    /// stayed blinking in the composer behind `/new`, a picker or the help page — over a line whose
+    /// keys go to the modal. The `/` menu is not one of those: the line under it still takes text.
+    #[test]
+    fn the_hardware_cursor_is_hidden_behind_every_modal_and_shown_at_the_plain_line() {
+        use ratatui::backend::TestBackend;
+
+        let cursor_shown = |app: &App| -> bool {
+            let mut term = ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT))
+                .expect("test terminal");
+            term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+            term.backend().cursor_visible()
+        };
+
+        // No modal: the cursor sits in the line a person is typing on.
+        let idle = app_with_model();
+        assert!(
+            cursor_shown(&idle),
+            "the cursor is gone from the bare composer"
+        );
+
+        // The `/` command menu is drawn beside the line, not over it — the line still takes text.
+        let mut menu = app_with_model();
+        menu.input = "/he".into();
+        menu.cursor = 3;
+        menu.refilter_menu();
+        assert!(menu.menu.is_some(), "the menu did not open");
+        assert!(
+            cursor_shown(&menu),
+            "the command menu is not a modal: the line under it still has the cursor"
+        );
+
+        // Each modal owns the keyboard, so the cursor does not blink in the composer behind it.
+        let mut with_confirm = app_with_model();
+        with_confirm.confirm_new = Some(app::NewConfirm::new());
+        let mut with_picker = app_with_model();
+        with_picker.set_sessions(vec![app::Picked {
+            id: "s1".into(),
+            title: Some("a session".into()),
+            note: String::new(),
+            ago: "1m".into(),
+            messages: 2,
+            preview: "hello".into(),
+        }]);
+        let mut with_help = app_with_model();
+        with_help.help = Some(app::Help::new("a page of keys", 60, 10));
+        for (name, app) in [
+            ("the /new confirmation", &with_confirm),
+            ("a picker", &with_picker),
+            ("the help page", &with_help),
+        ] {
+            assert!(
+                !cursor_shown(app),
+                "the hardware cursor is still blinking behind {name}"
+            );
+        }
     }
 
     /// `#2921`: under a `question` card the composer row read `esc stops the run` while the card
