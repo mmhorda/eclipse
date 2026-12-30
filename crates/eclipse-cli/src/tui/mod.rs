@@ -3542,16 +3542,21 @@ const KEY_HINTS: &str =
     "keys: / menu · tab complete · ↑↓ choose · esc stop · the wheel scrolls your terminal · \
      ⌃U clear line · ⌃D quit";
 
-/// What the fields of the read-out above the prompt are (`#2439`).
+/// What the fields of the read-out below the prompt are (`#2439`).
 ///
 /// `↑95 t/s` names itself with a suffix; `↺128K (100%)` sat right beside it in the same styling
 /// with nothing saying what the glyph meant, and a reader took it for a second speed. The
 /// dashboard names each field in its own tooltip; this is the same sentence, where the terminal
 /// has a `/help` to read.
+///
+/// `#3042`: the sentence named three fields this row does not draw — `first/wall` (the plain
+/// `Status::line` shows them, the TUI bar shows a run clock), an `↑` before the speed, and the
+/// token count beside the cache share. A legend that describes another surface is worse than
+/// none: it teaches the reader to look for a field that is not there.
 const FIELD_HINTS: &str = "the row below the prompt: ctx = prompt tokens of the model's window \
-     (│ is where compaction begins) · first/wall = time to the first character and the whole \
-     request · ↑ t/s = decode speed · ↺ = prompt tokens served from the server's KV/prefix \
-     cache, and what share of the prompt that was (100% only when nothing was prefilled)";
+     (│ is where compaction begins) · {n}s = how long this run has taken · t/s = decode speed of \
+     the last request · ↺ = share of the prompt served from the server's KV/prefix cache (100% \
+     only when nothing was prefilled) · Σ = session totals, prompt/completion";
 
 /// The list and the write live in `settings_cli` so the REPL answers with the same words.
 fn settings_table(app: &App) -> String {
@@ -3637,20 +3642,19 @@ fn command(app: &mut App, cmd: &str) -> Command {
             app.note(NoteKind::Info, id);
         }
         "/status" => {
+            // `#3043`: `Status::detail` renders a `reasoning` row from `status.effort`, which
+            // `paint()` refreshes each frame — so `/status` refreshes it here too, and the answer
+            // is right even when nothing has been drawn between the dial turning and the ask.
+            app.refresh_effort();
             let mut detail = app.status.detail(&crate::ui::Style::plain());
             // `#2439`: the row above the prompt prints `↺128K (100%)` with nothing on screen
             // saying what the glyph is, and `↑95 t/s` right beside it in the same styling makes
             // the share read as another speed. The full sentence is here, where `/status` answers.
             detail.push_str(&format!("\n  {:<13} {FIELD_HINTS}", "legend"));
-            // `#227`: quiet while the effort matches the file; explicit when it does not. The
-            // wording is the report's (`#264`, `#276`), so `/status` cannot describe the dial
-            // differently from `/reasoning` or the read-out above the prompt.
-            if let Some(report) = app.effort_report() {
-                if report.session {
-                    detail.push_str(&format!("\neffort: {}", report.in_force));
-                }
-            }
-            app.note(NoteKind::Info, detail.trim_start().to_string());
+            // `#3043`: this used to append a second, unindented `effort: …` row after the legend,
+            // repeating what the `reasoning` row above already says in the report's own wording.
+            // One dial, one row — and the note keeps the leading indent, so every row lines up.
+            app.note(NoteKind::Info, detail);
         }
         "/settings" => app.note(NoteKind::Info, settings_table(app)),
         // `#228`: which profile, from which file, under which home. `list` is the same renderer
@@ -5345,6 +5349,40 @@ mod tests {
         );
     }
 
+    /// `#3043`: `/status` stripped the leading indent off its first row (`trim_start()`), so
+    /// `model` sat two columns left of every other row, and it appended a second, unindented
+    /// `effort: …` row repeating the `reasoning` row above it in another wording.
+    #[test]
+    fn status_keeps_its_rows_aligned_and_names_effort_once() {
+        let mut a = app();
+        let dial = std::sync::Arc::new(eclipse_core::reasoning::Dial::new(Some("low".into())));
+        dial.set_session(Some("high".into()));
+        a.reasoning = Some(crate::reasoning_cli::Live::bare(dial));
+
+        assert_eq!(command(&mut a, "/status"), Command::Keep);
+        let text = match a.blocks.last() {
+            Some(Block::Note { text, .. }) => text.clone(),
+            other => panic!("expected a note, got {other:?}"),
+        };
+        assert!(
+            text.starts_with("  model"),
+            "the first row carries the same indent as the rest: {text:?}"
+        );
+        assert!(
+            text.lines().all(|l| l.starts_with("  ")),
+            "a row sits two columns left of the others:\n{text}"
+        );
+        // The session override is on the `reasoning` row, in the report's own sentence.
+        assert!(
+            text.contains("reasoning"),
+            "expected a reasoning row:\n{text}"
+        );
+        assert!(
+            !text.contains("\neffort:"),
+            "the duplicate effort row is back:\n{text}"
+        );
+    }
+
     /// `#2925`: `/help` is a page over text longer than the frame, so a test reads the page's own
     /// rows rather than a note in the transcript — the note is gone. The rows are wrapped to the
     /// frame, so the text is joined and its whitespace collapsed: what a test looks for is the
@@ -5429,13 +5467,14 @@ mod tests {
     }
 
     /// `#2439`: `/help` names the ↺ field too — the same sentence the dashboard's tooltip carries.
+    /// `#3042`: in the wording the read-out actually draws (a share, not a token count).
     #[test]
     fn help_names_the_fields_of_the_read_out() {
         let mut a = app();
         command(&mut a, "/help");
         let text = help_text(&a);
         assert!(
-            text.contains("↺ = prompt tokens served from the server's KV/prefix cache"),
+            text.contains("↺ = share of the prompt served from the server's KV/prefix cache"),
             "the legend is in /help: {text}"
         );
     }
@@ -5530,6 +5569,27 @@ mod tests {
                 "{cmd} no longer sends the reader to the row above the prompt: {text}"
             );
         }
+    }
+
+    /// `#3042`: the legend described `first/wall`, an `↑` before the speed and a token count
+    /// beside the cache share — none of which the TUI read-out draws, because the sentence was
+    /// written for `Status::line`. A legend that describes another surface teaches the reader to
+    /// look for a field that is not there.
+    #[test]
+    fn the_legend_names_only_fields_the_read_out_draws() {
+        for absent in ["first/wall", "↑ t/s", "↺128", "tokens served"] {
+            assert!(
+                !FIELD_HINTS.contains(absent),
+                "the legend promises a field the row does not draw ({absent}): {FIELD_HINTS}"
+            );
+        }
+        assert!(FIELD_HINTS.contains("Σ = session totals"), "{FIELD_HINTS}");
+        assert!(FIELD_HINTS.contains("↺ = share"), "{FIELD_HINTS}");
+        assert!(FIELD_HINTS.contains("t/s = decode speed"), "{FIELD_HINTS}");
+        assert!(
+            FIELD_HINTS.contains("how long this run has taken"),
+            "the run clock is on the row and so in the legend: {FIELD_HINTS}"
+        );
     }
 
     /// `#2927`: `/compress` on a session with no turns answered `compacted: …` — a transcript it
